@@ -71,12 +71,20 @@ pub fn hide_bongo(app: &AppHandle) {
 }
 
 /// 全屏结束后按最近的配置把 Bongo 放回原位（开关没开就继续保持隐藏）。
+/// 若在主线程被同步命令/托盘调用，自动卸载到后台阻塞线程池，绝不在主线程触发 `window_factory::ensure`。
 pub fn restore_bongo(app: &AppHandle) {
     BONGO_HIDDEN.store(false, Ordering::SeqCst);
     let config = LAST_CONFIG.lock().ok().and_then(|slot| slot.clone());
     let Some(config) = config else {
         return;
     };
+    if crate::window_factory::is_main_thread() {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = sync_bongo(&app_handle, &config);
+        });
+        return;
+    }
     let _ = sync_bongo(app, &config);
 }
 
@@ -109,6 +117,14 @@ pub fn restore_companion_pets(app: &AppHandle) {
     let Some(config) = config else {
         return;
     };
+    if crate::window_factory::is_main_thread() {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = sync_companions(&app_handle, config.pet_count, config.collapsed_scale);
+            let _ = sync_cursor(&app_handle, &config);
+        });
+        return;
+    }
     let _ = sync_companions(app, config.pet_count, config.collapsed_scale);
     let _ = sync_cursor(app, &config);
 }
@@ -131,6 +147,15 @@ pub fn restore_extra_pets(app: &AppHandle) {
     let Some(config) = config else {
         return;
     };
+    if crate::window_factory::is_main_thread() {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = sync_companions(&app_handle, config.pet_count, config.collapsed_scale);
+            let _ = sync_bongo(&app_handle, &config);
+            let _ = sync_cursor(&app_handle, &config);
+        });
+        return;
+    }
     let _ = sync_companions(app, config.pet_count, config.collapsed_scale);
     let _ = sync_bongo(app, &config);
     let _ = sync_cursor(app, &config);
@@ -167,7 +192,19 @@ pub fn last_config() -> Option<DesktopExtrasConfig> {
 }
 
 /// 立刻按配置重排一次（切屏后不需要等前端重新下发设置）。
+/// 若从主线程同步命令（如 `set_island_interaction` / `set_monitor_preferences`）调用，
+/// 自动转交后台阻塞线程池，避免主线程同步建窗触发 wry#583 或重入 `web_context.lock()` 死锁。
 pub fn sync_extras_now(app: &AppHandle, config: &DesktopExtrasConfig) -> Result<(), String> {
+    if crate::window_factory::is_main_thread() {
+        let app_handle = app.clone();
+        let owned = config.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = sync_companions(&app_handle, owned.pet_count, owned.collapsed_scale);
+            let _ = sync_bongo(&app_handle, &owned);
+            let _ = sync_cursor(&app_handle, &owned);
+        });
+        return Ok(());
+    }
     sync_companions(app, config.pet_count, config.collapsed_scale)?;
     sync_bongo(app, config)?;
     let _ = sync_cursor(app, config);

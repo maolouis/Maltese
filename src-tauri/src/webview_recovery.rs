@@ -557,21 +557,29 @@ fn recreate_main_window(app: &AppHandle) -> bool {
         }
     }
 
-    let built = WebviewWindowBuilder::new(app, crate::WINDOW_LABEL, target_url)
-        .title("Maltese 线条小狗桌面助手")
-        .inner_size(640.0, 540.0)
-        .decorations(false)
-        .transparent(true)
-        .resizable(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .visible(false)
-        .disable_drag_drop_handler()
-        .build();
+    let built = crate::window_factory::run_serialized_window_create(
+        app,
+        crate::WINDOW_LABEL,
+        false,
+        || {
+            WebviewWindowBuilder::new(app, crate::WINDOW_LABEL, target_url)
+                .title("Maltese 线条小狗桌面助手")
+                .inner_size(640.0, 540.0)
+                .decorations(false)
+                .transparent(true)
+                .resizable(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .shadow(false)
+                .visible(false)
+                .disable_drag_drop_handler()
+                .build()
+                .map_err(|error| error.to_string())
+        },
+    );
 
     let new_window = match built {
-        Ok(window) => window,
+        Ok((window, _)) => window,
         Err(error) => {
             crate::paths::startup_log(&format!("WEBVIEW_RECOVERY recreate_main_failed error={error}"));
             return false;

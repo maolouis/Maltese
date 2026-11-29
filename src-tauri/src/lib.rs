@@ -279,15 +279,19 @@ fn spawn_startup_watchdog(app: AppHandle) {
             eprintln!("failed to spawn watchdog dispatcher: {error}");
             return;
         }
-        // 超时观察：投递 3s 后主线程仍未执行 → 主线程卡死，锁探针给出嫌疑锁。
+        // 超时观察：投递 3s 后主线程仍未执行 → 打锁探针与建窗状态，并再给 5s 宽限（兼容开机高负载瞬时慢泵）。
         std::thread::sleep(std::time::Duration::from_secs(3));
         if !done.load(Ordering::SeqCst) {
-            eprintln!(
-                "STARTUP_WATCHDOG main thread unresponsive 3s after dispatch；锁探针（MUTEX_TRACE 持有者见下）："
-            );
+            let in_flight = window_factory::in_flight_creation_count();
+            crate::paths::startup_log(&format!(
+                "STARTUP_WATCHDOG main thread unresponsive 3s after dispatch in_flight_window_creations={in_flight} frontend_ready={}",
+                FRONTEND_READY_AT.get().is_some()
+            ));
             log_lock_probe("watchdog_timeout");
-        } else if FRONTEND_READY_AT.get().is_none() {
-            // 主线程健康但前端首帧仍未握手（常见于开机早期 WebView2 导航/渲染进程卡住）：
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        if done.load(Ordering::SeqCst) && FRONTEND_READY_AT.get().is_none() {
+            // 主线程健康（或瞬时卡顿已恢复）但前端首帧仍未握手（常见于开机早期 WebView2 导航/渲染进程卡住）：
             // 自动走恢复状态机做软重载，若仍未就绪则升级重建，受熔断器保护。
             crate::paths::startup_log(
                 "STARTUP_WATCHDOG main_thread_alive_but_no_frontend_ready -> triggering webview recovery",
@@ -7400,6 +7404,7 @@ fn init_logging() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    window_factory::mark_main_thread();
     let _ = startup_env::init_early_process_env();
     STARTUP_START.get_or_init(Instant::now);
     init_logging();

@@ -10,7 +10,132 @@
 //! 窗口 label 必须仍然写在 `capabilities/default.json` 的 `windows` 里，
 //! 否则懒创建出来的窗口拿不到 IPC 权限（事件监听 / window API 会被拒绝）。
 
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// 记录 Tauri/Win32 主事件循环线程 ID，用于在建窗前防御主线程同步建窗（wry#583）。
+static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
+/// 全局窗口创建串行锁：
+/// Windows 下 `tauri-runtime-wry::create_webview` 持有 `context.main_thread.web_context.lock()`
+/// 的同时会调用 `webview2_com::wait_with_pump` 泵主线程 Win32 消息。
+/// 而 `WebviewWindowBuilder::build()` 只是异步投递 `Message::CreateWindow` 就立刻返回。
+/// 若两个 `Message::CreateWindow` 同时在队列里，第一个在 `wait_with_pump` 期间会重入派发第二个，
+/// 在同一 UI 线程第二次请求 `web_context.lock()` 导致永久自锁。
+/// 通过本锁 + 等待 HWND 落成（`windows.0.insert` 已执行、外层 `web_context.lock()` 已释放），
+/// 从根源上保证主线程任意时刻至多执行一个 `Message::CreateWindow`。
+static WINDOW_CREATE_LOCK: Mutex<()> = Mutex::new(());
+/// 当前正在执行创建与物化等待的窗口数量；非零时禁止绕过串行锁直接返回半成品窗口。
+static IN_FLIGHT_CREATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// 物化等待（`window.hwnd().is_ok()`）的最长超时。
+const WINDOW_MATERIALIZE_TIMEOUT: Duration = Duration::from_secs(8);
+const WINDOW_MATERIALIZE_POLL: Duration = Duration::from_millis(15);
+
+/// 在 `run()` 入口（主线程）调用一次，登记主事件循环线程 ID。
+pub fn mark_main_thread() {
+    let _ = MAIN_THREAD_ID.set(thread::current().id());
+}
+
+/// 判断当前线程是否为主事件循环线程。
+pub fn is_main_thread() -> bool {
+    MAIN_THREAD_ID
+        .get()
+        .is_some_and(|main_id| *main_id == thread::current().id())
+}
+
+/// 当前正在建窗并等待物化的窗口计数（供看门狗诊断输出）。
+pub fn in_flight_creation_count() -> usize {
+    IN_FLIGHT_CREATIONS.load(Ordering::Acquire)
+}
+
+struct InFlightCreateGuard;
+
+impl InFlightCreateGuard {
+    fn enter() -> Self {
+        IN_FLIGHT_CREATIONS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InFlightCreateGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_CREATIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 等待 `Message::CreateWindow` 在主线程真正完成：
+/// `tauri-runtime-wry` 只有在 `create_window` / `create_webview` 返回并释放
+/// `web_context.lock()` 之后才会把窗口插进 `windows.0`；因此 `window.hwnd()` 返回非零 `Ok`
+/// 即可严格证明本轮建窗已退出 `wait_with_pump` 且不再持有 `web_context` 锁。
+fn wait_window_materialized(window: &WebviewWindow, label: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(hwnd) = window.hwnd() {
+            if !hwnd.0.is_null() {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "WINDOW_FACTORY materialize_timeout label={label} timeout_ms={}",
+                timeout.as_millis()
+            );
+            return false;
+        }
+        thread::sleep(WINDOW_MATERIALIZE_POLL);
+    }
+}
+
+/// 串行执行一次 `WebviewWindowBuilder::build()` 并等待主线程完成 HWND 物化。
+/// 返回 `(window, newly_created)`。
+pub(crate) fn run_serialized_window_create<F>(
+    app: &AppHandle,
+    label: &str,
+    reuse_existing: bool,
+    build_fn: F,
+) -> Result<(WebviewWindow, bool), String>
+where
+    F: FnOnce() -> Result<WebviewWindow, String>,
+{
+    if is_main_thread() {
+        if reuse_existing {
+            if let Some(existing) = app.get_webview_window(label) {
+                return Ok((existing, false));
+            }
+        }
+        eprintln!("WINDOW_FACTORY_MAIN_THREAD_REJECTED label={label}");
+        return Err(format!(
+            "refusing to create window {label} synchronously on the main thread"
+        ));
+    }
+
+    let _lock = WINDOW_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _in_flight = InFlightCreateGuard::enter();
+
+    if reuse_existing {
+        if let Some(existing) = app.get_webview_window(label) {
+            return Ok((existing, false));
+        }
+    }
+
+    let window = build_fn()?;
+    let materialized = wait_window_materialized(&window, label, WINDOW_MATERIALIZE_TIMEOUT);
+    if !materialized {
+        crate::paths::startup_log(&format!(
+            "WINDOW_FACTORY materialize_incomplete label={label}"
+        ));
+    }
+    Ok((window, true))
+}
 
 /// 窗口的创建参数，字段与 `tauri.conf.json` 的 window 配置逐项对应。
 struct WindowSpec {
@@ -257,10 +382,22 @@ const LAZY_WINDOW_LABELS: [&str; 14] = [
 /// / 普通后台线程，让创建消息排进事件循环。Tauri 文档 `WebviewWindowBuilder`
 /// 的 Known issues（wry#583）也是这个结论。
 pub fn ensure(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
-    if let Some(window) = app.get_webview_window(label) {
-        return Ok(window);
+    if in_flight_creation_count() == 0 {
+        if let Some(window) = app.get_webview_window(label) {
+            return Ok(window);
+        }
     }
-    build(app, label)
+    let (window, created) = run_serialized_window_create(app, label, true, || build(app, label))?;
+    if created {
+        // 在 HWND 物化完成后再挂载 WebView2 进程崩溃/无响应监听，确保拿到真实非零 HWND。
+        crate::webview_recovery::attach_window(app, &window);
+
+        // 设置窗口点 X 只隐藏不销毁，懒创建时也要挂上同样的关闭拦截（含备用 label）。
+        if SETTINGS_LABELS.contains(&label) {
+            crate::attach_settings_close(&window);
+        }
+    }
+    Ok(window)
 }
 
 /// 只在该窗口配置了懒创建参数时创建；创建失败只记日志并返回 `None`，
@@ -309,18 +446,9 @@ fn build(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
         builder = builder.disable_drag_drop_handler();
     }
 
-    let window = builder
+    builder
         .build()
-        .map_err(|error| format!("failed to create window {label}: {error}"))?;
-
-    // 所有懒创建窗口统一挂载 WebView2 进程崩溃/无响应监听，确保 bubble/bongo/companion 等子窗口同样可自愈。
-    crate::webview_recovery::attach_window(app, &window);
-
-    // 设置窗口点 X 只隐藏不销毁，懒创建时也要挂上同样的关闭拦截（含备用 label）。
-    if SETTINGS_LABELS.contains(&label) {
-        crate::attach_settings_close(&window);
-    }
-    Ok(window)
+        .map_err(|error| format!("failed to create window {label}: {error}"))
 }
 
 #[cfg(test)]
@@ -408,5 +536,49 @@ mod tests {
             assert_eq!(retry.drag_drop_enabled, primary.drag_drop_enabled);
             assert!(retry.center);
         }
+    }
+
+    #[test]
+    fn in_flight_create_guard_balances_on_drop_and_unwind() {
+        let before = in_flight_creation_count();
+        {
+            let _g1 = InFlightCreateGuard::enter();
+            assert_eq!(in_flight_creation_count(), before + 1);
+            let _ = std::panic::catch_unwind(|| {
+                let _g2 = InFlightCreateGuard::enter();
+                assert_eq!(in_flight_creation_count(), before + 2);
+                panic!("simulated failure");
+            });
+            assert_eq!(in_flight_creation_count(), before + 1);
+        }
+        assert_eq!(in_flight_creation_count(), before);
+    }
+
+    #[test]
+    fn window_create_lock_serializes_concurrent_callers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let active = Arc::clone(&active);
+            let max_concurrent = Arc::clone(&max_concurrent);
+            handles.push(thread::spawn(move || {
+                let _guard = WINDOW_CREATE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(15));
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker join");
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }
