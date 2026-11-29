@@ -257,11 +257,13 @@ export default function Billiards() {
   useEffect(() => {
     // 注意：这里不能自动 start()。窗口虽然隐藏，但页面在应用启动时就已挂载，
     // 自动开局会把用户桌面图标直接搬走。只有「打开台球」事件或点开始才开局。
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen("maltese-billiards-start", () => {
       void start();
     }).then((cleanup) => {
-      unlisten = cleanup;
+      if (disposed) cleanup();
+      else unlisten = cleanup;
     });
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") void quit();
@@ -274,6 +276,7 @@ export default function Billiards() {
     };
     window.addEventListener("beforeunload", onUnload);
     return () => {
+      disposed = true;
       unlisten?.();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("beforeunload", onUnload);

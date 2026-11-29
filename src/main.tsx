@@ -12,6 +12,7 @@ import PinnedPanel from "./PinnedPanel";
 import { PluginWindow } from "./plugins/PluginWindow";
 import { I18nProvider } from "./i18n";
 import { initPetAssetBase } from "./petAssetBase";
+import { startWebviewHealthBridge } from "./webviewHeartbeat";
 
 const windowKind = new URLSearchParams(window.location.search).get("window");
 const RootComponent =
@@ -63,6 +64,8 @@ const preventFileDropNavigation = (event: DragEvent) => {
 };
 window.addEventListener("dragover", preventFileDropNavigation, false);
 window.addEventListener("drop", preventFileDropNavigation, false);
+
+startWebviewHealthBridge();
 
 // 素材已外置到安装目录：渲染前先拿到资源目录，避免首帧图片 404。
 void initPetAssetBase().finally(() => {

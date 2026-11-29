@@ -79,13 +79,16 @@ export default function BongoPet() {
     const update = () => setLook(readLook());
     window.addEventListener("storage", update);
     const timer = window.setInterval(update, 800);
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     if (isTauri()) {
       void listen("maltese-settings-updated", update).then((cleanup) => {
-        unlisten = cleanup;
+        if (disposed) cleanup();
+        else unlisten = cleanup;
       });
     }
     return () => {
+      disposed = true;
       window.removeEventListener("storage", update);
       window.clearInterval(timer);
       unlisten?.();

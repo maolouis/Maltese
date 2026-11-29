@@ -26,6 +26,7 @@ type RotationOptions = {
 };
 
 const preloaded = new Set<string>();
+const MAX_PRELOADED_ENTRIES = 64;
 
 /** 只预加载后面几张：素材池可能几百张，全量解码会吃掉几十 MB 内存。 */
 const PRELOAD_AHEAD = 4;
@@ -34,6 +35,10 @@ function preload(frames: readonly string[], start = 0) {
   for (let offset = 0; offset < PRELOAD_AHEAD; offset += 1) {
     const frame = frames[(start + offset) % Math.max(1, frames.length)];
     if (!frame || preloaded.has(frame)) continue;
+    if (preloaded.size >= MAX_PRELOADED_ENTRIES) {
+      const oldest = preloaded.values().next().value;
+      if (oldest !== undefined) preloaded.delete(oldest);
+    }
     preloaded.add(frame);
     const image = new Image();
     image.decoding = "async";

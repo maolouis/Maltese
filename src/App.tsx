@@ -1548,13 +1548,15 @@ export function IslandShell({
   }, [mode, overlayOpen, page]);
   // 右键小狗 →「固定当前标签到桌面」：把当前页交给 pinned 窗口。
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen("maltese-pin-current-page", () => {
       void invoke("pin_page_to_desktop", { page }).catch((error) => console.error("pin_page_to_desktop failed", error));
     }).then((cleanup) => {
-      unlisten = cleanup;
+      if (disposed) cleanup();
+      else unlisten = cleanup;
     });
-    return () => unlisten?.();
+    return () => { disposed = true; unlisten?.(); };
   }, [page]);
   const didDragRef = useRef(false);
   const clickTimerRef = useRef<number | null>(null);
@@ -4634,13 +4636,16 @@ function IslandApp({
     if (!isTauri()) {
       return () => window.removeEventListener(ONBOARDING_OPEN_EVENT, handleWindowEvent);
     }
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen(ONBOARDING_OPEN_EVENT, () => {
       openOnboardingGuide();
     }).then((dispose) => {
-      unlisten = dispose;
+      if (disposed) dispose();
+      else unlisten = dispose;
     });
     return () => {
+      disposed = true;
       window.removeEventListener(ONBOARDING_OPEN_EVENT, handleWindowEvent);
       unlisten?.();
     };
@@ -7675,10 +7680,14 @@ function IslandApp({
       // 这条链路不经过 syncNativeInteraction，避免同步 IPC 慢/失败时窗口一直不显示；
       // show_ready_island 仍然保留为兜底。
       await Promise.all([waitForFirstPaint(), waitForPetGif()]);
-      try {
-        await invoke("frontend_ready");
-      } catch (error) {
-        console.error("Failed to notify the backend that the frontend is ready", error);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await invoke("frontend_ready");
+          return;
+        } catch (error) {
+          console.error("Failed to notify the backend that the frontend is ready", error);
+          if (attempt < 2) await delay(500);
+        }
       }
     })();
   }, []);

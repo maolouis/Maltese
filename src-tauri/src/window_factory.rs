@@ -313,6 +313,9 @@ fn build(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
         .build()
         .map_err(|error| format!("failed to create window {label}: {error}"))?;
 
+    // 所有懒创建窗口统一挂载 WebView2 进程崩溃/无响应监听，确保 bubble/bongo/companion 等子窗口同样可自愈。
+    crate::webview_recovery::attach_window(app, &window);
+
     // 设置窗口点 X 只隐藏不销毁，懒创建时也要挂上同样的关闭拦截（含备用 label）。
     if SETTINGS_LABELS.contains(&label) {
         crate::attach_settings_close(&window);

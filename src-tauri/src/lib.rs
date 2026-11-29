@@ -24,8 +24,14 @@ mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
 mod relay;
+mod display_surface_watch;
+mod startup_env;
 mod web_search;
+mod webview_recovery;
+mod webview_recovery_policy;
 mod qq_notifications;
+
+pub use startup_env::init_early_process_env;
 mod qq_mail;
 mod wechat_reminder_source;
 mod wechat_reminders;
@@ -105,8 +111,6 @@ const DEFAULT_TUCKED_VISIBLE_HEIGHT: f64 = 80.0;
 const MIN_TUCKED_VISIBLE_HEIGHT: f64 = 24.0;
 const MAX_TUCKED_VISIBLE_HEIGHT: f64 = 140.0;
 const POSITION_ANIMATION_DURATION: Duration = Duration::from_millis(320);
-const STARTUP_REGISTRY_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_REGISTRY_VALUE: &str = "Maltese Desktop Assistant";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const AGENT_STATUS_FILE_NAME: &str = "agent-status.json";
 const CODEX_RUNNING_MARKER_FILE_NAME: &str = "agent-codex-running.flag";
@@ -282,8 +286,84 @@ fn spawn_startup_watchdog(app: AppHandle) {
                 "STARTUP_WATCHDOG main thread unresponsive 3s after dispatch；锁探针（MUTEX_TRACE 持有者见下）："
             );
             log_lock_probe("watchdog_timeout");
+        } else if FRONTEND_READY_AT.get().is_none() {
+            // 主线程健康但前端首帧仍未握手（常见于开机早期 WebView2 导航/渲染进程卡住）：
+            // 自动走恢复状态机做软重载，若仍未就绪则升级重建，受熔断器保护。
+            crate::paths::startup_log(
+                "STARTUP_WATCHDOG main_thread_alive_but_no_frontend_ready -> triggering webview recovery",
+            );
+            webview_recovery::request_recovery(
+                &handle,
+                WINDOW_LABEL,
+                webview_recovery::RecoveryReason::StartupTimeout,
+            );
+            // 二次兜底观察：软重载后 8s 仍未完成首帧握手，再发一次恢复（触发升级重建，受熔断器限频）。
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            if FRONTEND_READY_AT.get().is_none() {
+                crate::paths::startup_log(
+                    "STARTUP_WATCHDOG still_no_frontend_ready_after_reload -> escalating recovery",
+                );
+                webview_recovery::request_recovery(
+                    &handle,
+                    WINDOW_LABEL,
+                    webview_recovery::RecoveryReason::StartupTimeout,
+                );
+            }
         }
     });
+}
+
+pub(crate) fn is_island_shown() -> bool {
+    ISLAND_SHOWN.load(Ordering::SeqCst)
+}
+
+pub(crate) fn is_frontend_ready() -> bool {
+    FRONTEND_READY_AT.get().is_some()
+}
+
+pub(crate) fn on_main_window_recreated(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    saved_pos: Option<PhysicalPosition<i32>>,
+    saved_size: Option<PhysicalSize<u32>>,
+    was_visible: bool,
+) {
+    let _ = clear_window_glass_region(window);
+    let _ = window.set_ignore_cursor_events(false);
+    if let (Some(pos), Some(size)) = (saved_pos, saved_size) {
+        if sane_window_rect(WindowRect {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        })
+        .is_some()
+        {
+            let _ = window.set_size(Size::Physical(size));
+            let _ = window.set_position(Position::Physical(pos));
+        }
+    } else {
+        restore_island_rect_on_startup(app);
+    }
+    if was_visible {
+        if let Err(error) = show_island(app) {
+            eprintln!("WEBVIEW_RECOVERY show_island after recreate failed: {error}");
+        }
+    }
+}
+
+pub(crate) fn on_display_environment_recovered(app: &AppHandle, reason: &str) {
+    if reason == "display_change" || reason == "taskbar_created" {
+        let _ = place_pinned_window(app);
+        if let Ok(window) = main_window(app) {
+            if window.is_visible().unwrap_or(false) {
+                ensure_island_on_screen(&window);
+            }
+        }
+        if let Some(config) = desktop_extras::last_config() {
+            let _ = desktop_extras::sync_extras_now(app, &config);
+        }
+    }
 }
 
 /// 只读探测：对每把几何锁 `try_lock`（立刻释放），打印 free / HELD_BY_<tid>。
@@ -2318,7 +2398,7 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
         let overlay_open = overlay_snapshot_active();
         let collapsed = matches!(read_window_state().mode, IslandMode::Collapsed);
         let did_finish_drag = {
-            let mut state = window_state().lock().expect("window state poisoned");
+            let mut state = mutex_trace::lock(mutex_trace::WINDOW_STATE, window_state());
             if !state.is_dragging {
                 false
             } else {
@@ -3877,6 +3957,7 @@ fn show_ready_island(app: AppHandle) -> Result<(), String> {
 /// `show_ready_island` 仍保留为兜底。
 #[tauri::command]
 fn frontend_ready(app: AppHandle) -> Result<(), String> {
+    webview_recovery::record_heartbeat(WINDOW_LABEL, 0);
     let first_ready = FRONTEND_READY_AT.set(Instant::now()).is_ok();
     if first_ready {
         eprintln!("frontend reported first paint ready");
@@ -3900,103 +3981,21 @@ fn frontend_ready(app: AppHandle) -> Result<(), String> {
     show_island(&app)
 }
 
-/// 读取自启项里登记的命令行（只取 REG_SZ 后面的值，去掉引号）。
-fn startup_registered_command() -> Option<String> {
-    let output = Command::new("reg")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", STARTUP_REGISTRY_KEY, "/v", STARTUP_REGISTRY_VALUE])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if !line.contains(STARTUP_REGISTRY_VALUE) {
-            continue;
-        }
-        let Some((_, value)) = line.split_once("REG_SZ") else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"').trim().to_string();
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-    None
-}
-
 /// 旧便携版可能把自启项写成 `E:\...\release\maltese-assistant.exe`，
 /// 升级到安装目录或者删掉旧文件之后，开机就会去拉起一个不存在 / 旧版本的 exe，
-/// 表现成“自启动失败”。每次启动时如果登记路径不是当前 exe，就顺手改写。
+/// 表现成“自启动失败”。走原生 Win32 Registry API 同步，不再在启动主线程派生 `reg.exe`。
 fn sync_startup_path() {
-    let Ok(current) = std::env::current_exe() else {
-        return;
-    };
-    let Some(registered) = startup_registered_command() else {
-        return; // 没开自启，不动它
-    };
-    let current_text = current.display().to_string();
-    if registered.eq_ignore_ascii_case(&current_text) {
-        return;
-    }
-    let _ = set_launch_at_startup(true);
+    startup_env::sync_startup_path();
 }
 
 #[tauri::command]
 fn get_launch_at_startup() -> Result<bool, String> {
-    let mut command = Command::new("reg");
-    let status = command
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", STARTUP_REGISTRY_KEY, "/v", STARTUP_REGISTRY_VALUE])
-        .status()
-        .map_err(|error| format!("Failed to query startup registry: {error}"))?;
-
-    Ok(status.success())
+    startup_env::get_launch_at_startup()
 }
 
 #[tauri::command]
 fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
-    let status = if enabled {
-        let current_exe = std::env::current_exe()
-            .map_err(|error| format!("Failed to resolve current executable: {error}"))?;
-        let startup_value = format!("\"{}\"", current_exe.display());
-
-        let mut command = Command::new("reg");
-        command
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "add",
-                STARTUP_REGISTRY_KEY,
-                "/v",
-                STARTUP_REGISTRY_VALUE,
-                "/t",
-                "REG_SZ",
-                "/d",
-            ])
-            .arg(startup_value)
-            .arg("/f")
-            .status()
-    } else {
-        let mut command = Command::new("reg");
-        command
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "delete",
-                STARTUP_REGISTRY_KEY,
-                "/v",
-                STARTUP_REGISTRY_VALUE,
-                "/f",
-            ])
-            .status()
-    }
-    .map_err(|error| format!("Failed to update startup registry: {error}"))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err("Startup registry command failed.".to_string())
-    }
+    startup_env::set_launch_at_startup(enabled)
 }
 
 fn spawn_detached(mut command: Command) -> Result<(), String> {
@@ -6619,29 +6618,10 @@ fn record_dragged_position(position: PhysicalPosition<i32>) {
     });
 }
 
-fn start_cursor_passthrough_loop(window: WebviewWindow) {
-    thread::spawn(move || {
-        let mut ignoring_cursor = false;
-
-        loop {
-            let should_ignore = !cursor_is_inside_island(&window);
-
-            if should_ignore != ignoring_cursor {
-                if window.set_ignore_cursor_events(should_ignore).is_ok() {
-                    ignoring_cursor = should_ignore;
-                }
-            }
-
-            thread::sleep(Duration::from_millis(12));
-        }
-    });
-}
-
-fn cursor_is_inside_island(window: &WebviewWindow) -> bool {
-    // 主窗口现在只承载小狗和云朵面板，整块都需要可交互：
-    // 浮层面板、展开面板、小狗脚爪都不能被鼠标穿透吃掉点击。
-    let _ = window;
-    true
+/// 主窗口现在只承载小狗和云朵面板，整块都需要可交互；旧实现每 12ms 轮询一个恒返回 true
+/// 的函数（每 8 小时白唤醒 240 万次并永久持有窗口句柄），现改为初始化时显式关闭穿透即可。
+fn ensure_island_interactive(window: &WebviewWindow) {
+    let _ = window.set_ignore_cursor_events(false);
 }
 
 #[allow(dead_code)]
@@ -7324,11 +7304,12 @@ mod tests {
 fn build_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示小狗", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "配置桌宠", true, None::<&str>)?;
+    let reload_item = MenuItem::with_id(app, "reload", "重新加载界面", true, None::<&str>)?;
     let hide_item = MenuItem::with_id(app, "hide", "隐藏到托盘", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 Maltese", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_item, &settings_item, &hide_item, &quit_item],
+        &[&show_item, &settings_item, &reload_item, &hide_item, &quit_item],
     )?;
 
     let mut tray = TrayIconBuilder::new()
@@ -7349,6 +7330,9 @@ fn build_tray(app: &App) -> tauri::Result<()> {
                         eprintln!("failed to open the settings window from the tray: {error}");
                     }
                 });
+            }
+            "reload" => {
+                webview_recovery::manual_reload_all(app.clone());
             }
             "hide" => hide_island(app),
             "quit" => app.exit(0),
@@ -7416,9 +7400,11 @@ fn init_logging() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = startup_env::init_early_process_env();
     STARTUP_START.get_or_init(Instant::now);
     init_logging();
     startup_mark("run:begin");
+    startup_env::log_startup_env();
     // 最早阶段：确定数据根（创建 + 一次性迁移），后续所有路径都走 paths::data_root()。
     let _ = paths::ensure_data_root();
     // 视频专用浏览器 profile 根：`<data_root()>\video-browsers`（默认 `default`、账号 `accounts/<id>`）。
@@ -7570,8 +7556,10 @@ pub fn run() {
                 if let Err(error) = apply_stage_geometry(&window, IslandWindowState::default(), false) {
                     eprintln!("failed to size and position island window: {error}");
                 }
-                start_cursor_passthrough_loop(window);
+                ensure_island_interactive(&window);
+                webview_recovery::attach_window(app.handle(), &window);
             }
+            webview_recovery::init(app.handle());
             startup_mark("setup:island_ready");
             // 几何线程按需懒启动；这里先显式拉起一次，避免第一条窗口事件才 spawn。
             ensure_island_geometry_worker(app.handle());
@@ -7620,6 +7608,8 @@ pub fn run() {
             get_default_todo_save_directory,
             show_ready_island,
             frontend_ready,
+            webview_recovery::webview_heartbeat,
+            webview_recovery::reload_webview_ui,
             show_island_no_focus,
             open_settings_window,
             close_billiards_window,
@@ -7776,6 +7766,14 @@ pub fn run() {
         .build(context)
         .expect("error while building Maltese")
         .run(move |app, event| {
+            // 主窗口正在执行崩溃自愈重建（旧窗口销毁 → 新窗口创建）期间，唯一窗口关闭会触发
+            // ExitRequested { code: None }，这里拦截防止整个桌宠进程意外退出。
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                if code.is_none() && webview_recovery::is_recreating_main_window() {
+                    api.prevent_exit();
+                    return;
+                }
+            }
             // 退出应用时，如果台球还开着，把真实桌面图标放回去（issue #1）。
             if matches!(
                 event,

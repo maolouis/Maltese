@@ -2508,6 +2508,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-tungstenite",
+ "webview2-com",
  "window-vibrancy",
  "windows",
  "windows-future",

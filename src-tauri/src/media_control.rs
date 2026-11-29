@@ -198,23 +198,56 @@ impl MediaCommand {
     }
 }
 
+type MediaJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn media_worker_sender() -> Result<&'static std::sync::mpsc::Sender<MediaJob>, String> {
+    static WORKER: OnceLock<Result<std::sync::mpsc::Sender<MediaJob>, String>> = OnceLock::new();
+    let result = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<MediaJob>();
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        thread::Builder::new()
+            .name("media-com-worker".into())
+            .spawn(move || {
+                // 常驻单一 MTA COM 线程：替代旧实现每次轮询都 spawn 线程 + CoInitializeEx/CoUninitialize
+                // （500ms 音频峰值 + 1500ms 媒体状态每 8 小时原本会反复建毁约 7.6 万次 OS 线程与 COM 单元）。
+                let initialize_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if let Err(error) = initialize_result.ok() {
+                    let _ = init_tx.send(Err(media_error(
+                        "Failed to initialize the media COM thread",
+                        error,
+                    )));
+                    return;
+                }
+                let _ = init_tx.send(Ok(()));
+                while let Ok(job) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+                unsafe { CoUninitialize() };
+            })
+            .map_err(|error| format!("Failed to spawn the Windows media control thread: {error}"))?;
+        init_rx
+            .recv()
+            .map_err(|_| "The Windows media control thread terminated during startup.".to_string())??;
+        Ok(tx)
+    });
+    result.as_ref().map_err(Clone::clone)
+}
+
 fn on_media_thread<T, F>(operation: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    thread::spawn(move || {
-        let initialize_result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        initialize_result
-            .ok()
-            .map_err(|error| media_error("Failed to initialize the media COM thread", error))?;
-
-        let result = operation();
-        unsafe { CoUninitialize() };
-        result
-    })
-    .join()
-    .map_err(|_| "The Windows media control thread panicked.".to_string())?
+    let sender = media_worker_sender()?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    sender
+        .send(Box::new(move || {
+            let _ = reply_tx.send(operation());
+        }))
+        .map_err(|_| "The Windows media control thread is unavailable.".to_string())?;
+    reply_rx
+        .recv()
+        .map_err(|_| "The Windows media control thread panicked.".to_string())?
 }
 
 fn request_manager() -> Result<MediaSessionManager, String> {

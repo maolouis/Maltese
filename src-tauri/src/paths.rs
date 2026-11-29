@@ -40,10 +40,12 @@ pub fn bootstrap_path() -> PathBuf {
 }
 
 /// 默认根：运行版安装目录下的 data（便携、换机布局一致）。
+/// 若 exe 无有效父目录（极端相对路径场景），回退到 `%LOCALAPPDATA%` 而不是依赖 cwd。
 pub fn default_root(exe: &Path, _legacy: &Path) -> PathBuf {
     exe.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join("data"))
-        .unwrap_or_else(|| PathBuf::from("data"))
+        .unwrap_or_else(fallback_root)
 }
 
 /// 只读安装（如 Program Files）时的回退根：%LOCALAPPDATA%\com.maolouis.maltese\data。
@@ -419,6 +421,13 @@ mod tests {
     fn previous_default_root_is_drive_maltesedata() {
         let exe = PathBuf::from("E:\\Maltese2\\maltese-assistant.exe");
         assert_eq!(previous_default_root(&exe), PathBuf::from("E:\\MalteseData"));
+    }
+
+    #[test]
+    fn default_root_without_parent_uses_local_app_data_instead_of_relative_cwd() {
+        let legacy = PathBuf::from(r"C:\Users\me\AppData\Roaming\com.maolouis.maltese");
+        let root = default_root(Path::new("maltese-assistant.exe"), &legacy);
+        assert!(root.is_absolute(), "fallback root must not depend on cwd: {}", root.display());
     }
 
     #[test]

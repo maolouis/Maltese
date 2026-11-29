@@ -110,13 +110,16 @@ export default function CompanionPet() {
   useEffect(() => {
     const update = () => setLook(readLook());
     window.addEventListener("storage", update);
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     if (isTauri()) {
       void listen("maltese-settings-updated", update).then((cleanup) => {
-        unlisten = cleanup;
+        if (disposed) cleanup();
+        else unlisten = cleanup;
       });
     }
     return () => {
+      disposed = true;
       window.removeEventListener("storage", update);
       unlisten?.();
     };

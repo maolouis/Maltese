@@ -47,15 +47,35 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+/// 按安装布局优先级列举外置前端资源候选目录（不依赖 cwd）。
+pub fn web_root_candidates(resource_dir: Option<&Path>, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("web"));
+        candidates.push(dir.join("resources").join("web"));
+    }
+    if let Some(dir) = exe_dir {
+        let direct = dir.join("web");
+        if !candidates.contains(&direct) {
+            candidates.push(direct);
+        }
+        let nested = dir.join("resources").join("web");
+        if !candidates.contains(&nested) {
+            candidates.push(nested);
+        }
+    }
+    candidates
+}
+
 fn web_root(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
-    let dir = app.path().resource_dir().ok()?;
-    let root = dir.join("web");
-    if root.is_dir() {
-        Some(root)
-    } else {
-        None
-    }
+    let resource_dir = app.path().resource_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| crate::startup_env::resolve_exe_dir(&exe));
+    web_root_candidates(resource_dir.as_deref(), exe_dir.as_deref())
+        .into_iter()
+        .find(|root| root.is_dir())
 }
 
 /// 处理一次请求：把 URL 路径映射到 `web/` 下的文件。
@@ -154,4 +174,33 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_root_candidates_cover_resource_and_exe_layouts_without_duplicates() {
+        let res = Path::new(r"E:\Maltese2\resources");
+        let exe = Path::new(r"E:\Maltese2");
+        let candidates = web_root_candidates(Some(res), Some(exe));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from(r"E:\Maltese2\resources\web"),
+                PathBuf::from(r"E:\Maltese2\resources\resources\web"),
+                PathBuf::from(r"E:\Maltese2\web"),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_prevents_parent_traversal() {
+        let root = PathBuf::from(r"E:\Maltese2\resources\web");
+        let safe = normalize(&root.join("assets/index.js"));
+        let escape = normalize(&root.join("../../secret.txt"));
+        assert!(safe.starts_with(&root));
+        assert!(!escape.starts_with(&root));
+    }
 }

@@ -13,13 +13,16 @@ let initialized = false;
 /** 内置素材统一前缀：本地存储、插件清单里都用这个形式记路径。 */
 export const PET_ASSET_PREFIX = "/assets/pets/";
 
-/** 启动时调用一次：拿到资源目录里的 pets 路径；失败就保持空（退回原路径）。 */
+/** 启动时调用一次：拿到资源目录里的 pets 路径；带超时兜底避免早期 IPC 慢时阻塞首帧挂载。 */
 export async function initPetAssetBase(): Promise<string> {
   if (initialized) return petBase;
   initialized = true;
   if (!isTauri()) return petBase;
   try {
-    petBase = await invoke<string>("get_pet_asset_base");
+    petBase = await Promise.race([
+      invoke<string>("get_pet_asset_base"),
+      new Promise<string>((resolve) => window.setTimeout(() => resolve(""), 2_000)),
+    ]);
   } catch {
     petBase = "";
   }
