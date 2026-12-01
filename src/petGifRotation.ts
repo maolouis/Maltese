@@ -9,10 +9,14 @@ import {
 } from "./petCharacters";
 import { PET_CHARACTER_ASSETS } from "./petCharacterAssets.generated";
 import {
-  duoEmotionForState,
   duoFrameEmotions,
   type DuoEmotion,
 } from "./petDuoEmotionTags";
+import {
+  duoRotationTargets,
+  filterRotationItemsByEmotion,
+  type DuoRotationTarget,
+} from "./petDuoRotationPool";
 
 /** 内置素材的真实清单（磁盘上确实存在、能被加载的路径）。
  *  素材库多次归位后，旧配置里还留着已移动/已删除文件的路径：这些条目在设置页
@@ -314,34 +318,35 @@ export function rotationFramesForState(
   character: PetCharacterId = loadPetCharacter(),
   duoEmotion?: DuoEmotion,
 ): string[] {
-  // duo 的已存配置可能是旧版「整个同框池」：读取时按当前情绪再筛一遍，
-  // 否则用户以前保存的全量列表会绕过 T-18 的同情绪规则。
-  const targetEmotion =
-    character === "duo" ? duoEmotion ?? duoEmotionForState(state) : null;
-  const framesFor = (target: string): string[] => {
-    const items = (config[target] ?? []).filter((item) => {
-      if (character !== "duo") return true;
-      const emotions = builtinSharedEmotions(item);
-      if (emotions === null) return true;
-      // 跨情绪 / 无法判定的同框帧永远不播；没有可靠情绪时也不拿同框凑数。
-      if (targetEmotion === null || emotions.length === 0) return false;
-      return emotions.includes(targetEmotion);
-    });
+  // 待机勾选多个状态时逐个状态取帧：每个状态用自己的动作/情绪语义，
+  // 只有 idle 自己用 calm；旧版把 idle 的 calm 套给所有勾选状态，摸头/吃东西/转圈
+  // 都会被 calm 安全帧顶掉。这里统一交给 duoRotationTargets 计算目标。
+  const targets = duoRotationTargets(state, rotationStates, duoEmotion);
+
+  const framesFor = (target: DuoRotationTarget): string[] => {
+    // duo 的已存配置可能是旧版「整个同框池」：读取时按该目标状态的情绪再筛一遍，
+    // 否则用户以前保存的全量列表会绕过 T-18 的同情绪规则。
+    const targetEmotion = character === "duo" ? target.emotion : null;
+    const items = filterRotationItemsByEmotion(
+      config[target.state] ?? [],
+      targetEmotion,
+      builtinSharedEmotions,
+    );
     const configured = items
       .map(petGifItemSrc)
       .filter((src) => Boolean(src));
     // 用户把某一类表情删空时，不要显示破图，退回该形象的内置素材。
     return configured.length > 0
       ? configured
-      : characterFramesForState(character, target, { duoEmotion: targetEmotion ?? undefined });
+      : characterFramesForState(character, target.state, {
+          duoEmotion: targetEmotion ?? undefined,
+        });
   };
 
   // 动作/情绪表情仍优先显示自己的 GIF；只有待机轮播会合并用户勾选的状态。
-  if (state !== "idle" || !rotationStates || rotationStates.length === 0) {
-    return framesFor(state);
-  }
+  if (targets.length === 1) return framesFor(targets[0]);
 
-  const merged = rotationStates.flatMap((target) => framesFor(target));
+  const merged = targets.flatMap(framesFor);
   return [...new Set(merged)];
 }
 

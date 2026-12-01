@@ -1705,7 +1705,10 @@ export function IslandShell({
     return buildIdlePlaylistStateful({
       states: gifRotationStates,
       weights: weightsForVitals(petVitals),
-      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, gifRotationStates, petCharacter),
+      // 逐个状态取帧：合并与权重由 buildIdlePlaylistStateful 负责。
+      // 不能把 gifRotationStates 再传给 rotationFramesForState，否则 idle 槽会把
+      // 其他勾选状态合并第二遍，并沿用 idle 的 calm 情绪。
+      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, [], petCharacter),
       slots: 64,
       store: loadBagStore(window.localStorage),
     });

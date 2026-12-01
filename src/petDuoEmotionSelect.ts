@@ -1,11 +1,13 @@
 // 双狗同框素材的情绪选择（纯函数，便于 node --test 直接单测）。
 //
 // 规则（T-18）：
-// 1. 必须优先取「同一情绪」的 shared 帧：同动作 > 其他动作；
-// 2. 某情绪没有 shared 帧时，退回**同动作的单角色帧**（小白 → 小鸡毛），
+// 1. **动作优先**：必须在目标动作的同框池里取同一情绪的帧；目标动作有该情绪帧时
+//    只返回这些帧，不被其他动作的同情绪帧淹没（摸头 / 转圈 / 吃东西都靠这条）；
+// 2. 目标动作没有该情绪帧时，才退回**同一情绪的其他动作同框帧**（不跨情绪）；
+// 3. 某情绪没有 shared 帧时，退回**同动作的单角色帧**（小白 → 小鸡毛），
 //    不拿别的情绪的同框帧凑数；
-// 3. 单角色也没有时，用 shared 的 calm 安全帧；最后才用小白 idle 兜底；
-// 4. `emotion = null`（例如生气状态）表示同框池没有可靠素材，直接走单角色。
+// 4. 单角色也没有时，用 shared 的 calm 安全帧；最后才用小白 idle 兜底；
+// 5. `emotion = null`（例如生气状态）表示同框池没有可靠素材，直接走单角色。
 
 import {
   type DuoEmotion,
@@ -27,29 +29,41 @@ function sharedActions(assets: AssetPools): string[] {
   return Object.keys(assets.shared ?? {}).sort();
 }
 
-/** shared 池里所有带该情绪的帧；同动作优先，其余按动作名排序，保证顺序稳定。 */
+/**
+ * shared 池里所有带该情绪的帧。
+ *
+ * - 传 `preferredAction`：**动作优先**。目标动作里只要有该情绪帧，就只返回目标动作的帧；
+ *   目标动作完全没有该情绪帧时，才按动作名排序退回其他动作的同情绪帧（仍限同一情绪）。
+ * - 不传：全部动作按名字排序，剧本场景这类「按情绪取图」用。
+ */
 export function sharedFramesForEmotion(
   assets: AssetPools,
   emotion: DuoEmotion,
   preferredAction?: string,
 ): string[] {
-  const picked: string[] = [];
-  const seen = new Set<string>();
-  const remember = (path: string) => {
-    if (seen.has(path)) return;
-    seen.add(path);
-    picked.push(path);
-  };
-  const collectAction = (action: string) => {
+  const framesInAction = (action: string): string[] => {
+    const frames: string[] = [];
     for (const path of assets.shared?.[action] ?? []) {
       const fileName = decodeTail(path);
-      if (duoFrameEmotions(action, fileName).includes(emotion)) remember(path);
+      if (duoFrameEmotions(action, fileName).includes(emotion)) frames.push(path);
     }
+    return frames;
   };
 
-  if (preferredAction) collectAction(preferredAction);
+  if (preferredAction) {
+    const preferred = framesInAction(preferredAction);
+    // 动作优先：目标动作有同情绪帧时不再拼其他动作，避免「摸头」里混进转圈/吃东西的帧。
+    if (preferred.length > 0) return preferred;
+  }
+
+  const picked: string[] = [];
+  const seen = new Set<string>();
   for (const action of sharedActions(assets)) {
-    if (action !== preferredAction) collectAction(action);
+    for (const path of framesInAction(action)) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      picked.push(path);
+    }
   }
   return picked;
 }

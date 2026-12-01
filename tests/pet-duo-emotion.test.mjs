@@ -21,6 +21,10 @@ import {
   selectDuoFrames,
   sharedFramesForEmotion,
 } from "../src/petDuoEmotionSelect.ts";
+import {
+  duoRotationTargets,
+  filterRotationItemsByEmotion,
+} from "../src/petDuoRotationPool.ts";
 
 const assets = {
   xiaobai: PET_CHARACTER_ASSETS_XIAOBAI,
@@ -89,6 +93,18 @@ test("同一帧不会同时跨正负情绪（happy 不能和 sad/scared 共存�
   }
 });
 
+test("同一帧不会同时跨正负情绪（happy/playful 与 sad/scared 不共存）", () => {
+  for (const { action, fileName } of allSharedFrames()) {
+    const tags = duoFrameEmotions(action, fileName);
+    const positive = tags.filter((tag) => tag === "happy" || tag === "playful");
+    const negative = tags.filter((tag) => tag === "sad" || tag === "scared");
+    assert.ok(
+      !(positive.length > 0 && negative.length > 0),
+      `${action}/${fileName} 同时标了正向（${positive.join(",")}）与负向（${negative.join(",")}）`,
+    );
+  }
+});
+
 test("带爱心的帧不进入 sad / comfort 池，难过场景不会出现发射爱心", () => {
   const sadPool = sharedFramesForEmotion(assets, "sad");
   const comfortPool = sharedFramesForEmotion(assets, "comfort");
@@ -97,6 +113,43 @@ test("带爱心的帧不进入 sad / comfort 池，难过场景不会出现发�
     const tags = duoFrameEmotions(actionOf(path), fileName);
     assert.ok(!tags.includes("happy"), `${fileName} 是 happy 帧，却进了难过/安慰池`);
   }
+});
+
+test("relax/趴趴_2 带爱心：只归 happy，不进 comfort / calm 池", () => {
+  const tags = duoFrameEmotions("relax", "趴趴_2.gif");
+  assert.deepEqual([...tags], ["happy"]);
+  for (const emotion of ["comfort", "calm"]) {
+    const pool = sharedFramesForEmotion(assets, emotion);
+    assert.ok(
+      !pool.some((path) => actionOf(path) === "relax" && fileNameOf(path) === "趴趴_2.gif"),
+      `趴趴_2 仍在 ${emotion} 池`,
+    );
+  }
+  const relaxCalm = selectDuoFrames(assets, "relax", "calm");
+  assert.ok(
+    !relaxCalm.some((path) => actionOf(path) === "relax" && fileNameOf(path) === "趴趴_2.gif"),
+    "放松状态仍会播到带爱心的趴趴_2",
+  );
+  const happyPool = sharedFramesForEmotion(assets, "happy");
+  assert.ok(
+    happyPool.some((path) => actionOf(path) === "relax" && fileNameOf(path) === "趴趴_2.gif"),
+    "趴趴_2 应归开心池",
+  );
+});
+
+test("hide/别看_2 只标 scared：不跨正负，不进躲藏玩闹池", () => {
+  const tags = duoFrameEmotions("hide", "别看_2.gif");
+  assert.deepEqual([...tags], ["scared"]);
+  const hidePlayful = selectDuoFrames(assets, "hide", "playful");
+  assert.ok(
+    !hidePlayful.some((path) => fileNameOf(path) === "别看_2.gif"),
+    "别看_2 仍在躲藏（playful）池",
+  );
+  const scaredPool = sharedFramesForEmotion(assets, "scared");
+  assert.ok(
+    scaredPool.some((path) => actionOf(path) === "hide" && fileNameOf(path) === "别看_2.gif"),
+    "别看_2 应进害怕池",
+  );
 });
 
 test("每个状态的情绪值都在合法集合里", () => {
@@ -160,6 +213,79 @@ test("开心 / 玩闹状态各自只取对应情绪的同框帧", () => {
   }
 });
 
+test("动作优先：摸头 / 吃东西 / 转圈只在目标动作的同情绪池里取帧", () => {
+  for (const [action, emotion] of [
+    ["pet", "comfort"],
+    ["eat", "happy"],
+    ["spin", "playful"],
+  ]) {
+    const frames = selectDuoFrames(assets, action, emotion);
+    assert.ok(frames.length > 0, `${action} 没有可用帧`);
+    for (const path of frames) {
+      assert.ok(isSharedPath(path), `${action} 不应回退单角色：${path}`);
+      assert.equal(actionOf(path), action, `${action} 混入了其他动作：${path}`);
+      const tags = duoFrameEmotions(actionOf(path), fileNameOf(path));
+      assert.ok(tags.includes(emotion), `${path} 不属于 ${emotion}`);
+    }
+  }
+
+  // 摸头池必须留下真正的摸头帧，而不是被 other-action 的 comfort 帧挤掉。
+  const petNames = new Set(selectDuoFrames(assets, "pet", "comfort").map(fileNameOf));
+  assert.ok(petNames.has("摸摸头.gif"));
+  assert.ok(petNames.has("摸摸头_2.gif"));
+
+  // 目标动作有同情绪帧时，不再把其他动作的同情绪帧拼进来。
+  const petComfort = sharedFramesForEmotion(assets, "comfort", "pet");
+  assert.ok(petComfort.length > 0);
+  assert.ok(petComfort.every((path) => actionOf(path) === "pet"));
+  assert.ok(
+    sharedFramesForEmotion(assets, "comfort").length > petComfort.length,
+    "其他动作确实有 comfort 帧，动作优先应把它们排除",
+  );
+});
+
+test("idle 多状态轮播：每个状态用自己的动作/情绪，只有 idle 才用 calm idle 池", () => {
+  const targets = duoRotationTargets("idle", ["idle", "pet", "eating", "spin", "sleeping"]);
+  assert.deepEqual(
+    targets.map((target) => target.state),
+    ["idle", "pet", "eating", "spin", "sleeping"],
+  );
+  assert.deepEqual(
+    targets.map((target) => target.emotion),
+    ["calm", "comfort", "happy", "playful", "calm"],
+  );
+
+  const actionOfState = {
+    idle: "idle",
+    pet: "pet",
+    eating: "eat",
+    spin: "spin",
+    sleeping: "sleep",
+  };
+  for (const target of targets) {
+    const action = actionOfState[target.state];
+    const frames = selectDuoFrames(assets, action, target.emotion);
+    assert.ok(frames.length > 0, `${target.state} 没有可用帧`);
+    for (const path of frames) {
+      assert.equal(actionOf(path), action, `${target.state} 用了其他动作的帧：${path}`);
+      assert.ok(
+        duoFrameEmotions(actionOf(path), fileNameOf(path)).includes(target.emotion),
+        `${path} 不属于 ${target.emotion}`,
+      );
+    }
+  }
+
+  // 非 idle 状态只取自己，不会把勾选的多个状态合并进来。
+  assert.deepEqual(duoRotationTargets("pet", ["idle", "eating"]), [
+    { state: "pet", emotion: "comfort" },
+  ]);
+  // 剧本场景的显式情绪覆盖所有目标，场景结束后才回到各状态自己的情绪。
+  assert.deepEqual(
+    duoRotationTargets("idle", ["idle", "pet"], "sad").map((target) => target.emotion),
+    ["sad", "sad"],
+  );
+});
+
 test("生气状态（angry）没有可靠同框帧：回退单角色同动作帧，绝不播打人同框帧", () => {
   const frames = selectDuoFrames(assets, "angry", duoEmotionForState("angry"));
   assert.ok(frames.length > 0);
@@ -205,4 +331,54 @@ test("选择结果顺序稳定（同一输入两次一致）", () => {
   const first = selectDuoFrames(assets, "cry", "sad");
   const second = selectDuoFrames(assets, "cry", "sad");
   assert.deepEqual(first, second);
+});
+
+test("旧配置再筛选：整目录保存的同框列表按各状态自己的情绪过滤", () => {
+  const legacyItems = (action) =>
+    (assets.shared[action] ?? []).map((path) => ({
+      id: path,
+      src: path,
+      name: fileNameOf(path),
+    }));
+  const legacyConfig = {
+    idle: legacyItems("idle"),
+    pet: legacyItems("pet"),
+    eating: legacyItems("eat"),
+    spin: legacyItems("spin"),
+  };
+  const emotionsOf = (item) => {
+    const action = actionOf(item.src);
+    if (!action) return null;
+    return duoFrameEmotions(action, fileNameOf(item.src));
+  };
+
+  const cases = [
+    ["idle", "idle", "calm"],
+    ["pet", "pet", "comfort"],
+    ["eating", "eat", "happy"],
+    ["spin", "spin", "playful"],
+  ];
+  for (const [state, action, emotion] of cases) {
+    const items = legacyConfig[state];
+    assert.ok(items.length > 0, `${state} 旧配置为空`);
+    const kept = filterRotationItemsByEmotion(items, emotion, emotionsOf);
+    assert.ok(kept.length > 0, `${state} 按 ${emotion} 筛选后为空`);
+    // 摸头 / 待机的旧列表里原本混着爱心、玩闹、难过帧，必须被筛掉。
+    if (state === "pet" || state === "idle") {
+      assert.ok(kept.length < items.length, `${state} 旧列表没有筛掉跨情绪帧`);
+    }
+    for (const item of kept) {
+      assert.equal(actionOf(item.src), action, `${state} 保留了其他动作的帧：${item.src}`);
+      assert.ok(emotionsOf(item).includes(emotion), `${item.src} 不属于 ${emotion}`);
+    }
+  }
+
+  // 摸头旧列表中的爱心帧（happy）不能留在 comfort 池。
+  const petKept = filterRotationItemsByEmotion(legacyConfig.pet, "comfort", emotionsOf);
+  assert.ok(!petKept.some((item) => fileNameOf(item.src) === "love2.gif"));
+  // 跨情绪 / 无法判定的 `[]` 帧任何状态都不播。
+  const excluded = { id: "angry/p11-6.gif", src: "/assets/pets/chars/shared/angry/p11-6.gif", name: "p11-6.gif" };
+  for (const emotion of ["sad", "scared", "happy", "playful", "comfort", "calm"]) {
+    assert.deepEqual(filterRotationItemsByEmotion([excluded], emotion, emotionsOf), []);
+  }
 });

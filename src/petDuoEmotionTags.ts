@@ -15,8 +15,8 @@
 //
 // 约定：
 // - `[]` 表示「跨情绪或无法判定」，任何场景都不会选中（见 DUO_UNCLASSIFIED_FRAMES）；
-// - 带爱心的帧只归 happy，避免「安慰 / 难过」场景轮播到偏欢快的画面；
-// - 同一帧不得同时出现 happy 与 sad/scared（测试会守）。
+// - 带爱心的帧只归 happy，避免「安慰 / 难过 / 安静」场景轮播到偏欢快的画面；
+// - 同一帧不得同时跨正负（happy / playful 不能与 sad / scared 共存，测试会守）。
 
 export const DUO_EMOTIONS = ["sad", "scared", "comfort", "happy", "playful", "calm"] as const;
 
@@ -103,8 +103,9 @@ const FRAME_EMOTION_OVERRIDES: Record<string, readonly DuoEmotion[]> = {
   "happy/牵手.gif": ["comfort"],
   "happy/耶.gif": ["happy", "playful"],
 
-  // hide 里 `别看_2` 有眼泪，既像躲猫猫也像害怕。
-  "hide/别看_2.gif": ["playful", "scared"],
+  // hide 里 `别看_2` 有小鸡毛流泪、小白从背后捂住眼睛：按「害怕」单一标注，
+  // 不再同时归 playful（玩闹是正向、害怕是负向，跨正负的帧任何场景都不该进）。
+  "hide/别看_2.gif": ["scared"],
 
   // pet 里带爱心的帧只归 happy；抱抱 / 戳戳 / 揉脸保留 comfort。
   "pet/love2.gif": ["happy"],
@@ -134,7 +135,9 @@ const FRAME_EMOTION_OVERRIDES: Record<string, readonly DuoEmotion[]> = {
   "relax/p33-8.gif": ["calm", "comfort"],
   "relax/sp-xinchun-8.gif": ["happy"],
   "relax/撑住.gif": ["comfort"],
-  "relax/趴趴_2.gif": ["comfort", "calm"],
+  // 画面中段会飘出爱心：按「带爱心只归 happy」的约定，不再进 comfort / calm 池，
+  // 否则安慰和安静待机都会被这张亲昵画面打断。
+  "relax/趴趴_2.gif": ["happy"],
   "relax/躺躺.gif": ["comfort", "calm"],
   "walk/normal5.gif": ["playful", "happy"],
   "walk/啦啦啦.gif": ["playful", "happy"],
@@ -155,7 +158,8 @@ export const DUO_REVIEW_FRAMES: ReadonlyArray<{ frame: string; note: string }> =
   { frame: "idle/瞪你.gif", note: "两只对视，分不清是玩闹还是生气，已排除" },
   { frame: "happy/p14-8.gif", note: "小鸡毛趴地 X 眼、小白带光环，像受伤/复活梗，暂归难过" },
   { frame: "happy/normal6.gif", note: "小白背起小鸡毛，像安慰也像玩闹，暂归安慰+玩闹" },
-  { frame: "hide/别看_2.gif", note: "小白从背后捂住小鸡毛眼睛、带泪，躲猫猫与害怕难分" },
+  { frame: "hide/别看_2.gif", note: "小白从背后捂住小鸡毛眼睛、小鸡毛流泪，按害怕单一标注" },
+  { frame: "relax/趴趴_2.gif", note: "小白摸趴着的小鸡毛，中段飘爱心；按约定只归开心" },
   { frame: "idle/咬咬.gif", note: "叼着小白甩动，玩闹和粗暴之间，暂归玩闹" },
   { frame: "idle/咬你_2.gif", note: "轻咬小白，玩闹和攻击之间，暂归玩闹" },
   { frame: "pet/sp-comic-2.gif", note: "把小鸡毛倒提起来，像玩闹也可能不适，暂归玩闹" },
