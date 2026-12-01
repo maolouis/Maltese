@@ -15,6 +15,25 @@ export type ChatMessage = {
 
 export type DshChatReply = { text: string; sessionId: string | null };
 
+/** 豆包 CLI 后端的返回：text + 会话 id（下一轮用 `--resume` 续接）。 */
+export type DoubaoChatReply = { text: string; sessionId: string | null };
+
+/** `doubao-chat-stream` 事件：delta 正文增量、tool 工具调用提示、done 收尾。 */
+export type DoubaoStreamEvent = {
+  requestId: string;
+  kind: "delta" | "done" | "error" | "tool";
+  text: string;
+};
+
+/** `doubao_cli_probe`：设置页「检查 CLI」的结果。 */
+export type DoubaoCliInfo = {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  loggedIn: boolean | null;
+  message: string;
+};
+
 export type LocalChatStreamEvent = {
   requestId: string;
   kind: "delta" | "done" | "error" | "reasoning";

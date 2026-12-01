@@ -230,6 +230,10 @@ async fn call_comment_model(
             crate::dsh_chat::generate_video_comment(app.clone(), prompt.to_string(), model.character.clone())
                 .await
         }
+        "doubao" => {
+            crate::doubao_chat::generate_video_comment(app.clone(), prompt.to_string(), model.character.clone())
+                .await
+        }
         backend => Err(format!("不支持的评论模型后端：{backend}")),
     }
 }

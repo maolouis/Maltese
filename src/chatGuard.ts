@@ -114,6 +114,12 @@ export function isLikelyQueued(input: StreamAbortInput): boolean {
 export type ChatErrorInfo = { code: string; message: string; raw: string };
 
 const ERROR_MAP: Array<{ test: RegExp; code: string; message: string }> = [
+  // 豆包 CLI 后端（T-16）：错误文案由 Rust 侧生成，这里再补一句「下一步怎么做」。
+  { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
+  { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
+  { test: /豆包 CLI 不接受这次的参数/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的参数（多半是模型名写错）：到聊天设置里把「模型」留空，或按 `doubao model list` 里的名字填。" },
+  { test: /豆包 CLI 超过|豆包这轮超过|豆包 CLI 没有回复|豆包 CLI 没有输出/i, code: "CHAT_DOUBAO_TIMEOUT", message: "豆包 CLI 这次没在限定时间内回话，已经停止（进程已杀掉）。可以点「重试」；连续出现就到设置里点「检查 CLI」看登录状态。" },
+  { test: /豆包 CLI 出错/i, code: "CHAT_DOUBAO_ERROR", message: "豆包 CLI 这次返回错误（原因已记录到控制台），可以点「重试」，或换个模型/后端。" },
   { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /排队|模型忙|一直忙|单槽位/i, code: "CHAT_QUEUED", message: "前面还有请求在跑，这次排队太久没轮到（已停止）。可以稍后再发，或调浅思考。" },
   { test: /(?:^|:\s*)已停止/, code: "CHAT_STOPPED", message: "已停止生成。想继续可以点「重试」或再说一句。" },

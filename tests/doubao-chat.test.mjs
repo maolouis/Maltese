@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+// localChat / chatGuard 都是纯逻辑，但会读 window.localStorage 与 CustomEvent；
+// node 里先放一个最小替身，避免测试依赖真实浏览器。
+function memoryStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    getItem: (key) => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => data.set(key, String(value)),
+    removeItem: (key) => data.delete(key),
+  };
+}
+
+globalThis.window = {
+  localStorage: memoryStorage(),
+  dispatchEvent: () => true,
+};
+globalThis.localStorage = globalThis.window.localStorage;
+
+const {
+  DOUBAO_SESSION_KEY,
+  DOUBAO_EFFORTS,
+  LOCAL_CHAT_STORAGE_KEY,
+  loadLocalChatConfig,
+  normalizeDoubaoEffort,
+  saveLocalChatConfig,
+  DEFAULT_LOCAL_CHAT,
+} = await import("../src/localChat.ts");
+const { describeChatError } = await import("../src/chatGuard.ts");
+
+test("豆包 CLI 错误映射成可执行的下一步", () => {
+  const auth = describeChatError("豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。");
+  assert.equal(auth.code, "CHAT_DOUBAO_AUTH");
+  assert.match(auth.message, /doubao login/);
+
+  const missing = describeChatError("没找到豆包 CLI。请先 `npm install -g @bytedance/doubao-cli`");
+  assert.equal(missing.code, "CHAT_DOUBAO_MISSING");
+
+  const args = describeChatError("豆包 CLI 不接受这次的参数：--model 参数非法：不支持此模型。");
+  assert.equal(args.code, "CHAT_DOUBAO_ARGUMENTS");
+
+  const timeout = describeChatError("豆包 CLI 超过 45 秒没有回复，已停止（常见原因：CLI 没登录）。");
+  assert.equal(timeout.code, "CHAT_DOUBAO_TIMEOUT");
+
+  const generic = describeChatError("豆包 CLI 出错：数据不存在（错误码 712017001）");
+  assert.equal(generic.code, "CHAT_DOUBAO_ERROR");
+});
+
+test("豆包错误优先于通用的鉴权/超时规则", () => {
+  // 「豆包 CLI 还没登录」里也含「登录」字样，必须命中豆包专用分支而不是通用 CHAT_AUTH。
+  assert.equal(describeChatError("豆包 CLI 还没登录").code, "CHAT_DOUBAO_AUTH");
+  assert.equal(describeChatError("401 unauthorized").code, "CHAT_AUTH");
+  // 用户主动停止仍然是「已停止」，不被豆包规则抢走。
+  assert.equal(describeChatError("已停止生成。").code, "CHAT_STOPPED");
+});
+
+test("豆包后端配置可保存、可读回", () => {
+  const saved = saveLocalChatConfig({
+    ...DEFAULT_LOCAL_CHAT,
+    backend: "doubao",
+    doubaoModel: "  GLM 5.4  ",
+    doubaoEffort: "max",
+  });
+  assert.equal(saved.backend, "doubao");
+  assert.equal(saved.doubaoModel, "GLM 5.4");
+  assert.equal(saved.doubaoEffort, "max");
+
+  const loaded = loadLocalChatConfig();
+  assert.equal(loaded.backend, "doubao");
+  assert.equal(loaded.doubaoModel, "GLM 5.4");
+  assert.equal(loaded.doubaoEffort, "max");
+  assert.ok(globalThis.window.localStorage.getItem(LOCAL_CHAT_STORAGE_KEY)?.includes("doubao"));
+});
+
+test("未知/非法值回退：后端只认三个值，强度只认 CLI 支持的档位", () => {
+  globalThis.window.localStorage.setItem(
+    LOCAL_CHAT_STORAGE_KEY,
+    JSON.stringify({ backend: "openai", doubaoEffort: "turbo", doubaoModel: 42 }),
+  );
+  const loaded = loadLocalChatConfig();
+  assert.equal(loaded.backend, "dsh");
+  assert.equal(loaded.doubaoEffort, "");
+  assert.equal(loaded.doubaoModel, "");
+
+  for (const effort of DOUBAO_EFFORTS) {
+    assert.equal(normalizeDoubaoEffort(effort.value), effort.value);
+  }
+  assert.equal(normalizeDoubaoEffort(undefined), "");
+  assert.equal(normalizeDoubaoEffort("MAX"), "");
+});
+
+test("豆包会话与 DSH 会话分开存", () => {
+  assert.equal(DOUBAO_SESSION_KEY, "focusd-island-pet-chat-doubao-session");
+  assert.notEqual(DOUBAO_SESSION_KEY, "focusd-island-pet-chat-session");
+});

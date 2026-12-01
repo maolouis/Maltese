@@ -1,4 +1,18 @@
-export type ChatBackend = "dsh" | "local";
+export type ChatBackend = "dsh" | "local" | "doubao";
+
+/** 豆包 CLI 的推理强度；空串 = 不传 `--effort`，跟随 CLI 自己的默认。 */
+export type DoubaoEffort = "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export const DOUBAO_EFFORTS: Array<{ value: DoubaoEffort; label: string; hint: string }> = [
+  { value: "", label: "跟随 CLI", hint: "不传 --effort，用豆包 CLI 自己的默认强度" },
+  { value: "none", label: "关", hint: "不推理，最快" },
+  { value: "minimal", label: "极浅", hint: "极少推理" },
+  { value: "low", label: "浅", hint: "轻量推理" },
+  { value: "medium", label: "标准", hint: "平衡速度与质量" },
+  { value: "high", label: "深", hint: "多花时间推理" },
+  { value: "xhigh", label: "更深", hint: "更高推理预算，首字更慢" },
+  { value: "max", label: "最大", hint: "最慢，复杂问题才用" },
+];
 
 /** 思考深度：关 / 浅 / 标准 / 深，映射到 reasoning_effort 与思考预算。 */
 export type ThinkingDepth = "off" | "shallow" | "normal" | "deep";
@@ -38,10 +52,17 @@ export type LocalChatConfig = {
   /** 是否在聊天里展示思考过程（默认折叠，可展开）。 */
   showThinking: boolean;
   stream: boolean;
+  /** 豆包 CLI 后端：模型名（留空 = 用 CLI 默认模型）。 */
+  doubaoModel: string;
+  /** 豆包 CLI 后端：推理强度（"" = 跟随 CLI 默认）。 */
+  doubaoEffort: DoubaoEffort;
 };
 
 export const LOCAL_CHAT_STORAGE_KEY = "maltese-local-chat-settings";
 export const LOCAL_CHAT_UPDATED_EVENT = "maltese-local-chat-settings-updated";
+
+/** 豆包后端的会话 id 与 DSH 分开存：两套会话互不影响，切后端不会串话。 */
+export const DOUBAO_SESSION_KEY = "focusd-island-pet-chat-doubao-session";
 
 export const DEFAULT_LOCAL_CHAT: LocalChatConfig = {
   // 默认走 DSH（应用自带的模型服务）；本地模型是用户自己装的服务，
@@ -57,7 +78,14 @@ export const DEFAULT_LOCAL_CHAT: LocalChatConfig = {
   thinkingDepth: "off",
   showThinking: true,
   stream: true,
+  doubaoModel: "",
+  doubaoEffort: "",
 };
+
+/** 只接受 CLI 真正支持的强度值，避免把错值传给 `--effort`。 */
+export function normalizeDoubaoEffort(value: unknown): DoubaoEffort {
+  return DOUBAO_EFFORTS.some((item) => item.value === value) ? (value as DoubaoEffort) : "";
+}
 
 export function loadLocalChatConfig(): LocalChatConfig {
   try {
@@ -65,7 +93,12 @@ export function loadLocalChatConfig(): LocalChatConfig {
     if (!raw) return { ...DEFAULT_LOCAL_CHAT };
     const parsed = JSON.parse(raw) as Partial<LocalChatConfig>;
     return {
-      backend: parsed.backend === "local" ? "local" : "dsh",
+      backend:
+        parsed.backend === "local"
+          ? "local"
+          : parsed.backend === "doubao"
+            ? "doubao"
+            : "dsh",
       baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "",
       model: typeof parsed.model === "string" ? parsed.model.trim() : "",
       apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
@@ -89,6 +122,8 @@ export function loadLocalChatConfig(): LocalChatConfig {
             : "off",
       showThinking: parsed.showThinking !== false,
       stream: parsed.stream !== false,
+      doubaoModel: typeof parsed.doubaoModel === "string" ? parsed.doubaoModel.trim() : "",
+      doubaoEffort: normalizeDoubaoEffort(parsed.doubaoEffort),
     };
   } catch {
     return { ...DEFAULT_LOCAL_CHAT };
@@ -97,7 +132,12 @@ export function loadLocalChatConfig(): LocalChatConfig {
 
 export function saveLocalChatConfig(config: LocalChatConfig) {
   const next: LocalChatConfig = {
-    backend: config.backend === "local" ? "local" : "dsh",
+    backend:
+      config.backend === "local"
+        ? "local"
+        : config.backend === "doubao"
+          ? "doubao"
+          : "dsh",
     // 空值就是空值：以前这里会把清空的地址强行填回默认的 Strata 地址，用户清不掉。
     baseUrl: config.baseUrl.trim(),
     model: config.model.trim(),
@@ -114,6 +154,8 @@ export function saveLocalChatConfig(config: LocalChatConfig) {
         : "off",
     showThinking: config.showThinking !== false,
     stream: config.stream !== false,
+    doubaoModel: (config.doubaoModel ?? "").trim(),
+    doubaoEffort: normalizeDoubaoEffort(config.doubaoEffort),
   };
   try {
     window.localStorage.setItem(LOCAL_CHAT_STORAGE_KEY, JSON.stringify(next));

@@ -64,6 +64,18 @@ export type Translations = {
     modelNotConfigured: string;
     modelBaseUrlMissing: string;
     modelBadgeLocal: (model: string) => string;
+    modelDoubao: string;
+    modelDoubaoHint: string;
+    modelDoubaoCheck: string;
+    modelDoubaoChecking: string;
+    modelDoubaoPath: string;
+    modelDoubaoModel: string;
+    modelDoubaoModelPlaceholder: string;
+    modelDoubaoModelHint: string;
+    modelDoubaoEffort: string;
+    modelDoubaoTiming: string;
+    modelDoubaoPermission: string;
+    modelBadgeDoubao: (model: string) => string;
     imageAttach: string;
     imageRemove: string;
     imageAttached: (count: number) => string;

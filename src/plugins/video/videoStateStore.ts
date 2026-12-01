@@ -41,7 +41,7 @@ export const DEFAULT_VIDEO_CONFIG: VideoConfig = {
 };
 
 export type VideoCommentModelOptions = {
-  backend: "dsh" | "local";
+  backend: "dsh" | "local" | "doubao";
   baseUrl: string;
   model: string;
   apiKey?: string | null;

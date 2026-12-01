@@ -1,11 +1,12 @@
-# 桌宠聊天（DSH / 本地模型）
+# 桌宠聊天（DSH / 本地模型 / 豆包 CLI）
 
-展开岛屿后切到「聊天」，可以选择两种后端：
+展开岛屿后切到「聊天」，可以选择三种后端：
 
 - **DSH**：通过本机 DSH CLI 的 `headless` profile 对话，复用已保存的会话。
 - **本地模型**：连接 Strata、Ollama、LM Studio、llama.cpp 等服务的 OpenAI Chat Completions 接口。Strata 是当前桌宠的推荐本地后端。
+- **豆包 CLI**：直接调用本机已登录的 `doubao -p` 单次任务（T-16，见下文「豆包 CLI 工作方式」）。
 
-聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，两种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
+聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`、豆包会话 id 保存在 `focusd-island-pet-chat-doubao-session`（两套会话互不影响）；点右上角垃圾桶会清空这些记录。模型后端配置保存在 `maltese-local-chat-settings`，几种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
 
 ## 聊天没反应？先看模型加载状态（排查第一步）
 
@@ -121,10 +122,74 @@
 - 解析 NDJSON：`session` 取 `sessionId`，`final` 取最终文本；没有 `final` 时回退到最后一个 `text`。空回复会报错，由界面显示。
 - `sessionId` 让 DSH 复用同一会话；CLI 返回新 id 时前端自动更新。会话不存在等错误由后端清空 id 后重试一次。
 
+## 豆包 CLI 工作方式（T-16，实测 doubao 2.38.4）
+
+前端同样调 `doubao_chat`（Rust `src-tauri/src/doubao_chat.rs`），参数带 `sessionId`、形象、记忆与 `requestId`；设置页另有 `doubao_cli_probe`（检查版本/登录）和 `doubao_models`（`doubao model list --json` 的模型建议）。
+
+### 调用形态
+
+```text
+<doubao.exe> [--resume <session_id>] -p <提示词> --output-format stream-json \
+             [--model <模型名>] [--effort <none|minimal|low|medium|high|xhigh|max>]
+```
+
+- 工作目录：`<数据目录>\doubao-chat`（`MALTESE_DOUBAO_CHAT_CWD` 可覆盖，或调用时传 `cwd`）。**不用 `-C` 参数**：进程 cwd 已经等于工作目录，少一个参数就少一个出错点（`-C` 实测同样可用）。
+- **stdin 必须置空**（`Stdio::null()` → 立即 EOF）。这是最大的坑：`-p` 会把管道输入追加成上下文，如果 stdin 是控制台或没关闭的管道，CLI 会**静默挂起、零输出**（实测超过 4 分钟）。
+- 不直接调 `doubao.cmd`：npm 包装脚本启动前会检查更新，发现新版本时**读终端等待 Y/N**，无人值守会卡住。默认直接用原生运行时 `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe`。
+- 提示词里明确「不要调用任何工具、不要读写文件、不要执行命令」，并且工作目录固定在数据目录里；仍有超时兜底（见下）。
+
+### 实测探测（2026-12-01，Windows 10，doubao 2.38.4）
+
+| 场景 | 命令 | 实测结果 |
+| --- | --- | --- |
+| 版本 | `doubao --version` | `doubao 2.38.4` |
+| 登录 | `doubao auth status` | 登录成功 |
+| 模型 | `doubao model list --json` | 16 个模型（Auto / Doubao 2.1 Pro / GLM 5.4 / DeepSeek V4.1 Flash …） |
+| 单次任务 | `doubao -p "<提示词>" --output-format stream-json`（stdin 置空） | **6.4s** 完成；事件序列 `system/init` → `stream_event/content_block_delta`×N → `assistant` → `result/success` |
+| stdin 输入 | `type prompt.txt \| doubao -p - --output-format stream-json` | 6.8s，效果同上（不依赖 argv 长度） |
+| 会话续接 | `doubao --resume <session_id> -p "<追问>"` | 6.9s，返回同一 `session_id` 并能复述上一轮 |
+| 会话不存在 | `--resume 99999999999999999` | 0.7s 返回 `数据不存在（错误码 712017001）`、`error.code=internal_error`；适配层会自动开新会话重试一次 |
+| 工作目录 | `doubao -C <dir> -p "当前工作目录是？"` | 模型报告 cwd 为指定目录（生效） |
+| 非法模型 | `--model nope-model-xyz` | stdout `result/error_during_execution`，`errors:["--model 参数非法…"]`，**退出码 2** |
+| 参数解析失败 | 提示词没加引号被拆成多段 | `errors:["无法识别参数 …，请使用 doubao --help 查看用法。"]`，`error.code=invalid_arguments` |
+| 风险写文件（默认 `ask_risky`） | `-p "在工作目录里创建 hello.txt，内容写 hi"` | **文件真的被创建**：无 tty 时 CLI 不弹授权，直接放行 |
+| 风险写文件（`--permission-mode ask_always`） | 同上加参数 | **仍然直接放行** —— 非交互模式没有「拒绝」路径 |
+| 取消 | `taskkill /T /F /PID <pid>` | 立即结束、无遗留子进程；已输出的内容保留 |
+| **stdin 未 EOF** | `doubao -p "..."`（继承未关闭的 stdin） | **静默挂起 > 240s，0 字节输出**（适配层首包 45s 超时会杀掉） |
+
+### 流式能力的真实边界
+
+CLI 的 `stream-json` 是**任务级事件流**，不是逐 token 打字机：
+
+- 首包（`system/init`）在进程启动后约 2s 出现，第一个正文 `content_block_delta` 实测在 **5–6s**；短回答（一句话）总时长 6.4–8.4s。
+- 之后正文按若干 `content_block_delta` 到达，桌宠按 `doubao-chat-stream` 事件增量渲染，体感和本地模型流式接近，但**不能**做到逐字。
+- 所以 UI/文档统一口径：豆包后端 = **一次任务一次回答**。没有「排队中 / 单槽位」语义，也不会像本地模型那样有思考流（CLI 不单独输出 reasoning）。
+- 模型调用工具时，事件里会出现 `assistant` 的 `tool_use` 与 `user` 的 `tool_result`；适配层不把它们当正文，只在消息下方留一行「豆包正在使用工具：X」的 `toolNote`。
+
+### 超时 / 取消 / 错误码
+
+| 情况 | 适配层行为 | 用户看到 |
+| --- | --- | --- |
+| 启动后 45s 无任何输出 | 杀进程树 | 「豆包 CLI 超过 45 秒没有回复，已停止」→ `CHAT_DOUBAO_TIMEOUT` |
+| 总时长 240s 未结束 | 杀进程树 | 「豆包这轮超过 240 秒还没答完」→ `CHAT_DOUBAO_TIMEOUT` |
+| 用户点「停止生成」 | `doubao_chat_cancel` 置标记，主循环 60ms 轮询到就 `taskkill /T /F` | 「已停止生成。」`CHAT_STOPPED` |
+| 退出码 2 / `invalid_arguments` | 原样带出 CLI 中文错误 | 「豆包 CLI 不接受这次的参数…」`CHAT_DOUBAO_ARGUMENTS` |
+| 未登录 | 识别 `未登录` / 请先登录 | 「豆包 CLI 还没登录：先跑 `doubao login`」`CHAT_DOUBAO_AUTH` |
+| 找不到 CLI | 探测顺序：`MALTESE_DOUBAO_CLI` → `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` → PATH 里的 `doubao.exe` | 「没找到豆包 CLI…」`CHAT_DOUBAO_MISSING` |
+| 其它 `errors[]` | 原文 + stderr 里的非日志行 | `CHAT_DOUBAO_ERROR` |
+
+前端还压了一层 `chatTimeouts()` 总时长护栏（与本地模型共用），避免 Rust 线程异常时永远 busy。
+
+### 安全边界（重要）
+
+- `-p` 无人值守模式**没有拒绝工具调用的路径**：`ask_risky` 与 `ask_always` 都实测直接放行写文件。所以豆包后端只用于闲聊：提示词禁止动手 + 工作目录限制在 `<数据目录>\doubao-chat` + 界面提示「真调用工具会在消息下留痕」。
+- 不要把它当「安全的本地模型」：它跑在用户权限下，模型决定动手就会动手；需要严格隔离时应改回 DSH / 本地模型后端。
+- 聊天内容会经本机 CLI 发到豆包服务，与 DSH 一样属于云端推理。
+
 ## 形象与聊天提示词
 
 - `src/petCharacters.ts` 是前端唯一的形象来源，`usePetCharacter()` 将当前选择同步到聊天组件。
-- `src-tauri/src/dsh_chat.rs` 和 `src-tauri/src/local_chat.rs` 各自根据 `character` 生成 system prompt；未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
+- `src-tauri/src/dsh_chat.rs`、`src-tauri/src/local_chat.rs` 和 `src-tauri/src/doubao_chat.rs` 各自根据 `character` 生成 system prompt；未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
 
 ## 配置覆盖
 
@@ -132,6 +197,8 @@
 | --- | --- |
 | `MALTESE_DSH_CLI` | 指定 `dsh.cmd` 绝对路径，优先于自动探测 |
 | `MALTESE_DSH_CHAT_PATCH` | 指定凭据 patch 文件，跳过自动生成 |
+| `MALTESE_DOUBAO_CLI` | 指定 `doubao.exe`（或 `doubao.cmd`，会映射到原生运行时）绝对路径 |
+| `MALTESE_DOUBAO_CHAT_CWD` | 指定豆包聊天的工作目录，默认 `<数据目录>\doubao-chat` |
 
 自动探测顺序：`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`、`E:\dsh\resources\runtime\cli\bin\dsh.cmd`、`C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`。
 
@@ -140,6 +207,7 @@
 - DSH 需要本机已安装并登录；本地模型需要对应的本地服务已启动。连接失败时聊天页会显示具体地址和错误，不影响宠物其他功能。
 - DSH 的消息会发送给其当前配置的模型提供方；本地模型的消息只发送到填写的地址。
 - 本地模型的 API Key 只保存在本机 `localStorage`，请求时通过 `Authorization: Bearer` 发给配置的服务；不会上传到 GitHub 或 Maltese 服务器。
+- 豆包 CLI 需要本机已安装并 `doubao login`；它跑在用户权限下且无人值守时自动放行工具，安全边界见上文「豆包 CLI 工作方式 / 安全边界」。
 - 本功能不注入 DSH GUI 进程，也不依赖 GUI 是否打开。
 
 
