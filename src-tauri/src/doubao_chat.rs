@@ -1,38 +1,45 @@
 //! 桌面宠物 ↔ 本机豆包 CLI（`doubao`）的轻量聊天桥。
 //!
-//! 每次消息启动一个 `doubao -p <提示词> --output-format stream-json` 进程：
+//! 安全边界（P1）：
 //!
-//! - **输出**：CLI 的 `stream-json` 是逐行 JSON（`system/init`、`stream_event` 的
-//!   `content_block_delta`、`assistant`、`result`），所以能边收边推给前端；
-//!   实测首包约 5–6 秒（CLI 启动握手 + 模型首字），之后增量很快。
-//! - **会话**：事件里带 `session_id`，下一轮用 `--resume <id>` 续接；
-//!   会话不存在时 CLI 返回「数据不存在」，这里会自动开新会话重试一次。
-//! - **stdin 必须是 EOF（`Stdio::null()`）**：`-p` 模式会读取管道输入并追加为上下文，
-//!   如果 stdin 是一个没有关闭的管道/控制台，CLI 会**静默挂起、毫无输出**（实测 4 分钟以上）。
-//! - **权限**：默认 `ask_risky`；在非交互的 `-p` 模式下 CLI 不会弹授权确认，而是**直接放行**
-//!   （实测 `--permission-mode ask_always` 也照样写文件）。所以桌宠只把 CLI 当闲聊模型：
-//!   提示词明确禁止调用工具，工作目录固定到数据目录下的 `doubao-chat`，并且仍有总超时兜底。
-//! - **能力边界**：CLI 没有「只回一段话」的开关，模型仍可能调用工具；因此界面与文档里
-//!   都写明「豆包后端 = 一次任务一次回答」，不做多轮槽位/排队语义。
+//! - 走 `doubao acp serve --permission-mode default`，不再走 `-p` 无人值守模式。
+//!   ACP 下所有有副作用的工具都必须先发 `session/request_permission`，客户端一律拒绝；
+//!   `tool_call` 事件在工具执行**之前**到达，收到就立即 `session/cancel`，连只读
+//!   `Read` 也会被拦下（实测取消后 `tool_call_update` 变为 failed，内容不会返回）。
+//! - 聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入任意目录。
+//! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再杀进程树。
+//! - 错误统一给中文可操作提示，前端按错误码展示下一步；不再有静默回退 DSH 的分支。
+//!
+//! 能力边界：豆包后端只做闲聊，不提供文件/命令/技能工具；多轮会话仍按 ACP 的
+//! `sessionId` 续接（`session/load`）。
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{mpsc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
-use crate::doubao_stream::{apply_event, StreamEmit, StreamState};
+use crate::doubao_acp::{
+    parse_acp_error, parse_session_info, parse_update, permission_reject_result, AcpClient,
+    AcpTimeouts, AcpUpdate, PromptWatch, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
+};
 
-/// 首包上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒基本是卡住了。
+/// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(45);
 /// 单次回答总上限：再久一律杀掉进程，避免桌宠永远 busy。
 const CHAT_TOTAL_TIMEOUT: Duration = Duration::from_secs(240);
+/// 已经输出后，两段内容之间允许的空窗（与前端 chatGuard 的 idle 一致）。
+const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// 启动握手（initialize + session/new|load + 配置模型）上限。
+const ACP_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// 拒绝工具调用后，等 CLI 处理 `session/cancel` 的宽限时间。
+const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(1200);
 /// `--version` / `model list` 这类探测命令的上限。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 与 DSH 后端一致的输入上限。
@@ -104,7 +111,7 @@ pub struct DoubaoCliInfo {
     message: String,
 }
 
-/// 「停止生成」：只置标记，主循环每 60ms 检查一次并杀掉整个进程树。
+/// 「停止生成」：只置标记，主循环每 80ms 检查一次并发送 `session/cancel`、杀进程树。
 #[tauri::command]
 pub fn doubao_chat_cancel(request_id: String) {
     mark_cancelled(&request_id);
@@ -122,7 +129,6 @@ pub async fn doubao_chat(
     request_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    cwd: Option<String>,
 ) -> Result<DoubaoChatReply, String> {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -143,7 +149,6 @@ pub async fn doubao_chat(
             request_id.as_deref(),
             model.as_deref(),
             effort.as_deref(),
-            cwd.as_deref(),
         )
     })
     .await
@@ -155,6 +160,8 @@ pub(crate) async fn generate_video_comment(
     app: AppHandle,
     prompt: String,
     character: String,
+    model: Option<String>,
+    effort: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         chat(
@@ -165,9 +172,8 @@ pub(crate) async fn generate_video_comment(
             false,
             None,
             Some("video-comment"),
-            None,
-            None,
-            None,
+            model.as_deref(),
+            effort.as_deref(),
         )
         .map(|reply| reply.text)
     })
@@ -201,37 +207,34 @@ fn chat(
     request_id: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
-    cwd: Option<&str>,
 ) -> Result<DoubaoChatReply, String> {
     let cli = doubao_cli()?;
-    let workspace = chat_workspace(cwd)?;
-    let sticker_part = if sticker { STICKER_INSTRUCTION } else { "" };
+    let workspace = chat_workspace()?;
+    let sticker_part = if sticker {
+        format!("\n\n{STICKER_INSTRUCTION}")
+    } else {
+        String::new()
+    };
     let memory_part = memory_context
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| format!("\n\n【关于主人的记忆】{value}"))
         .unwrap_or_default();
-    let prompt = format!("{}{}{memory_part}{message}", persona(character), sticker_part);
+    let prompt = format!("{}{memory_part}{message}{sticker_part}", persona(character));
 
-    let resume = session_id.filter(|value| !value.trim().is_empty());
-    match run_once(
+    run_acp(
         &cli,
         &workspace,
         &prompt,
-        resume.as_deref(),
-        app,
-        request_id,
+        session_id
+            .filter(|value| !value.trim().is_empty())
+            .as_deref(),
         model,
         effort,
-    ) {
-        Ok(reply) => Ok(reply),
-        Err(error) if resume.is_some() && looks_like_missing_session(&error) => {
-            // 会话被清理/换机后不要让聊天永久卡住：清空 id 重新开一个会话。
-            run_once(&cli, &workspace, &prompt, None, app, request_id, model, effort)
-        }
-        Err(error) => Err(error),
-    }
+        app,
+        request_id,
+    )
 }
 
 /// 豆包 CLI 的可执行文件：
@@ -266,14 +269,19 @@ fn doubao_cli() -> Result<PathBuf, String> {
     if let Some(path) = find_in_path("doubao.exe") {
         return Ok(path);
     }
-    Err("没找到豆包 CLI。请先 `npm install -g @bytedance/doubao-cli` 并执行 `doubao login`，\
+    Err(
+        "没找到豆包 CLI。请先 `npm install -g @bytedance/doubao-cli` 并执行 `doubao login`，\
 或设置环境变量 MALTESE_DOUBAO_CLI 指向 doubao.exe。"
-        .into())
+            .into(),
+    )
 }
 
 fn is_cmd_script(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("cmd") | Some("bat")
     )
 }
@@ -304,211 +312,546 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 聊天专用工作目录：数据目录下的 `doubao-chat`（可用 `MALTESE_DOUBAO_CHAT_CWD` 覆盖）。
-/// 固定目录有两个好处：会话按目录归属更稳定；模型万一真的动了文件，也只落在数据目录里。
-fn chat_workspace(override_dir: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(value) = override_dir.map(str::trim).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        if path.is_dir() {
-            return Ok(path);
-        }
-        return Err(format!("指定的豆包工作目录不存在：{}", path.display()));
-    }
-    if let Ok(value) = std::env::var("MALTESE_DOUBAO_CHAT_CWD") {
-        let path = PathBuf::from(value);
-        if path.is_dir() {
-            return Ok(path);
-        }
-    }
+/// 聊天专用工作目录：数据目录下的 `doubao-chat`。**固定路径**，不接受调用方覆盖；
+/// ACP 的 `cwd`、`session/load` 和文件工具都落到这里。
+fn chat_workspace() -> Result<PathBuf, String> {
     let directory = crate::paths::data_root().join("doubao-chat");
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("无法创建豆包聊天工作目录：{error}"))?;
     Ok(directory)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_once(
+struct AcpRun<'a> {
+    client: AcpClient,
+    app: &'a AppHandle,
+    request_id: Option<&'a str>,
+    cancel_key: Option<&'a str>,
+    watch: PromptWatch,
+    text: String,
+    tool_notes: Vec<String>,
+    denials: Vec<String>,
+    security_denied: bool,
+    user_cancelled: bool,
+    session_id: Option<String>,
+}
+
+impl<'a> AcpRun<'a> {
+    fn new(
+        client: AcpClient,
+        app: &'a AppHandle,
+        request_id: Option<&'a str>,
+        cancel_key: Option<&'a str>,
+    ) -> Self {
+        let timeouts = AcpTimeouts {
+            startup: ACP_STARTUP_TIMEOUT,
+            first_event: FIRST_EVENT_TIMEOUT,
+            idle: CHAT_IDLE_TIMEOUT,
+            total: CHAT_TOTAL_TIMEOUT,
+        };
+        Self {
+            client,
+            app,
+            request_id,
+            cancel_key,
+            watch: PromptWatch::new(timeouts),
+            text: String::new(),
+            tool_notes: Vec::new(),
+            denials: Vec::new(),
+            security_denied: false,
+            user_cancelled: false,
+            session_id: None,
+        }
+    }
+
+    fn emit(&self, kind: &str, text: &str) {
+        emit(Some(self.app), self.request_id, kind, text);
+    }
+
+    fn kill(&mut self) {
+        let pid = self.client.pid();
+        kill_child_tree(self.client.child_mut(), pid);
+    }
+
+    /// 用户点了「停止生成」：先发 ACP cancel，再杀进程树。已推送的正文由前端保留。
+    fn check_cancel(&mut self) -> Result<(), String> {
+        let Some(key) = self.cancel_key else {
+            return Ok(());
+        };
+        if !is_cancelled(key) {
+            return Ok(());
+        }
+        self.user_cancelled = true;
+        take_cancelled(key);
+        if let Some(session) = self.session_id.clone() {
+            let _ = self
+                .client
+                .notify("session/cancel", json!({ "sessionId": session }));
+        }
+        self.kill();
+        Err("已停止生成。".to_string())
+    }
+
+    fn stderr_detail(&self) -> Option<String> {
+        cli_detail(&self.client.stderr())
+    }
+
+    fn exit_error(&mut self, context: &str) -> String {
+        // stdout 关闭时进程可能还没被回收：轮询 1 秒拿退出码，避免把非零退出误报成“连接中断”。
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            let status = self.client.child_mut().try_wait().ok().flatten();
+            if status.is_some() || Instant::now() >= deadline {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let code = status.as_ref().and_then(|status| status.code());
+        let detail = self.stderr_detail();
+        let base = match code {
+            Some(code) if code != 0 => {
+                format!("豆包 CLI 异常退出（退出码 {code}）：{context}")
+            }
+            Some(_) => format!("豆包 CLI 提前结束，没有返回最终结果：{context}"),
+            None => format!("豆包 CLI 的输出连接中断：{context}"),
+        };
+        match detail {
+            Some(detail) if !detail.is_empty() => format!("{base}（{detail}）"),
+            _ => base,
+        }
+    }
+
+    fn handle_server_message(&mut self, message: &Value) -> Result<(), String> {
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if method == "session/request_permission" {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
+                let title = tool.get("title").and_then(Value::as_str).unwrap_or("工具");
+                let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+                self.denials.push(if kind.is_empty() {
+                    title.to_string()
+                } else {
+                    format!("{title}（{kind}）")
+                });
+                // 明确拒绝：优先 reject_once，没有就 cancelled。
+                if let Some(id) = message.get("id").cloned() {
+                    let result = permission_reject_result(&params);
+                    let _ = self
+                        .client
+                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                }
+                self.security_denied = true;
+                if let Some(session) = self.session_id.clone() {
+                    let _ = self
+                        .client
+                        .notify("session/cancel", json!({ "sessionId": session }));
+                }
+                return Ok(());
+            }
+            if method == "session/update" {
+                self.watch.observe();
+                let update = message
+                    .get("params")
+                    .and_then(|params| params.get("update"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                match parse_update(&update) {
+                    AcpUpdate::MessageChunk(text) => {
+                        if self.security_denied {
+                            return Ok(());
+                        }
+                        if !text.is_empty() {
+                            self.text.push_str(&text);
+                            self.watch.mark_content();
+                            self.emit("delta", &text);
+                        }
+                    }
+                    AcpUpdate::ThoughtChunk(_) => {
+                        // ACP 的思考片段不单独展示；只刷新空窗时钟，首正文之前不解除 45s 分支。
+                        self.watch.observe();
+                    }
+                    AcpUpdate::ToolCall(tool) => {
+                        if !self.security_denied {
+                            let summary = tool.summary();
+                            self.tool_notes.push(summary.clone());
+                            self.emit("tool", &summary);
+                        }
+                        self.security_denied = true;
+                        if let Some(session) = self.session_id.clone() {
+                            let _ = self
+                                .client
+                                .notify("session/cancel", json!({ "sessionId": session }));
+                        }
+                    }
+                    AcpUpdate::ToolUpdate(tool) => {
+                        if tool.status == "failed"
+                            && tool.title.to_ascii_lowercase().contains("permission")
+                        {
+                            self.denials.push(tool.summary());
+                        }
+                    }
+                    AcpUpdate::Other => {}
+                }
+                return Ok(());
+            }
+            // 客户端能力声明为不支持 fs/terminal，CLI 不应反向请求；真收到就明确拒绝，
+            // 绝不让它因为等回复而挂住。
+            if let Some(id) = message.get("id").cloned() {
+                let _ = self.client.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Maltese 不提供文件/终端类客户端能力。" }
+                }));
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn tool_denied_error(&self) -> String {
+        let details = if self.denials.is_empty() {
+            self.tool_notes.join("；")
+        } else {
+            self.denials.join("；")
+        };
+        let detail = if details.trim().is_empty() {
+            "工具调用".to_string()
+        } else {
+            details
+        };
+        format!(
+            "豆包想调用工具（{detail}），桌宠已按安全策略拒绝并取消这一轮。\
+需要读写文件或执行命令时请切到 DSH / 本地模型后端；闲聊可以直接换个说法再试。"
+        )
+    }
+}
+
+/// ACP 一轮对话：握手 → 建/载会话 → 配置模型/强度 → prompt → 收流。
+fn run_acp(
     cli: &Path,
     workspace: &Path,
     prompt: &str,
     resume_session: Option<&str>,
-    app: &AppHandle,
-    request_id: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    app: &AppHandle,
+    request_id: Option<&str>,
 ) -> Result<DoubaoChatReply, String> {
-    let mut command = Command::new(cli);
-    if let Some(session) = resume_session {
-        command.arg("--resume").arg(session);
-    }
-    command.arg("-p").arg(prompt);
-    command.arg("--output-format").arg("stream-json");
-    if let Some(value) = model.map(str::trim).filter(|value| !value.is_empty()) {
-        command.arg("--model").arg(value);
-    }
-    if let Some(value) = effort.map(str::trim).filter(|value| !value.is_empty()) {
-        if !matches!(value, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
-            return Err(format!("不支持的推理强度：{value}"));
-        }
-        command.arg("--effort").arg(value);
-    }
-    command
-        .current_dir(workspace)
-        // 关键：stdin 必须是 EOF。`-p` 会读取管道输入当上下文，
-        // 一个没关闭的 stdin 会让 CLI 静默挂起（实测 > 4 分钟无任何输出）。
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    let client = AcpClient::spawn(cli, workspace)?;
+    let mut run = AcpRun::new(client, app, request_id, request_id);
+    let startup_deadline = run.watch.started + run.watch.timeouts.startup;
 
-    let spawn_context = format!("{}（工作目录 {}）", cli.display(), workspace.display());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动豆包 CLI {spawn_context}：{error}"))?;
-    let pid = child.id();
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法读取豆包 CLI 输出。".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法读取豆包 CLI 错误输出。".to_string())?;
+    // 1) initialize
+    let init_id = 1;
+    run.client
+        .send_request(
+            init_id,
+            "initialize",
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                    "auth": { "terminal": false }
+                },
+                "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION }
+            }),
+        )
+        .map_err(|error| {
+            run.kill();
+            error
+        })?;
+    wait_response(&mut run, init_id, startup_deadline, "启动豆包 CLI").map_err(|error| {
+        run.kill();
+        error
+    })?;
 
-    let state = Arc::new(Mutex::new(StreamState::default()));
-    let (stdout_tx, stdout_rx) = mpsc::channel::<StreamState>();
-    let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+    // 2) session/new 或 session/load
+    let session = open_session(
+        &mut run,
+        workspace,
+        resume_session,
+        model,
+        effort,
+        startup_deadline,
+    )
+    .map_err(|error| {
+        run.kill();
+        error
+    })?;
+    run.session_id = Some(session.session_id.clone());
 
-    let reader_state = state.clone();
-    let reader_app = app.clone();
-    let reader_request = request_id.map(str::to_string);
-    thread::spawn(move || {
-        let mut local = StreamState::default();
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            local.saw_output = true;
-            if !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            // 解析规则在 `doubao_stream.rs`（纯逻辑、可单测），这里只负责把事件推给前端。
-            for item in apply_event(&mut local, &event) {
-                match item {
-                    StreamEmit::Delta(text) => {
-                        emit(Some(&reader_app), reader_request.as_deref(), "delta", &text)
-                    }
-                    StreamEmit::Done(text) => {
-                        emit(Some(&reader_app), reader_request.as_deref(), "done", &text)
-                    }
-                    StreamEmit::Tool(text) => {
-                        emit(Some(&reader_app), reader_request.as_deref(), "tool", &text)
-                    }
-                }
-            }
-            if let Ok(mut shared) = reader_state.lock() {
-                shared.saw_output = true;
-                shared.saw_event = local.saw_event;
-                shared.text = local.text.clone();
-                shared.error_message = local.error_message.clone();
-            }
-        }
-        if let Ok(mut shared) = reader_state.lock() {
-            shared.saw_output = local.saw_output;
-            shared.saw_event = local.saw_event;
-            shared.text = local.text.clone();
-        }
-        let _ = stdout_tx.send(local);
-    });
+    // 3) prompt
+    let prompt_id = next_request_id();
+    run.client
+        .send_request(
+            prompt_id,
+            "session/prompt",
+            json!({
+                "sessionId": session.session_id,
+                "prompt": [{ "type": "text", "text": prompt }]
+            }),
+        )
+        .map_err(|error| {
+            run.kill();
+            error
+        })?;
 
-    thread::spawn(move || {
-        let mut text = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut text);
-        let _ = stderr_tx.send(text);
-    });
+    let mut denied_at: Option<Instant> = None;
+    run.watch.begin_prompt();
 
-    let started = Instant::now();
-    let cancel_key = request_id;
-    let status = loop {
-        if let Some(key) = cancel_key {
-            if is_cancelled(key) {
-                take_cancelled(key);
-                kill_child_tree(&mut child, pid);
-                return Err("已停止生成。".into());
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                let elapsed = started.elapsed();
-                if elapsed >= CHAT_TOTAL_TIMEOUT {
-                    kill_child_tree(&mut child, pid);
-                    return Err(format!(
-                        "豆包这轮超过 {} 秒还没答完，已经停止。可以稍后重试，或在设置里换个更快的模型。",
-                        CHAT_TOTAL_TIMEOUT.as_secs()
+    let response = loop {
+        run.check_cancel().map_err(|error| {
+            run.kill();
+            error
+        })?;
+        let now = Instant::now();
+
+        if let Some(kind) = run.watch.check(now) {
+            match kind {
+                crate::doubao_acp::PromptTimeout::Total => {
+                    let partial = run.text.clone();
+                    run.kill();
+                    return Err(timeout_error(
+                        "豆包这轮超过 240 秒还没答完，已经停止。可以稍后重试，或在设置里换个更快的模型。",
+                        &partial,
                     ));
                 }
-                let (no_output_yet, saw_event) = state
-                    .lock()
-                    .map(|guard| (!guard.saw_output, guard.saw_event))
-                    .unwrap_or((true, false));
-                if no_output_yet && elapsed >= FIRST_EVENT_TIMEOUT {
-                    kill_child_tree(&mut child, pid);
-                    let hint = if saw_event {
-                        "CLI 已经连上但一直没有正文"
+                crate::doubao_acp::PromptTimeout::FirstEvent if !run.security_denied => {
+                    run.kill();
+                    let hint = if run.text.is_empty() {
+                        "常见原因：CLI 没登录、卡在启动握手，或本机网络不通"
                     } else {
-                        "常见原因：CLI 没登录、卡在启动握手，或 stdin 没关闭"
+                        "CLI 已经连上但一直没有正文"
                     };
                     return Err(format!(
                         "豆包 CLI 超过 {} 秒没有回复，已停止（{hint}）。",
-                        FIRST_EVENT_TIMEOUT.as_secs()
+                        run.watch.timeouts.first_event.as_secs()
                     ));
                 }
-                thread::sleep(Duration::from_millis(60));
+                crate::doubao_acp::PromptTimeout::Idle if !run.security_denied => {
+                    let partial = run.text.clone();
+                    run.kill();
+                    return Err(timeout_error(
+                        "豆包已经输出了一部分，但 45 秒没有新内容，已停止。",
+                        &partial,
+                    ));
+                }
+                _ => {}
             }
-            Err(error) => return Err(format!("等待豆包 CLI 失败：{error}")),
+        }
+        if run.security_denied {
+            let since = denied_at.get_or_insert(now);
+            if now - *since >= TOOL_CANCEL_GRACE {
+                let partial = run.text.clone();
+                run.kill();
+                return Err(tool_error_with_partial(&run.tool_denied_error(), &partial));
+            }
+        }
+
+        let wait = Duration::from_millis(80);
+        match run.client.recv(wait) {
+            crate::doubao_acp::RecvResult::Timeout => continue,
+            crate::doubao_acp::RecvResult::Closed => {
+                let partial = run.text.clone();
+                let error = run.exit_error("生成过程中输出关闭");
+                run.kill();
+                return Err(tool_error_with_partial(&error, &partial));
+            }
+            crate::doubao_acp::RecvResult::Message(message) => {
+                if message.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                    break message;
+                }
+                run.watch.observe();
+                if let Err(error) = run.handle_server_message(&message) {
+                    run.kill();
+                    return Err(error);
+                }
+            }
         }
     };
-    let _ = child.wait();
 
-    let final_state = stdout_rx
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap_or_default();
-    let error_output = stderr_rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-
-    if let Some(message) = final_state.error_message.clone() {
-        return Err(map_error_message(&message, &error_output, status.as_ref().and_then(|s| s.code())));
+    if let Some(error) = response.get("error") {
+        let error = parse_acp_error(error);
+        run.kill();
+        return Err(error.message);
     }
-    let text = final_state
-        .final_text
-        .clone()
-        .unwrap_or_else(|| final_state.text.clone())
-        .trim()
-        .to_string();
+    let result = response.get("result").cloned().unwrap_or(Value::Null);
+    let stop_reason = result
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .unwrap_or("end_turn");
+
+    if run.security_denied || !run.denials.is_empty() {
+        let partial = run.text.clone();
+        run.kill();
+        return Err(tool_error_with_partial(&run.tool_denied_error(), &partial));
+    }
+
+    if stop_reason == "cancelled" {
+        let partial = run.text.clone();
+        run.kill();
+        return if run.user_cancelled {
+            Err("已停止生成。".to_string())
+        } else {
+            Err(tool_error_with_partial(
+                "豆包取消了这一轮（可能是 CLI 或网络中断）。可以点「重试」再试一次。",
+                &partial,
+            ))
+        };
+    }
+    if stop_reason != "end_turn" {
+        let partial = run.text.clone();
+        run.kill();
+        return Err(tool_error_with_partial(
+            &format!("豆包 CLI 没有正常结束（stopReason={stop_reason}）。"),
+            &partial,
+        ));
+    }
+
+    let text = run.text.trim().to_string();
     if text.is_empty() {
-        if let Some(detail) = cli_detail(&error_output) {
-            return Err(map_error_message(
-                &detail,
-                &error_output,
-                status.as_ref().and_then(|s| s.code()),
+        run.kill();
+        return Err("豆包没有返回正文（可能是模型空回了，换个说法再试）。".to_string());
+    }
+
+    let session_id = run.session_id.clone();
+    // 正常结束：关闭 stdin，给 CLI 500ms 收尾；仍在就杀进程树，避免遗留。
+    run.client.close_stdin();
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < wait_until {
+        if run.client.child_mut().try_wait().ok().flatten().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    run.kill();
+    Ok(DoubaoChatReply { text, session_id })
+}
+
+fn open_session(
+    run: &mut AcpRun<'_>,
+    workspace: &Path,
+    resume: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    deadline: Instant,
+) -> Result<crate::doubao_acp::SessionInfo, String> {
+    let resume = resume.map(str::trim).filter(|value| !value.is_empty());
+    let id = next_request_id();
+    let (method, params) = match resume {
+        Some(session) => (
+            "session/load",
+            json!({ "sessionId": session, "cwd": workspace, "mcpServers": [] }),
+        ),
+        None => ("session/new", json!({ "cwd": workspace, "mcpServers": [] })),
+    };
+    run.client.send_request(id, method, params)?;
+    let result = match wait_response(run, id, deadline, "打开豆包会话") {
+        Ok(value) => value,
+        Err(error) if resume.is_some() && looks_like_missing_session(&error) => {
+            // 会话被清理/换机后不要让聊天永久卡住：开新会话重试一次。
+            let new_id = next_request_id();
+            run.client.send_request(
+                new_id,
+                "session/new",
+                json!({ "cwd": workspace, "mcpServers": [] }),
+            )?;
+            wait_response(run, new_id, deadline, "新建豆包会话")?
+        }
+        Err(error) => return Err(error),
+    };
+    let info = parse_session_info(&result, resume)?;
+    run.session_id = Some(info.session_id.clone());
+
+    if let Some(requested) = model {
+        if let Some(value) = info.resolve_model(requested)? {
+            set_config(run, &info.session_id, "model", &value, deadline)?;
+        }
+    }
+    if let Some(requested) = effort {
+        if let Some(value) = info.resolve_effort(requested)? {
+            set_config(run, &info.session_id, "effort", &value, deadline)?;
+        }
+    }
+    Ok(info)
+}
+
+fn set_config(
+    run: &mut AcpRun<'_>,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let id = next_request_id();
+    run.client.send_request(
+        id,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": config_id, "value": value }),
+    )?;
+    wait_response(run, id, deadline, "设置豆包模型/强度")?;
+    Ok(())
+}
+
+fn next_request_id() -> u64 {
+    // ACP 请求 id 只要在连接内唯一即可；用时间戳单调递增，避免和 CLI 的通知 id 冲突。
+    static NEXT: OnceLock<Mutex<u64>> = OnceLock::new();
+    let next = NEXT.get_or_init(|| Mutex::new(2));
+    let mut guard = next.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard += 1;
+    *guard
+}
+
+fn wait_response(
+    run: &mut AcpRun<'_>,
+    expected_id: u64,
+    deadline: Instant,
+    context: &str,
+) -> Result<Value, String> {
+    loop {
+        run.check_cancel()?;
+        let now = Instant::now();
+        if now >= deadline {
+            run.kill();
+            return Err(format!(
+                "豆包 CLI 超过 {} 秒没有完成{context}，已停止。先在设置里点「检查 CLI」看看登录状态，或稍后重试。",
+                run.watch.timeouts.startup.as_secs()
             ));
         }
-        return Err("豆包没有返回正文（可能是模型空回了，换个说法再试）。".into());
+        let remaining = deadline.saturating_duration_since(now);
+        match run.client.recv(remaining.min(Duration::from_millis(100))) {
+            crate::doubao_acp::RecvResult::Timeout => continue,
+            crate::doubao_acp::RecvResult::Closed => {
+                let error = run.exit_error(context);
+                return Err(error);
+            }
+            crate::doubao_acp::RecvResult::Message(message) => {
+                if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                    if let Some(error) = message.get("error") {
+                        return Err(parse_acp_error(error).message);
+                    }
+                    return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+                }
+                run.handle_server_message(&message)?;
+            }
+        }
     }
-    Ok(DoubaoChatReply {
-        text,
-        session_id: final_state.session_id,
-    })
+}
+
+fn timeout_error(message: &str, partial: &str) -> String {
+    if partial.trim().is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}（已生成的部分会保留在这条消息里。）")
+    }
+}
+
+fn tool_error_with_partial(message: &str, partial: &str) -> String {
+    if partial.trim().is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}（已生成的部分会保留在这条消息里。）")
+    }
 }
 
 fn emit(app: Option<&AppHandle>, request_id: Option<&str>, kind: &str, text: &str) {
@@ -522,7 +865,9 @@ fn emit(app: Option<&AppHandle>, request_id: Option<&str>, kind: &str, text: &st
 }
 
 /// 中文错误映射：CLI 的 `errors[]` 本身是中文，但需要补一句「下一步怎么做」。
-fn map_error_message(message: &str, stderr: &str, exit_code: Option<i32>) -> String {    let trimmed = message.trim();
+#[cfg(test)]
+fn map_error_message(message: &str, stderr: &str, exit_code: Option<i32>) -> String {
+    let trimmed = message.trim();
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty() || matches!(exit_code, Some(130)) {
         return "已停止生成。".into();
@@ -534,10 +879,16 @@ fn map_error_message(message: &str, stderr: &str, exit_code: Option<i32>) -> Str
     {
         return "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。".into();
     }
-    if lower.contains("invalid_arguments") || trimmed.contains("无法识别参数") || trimmed.contains("参数非法") {
+    if lower.contains("invalid_arguments")
+        || trimmed.contains("无法识别参数")
+        || trimmed.contains("参数非法")
+    {
         return format!("豆包 CLI 不接受这次的参数：{trimmed}");
     }
-    if lower.contains("数据不存在") || lower.contains("会话不存在") || lower.contains("session not found") {
+    if lower.contains("数据不存在")
+        || lower.contains("会话不存在")
+        || lower.contains("session not found")
+    {
         return format!("豆包的会话已经不在了（{trimmed}），这次会开一个新会话。");
     }
     if lower.contains("timeout") || trimmed.contains("超时") {
@@ -546,7 +897,9 @@ fn map_error_message(message: &str, stderr: &str, exit_code: Option<i32>) -> Str
     // 兜底：CLI 的原文通常已经是中文，直接带出来，避免用户只看到「未知错误」。
     let detail = cli_detail(stderr);
     match detail {
-        Some(detail) if !trimmed.contains(&detail) => format!("豆包 CLI 出错：{trimmed}（{detail}）"),
+        Some(detail) if !trimmed.contains(&detail) => {
+            format!("豆包 CLI 出错：{trimmed}（{detail}）")
+        }
         _ => format!("豆包 CLI 出错：{trimmed}"),
     }
 }
@@ -555,15 +908,16 @@ fn looks_like_missing_session(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     error.contains("数据不存在")
         || error.contains("会话") && error.contains("不存在")
-        || lower.contains("session")
+        || lower.contains("not found")
+        || lower.contains("session not found")
 }
 
-/// stderr 里混着 `[cli-chat] {...}` 的运行日志，只保留真正像错误/提示的行。
+/// stderr 里混着 `[cli-chat] {...}` / ACP 的运行日志，只保留真正像错误/提示的行。
 fn cli_detail(stderr: &str) -> Option<String> {
     let mut picked: Vec<String> = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("[cli-chat]") {
+        if trimmed.is_empty() || trimmed.starts_with("[cli-chat]") || trimmed.starts_with("[acp]") {
             continue;
         }
         picked.push(trimmed.to_string());
@@ -606,19 +960,19 @@ fn kill_child_tree(child: &mut Child, pid: u32) {
 }
 
 fn probe_cli() -> Result<DoubaoCliInfo, String> {
-    let cli = match doubao_cli() {
-        Ok(cli) => cli,
-        Err(_) => {
-            return Ok(DoubaoCliInfo {
+    let cli =
+        match doubao_cli() {
+            Ok(cli) => cli,
+            Err(_) => return Ok(DoubaoCliInfo {
                 installed: false,
                 path: None,
                 version: None,
                 logged_in: None,
-                message: "没找到豆包 CLI。先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`。"
-                    .into(),
-            })
-        }
-    };
+                message:
+                    "没找到豆包 CLI。先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`。"
+                        .into(),
+            }),
+        };
     let version_output = run_capture(&cli, &["--version"]).unwrap_or_default();
     let version = version_output
         .lines()
@@ -747,7 +1101,9 @@ mod tests {
     #[test]
     fn missing_session_error_is_detected_for_retry() {
         // 事件解析已经搬到 doubao_stream.rs；这里只验证「换新会话重试」的判定。
-        assert!(looks_like_missing_session("豆包 CLI 出错：数据不存在（错误码 712017001）"));
+        assert!(looks_like_missing_session(
+            "豆包 CLI 出错：数据不存在（错误码 712017001）"
+        ));
         assert!(looks_like_missing_session("会话不存在"));
         assert!(!looks_like_missing_session("豆包 CLI 不接受这次的参数"));
     }

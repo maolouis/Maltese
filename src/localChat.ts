@@ -1,17 +1,13 @@
 export type ChatBackend = "dsh" | "local" | "doubao";
 
-/** 豆包 CLI 的推理强度；空串 = 不传 `--effort`，跟随 CLI 自己的默认。 */
-export type DoubaoEffort = "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+/** 豆包 CLI（ACP）真正支持的推理强度；空串 = 不设置，跟随 CLI 自己的默认。 */
+export type DoubaoEffort = "" | "low" | "high" | "max";
 
 export const DOUBAO_EFFORTS: Array<{ value: DoubaoEffort; label: string; hint: string }> = [
-  { value: "", label: "跟随 CLI", hint: "不传 --effort，用豆包 CLI 自己的默认强度" },
-  { value: "none", label: "关", hint: "不推理，最快" },
-  { value: "minimal", label: "极浅", hint: "极少推理" },
-  { value: "low", label: "浅", hint: "轻量推理" },
-  { value: "medium", label: "标准", hint: "平衡速度与质量" },
-  { value: "high", label: "深", hint: "多花时间推理" },
-  { value: "xhigh", label: "更深", hint: "更高推理预算，首字更慢" },
-  { value: "max", label: "最大", hint: "最慢，复杂问题才用" },
+  { value: "", label: "跟随 CLI", hint: "不设置 effort，用豆包 CLI 自己的默认强度" },
+  { value: "low", label: "浅", hint: "轻量推理，首字最快" },
+  { value: "high", label: "深", hint: "多花时间推理，复杂问题更稳" },
+  { value: "max", label: "最大", hint: "最慢，复杂问题/长文才用" },
 ];
 
 /** 思考深度：关 / 浅 / 标准 / 深，映射到 reasoning_effort 与思考预算。 */
@@ -82,9 +78,12 @@ export const DEFAULT_LOCAL_CHAT: LocalChatConfig = {
   doubaoEffort: "",
 };
 
-/** 只接受 CLI 真正支持的强度值，避免把错值传给 `--effort`。 */
+/** 只接受 ACP 真正支持的强度值；旧配置里的 none/minimal/medium/xhigh 做一次有损迁移，避免把非法值传给 CLI。 */
 export function normalizeDoubaoEffort(value: unknown): DoubaoEffort {
-  return DOUBAO_EFFORTS.some((item) => item.value === value) ? (value as DoubaoEffort) : "";
+  if (value === "low" || value === "none" || value === "minimal") return "low";
+  if (value === "high" || value === "medium") return "high";
+  if (value === "max" || value === "xhigh") return "max";
+  return "";
 }
 
 export function loadLocalChatConfig(): LocalChatConfig {

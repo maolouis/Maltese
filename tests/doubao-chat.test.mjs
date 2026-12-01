@@ -45,6 +45,28 @@ test("豆包 CLI 错误映射成可执行的下一步", () => {
 
   const generic = describeChatError("豆包 CLI 出错：数据不存在（错误码 712017001）");
   assert.equal(generic.code, "CHAT_DOUBAO_ERROR");
+
+  const toolDenied = describeChatError(
+    "豆包想调用工具（Read（read）），桌宠已按安全策略拒绝并取消这一轮。",
+  );
+  assert.equal(toolDenied.code, "CHAT_DOUBAO_TOOL_DENIED");
+  assert.match(toolDenied.message, /安全策略/);
+
+  const exit = describeChatError("豆包 CLI 异常退出（退出码 2）：模型参数非法");
+  assert.equal(exit.code, "CHAT_DOUBAO_EXIT");
+  assert.match(exit.message, /检查 CLI/);
+
+  const protocol = describeChatError("豆包 CLI ACP 协议错误（-32603）：sessionId 无效");
+  assert.equal(protocol.code, "CHAT_DOUBAO_PROTOCOL");
+
+  const busy = describeChatError("豆包 CLI 正忙：另一个任务正在跑");
+  assert.equal(busy.code, "CHAT_DOUBAO_BUSY");
+
+  const effort = describeChatError("豆包 CLI 只支持 low / high / max 三档推理强度，收到「none」。");
+  assert.equal(effort.code, "CHAT_DOUBAO_ARGUMENTS");
+
+  const model = describeChatError("豆包 CLI 没有模型「GLM 5.4」。可用模型：Auto / GLM 5.4。");
+  assert.equal(model.code, "CHAT_DOUBAO_ARGUMENTS");
 });
 
 test("豆包错误优先于通用的鉴权/超时规则", () => {
@@ -88,6 +110,11 @@ test("未知/非法值回退：后端只认三个值，强度只认 CLI 支持�
   }
   assert.equal(normalizeDoubaoEffort(undefined), "");
   assert.equal(normalizeDoubaoEffort("MAX"), "");
+  // 旧版本存过 ACP 不支持的档位：做有损迁移，不能把非法值直接发给 CLI。
+  assert.equal(normalizeDoubaoEffort("none"), "low");
+  assert.equal(normalizeDoubaoEffort("minimal"), "low");
+  assert.equal(normalizeDoubaoEffort("medium"), "high");
+  assert.equal(normalizeDoubaoEffort("xhigh"), "max");
 });
 
 test("豆包会话与 DSH 会话分开存", () => {

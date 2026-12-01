@@ -51,6 +51,10 @@ export type VideoCommentModelOptions = {
   topP?: number;
   /** 评论生成是否启用深度思考（默认开）。 */
   thinking?: boolean;
+  /** 豆包 CLI 的模型名（仅 backend=doubao）。 */
+  doubaoModel?: string;
+  /** 豆包 CLI 的推理强度：low / high / max（仅 backend=doubao）。 */
+  doubaoEffort?: string;
 };
 
 export type VideoStoreState = {

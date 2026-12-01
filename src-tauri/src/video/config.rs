@@ -24,7 +24,7 @@ fn default_comment_thinking() -> bool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoCommentModelConfig {
-    /// 当前聊天设置选择的后端：dsh 或 local。
+    /// 当前聊天设置选择的后端：dsh / local / doubao。
     pub backend: String,
     /// OpenAI 兼容本地模型地址；DSH 后端为空。
     #[serde(default)]
@@ -47,6 +47,13 @@ pub struct VideoCommentModelConfig {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// 豆包 CLI 的模型名（UI 显示名，例如 `GLM 5.4`；后端会映射成 ACP 的模型 ID）。
+    /// 仅 `backend=doubao` 时使用；空 = 用 CLI 默认模型。
+    #[serde(default)]
+    pub doubao_model: String,
+    /// 豆包 CLI 的推理强度：low / high / max；空 = CLI 默认（low）。
+    #[serde(default)]
+    pub doubao_effort: String,
 }
 
 fn default_comment_character() -> String {
@@ -248,6 +255,18 @@ mod tests {
             serde_json::from_str(r#"{"autoComment": true}"#).expect("patch");
         let next = apply_patch(&VideoConfig::default(), &patch).expect("valid");
         assert!(next.auto_comment);
+    }
+
+    #[test]
+    fn doubao_comment_model_carries_model_and_effort() {
+        let patch: VideoConfigPatch = serde_json::from_str(
+            r#"{"commentModel":{"backend":"doubao","doubaoModel":"GLM 5.4","doubaoEffort":"max"}}"#,
+        )
+        .expect("patch");
+        let model = patch.comment_model.expect("comment model");
+        assert_eq!(model.backend, "doubao");
+        assert_eq!(model.doubao_model, "GLM 5.4");
+        assert_eq!(model.doubao_effort, "max");
     }
 
     #[test]

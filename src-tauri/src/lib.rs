@@ -10,6 +10,7 @@ mod desktop_icons;
 mod web_protocol;
 mod dsh_api;
 mod dsh_chat;
+mod doubao_acp;
 mod doubao_chat;
 mod doubao_stream;
 mod instance_lock;

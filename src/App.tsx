@@ -5839,7 +5839,10 @@ function IslandApp({
       const askOnce = async (extra: string, silent = false) => {
         const prompt = buildProactivePrompt(observe, avoid, angle) + extra;
         const config = loadLocalChatConfig();
-        if (config.backend === "local" && config.model) {
+        if (config.backend === "local") {
+          if (!config.model) {
+            throw new Error("本地模型还没配置：到聊天设置里填模型名，或切回 DSH / 豆包；主动聊天不会静默换后端。");
+          }
           const requestId = `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}`;
           let streamed = "";
           // 先把监听装好，保证第一个字就能拿到。
@@ -5890,6 +5893,22 @@ function IslandApp({
           } finally {
             unlisten();
           }
+        }
+        if (config.backend === "doubao") {
+          // 主动聊天也走同一条 ACP 闲聊链路：固定工作目录、拒绝所有工具、不续主会话。
+          // 失败就抛回 tick 的 catch，由模板台词兜底；绝不静默切 DSH。
+          const reply = await invoke<{ text: string }>("doubao_chat", {
+            message: prompt,
+            sessionId: null,
+            character: proactiveCharacter,
+            sticker: false,
+            memoryContext: null,
+            source: "proactive",
+            requestId: null,
+            model: config.doubaoModel.trim() || null,
+            effort: config.doubaoEffort || "low",
+          });
+          return reply.text;
         }
         const reply = await invoke<{ text: string }>("dsh_chat", {
           source: "proactive",

@@ -11,7 +11,7 @@
 #[path = "../src/doubao_stream.rs"]
 mod doubao_stream;
 
-use doubao_stream::{apply_event, StreamEmit, StreamState};
+use doubao_stream::{apply_event, apply_exit_code, StreamEmit, StreamState};
 use serde_json::Value;
 
 fn parse_line(state: &mut StreamState, line: &str) -> Vec<StreamEmit> {
@@ -38,7 +38,10 @@ fn main() {
         &mut state,
         r#"{"type":"assistant","session_id":"abc","message":{"id":"m","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{}}]}}"#,
     );
-    assert_eq!(emits, vec![StreamEmit::Tool("豆包正在使用工具：Write".into())]);
+    assert_eq!(
+        emits,
+        vec![StreamEmit::Tool("豆包正在使用工具：Write".into())]
+    );
 
     let emits = parse_line(
         &mut state,
@@ -59,5 +62,41 @@ fn main() {
         .unwrap_or_default()
         .contains("数据不存在"));
 
-    println!("doubao_stream selftest: ok（5 组事件断言全部通过）");
+    // 权限拒绝：旧 -p 路径可能返回成功结果 + permission_denials，不能当成功吞掉。
+    let mut denied_state = StreamState::default();
+    let emits = parse_line(
+        &mut denied_state,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":{"type":"text","content":"好"},"permission_denials":[{"tool_name":"Read"}]}"#,
+    );
+    assert!(emits
+        .iter()
+        .any(|emit| matches!(emit, StreamEmit::ToolDenied(_))));
+    assert!(denied_state.final_text.is_none());
+    let message = denied_state.error_message.as_deref().unwrap_or_default();
+    assert!(message.contains("Read"));
+    assert!(message.contains("权限策略"));
+
+    // user/tool_result：失败结果要留痕，不能静默丢。
+    let mut tool_state = StreamState::default();
+    let _ = parse_line(
+        &mut tool_state,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"文件内容","is_error":false}]}}"#,
+    );
+    let _ = parse_line(
+        &mut tool_state,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"权限被拒绝"}],"is_error":true}]}}"#,
+    );
+    assert_eq!(tool_state.tool_results.len(), 2);
+    assert!(tool_state.tool_results[1].starts_with("工具返回错误："));
+
+    // 非零退出：保留部分正文，同时给出可操作错误。
+    let mut exit_state = StreamState::default();
+    exit_state.text = "只出来一半".into();
+    apply_exit_code(&mut exit_state, 2);
+    let message = exit_state.error_message.as_deref().unwrap_or_default();
+    assert!(message.contains("退出码 2"));
+    assert!(message.contains("检查 CLI"));
+    assert_eq!(exit_state.text, "只出来一半");
+
+    println!("doubao_stream selftest: ok（8 组事件断言全部通过）");
 }
