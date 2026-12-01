@@ -8,6 +8,11 @@ import {
   type PetCharacterId,
 } from "./petCharacters";
 import { PET_CHARACTER_ASSETS } from "./petCharacterAssets.generated";
+import {
+  duoEmotionForState,
+  duoFrameEmotions,
+  type DuoEmotion,
+} from "./petDuoEmotionTags";
 
 /** 内置素材的真实清单（磁盘上确实存在、能被加载的路径）。
  *  素材库多次归位后，旧配置里还留着已移动/已删除文件的路径：这些条目在设置页
@@ -293,20 +298,42 @@ export function petGifItemSrc(item: PetGifRotationItem): string {
   return "";
 }
 
+/** 内置同框条目的情绪标签；非 shared 条目返回 null（保持原样）。 */
+function builtinSharedEmotions(item: PetGifRotationItem): readonly DuoEmotion[] | null {
+  const relative = builtinAssetRelative(item.src ?? item.path ?? "");
+  if (relative === null) return null;
+  const parts = relative.split("/");
+  if (parts[0] !== "chars" || parts[1] !== "shared" || parts.length < 4) return null;
+  return duoFrameEmotions(parts[2], parts[3]);
+}
+
 export function rotationFramesForState(
   config: PetGifRotationConfig,
   state: string,
   rotationStates?: string[],
   character: PetCharacterId = loadPetCharacter(),
+  duoEmotion?: DuoEmotion,
 ): string[] {
+  // duo 的已存配置可能是旧版「整个同框池」：读取时按当前情绪再筛一遍，
+  // 否则用户以前保存的全量列表会绕过 T-18 的同情绪规则。
+  const targetEmotion =
+    character === "duo" ? duoEmotion ?? duoEmotionForState(state) : null;
   const framesFor = (target: string): string[] => {
-    const configured = (config[target] ?? [])
+    const items = (config[target] ?? []).filter((item) => {
+      if (character !== "duo") return true;
+      const emotions = builtinSharedEmotions(item);
+      if (emotions === null) return true;
+      // 跨情绪 / 无法判定的同框帧永远不播；没有可靠情绪时也不拿同框凑数。
+      if (targetEmotion === null || emotions.length === 0) return false;
+      return emotions.includes(targetEmotion);
+    });
+    const configured = items
       .map(petGifItemSrc)
       .filter((src) => Boolean(src));
     // 用户把某一类表情删空时，不要显示破图，退回该形象的内置素材。
     return configured.length > 0
       ? configured
-      : characterFramesForState(character, target);
+      : characterFramesForState(character, target, { duoEmotion: targetEmotion ?? undefined });
   };
 
   // 动作/情绪表情仍优先显示自己的 GIF；只有待机轮播会合并用户勾选的状态。

@@ -6,6 +6,7 @@
 // - 随从窗口没有角色身份：按 companion-* 的奇偶分配小白/小鸡毛，与主狗重复则交换。
 
 import type { PetLinkAction } from "./petLinkBus";
+import type { DuoEmotion } from "./petDuoEmotionTags.ts";
 
 export type DuoSpeaker = "xiaobai" | "xiaojimao";
 
@@ -19,6 +20,25 @@ export type DuoPair = {
 };
 
 export type SceneId = "pet" | "eating" | "cheerful" | "bongo" | "standup" | "night" | "welcome";
+
+/**
+ * 剧本场景 → 双狗同框情绪（T-18）。
+ * 场景台词本身决定了画面基调：摸头是安慰、喂食/开心是开心、Bongo/久坐是玩闹、
+ * 夜间是安静、回归是开心；主狗若选 duo，场景播放期间只取同情绪的同框帧。
+ */
+export const SCENE_DUO_EMOTIONS: Record<SceneId, DuoEmotion> = {
+  pet: "comfort",
+  eating: "happy",
+  cheerful: "happy",
+  bongo: "playful",
+  standup: "playful",
+  night: "calm",
+  welcome: "happy",
+};
+
+export function sceneEmotionFor(sceneId: SceneId): DuoEmotion {
+  return SCENE_DUO_EMOTIONS[sceneId];
+}
 
 export type SceneBank = {
   /** ≥「去重窗口 + 1」组备选（D4：窗口 5 时至少 6 组），每组是一问一答。 */
@@ -166,6 +186,8 @@ export type PlannedLine = {
 
 export type LinkPlan = {
   sceneId: SceneId;
+  /** 本次场景的同框情绪：duo 主狗据此筛 shared 帧。 */
+  emotion: DuoEmotion;
   pairIndex: number;
   hash: string;
   lines: PlannedLine[];
@@ -256,5 +278,5 @@ export function buildLinkPlan(options: {
     mainDelayMs = 0;
   }
 
-  return { sceneId, pairIndex, hash, lines, mainSpeaker, mainLine, mainDelayMs };
+  return { sceneId, emotion: sceneEmotionFor(sceneId), pairIndex, hash, lines, mainSpeaker, mainLine, mainDelayMs };
 }
