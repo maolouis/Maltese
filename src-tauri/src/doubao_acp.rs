@@ -8,6 +8,12 @@
 //!
 //! 本模块只负责协议收发与纯解析，不依赖 Tauri；超时、取消、进程树回收和事件推送
 //! 在 `doubao_chat.rs` 里编排。
+//!
+//! 事件归属（P1 历史回放隔离）：`session/load` 会把整段历史按 `session/update` 原样
+//! 回放，这些回放和本轮的正文/工具事件在协议上长得一模一样。`AcpTurn` 只在
+//! `begin_prompt()`（本轮 `session/prompt` 已发出）之后才开始收事件，回放阶段的
+//! 正文、`tool_call`、`tool_call_update` 一律丢弃；进入本轮后也只把状态为
+//! `pending` / `in_progress` 的 `tool_call` 当成本轮调用。
 
 use serde_json::{json, Value};
 use std::{
@@ -414,6 +420,134 @@ pub fn permission_reject_result(params: &Value) -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
+/// 一条 `session/update` 对本轮产生的影响。`handle_notification` 之外不再做二次判断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnEffect {
+    /// 不属于本轮（`session/load` 回放、已被拒绝后的正文、已结束的工具调用）。
+    Ignored,
+    /// 本轮正文增量。
+    Delta(String),
+    /// 本轮思维片段：只刷新活动时钟，不进正文。
+    Thought,
+    /// 本轮 `pending` / `in_progress` 的工具调用：调用方提示后必须取消。
+    ToolCall(String),
+}
+
+/// 单轮 prompt 的事件闸门。
+///
+/// `session/load` 的整段历史都以 `session/update` 回放，时间上早于本轮
+/// `session/prompt`。所以 `begin_prompt()` 之前一律 `Ignored`：正文不进 `text`、
+/// 不推送 delta、历史 `tool_call` 也不会置 `security_denied`（否则每次续聊都会被
+/// 上一轮的旧工具调用判成安全违规）。
+#[derive(Clone, Debug, Default)]
+pub struct AcpTurn {
+    text: String,
+    tool_notes: Vec<String>,
+    denials: Vec<String>,
+    security_denied: bool,
+    accepting: bool,
+}
+
+impl AcpTurn {
+    /// 本轮 `session/prompt` 已发出：清空上一轮的状态，并开始接收事件。
+    pub fn begin_prompt(&mut self) {
+        self.text.clear();
+        self.tool_notes.clear();
+        self.denials.clear();
+        self.security_denied = false;
+        self.accepting = true;
+    }
+
+    /// 是否已经进入本轮（`session/load` 回放阶段为 `false`）。
+    pub fn accepting(&self) -> bool {
+        self.accepting
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn security_denied(&self) -> bool {
+        self.security_denied
+    }
+
+    pub fn has_denials(&self) -> bool {
+        !self.denials.is_empty()
+    }
+
+    pub fn apply_update(&mut self, update: &AcpUpdate) -> TurnEffect {
+        if !self.accepting {
+            return TurnEffect::Ignored;
+        }
+        match update {
+            AcpUpdate::MessageChunk(text) => {
+                if self.security_denied || text.is_empty() {
+                    return TurnEffect::Ignored;
+                }
+                self.text.push_str(text);
+                TurnEffect::Delta(text.clone())
+            }
+            AcpUpdate::ThoughtChunk(_) => TurnEffect::Thought,
+            AcpUpdate::ToolCall(tool) => {
+                if self.security_denied {
+                    return TurnEffect::Ignored;
+                }
+                // ACP 没写 status 时默认 pending；只有 pending / in_progress 才是
+                // 「这一轮要执行」的调用，failed / completed / cancelled 都是
+                // 历史回放或迟到回执，不能算本轮的安全事件。
+                if !matches!(tool.status.as_str(), "" | "pending" | "in_progress") {
+                    return TurnEffect::Ignored;
+                }
+                let summary = tool.summary();
+                self.tool_notes.push(summary.clone());
+                self.security_denied = true;
+                TurnEffect::ToolCall(summary)
+            }
+            AcpUpdate::ToolUpdate(tool) => {
+                if tool.status == "failed" && tool.title.to_ascii_lowercase().contains("permission")
+                {
+                    // 只补错误详情，不再额外推送：前端提示已经由 tool_call 分支给过。
+                    self.denials.push(tool.summary());
+                }
+                TurnEffect::Ignored
+            }
+            AcpUpdate::Other => TurnEffect::Ignored,
+        }
+    }
+
+    /// 权限请求一律拒绝，但只有本轮才记账；历史回放阶段只回绝、不置 `security_denied`。
+    pub fn note_permission_denial(&mut self, tool: &Value) {
+        if !self.accepting {
+            return;
+        }
+        let title = tool.get("title").and_then(Value::as_str).unwrap_or("工具");
+        let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+        self.denials.push(if kind.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title}（{kind}）")
+        });
+        self.security_denied = true;
+    }
+
+    pub fn tool_denied_error(&self) -> String {
+        let details = if self.denials.is_empty() {
+            self.tool_notes.join("；")
+        } else {
+            self.denials.join("；")
+        };
+        let detail = if details.trim().is_empty() {
+            "工具调用".to_string()
+        } else {
+            details
+        };
+        format!(
+            "豆包想调用工具（{detail}），桌宠已按安全策略拒绝并取消这一轮。\
+需要读写文件或执行命令时请切到 DSH / 本地模型后端；闲聊可以直接换个说法再试。"
+        )
+    }
+}
+
 pub fn request(id: u64, method: &str, params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
 }
@@ -590,6 +724,72 @@ impl AcpClient {
     }
 }
 
+/// 处理一条服务端通知：`session/update` 交给 `AcpTurn` 判定，`session/request_permission`
+/// 一律拒绝，其它反向请求统一回 `-32601`（客户端能力声明为不支持 fs/terminal）。
+///
+/// 返回 `true` 表示这条 `session/update` 属于本轮（调用方可以刷新空窗时钟）；
+/// 历史回放阶段返回 `false`，一个字都不接收。
+pub fn handle_notification(
+    turn: &mut AcpTurn,
+    client: &mut AcpClient,
+    session_id: Option<&str>,
+    message: &Value,
+    emit: &mut dyn FnMut(&str, &str),
+) -> Result<bool, String> {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        // 响应消息不属于通知，调用方按 id 自己处理。
+        return Ok(false);
+    };
+    if method == "session/request_permission" {
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
+        turn.note_permission_denial(&tool);
+        // 明确拒绝：优先 reject_once，没有就 cancelled。即使是回放阶段的请求也必须
+        // 回一个结果，否则 CLI 会一直等客户端答复而挂住。
+        if let Some(id) = message.get("id").cloned() {
+            let result = permission_reject_result(&params);
+            let _ = client.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        }
+        // 回放阶段不 cancel：那会打断 session/load 本身。只有本轮才顺带取消这一轮。
+        if turn.accepting() {
+            if let Some(session) = session_id {
+                let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+            }
+        }
+        return Ok(false);
+    }
+    if method == "session/update" {
+        if !turn.accepting() {
+            // `session/load` 的历史回放：正文、工具调用、拒绝回执全部丢弃。
+            return Ok(false);
+        }
+        let update = message
+            .get("params")
+            .and_then(|params| params.get("update"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        match turn.apply_update(&parse_update(&update)) {
+            TurnEffect::Delta(text) => emit("delta", &text),
+            TurnEffect::ToolCall(summary) => {
+                emit("tool", &summary);
+                if let Some(session) = session_id {
+                    let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+                }
+            }
+            TurnEffect::Thought | TurnEffect::Ignored => {}
+        }
+        return Ok(true);
+    }
+    if let Some(id) = message.get("id").cloned() {
+        let _ = client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "Maltese 不提供文件/终端类客户端能力。" }
+        }));
+    }
+    Ok(false)
+}
+
 impl Drop for AcpClient {
     fn drop(&mut self) {
         self.stdin.take();
@@ -754,5 +954,111 @@ mod tests {
         let error = parse_acp_error(&json!({ "code": -32000, "message": "login required" }));
         assert_eq!(error.kind, AcpErrorKind::Auth);
         assert!(error.message.contains("doubao login"));
+    }
+
+    fn chunk(text: &str) -> AcpUpdate {
+        AcpUpdate::MessageChunk(text.to_string())
+    }
+
+    fn tool_update(kind: &str, tool_id: &str, title: &str, status: &str) -> AcpUpdate {
+        AcpUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: tool_id.to_string(),
+            title: title.to_string(),
+            kind: kind.to_string(),
+            status: status.to_string(),
+            locations: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn session_load_replay_is_ignored_until_begin_prompt() {
+        let mut turn = AcpTurn::default();
+        assert!(!turn.accepting(), "握手/加载阶段默认不接收事件");
+        // session/load 回放：历史正文、历史工具调用（连 pending 都算历史）、历史拒绝回执。
+        assert_eq!(turn.apply_update(&chunk("历史正文一")), TurnEffect::Ignored);
+        assert_eq!(turn.apply_update(&chunk("历史正文二")), TurnEffect::Ignored);
+        assert_eq!(
+            turn.apply_update(&tool_update("read", "old-read", "Read", "pending")),
+            TurnEffect::Ignored
+        );
+        assert_eq!(
+            turn.apply_update(&tool_update("edit", "old-write", "Write", "failed")),
+            TurnEffect::Ignored
+        );
+        turn.note_permission_denial(&json!({ "title": "Write", "kind": "edit" }));
+        assert!(turn.text().is_empty(), "历史正文不能并进本轮");
+        assert!(!turn.security_denied(), "历史工具调用不能置安全拒绝");
+        assert!(!turn.has_denials(), "历史拒绝事件不能记进本轮");
+
+        turn.begin_prompt();
+        assert_eq!(
+            turn.apply_update(&chunk("本轮")),
+            TurnEffect::Delta("本轮".into())
+        );
+        assert_eq!(turn.text(), "本轮");
+    }
+
+    #[test]
+    fn begin_prompt_clears_text_denials_and_tool_notes() {
+        let mut turn = AcpTurn::default();
+        turn.begin_prompt();
+        turn.apply_update(&chunk("上一轮正文"));
+        turn.apply_update(&tool_update("read", "t1", "Read", "pending"));
+        assert!(turn.security_denied());
+        assert!(!turn.has_denials());
+
+        turn.begin_prompt();
+        assert!(turn.text().is_empty());
+        assert!(!turn.security_denied());
+        assert!(!turn.has_denials());
+        assert!(
+            !turn.tool_denied_error().contains("Read"),
+            "tool_notes 也要清空"
+        );
+    }
+
+    #[test]
+    fn only_pending_or_in_progress_tool_calls_count_for_this_turn() {
+        let mut turn = AcpTurn::default();
+        for status in ["failed", "completed", "cancelled"] {
+            turn.begin_prompt();
+            assert_eq!(
+                turn.apply_update(&tool_update("read", "old", "Read", status)),
+                TurnEffect::Ignored,
+                "已结束的工具调用（{status}）属于历史或迟到回执"
+            );
+            assert!(!turn.security_denied());
+        }
+
+        turn.begin_prompt();
+        match turn.apply_update(&tool_update("read", "t1", "Read", "pending")) {
+            TurnEffect::ToolCall(summary) => assert!(summary.contains("Read")),
+            other => panic!("pending tool_call 必须算本轮：{other:?}"),
+        }
+        assert!(turn.security_denied());
+        // 已经拒绝后，同一轮后续的 tool_call 不再重复记账。
+        assert_eq!(
+            turn.apply_update(&tool_update("edit", "t2", "Write", "pending")),
+            TurnEffect::Ignored
+        );
+
+        turn.begin_prompt();
+        assert!(matches!(
+            turn.apply_update(&tool_update("read", "t3", "Read", "in_progress")),
+            TurnEffect::ToolCall(_)
+        ));
+        assert!(turn.security_denied());
+    }
+
+    #[test]
+    fn chunks_after_denial_do_not_join_text() {
+        let mut turn = AcpTurn::default();
+        turn.begin_prompt();
+        turn.apply_update(&tool_update("read", "t1", "Read", "pending"));
+        assert_eq!(
+            turn.apply_update(&chunk("被拒绝之后的正文")),
+            TurnEffect::Ignored
+        );
+        assert!(turn.text().is_empty());
     }
 }

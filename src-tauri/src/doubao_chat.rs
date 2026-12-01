@@ -7,6 +7,9 @@
 //!   `tool_call` 事件在工具执行**之前**到达，收到就立即 `session/cancel`，连只读
 //!   `Read` 也会被拦下（实测取消后 `tool_call_update` 变为 failed，内容不会返回）。
 //! - 聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入任意目录。
+//! - `session/load` 会把历史整段回放成 `session/update`：本轮 `session/prompt` 发出
+//!   （`begin_prompt`）之前的事件一律丢弃，历史正文不并进本轮、不推 delta、不置拒绝；
+//!   只有本轮 `pending` / `in_progress` 的 `tool_call` 才算调用。
 //! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再杀进程树。
 //! - 错误统一给中文可操作提示，前端按错误码展示下一步；不再有静默回退 DSH 的分支。
 //!
@@ -26,8 +29,8 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 use crate::doubao_acp::{
-    parse_acp_error, parse_session_info, parse_update, permission_reject_result, AcpClient,
-    AcpTimeouts, AcpUpdate, PromptWatch, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
+    handle_notification, parse_acp_error, parse_session_info, AcpClient, AcpTimeouts, AcpTurn,
+    PromptWatch, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
 };
 
 /// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
@@ -327,10 +330,8 @@ struct AcpRun<'a> {
     request_id: Option<&'a str>,
     cancel_key: Option<&'a str>,
     watch: PromptWatch,
-    text: String,
-    tool_notes: Vec<String>,
-    denials: Vec<String>,
-    security_denied: bool,
+    /// 本轮事件闸门：`begin_prompt` 之前是 `session/load` 的历史回放，全部丢弃。
+    turn: AcpTurn,
     user_cancelled: bool,
     session_id: Option<String>,
 }
@@ -354,17 +355,20 @@ impl<'a> AcpRun<'a> {
             request_id,
             cancel_key,
             watch: PromptWatch::new(timeouts),
-            text: String::new(),
-            tool_notes: Vec::new(),
-            denials: Vec::new(),
-            security_denied: false,
+            turn: AcpTurn::default(),
             user_cancelled: false,
             session_id: None,
         }
     }
 
-    fn emit(&self, kind: &str, text: &str) {
-        emit(Some(self.app), self.request_id, kind, text);
+    /// 本轮 `session/prompt` 已发出：清空上一轮残留，开始接收本轮事件。
+    fn begin_prompt(&mut self) {
+        self.turn.begin_prompt();
+        self.watch.begin_prompt();
+    }
+
+    fn text(&self) -> String {
+        self.turn.text().to_string()
     }
 
     fn kill(&mut self) {
@@ -421,107 +425,27 @@ impl<'a> AcpRun<'a> {
     }
 
     fn handle_server_message(&mut self, message: &Value) -> Result<(), String> {
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            if method == "session/request_permission" {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                let tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
-                let title = tool.get("title").and_then(Value::as_str).unwrap_or("工具");
-                let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
-                self.denials.push(if kind.is_empty() {
-                    title.to_string()
-                } else {
-                    format!("{title}（{kind}）")
-                });
-                // 明确拒绝：优先 reject_once，没有就 cancelled。
-                if let Some(id) = message.get("id").cloned() {
-                    let result = permission_reject_result(&params);
-                    let _ = self
-                        .client
-                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-                }
-                self.security_denied = true;
-                if let Some(session) = self.session_id.clone() {
-                    let _ = self
-                        .client
-                        .notify("session/cancel", json!({ "sessionId": session }));
-                }
-                return Ok(());
+        let app = self.app;
+        let request_id = self.request_id;
+        let active = handle_notification(
+            &mut self.turn,
+            &mut self.client,
+            self.session_id.as_deref(),
+            message,
+            &mut |kind, text| emit(Some(app), request_id, kind, text),
+        )?;
+        if active {
+            self.watch.observe();
+            // 已经有正文就关闭「首正文 45s」分支；thought 不算正文。
+            if !self.turn.text().is_empty() {
+                self.watch.mark_content();
             }
-            if method == "session/update" {
-                self.watch.observe();
-                let update = message
-                    .get("params")
-                    .and_then(|params| params.get("update"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                match parse_update(&update) {
-                    AcpUpdate::MessageChunk(text) => {
-                        if self.security_denied {
-                            return Ok(());
-                        }
-                        if !text.is_empty() {
-                            self.text.push_str(&text);
-                            self.watch.mark_content();
-                            self.emit("delta", &text);
-                        }
-                    }
-                    AcpUpdate::ThoughtChunk(_) => {
-                        // ACP 的思考片段不单独展示；只刷新空窗时钟，首正文之前不解除 45s 分支。
-                        self.watch.observe();
-                    }
-                    AcpUpdate::ToolCall(tool) => {
-                        if !self.security_denied {
-                            let summary = tool.summary();
-                            self.tool_notes.push(summary.clone());
-                            self.emit("tool", &summary);
-                        }
-                        self.security_denied = true;
-                        if let Some(session) = self.session_id.clone() {
-                            let _ = self
-                                .client
-                                .notify("session/cancel", json!({ "sessionId": session }));
-                        }
-                    }
-                    AcpUpdate::ToolUpdate(tool) => {
-                        if tool.status == "failed"
-                            && tool.title.to_ascii_lowercase().contains("permission")
-                        {
-                            self.denials.push(tool.summary());
-                        }
-                    }
-                    AcpUpdate::Other => {}
-                }
-                return Ok(());
-            }
-            // 客户端能力声明为不支持 fs/terminal，CLI 不应反向请求；真收到就明确拒绝，
-            // 绝不让它因为等回复而挂住。
-            if let Some(id) = message.get("id").cloned() {
-                let _ = self.client.send(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": "Maltese 不提供文件/终端类客户端能力。" }
-                }));
-            }
-            return Ok(());
         }
         Ok(())
     }
 
     fn tool_denied_error(&self) -> String {
-        let details = if self.denials.is_empty() {
-            self.tool_notes.join("；")
-        } else {
-            self.denials.join("；")
-        };
-        let detail = if details.trim().is_empty() {
-            "工具调用".to_string()
-        } else {
-            details
-        };
-        format!(
-            "豆包想调用工具（{detail}），桌宠已按安全策略拒绝并取消这一轮。\
-需要读写文件或执行命令时请切到 DSH / 本地模型后端；闲聊可以直接换个说法再试。"
-        )
+        self.turn.tool_denied_error()
     }
 }
 
@@ -597,7 +521,7 @@ fn run_acp(
         })?;
 
     let mut denied_at: Option<Instant> = None;
-    run.watch.begin_prompt();
+    run.begin_prompt();
 
     let response = loop {
         run.check_cancel().map_err(|error| {
@@ -609,16 +533,16 @@ fn run_acp(
         if let Some(kind) = run.watch.check(now) {
             match kind {
                 crate::doubao_acp::PromptTimeout::Total => {
-                    let partial = run.text.clone();
+                    let partial = run.text();
                     run.kill();
                     return Err(timeout_error(
                         "豆包这轮超过 240 秒还没答完，已经停止。可以稍后重试，或在设置里换个更快的模型。",
                         &partial,
                     ));
                 }
-                crate::doubao_acp::PromptTimeout::FirstEvent if !run.security_denied => {
+                crate::doubao_acp::PromptTimeout::FirstEvent if !run.turn.security_denied() => {
                     run.kill();
-                    let hint = if run.text.is_empty() {
+                    let hint = if run.turn.text().is_empty() {
                         "常见原因：CLI 没登录、卡在启动握手，或本机网络不通"
                     } else {
                         "CLI 已经连上但一直没有正文"
@@ -628,8 +552,8 @@ fn run_acp(
                         run.watch.timeouts.first_event.as_secs()
                     ));
                 }
-                crate::doubao_acp::PromptTimeout::Idle if !run.security_denied => {
-                    let partial = run.text.clone();
+                crate::doubao_acp::PromptTimeout::Idle if !run.turn.security_denied() => {
+                    let partial = run.text();
                     run.kill();
                     return Err(timeout_error(
                         "豆包已经输出了一部分，但 45 秒没有新内容，已停止。",
@@ -639,10 +563,10 @@ fn run_acp(
                 _ => {}
             }
         }
-        if run.security_denied {
+        if run.turn.security_denied() {
             let since = denied_at.get_or_insert(now);
             if now - *since >= TOOL_CANCEL_GRACE {
-                let partial = run.text.clone();
+                let partial = run.text();
                 run.kill();
                 return Err(tool_error_with_partial(&run.tool_denied_error(), &partial));
             }
@@ -652,7 +576,7 @@ fn run_acp(
         match run.client.recv(wait) {
             crate::doubao_acp::RecvResult::Timeout => continue,
             crate::doubao_acp::RecvResult::Closed => {
-                let partial = run.text.clone();
+                let partial = run.text();
                 let error = run.exit_error("生成过程中输出关闭");
                 run.kill();
                 return Err(tool_error_with_partial(&error, &partial));
@@ -681,14 +605,14 @@ fn run_acp(
         .and_then(Value::as_str)
         .unwrap_or("end_turn");
 
-    if run.security_denied || !run.denials.is_empty() {
-        let partial = run.text.clone();
+    if run.turn.security_denied() || run.turn.has_denials() {
+        let partial = run.text();
         run.kill();
         return Err(tool_error_with_partial(&run.tool_denied_error(), &partial));
     }
 
     if stop_reason == "cancelled" {
-        let partial = run.text.clone();
+        let partial = run.text();
         run.kill();
         return if run.user_cancelled {
             Err("已停止生成。".to_string())
@@ -700,7 +624,7 @@ fn run_acp(
         };
     }
     if stop_reason != "end_turn" {
-        let partial = run.text.clone();
+        let partial = run.text();
         run.kill();
         return Err(tool_error_with_partial(
             &format!("豆包 CLI 没有正常结束（stopReason={stop_reason}）。"),
@@ -708,7 +632,7 @@ fn run_acp(
         ));
     }
 
-    let text = run.text.trim().to_string();
+    let text = run.turn.text().trim().to_string();
     if text.is_empty() {
         run.kill();
         return Err("豆包没有返回正文（可能是模型空回了，换个说法再试）。".to_string());

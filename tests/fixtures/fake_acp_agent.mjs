@@ -110,6 +110,46 @@ rl.on("line", (line) => {
       error(message.id, -32002, "session not found");
       return;
     }
+    if (message.params?.sessionId === "history") {
+      // ACP 续接会话时先把整段历史以 session/update 回放，再回响应。
+      // 这里的每一类事件都必须被客户端丢掉，不能并进本轮正文/安全状态。
+      const sessionId = "history";
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "历史正文一" },
+      });
+      update(sessionId, {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "历史思考" },
+      });
+      update(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "old-read",
+        title: "Read",
+        kind: "read",
+        status: "pending",
+        locations: [{ path: "C:\\Users\\Administrator\\Documents\\old-secret.txt" }],
+      });
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "old-read",
+        title: "Read",
+        kind: "read",
+        status: "failed",
+      });
+      // 历史里的「权限被拒」回执
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "old-write",
+        title: "Write permission denied",
+        kind: "edit",
+        status: "failed",
+      });
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "历史正文二" },
+      });
+    }
     result(message.id, { configOptions });
     return;
   }
@@ -139,6 +179,23 @@ rl.on("line", (line) => {
         locations: [{ path: "C:\\Users\\Administrator\\Documents\\secret.txt" }],
       });
       // Do not execute anything. Wait for session/cancel; the test asserts we got it.
+      return;
+    }
+    if (text.includes("tool-failed")) {
+      // 本轮里迟到的「已结束」工具调用（历史回放或旧回执）：不能算成本轮调用。
+      update(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "old-read",
+        title: "Read",
+        kind: "read",
+        status: "failed",
+      });
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "ok" },
+      });
+      activePromptId = null;
+      result(message.id, { stopReason: "end_turn" });
       return;
     }
     if (text.includes("permission")) {

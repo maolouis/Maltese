@@ -779,11 +779,18 @@ export function PetChat() {
             setError(event.payload.text);
           }
         });
+        /** 前端总时长守卫的定时器：正常返回要清掉，避免误发 cancel。 */
+        let guardTimer: number | null = null;
         try {
           // 前端也压一层总时长，避免 Rust 那侧线程异常时永远 busy。
           const doubaoGuard = new Promise<never>((_, reject) => {
-            window.setTimeout(
-              () => reject(new Error("模型没响应，已停止。")),
+            guardTimer = window.setTimeout(
+              () => {
+                // 超时和「停止生成」走同一条收尾：通知 Rust 发 session/cancel 并回收进程树，
+                // 否则前端已经报停、后台 ACP 进程还在跑，会话状态和下一次续聊对不上。
+                void invoke("doubao_chat_cancel", { requestId }).catch(() => undefined);
+                reject(new Error("模型没响应，已停止。"));
+              },
               chatTimeouts(chatConfig.thinkingDepth).totalMs,
             );
           });
@@ -808,6 +815,7 @@ export function PetChat() {
           replyText = reply.text;
           if (toolNotes.length > 0) doubaoNote = toolNotes.join("；");
         } finally {
+          if (guardTimer !== null) window.clearTimeout(guardTimer);
           unlisten();
           doubaoRequestRef.current = null;
         }
