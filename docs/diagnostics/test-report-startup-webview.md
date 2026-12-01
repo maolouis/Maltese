@@ -6,6 +6,8 @@
 - **测试时间**：2026-11-29 12:59–13:07（UTC+8）
 - **最终结论**：**PASS**（首轮暴露的 `System32` ~10% `web_context` 同线程重入自死锁经 `486f502` 全局串行建窗锁 + HWND 物化屏障彻底根除：B1 常规 20/20 + B2 高 CPU 抖动 20/20 共 **40/40 PASS**，`STARTUP_WATCHDOG=0`、`WINDOW_FACTORY_MAIN_THREAD_REJECTED=0`；Bug 2 崩溃/GPU 自愈、熔断器、2 分钟长稳及 39 项 Rust 单测全部 **PASS**。唯一需说明的非阻塞备注：B1 第 14 轮单次冷启动 `frontend_ready=2010ms`、p95=`1106ms`；`verify-architecture.mjs` 存在 3 个与本次无关的既有超行文件）。
 
+> **范围限定（2026-12-01）**：本文的 B1/B2 40/40 PASS 只覆盖 2026-11-29 的冷启动与 WebView2 崩溃恢复验收，**不代表 Phase 2A Gate-0**。Gate-0 的隔离、销毁重建、身份链与 COM/STA 收尾口径，以及「G1 通过、G2–G4 未通过、真实销毁重建 0/20」的当前状态，见 [gate-0-acceptance.md](gate-0-acceptance.md)。
+
 ---
 
 ## 1. 两轮验收对比总览

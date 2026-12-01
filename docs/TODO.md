@@ -10,7 +10,7 @@
 
 | 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| T-01 | 冷启动间歇卡死：双击后小狗不出现、进程 `Responding=False`；曾停在 `setup:island_ready` 之后没有首帧 | 用户以为没启动，只能强杀重开；发布可信度受损 | 已完成 | Rust 启动流程（建窗 / setup）+ 前端首帧握手 | 已修复并通过 20/20 × 2 轮冷启动验收（缓存锁全 `try_lock`、`on_window_event` 脏标记、专用几何线程、extras 延后、watchdog 异步）。见 [diagnostics/cold-start-hang-fix.md](diagnostics/cold-start-hang-fix.md) |
+| T-01 | 冷启动间歇卡死：双击后小狗不出现、进程 `Responding=False`；曾停在 `setup:island_ready` 之后没有首帧 | 用户以为没启动，只能强杀重开；发布可信度受损 | 已完成 | Rust 启动流程（建窗 / setup）+ 前端首帧握手 | 已修复并通过 20/20 × 2 轮冷启动验收（缓存锁全 `try_lock`、`on_window_event` 脏标记、专用几何线程、extras 延后、watchdog 异步）。见 [diagnostics/cold-start-hang-fix.md](diagnostics/cold-start-hang-fix.md)；Phase 2A Gate-0 属另一套验收，当前 G1 通过、G2–G4 未通过，见 [diagnostics/gate-0-acceptance.md](diagnostics/gate-0-acceptance.md) |
 | T-02 | 小红书评论自动提交走不通：`click-placeholder` → `wait-editor` → `write` 均已通过，卡在最后一步找不到发送按钮（原因码 `no-button`） | 小红书自动评论只能试跑、不能真发 | 已完成（待安静窗口线上复验） | 视频插件 `src-tauri/src/video/comment.rs` | 已修复 `/\.submit/` 字面点号正则 bug、兼容「发 送」带空格文案与纯图标 `.submit-btn`、优先在编辑器所属底栏容器查找并支持 `pointerSequence` + `Enter` 清空校验，Mock DOM 4 场景单测全过 |
 
 ## P1：影响日常使用
