@@ -34,6 +34,7 @@
 | T-10 | 数据目录改到 `<exe>\data` + 视频浏览器 profile 迁出 C 盘 | 用户关心数据位置与 C 盘占用 | 已完成 | `paths.rs` + `video/browser.rs` | 便携 `data/` 与 `<data_root>\video-browsers` 迁移均已生效并释放 C 盘约 3.5 GiB，见 [data-directory-plan.md](data-directory-plan.md) |
 | T-11 | 每日图文总结视频：把当天刷到的内容做成「封面 / 截图 + 文字要点 + 配音」的总结视频 | 目前只有文字小结，没有能直接发布的视频成品 | 待做 | 视频插件 + 新增渲染 / TTS 流水线 | 预研见 [research-daily-summary-video.md](research-daily-summary-video.md) |
 | T-15 | Agent 控制台接入 Orca 监控：Orca 出现需要用户审批的消息时，桌宠用气泡提示；同时在控制台展示已有模型（Orca / DSH / 本地模型）的消耗 | 审批消息只在 Orca 端可见，容易漏掉；控制台目前只有运行数、失败数与耗时，没有模型消耗明细 | 待做 | Agent 控制台（`src/AgentConsole.tsx` / `src-tauri/src/agent_hub.rs`）+ 云朵气泡 | 主人 2026-11-30 提出。外部平台（Codex / Claude Code 网页等）token 仍按 T-12 结论不实现，本条范围限于本机可读的 Orca / DSH / 本地模型统计；接入方式与 Orca 侧接口待确认 |
+| T-16 | 桌宠聊天新增豆包 CLI 后端：聊天模型除 DSH / 本地模型外，可直接调用本机 `doubao` CLI 对话 | 现在只能选 DSH 或 OpenAI 兼容本地服务，本机已装的豆包 CLI 用不上 | 待做 | 桌宠聊天（`src/PetChat.tsx` + Rust `dsh_chat` 同链路）+ 模型设置 UI | 主人 2026-12-01 提出。本机 `doubao` 2.38.4 支持 `-p "<prompt>"` 单次任务、`-p -` 读 stdin、`--list` / `--resume` / `-c` 会话、`-C` 工作目录、`--effort`、`doubao model list`；接入前需确认流式输出、权限模式（默认 `ask_risky` 会请求授权，无人值守需显式指定）、超时与取消。文档 [pet-chat.md](pet-chat.md) 需补「豆包」后端一节 |
 
 ## 已评估 · 暂不实现
 

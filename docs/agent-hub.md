@@ -77,7 +77,7 @@ AgentConsole.tsx  --invoke--> agent_hub.rs --spawn--> codex / claude / doubao ..
       "displayName": "豆包",
       "kind": "doubao",
       "command": "doubao",
-      "args": ["{{prompt}}"],
+      "args": ["-p", "{{prompt}}"],
       "cwd": null,
       "env": {},
       "enabled": true
@@ -139,12 +139,18 @@ AgentConsole.tsx  --invoke--> agent_hub.rs --spawn--> codex / claude / doubao ..
 
 ### 豆包
 
-豆包**没有官方桌面命令行**。默认配置会显示「未安装」，原因写在卡片上。两个可选做法：
+豆包已有官方 CLI（npm 包 `@bytedance/doubao-cli`，命令 `doubao`；本机实测 2.38.4），
+默认配置探测得到，**非交互调用要带 `-p`**：不带 `-p` 会进入 TUI 交互界面，流水线里会一直等不到输出。
+推荐配置：
 
-- 自备包装脚本（`.cmd` / `.ps1`），内部调用豆包的开放 API 或你已有的自动化工具，然后把它配成 `command`；
-- 直接把 `enabled` 改成 `false`，避免控制台出现未安装提示。
+```json
+{ "id": "doubao", "displayName": "豆包", "kind": "doubao", "command": "doubao", "args": ["-p", "{{prompt}}"] }
+```
 
-`idea` 流水线第一步依赖豆包，豆包不可用时点运行会得到中文原因（第 1 步失败：…未安装或不可用），不会崩。
+- 需要先 `doubao login`（扫码授权）；`doubao model list` 可查可用模型与推理强度，`--model` / `--effort` 可显式指定。
+- 默认 `--permission-mode ask_risky`，遇到风险操作会在终端里请求授权；无人值守跑流水线时按需改成更保守的取值。
+- 会话类命令：`doubao --list`、`--resume <id>`、`-c`（继续最近会话）、`-C <目录>` 指定工作目录、`-p -` 从 stdin 读提示词。
+- 命令探测不到时卡片显示「未安装」；已装但未登录时运行会返回 CLI 的中文错误。`idea` 流水线第一步依赖豆包，不可用时点运行会得到中文原因（第 1 步失败：…），不会崩。
 
 ## 4. 运行模型
 
