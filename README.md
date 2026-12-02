@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒 QQ/微信消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.7-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.8-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -140,7 +140,7 @@ Maltese 是一个基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物�
 ### 桌宠聊天（DSH / 本地模型 / 豆包 CLI）
 
 - 展开面板切到 **聊天**，通过本机 DSH CLI 的 `headless` profile 对话；聊天会跟随当前形象，让小白、小鸡毛或两只小狗一起回应。
-- **豆包 CLI（T-16 已完成，待合并到当前分支）**：同一处设置里可选「豆包 CLI」，通过本机已登录的 `doubao acp serve` 对话（实测 2.38.4）。ACP 握手后约 5–6 秒出首字，按 `agent_message_chunk` 增量显示，按 `sessionId` 续会话；设置里可「检查 CLI」看版本与登录状态，填模型名与推理强度（low / high / max）。安全边界在 ACP 层阻断：权限请求一律拒绝，收到任何 `tool_call` 立即 `session/cancel`，聊天工作目录固定为数据目录下的 `doubao-chat`。启动 20s / 首正文 45s / 空窗 45s 超时，总上限由前后端双层兜底（240s / 300s 口径待统一）；取消会杀进程树并保留已生成的部分。需要读写文件或执行命令请切 DSH / 本地模型。
+- **豆包 CLI（T-16 已完成，已合入 2.0.8 候选分支）**：同一处设置里可选「豆包 CLI」，通过本机已登录的 `doubao acp serve` 对话（实测 2.38.4）。ACP 握手后约 5–6 秒出首字，按 `agent_message_chunk` 增量显示，按 `sessionId` 续会话；设置里可「检查 CLI」看版本与登录状态，填模型名与推理强度（low / high / max）。安全边界在 ACP 层阻断：权限请求一律拒绝，收到任何 `tool_call` 立即 `session/cancel`，聊天工作目录固定为数据目录下的 `doubao-chat`。启动 20s / 首正文 45s / 空窗 45s 超时，总上限由前后端双层兜底（240s / 300s 口径待统一）；取消会杀进程树并保留已生成的部分。需要读写文件或执行命令请切 DSH / 本地模型。
 - **本地模型**：点击聊天右上角的模型设置，可切换到 Ollama / LM Studio / llama.cpp / Strata 等 OpenAI 兼容接口。接口地址与模型名**默认留空**，点预设按钮或手动填写；选 Strata 时地址是 `http://127.0.0.1:8080/v1`，设置里可以直接按 Qwen3.6 配置启动 Strata、调整输出长度、温度、Top-P、思考和流式输出。桌宠支持本地图片输入，Strata 的视觉编码器使用 CPU 模式以保留显存；内容只在本机流转。
 - **豆包 CLI**：同一处设置里可选「豆包 CLI」，通过本机已登录的 `doubao acp serve`（实测 2.38.4）对话。它是**一次任务一次回答**：ACP 启动握手后约 5–6 秒出首字，之后按 `agent_message_chunk` 增量显示，会话按 `sessionId` 续接；设置里可点「检查 CLI」看版本与登录状态、填模型名（留空用 CLI 默认）与推理强度（low/high/max）。安全边界是 **ACP 层阻断**：ACP 的权限请求一律拒绝，收到任何 `tool_call` 立即 `session/cancel`，读取 `Documents`/`%TEMP%` 也会被拦下；聊天工作目录固定为数据目录下的 `doubao-chat`，没有自定义 cwd。45 秒无正文 / 输出后 45 秒空窗 / 总 240 秒会杀进程树，已生成的部分保留。需要读写文件或执行命令请切 DSH / 本地模型。
 - 支持多轮会话、Enter 发送、Shift+Enter 换行、清空对话；聊天记录只保存在本机 `localStorage`。
