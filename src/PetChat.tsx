@@ -16,6 +16,7 @@ import { PET_CHARACTER_ASSETS } from "./petCharacterAssets.generated";
 import { petAssetUrl } from "./petAssetBase";
 import { petAvatarUrl } from "./petAvatars";
 import {
+  DOUBAO_SESSION_KEY,
   loadLocalChatConfig,
   LOCAL_CHAT_UPDATED_EVENT,
   thinkingBudget,
@@ -45,7 +46,13 @@ import {
   type StickerId,
 } from "./chatSticker";
 import { pickStickerForVitals } from "./petVitals";
-import type { ChatMessage, DshChatReply, LocalChatStreamEvent } from "./petChatTypes";
+import type {
+  ChatMessage,
+  DoubaoChatReply,
+  DoubaoStreamEvent,
+  DshChatReply,
+  LocalChatStreamEvent,
+} from "./petChatTypes";
 import { PetChatView } from "./PetChatView";
 import {
   createId,
@@ -69,6 +76,10 @@ export function PetChat() {
   const [messages, setMessages] = useState<ChatMessage[]>(loadMessages);
   const [sessionId, setSessionId] = useState<string | null>(() =>
     window.localStorage.getItem(SESSION_KEY),
+  );
+  // 豆包 CLI 的会话 id 单独存：切后端不会把两套会话混在一起。
+  const [doubaoSessionId, setDoubaoSessionId] = useState<string | null>(() =>
+    window.localStorage.getItem(DOUBAO_SESSION_KEY),
   );
   const [draft, setDraft] = useState("");
   // 待发送的图片：sendImages 给模型，thumbnails 存消息里展示。
@@ -129,6 +140,8 @@ export function PetChat() {
   }, [chatConfig.backend, chatConfig.baseUrl, chatConfig.model]);
   /** 正在进行的流式请求：用于「停止生成」和防止旧请求回写。 */
   const activeRequestRef = useRef<{ requestId: string; cancelled: boolean } | null>(null);
+  /** 豆包 CLI 正在跑的 requestId：停止生成时调 `doubao_chat_cancel` 杀进程树。 */
+  const doubaoRequestRef = useRef<string | null>(null);
   /** 用户在「加载模型」阶段点了停止（此时还没有真正的流式请求）。 */
   const cancelRef = useRef(false);
   /** 本次模型预热的取消 token（Rust 侧每 2s 检查）。 */
@@ -256,6 +269,25 @@ export function PetChat() {
         }
         return reply.text;
       }
+      // 豆包 CLI：一次任务一次回答，走同一套 `doubao_chat` 命令（requestId 为空 = 不推流）。
+      if (chatConfig.backend === "doubao") {
+        const reply = await invoke<DoubaoChatReply>("doubao_chat", {
+          message,
+          sessionId: doubaoSessionId,
+          character,
+          sticker: false,
+          memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), message),
+          source: options?.source ?? "chat",
+          requestId: null,
+          model: chatConfig.doubaoModel.trim() || null,
+          effort: chatConfig.doubaoEffort || null,
+        });
+        if (reply.sessionId) {
+          setDoubaoSessionId(reply.sessionId);
+          window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
+        }
+        return reply.text;
+      }
       // 思考深度按设置传入：关闭时不思考，深档给更多推理预算。
       const depth = chatConfig.thinkingDepth;
       const ensureModel = async () => {
@@ -338,11 +370,14 @@ export function PetChat() {
       chatConfig.apiKey,
       chatConfig.backend,
       chatConfig.baseUrl,
+      chatConfig.doubaoEffort,
+      chatConfig.doubaoModel,
       chatConfig.maxTokens,
       chatConfig.model,
       chatConfig.temperature,
       chatConfig.thinkingDepth,
       chatConfig.topP,
+      doubaoSessionId,
       sessionId,
     ],
   );
@@ -565,7 +600,7 @@ export function PetChat() {
       setShowModelSettings(true);
       return;
     }
-    if (chatConfig.backend === "dsh" && sendImages.length > 0) {
+    if ((chatConfig.backend === "dsh" || chatConfig.backend === "doubao") && sendImages.length > 0) {
       setError(t.chat.multimodalLocalOnly);
       return;
     }
@@ -590,6 +625,8 @@ export function PetChat() {
     markChatBusy(window.localStorage);
     cancelRef.current = false;
     setQueueing(false);
+    /** 豆包这次已经流到前端的正文；取消/超时/被安全策略拦下时用它保留“已生成的部分”。 */
+    let partialDoubao = "";
     try {
       // 本地模型：发送前确认「端口在跑 + 模型已加载」。冷启动可能要 1–2 分钟，
       // 期间 busy 文案会显示加载中；加载失败/超时给中文原因，不让请求静默挂着。
@@ -617,6 +654,8 @@ export function PetChat() {
         }
       }
       let replyText: string | undefined;
+      /** 豆包真的调用了工具时留个痕迹（ACP 下工具会先被拒绝并取消）。 */
+      let doubaoNote: string | undefined;
       // 「动手」流程：先让模型判断要不要调用本机技能。
       // 关键是这一步必须“短”：只给紧凑的技能清单、关思考、限 96 token，
       // 判断完再走正常的流式回复。之前把完整聊天历史 + 长提示词都塞进去，
@@ -650,6 +689,22 @@ export function PetChat() {
         const askAgent = async (prompt: string, maxTokens: number, temperature: number, source = "chat") => {
           if (chatConfig.backend === "local") {
             return askModel(prompt, [], null, { maxTokens, temperature, source });
+          }
+          // 豆包 CLI：技能判断要快、且不能污染主会话，所以低推理 + 开新会话。
+          // ACP 只支持 low/high/max，旧的 "none" 会直接被 Rust 拒绝，不能静默降级。
+          if (chatConfig.backend === "doubao") {
+            const reply = await invoke<DoubaoChatReply>("doubao_chat", {
+              message: prompt,
+              sessionId: null,
+              character,
+              sticker: false,
+              memoryContext: null,
+              source,
+              requestId: null,
+              model: chatConfig.doubaoModel.trim() || null,
+              effort: "low",
+            });
+            return reply.text;
           }
           const reply = await invoke<DshChatReply>("dsh_chat", {
             message: prompt,
@@ -703,6 +758,67 @@ export function PetChat() {
       }
       if (chatConfig.backend === "local") {
         replyText = await streamLocalReply(modelPrompt, messages, sendImages);
+      } else if (chatConfig.backend === "doubao") {
+        // 豆包 CLI 走 ACP：Rust 把 `agent_message_chunk` 的正文增量推回来。
+        // 工具调用在 ACP 里会先收到 `tool_call`，Rust 立即 `session/cancel` 并拒绝，
+        // 所以正常聊天不应出现工具；一旦出现，这一轮会以安全错误结束，部分正文保留。
+        const requestId = `doubao-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        doubaoRequestRef.current = requestId;
+        let streamed = "";
+        const toolNotes: string[] = [];
+        const unlisten = await listen<DoubaoStreamEvent>("doubao-chat-stream", (event) => {
+          if (event.payload.requestId !== requestId) return;
+          if (event.payload.kind === "delta") {
+            streamed += event.payload.text;
+            partialDoubao = streamed;
+            setStreamingReply(stripStickerMarkup(streamed));
+          } else if (event.payload.kind === "tool") {
+            // 只留痕；真正的阻断在 Rust 的 ACP 取消逻辑里。
+            toolNotes.push(event.payload.text);
+          } else if (event.payload.kind === "error") {
+            setError(event.payload.text);
+          }
+        });
+        /** 前端总时长守卫的定时器：正常返回要清掉，避免误发 cancel。 */
+        let guardTimer: number | null = null;
+        try {
+          // 前端也压一层总时长，避免 Rust 那侧线程异常时永远 busy。
+          const doubaoGuard = new Promise<never>((_, reject) => {
+            guardTimer = window.setTimeout(
+              () => {
+                // 超时和「停止生成」走同一条收尾：通知 Rust 发 session/cancel 并回收进程树，
+                // 否则前端已经报停、后台 ACP 进程还在跑，会话状态和下一次续聊对不上。
+                void invoke("doubao_chat_cancel", { requestId }).catch(() => undefined);
+                reject(new Error("模型没响应，已停止。"));
+              },
+              chatTimeouts(chatConfig.thinkingDepth).totalMs,
+            );
+          });
+          const reply = await Promise.race([
+            invoke<DoubaoChatReply>("doubao_chat", {
+              message: text,
+              sessionId: doubaoSessionId,
+              character,
+              sticker: true,
+              memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), text),
+              source: "chat",
+              requestId,
+              model: chatConfig.doubaoModel.trim() || null,
+              effort: chatConfig.doubaoEffort || null,
+            }),
+            doubaoGuard,
+          ]);
+          if (reply.sessionId) {
+            setDoubaoSessionId(reply.sessionId);
+            window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
+          }
+          replyText = reply.text;
+          if (toolNotes.length > 0) doubaoNote = toolNotes.join("；");
+        } finally {
+          if (guardTimer !== null) window.clearTimeout(guardTimer);
+          unlisten();
+          doubaoRequestRef.current = null;
+        }
       } else {
         // DSH 也走流式：Rust 边读 dsh 输出边推 dsh-chat-stream，
         // 不用等整个进程结束才看到字。
@@ -794,6 +910,7 @@ export function PetChat() {
           text: finalText,
           at,
           reasoning: reasoningText ? reasoningText : undefined,
+          toolNote: doubaoNote,
         });
       }
       if (sticker) {
@@ -825,6 +942,26 @@ export function PetChat() {
         // 忽略
       }
       const message = info.message;
+      // 豆包走流式：失败/取消/被安全策略拦下时，已经流到界面的正文不能丢。
+      // 把它作为一条 assistant 消息落盘，并带上「生成中断/已停止」的原因；
+      // 这样用户看到的最后一段文字和刷新后的历史一致。
+      const partial = stripStickerMarkup(partialDoubao).trim();
+      if (partial) {
+        const note = message.includes("已停止")
+          ? "已停止生成，保留已生成的部分"
+          : `生成中断：${message}`;
+        persist([
+          ...next,
+          {
+            id: createId(),
+            role: "assistant",
+            kind: "text",
+            text: partial,
+            at: Date.now(),
+            toolNote: note,
+          },
+        ]);
+      }
       setError(message);
       // 失败/取消时不要把思考内容当答案留在界面上。
       setStreamingReply("");
@@ -848,6 +985,8 @@ export function PetChat() {
     chatConfig.apiKey,
     chatConfig.backend,
     chatConfig.baseUrl,
+    chatConfig.doubaoEffort,
+    chatConfig.doubaoModel,
     chatConfig.thinkingDepth,
     chatConfig.maxTokens,
     chatConfig.model,
@@ -857,6 +996,7 @@ export function PetChat() {
     character,
     attachments,
     draft,
+    doubaoSessionId,
     messages,
     persist,
     sessionId,
@@ -884,10 +1024,19 @@ export function PetChat() {
       active.cancelled = true;
       void invoke("local_chat_cancel", { requestId: active.requestId }).catch(() => undefined);
     }
+    // 豆包走独立进程：置标记 → Rust 发 session/cancel + 杀进程树。
+    // 已经流到前端的正文先留在 streamingReply 里，等 send 的 catch 落盘后再清，
+    // 否则用户点「停止」的瞬间会把半截回复直接抹掉。
+    const doubaoRequest = doubaoRequestRef.current;
+    const doubaoActive = Boolean(doubaoRequest);
+    if (doubaoRequest) {
+      doubaoRequestRef.current = null;
+      void invoke("doubao_chat_cancel", { requestId: doubaoRequest }).catch(() => undefined);
+    }
     setModelLoading(false);
     setBusy(false);
     setWaitSeconds(0);
-    setStreamingReply("");
+    if (!doubaoActive) setStreamingReply("");
     setStreamingReasoning("");
     setError("已停止生成。");
     clearChatBusy(window.localStorage);
@@ -903,10 +1052,12 @@ export function PetChat() {
   const clear = useCallback(() => {
     persist([]);
     setSessionId(null);
+    setDoubaoSessionId(null);
     setAttachments([]);
     setStreamingReply("");
     setError(null);
     window.localStorage.removeItem(SESSION_KEY);
+    window.localStorage.removeItem(DOUBAO_SESSION_KEY);
   }, [persist]);
 
   return (

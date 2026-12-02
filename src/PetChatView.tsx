@@ -129,7 +129,9 @@ export function PetChatView({
                 ? t.chat.thinking
                 : chatConfig.backend === "local"
                   ? t.chat.modelBadgeLocal(chatConfig.model)
-                  : t.chat.hint}
+                  : chatConfig.backend === "doubao"
+                    ? t.chat.modelBadgeDoubao(chatConfig.doubaoModel)
+                    : t.chat.hint}
             </small>
           </div>
         </div>

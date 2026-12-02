@@ -10,6 +10,9 @@ mod desktop_icons;
 mod web_protocol;
 mod dsh_api;
 mod dsh_chat;
+mod doubao_acp;
+mod doubao_chat;
+mod doubao_stream;
 mod instance_lock;
 mod paths;
 mod system_fonts;
@@ -7590,6 +7593,10 @@ pub fn run() {
             netease::netease_focus,
             wechat_reminders::set_wechat_reminders_enabled,
             dsh_chat::dsh_chat,
+            doubao_chat::doubao_chat,
+            doubao_chat::doubao_chat_cancel,
+            doubao_chat::doubao_cli_probe,
+            doubao_chat::doubao_models,
             local_chat::local_chat,
             local_chat::local_chat_stream,
             local_chat::local_chat_cancel,
