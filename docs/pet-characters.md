@@ -140,8 +140,8 @@ node scripts/build-pet-manifest.mjs
 
 | 设置里的名字 | id | 行为 |
 | --- | --- | --- |
-| 小白 | `xiaobai` | 只播小白自己的素材，必要时插播同框素材 |
-| 小鸡毛 | `xiaojimao` | 只播小鸡毛自己的素材，必要时插播同框素材 |
+| 小白 | `xiaobai` | 只播小白自己的素材，不混播同框素材 |
+| 小鸡毛 | `xiaojimao` | 只播小鸡毛自己的素材，不混播同框素材 |
 | 小白和小鸡毛 | `duo` | 只播同框素材；没有对应动作时沿回退链借近似动作 |
 
 形象保存在 `localStorage` 的 `maltese-pet-character`，主窗口、陪玩狗、跟随狗和设置窗口通过 storage 事件同步。

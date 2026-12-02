@@ -169,7 +169,7 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
 - **依赖页面结构**：平台改版后可能解析不到内容/翻不动页/发不出评论；诊断日志会写明。
 - **专用浏览器不要最小化**（Chromium 会节流后台页）。
 - **参数不落盘**：仅本次运行有效；重开面板会回到已保存值。
-- **自动评论权限默认关闭**，开启后只对已打开的详情页尝试一次。评论由启动时读取的 DSH/本地聊天模型生成；模型失败会写入 `AUTO_COMMENT_MODEL_FAILED` 诊断并跳过，不会退回模板台词或重复刷屏。
+- **自动评论权限默认关闭**，开启后只对已打开的详情页尝试一次。评论由启动时读取的 DSH/本地聊天模型生成；模型失败会写入 `COMMENT_MODEL_FAILED` 诊断并跳过，不会退回模板台词或重复刷屏。默认仅预演，不会真实发送。
 - **中途「停下」不出小结**；要小结请让它跑到时长上限自然结束。
 - **一轮结束/停下会自动关专用浏览器**；想继续用登录态不用手动开，下一轮会自动复用。
 
@@ -204,10 +204,10 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
   抖音只接受 /video/<数字>；首页/搜索/排行榜等一律丢弃（extract::is_video_page），
   session::merge_facts 里还有第二道防御性校验。
 - **N2 伪条目过滤**：pseudo_item_reason 统一判定——整页 Feed、站点标题（含「哔哩哔哩 / 干杯 /
-  记录美好生活」）、时长 < 8s 且无作者、空标题、非视频页 URL；命中即 iltered=true 并带原因。
-- **N3 日志**：每次运行开始/结束都会写 ideo/logs/video-<date>.jsonl
+  记录美好生活」）、时长 < 8s 且无作者、空标题、非视频页 URL；命中即 filtered=true 并带原因。
+- **N3 日志**：每次运行开始/结束都会写 video/logs/video-<date>.jsonl
   （SESSION_STARTED / SESSION_STOPPED），每个被丢弃的条目写 ITEM_DISCARDED
-  （含 title、reason、url）；snapshot 的 ilteredCount 即丢弃计数，面板可直接显示。
+  （含 title、reason、url）；snapshot 的 filteredCount 即丢弃计数，面板可直接显示。
 - **N4 收起后可见**：采集运行时托盘图标 tooltip 显示「正在刷视频 N 条（已丢弃 M 条伪条目）」，
   停止后恢复默认提示（crate::set_tray_status）。
 
@@ -215,7 +215,7 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
 
 页面停在 Feed/首页时（on_feed=true、canonicalUrl 空），按三段降级把页面带进 /video/：
 
-1. 从 DOM [href*=/video/BV] 或 window.__INITIAL_STATE__（bvid / recommendList）取第一条视频链接，
+1. 从 DOM [href*=/video/BV] 或 window.__INITIAL_STATE__（bvid / recommendList）取第一条视频链接，
    Page.navigate 过去，再每 300ms 轮询 location.href（≤8s）确认进入 /video/；
 2. 取不到链接就依次点第一张卡片：.bili-video-card a、.bili-video-card、[data-video-id] a、
    [data-video-id]、.feed-card a、.feed-card、.bili-video-card__info--tit a，同样轮询 URL；
@@ -226,43 +226,29 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
 真正采到条目时写 ITEM_COLLECTED（url 必含 /video/）。实机已验证：NAV_OK url=.../video/BV1GJsz6FEke/、
 ITEM_COLLECTED ×2。
 
-注意：sessions/*.json 是启动时落盘、不实时；面板的 ilteredCount/items 请读 live snapshot。
+注意：sessions/*.json 是启动时落盘、不实时；面板的 filteredCount/items 请读 live snapshot。
 
-### 自动评论策略（2026-11-19，dry-run 先行）
+### 自动评论策略（模型生成 + 预演安全阀）
 
-用户要求「每刷完一条视频自己发一条相关评论 + 气泡提示」。策略层在
-src/plugins/video/commentPolicy.ts（纯函数、可单测），约束：
+自动评论默认关闭。开启后，小狗在视频详情页累计观看至少 8 秒时，为每个视频最多预约一次模型评论；
+同一轮评论间隔至少 3 分钟，最多 10 条。登录墙、验证码、风控页和非视频页都会跳过。
 
-- 触发：**视频页**、该条已采完且累计观看 ≥8s、切下一条之前；同一 canonicalUrl 只评一次。
-- 安全阀：设置「自动评论」开关（默认开）；两次评论间隔 ≥3 分钟；单会话上限 10 条；
-  登录/风控页 → 本会话停止评论；首页/搜索页不评。
-- 文案：≤40 字、口语、去 @/链接/「已三连/求关注/互关」等话术、复读最近 5 条检查；
-  生成失败用模板「这个讲得挺细的，先码住。」兜底。
-- 气泡：成功「刚给《标题截断 12 字》评论了一句：…」；失败给中文原因（评论框/按钮/发送失败/登录风控）。
-- 日志：COMMENT_POSTED url=… text=…、COMMENT_SKIPPED reason=…；面板显示本轮已评论数。
+评论模型复用启动时的聊天设置（DSH 或本地 OpenAI 兼容服务），输入标题、简介、作者和标签，
+只输出一条短评论。模型请求超时、返回空内容、命中禁词清洗后为空或超过长度时，写入
+`COMMENT_MODEL_FAILED` 并跳过，**不会使用固定模板替代模型结果**。
 
-当前状态：策略/单测/文案已就绪；**真实发布尚未接线**（需要用户知情后手动验证一次），
-接线计划见 session.rs 的 post_comment 调用点（dry-run 只生成+日志+气泡，不发送）。
+「仅预演评论」默认开启。预演只生成、写日志和显示气泡，不操作平台评论框；关闭预演后才会尝试发送，
+发送后读取页面文本验证，结果显示为「已发」或「未验证」。模型运行在独立异步任务中，不阻塞视频采集、翻页和心跳。
 
-### 自动评论配置字段（2026-11-19 预留）
+### 自动评论配置字段
 
-VideoConfig 新增 commentDryRun（默认 **true**，兼容旧配置用 serde default）；
-VideoConfigPatch 同步支持。开关语义：utoComment（默认 false，接线时改 true）控制是否评论，
-commentDryRun 控制是否只生成不发送。
+- `autoComment`：默认 `false`，必须由用户明确开启。
+- `commentDryRun`：默认 `true`，只生成不发送；关闭后才允许真实发送。
+- 面板状态区显示评论总数、预演数和最近一条评论；后端 snapshot 与前端类型都包含 `commentDryRun`。
+- 真实发送失败或回读不到评论时只记录诊断，不会把失败文本当作成功。
 
-**当前接线状态**：策略层（commentPolicy.ts）与配置字段已就绪；session.rs 里尚未调用
-生成/发布/气泡，因此用户侧还看不到自动评论。接线顺序：ITEM_COLLECTED → canCommentNow →
-local_chat 生成 → sanitize → dry-run 时写 COMMENT_DRY_RUN + 气泡 / 否则 post_comment →
-COMMENT_POSTED 或 COMMENT_SKIPPED（no-input/no-button/comment-cdp）。
-
-### 自动评论收尾（2026-11-19）
-
-- 旧 uto_comment 路径已停用（gate 置空），只保留新评论块，避免同一 URL 双发；
-  日志中不再出现 AUTO_COMMENT_* 前缀（新会话验证 0 条）。
-- 仅预演：commentDryRun 默认 true；高级设置新增「仅预演（只生成不发送）」开关；自动评论默认开启。
-- 面板状态区显示「评论 N 条（预演 M 条）」，数据来自 live snapshot 的 commentCount /
-  commentDryRunCount（Rust RuntimeState 计数，非磁盘 session）。
-- dry-run 日志：COMMENT_DRY_RUN url=… text=…；预演时 emit ideo-comment-bubble 气泡事件。
+`commentPolicy.ts` 只保留纯策略与清洗测试，运行时发送流程统一由 Rust `SessionEngine` 调度，
+避免前后端各维护一套模板回退逻辑。
 
 ### 多实例与 target 锁定（2026-11-19，P0 修复）
 
@@ -274,7 +260,7 @@ COMMENT_POSTED 或 COMMENT_SKIPPED（no-input/no-button/comment-cdp）。
   导航成功后用同一 target 的 location.href/document.title 复核并写 NAV_VERIFIED url=… title=…。
 - 卡住可见：30s 内既无 ITEM_COLLECTED 也无 ITEM_DISCARDED 变化 → 写 SESSION_STALLED +
   面板中文原因并停止本轮。
-- 实机验证（session ili-20261119-c41497）：closed=1 kept_port=9334 alive=[9333,9334]；
+- 实机验证（session bili-20261119-c41497）：closed=1 kept_port=9334 alive=[9333,9334]；
   修复后只剩 9334；ITEM_COLLECTED 出现 3 个不同视频：
   BV15es76gEgL、BV1rysE6HEFZ、BV1464y1F7pZ，SESSION_STALLED 未触发。
 
@@ -284,7 +270,7 @@ showCloudBubble 只在 mode === "collapsed" 时显示，用户操作采集时面
 现在两种形态都有反馈：
 - 展开态：live snapshot 新增 lastCommentText/lastCommentDryRun/lastCommentAt，面板状态区显示
   「小狗评论（预演）：…」，不需要气泡也能看到；
-- 收起态：ideo-comment-bubble 事件触发云朵气泡，且评论属于功能反馈，**不受 bubbleOn 限制**；
+- 收起态：video-comment-bubble 事件触发云朵气泡，且评论属于功能反馈，**不受 bubbleOn 限制**；
 - 调试：事件与 showCloudBubble 入口都加了 console.debug（[video-comment-bubble] / [cloud-bubble]）。
 
 ### 采集稳定性（2026-11-19 继续加固）

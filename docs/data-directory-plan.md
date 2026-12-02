@@ -155,8 +155,8 @@ pub fn resolve_root(exe: &Path, legacy: Option<&Path>, bootstrap: Option<&Path>,
 ## 6. 第 1 步实现记录（2026-11-19）
 
 - src-tauri/src/paths.rs：
-esolve_root（环境变量 > data-dir.txt > 默认策略）、data_root()（OnceLock 缓存、创建失败回退旧目录）、webview_profile_dir()（第 2 步启用）、migrate_if_needed()（复制→文件数/大小校验→原子写引导文件→旧目录改名 .migrated-<ts>；失败清理回退）。
-- 14 处 pp_data_dir() + desktop_icons.rs 手写路径已全部收口到 paths::data_root()（grep -rn app_data_dir( src-tauri/src 已只剩注释）。
+resolve_root（环境变量 > data-dir.txt > 默认策略）、data_root()（OnceLock 缓存、创建失败回退旧目录）、webview_profile_dir()（第 2 步启用）、migrate_if_needed()（复制→文件数/大小校验→原子写引导文件→旧目录改名 .migrated-<ts>；失败清理回退）。
+- 14 处 app_data_dir() + desktop_icons.rs 手写路径已全部收口到 paths::data_root()（grep -rn app_data_dir( src-tauri/src 已只剩注释）。
 - 设置页新增「数据目录」只读展示 + 「打开目录」（data_directory_info / open_data_directory 命令）。
 - 实机：启动后业务数据落到 E:\MalteseData（80 个文件），%APPDATA%\com.maolouis.maltese\data-dir.txt 内容 E:\MalteseData，旧目录改名为 com.maolouis.maltese.migrated-1795076175，新旧目录仅保留 data-dir.txt。
 - 单测：paths::tests（优先级/默认策略/兼容旧目录/迁移校验与回滚/引导文件），cargo check 0。

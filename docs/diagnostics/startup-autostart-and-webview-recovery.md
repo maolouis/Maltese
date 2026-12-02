@@ -1,6 +1,6 @@
 # 开机自启动加载失败与长时运行 WebView2 黑屏卡死修复记录
 
-> 分支：`maolouis/fix-startup-webview`（基于 `refactor/external-resources`）
+> 分支：`refactor/external-resources`（基于该分支的启动/WebView2 修复提交 `0fa5977`、`486f502`）
 
 ## 1. 根因核实
 

@@ -3,20 +3,25 @@
 ## 1. 分层
 
 ```
-src/main.tsx           入口：按 ?window= 选择根组件（12 个窗口共用一份产物）
+src/main.tsx           入口：按 ?window= 选择根组件（主窗 + 12 个 ?window= 子窗共用一份产物）
 ├─ src/App.tsx         岛体装配：窗口几何、状态桥、页面切换（正在拆分，见 §4）
 ├─ src/uiControls.tsx  设置面板通用控件（滑块 / 取色 / 开关 / 外观 / 数字 / 语言）
 ├─ 页面容器           PetChat / TodoNotebook / MusicPlayerPanel / ClipboardHistoryPanel /
-│                     PluginsPanel / VideoPage / AssistantPanel / SettingsWindow
-├─ 能力模块           proactiveChat / petSkills / localChat / updaterController / shortcutPath /
-│                     petAssetBase / petCharacters / petAssets / petGifRotation
-└─ 独立窗口           TranslationWindow / PetBubble / CompanionPet / CursorPet / BongoPet /
-                      Billiards / PinnedPanel / PinnedTodo / PinnedMusic
+│                     PluginsPanel / VideoPage / AssistantPanel
+├─ 能力模块           proactiveChat / petSkills / localChat / plugins/video/videoStateStore /
+│                     updaterController / shortcutPath / petAssetBase / petCharacters / petAssets / petGifRotation
+└─ 独立窗口           TranslationWindow / PetBubble / SettingsWindow / CompanionPet / CursorPet /
+                      BongoPet / Billiards / PinnedPanel（内含 PinnedTodo / PinnedMusic）/ PluginWindow
 ```
 
-Rust 侧一文件一能力域：`lib.rs`（壳与命令注册）、`desktop_icons`、`desktop_extras`、`local_chat`、
-`dsh_api`、`qq_mail`、`qq_notifications`、`wechat_reminder_source`、`media_control`、`translation`、
-`video_automation`、`web_protocol`（前端产物外置）等。
+Rust 侧一文件一能力域：`lib.rs`（壳与命令注册）、`window_factory`（串行建窗与 HWND 物化）、
+`startup_env`（启动环境与自启项）、`webview_recovery` / `display_surface_watch`（WebView2 崩溃与显示恢复）、
+`desktop_icons`、`desktop_extras`、`local_chat`、`dsh_api`、`qq_mail`、`qq_notifications`、
+`wechat_reminder_source`、`media_control`、`translation`、`video/`（刷视频唯一业务实现）、
+`web_protocol`（前端产物外置）等。
+
+视频插件的前端状态由 `videoStateStore.ts` 统一协调。主窗口和独立插件窗口共享一组
+轮询、事件监听和动作函数，不再各自创建 `useVideoPluginState` 的后台轮询。
 
 ## 2. 前端外置（`web_protocol.rs`）
 
@@ -31,8 +36,8 @@ Rust 侧一文件一能力域：`lib.rs`（壳与命令注册）、`desktop_icon
   node_modules\.bin\tauri.cmd build --config src-tauri\tauri.external-web.conf.json --bundles nsis
   ```
 
-  该 overlay 同时把 `dist` 装到 `resources/web`、把 12 个窗口 URL 换成 `http://maltese.localhost/...`、
-  把内嵌产物收缩成「资源缺失」提示页。
+  该 overlay 同时把 `dist` 装到 `resources/web`、把静态窗口 URL 换成 `http://maltese.localhost/...`
+  （插件窗在运行时按需创建）、把内嵌产物收缩成「资源缺失」提示页。
 
 默认构建（不带 overlay）仍然内嵌前端，行为与之前一致；外置模式需要实机验证 IPC 注入与 CSP 后
 才能切为默认（验证清单见 `docs/distribution.md`）。
@@ -49,26 +54,26 @@ Rust 侧一文件一能力域：`lib.rs`（壳与命令注册）、`desktop_icon
 
 建议发布前顺序跑：`verify-architecture` → `verify-parity` → `verify-build` → `verify-packaging` → 构建 → `verify-release-artifacts`。
 
-## 4. App.tsx 拆分路线（当前 9161 行）
+## 4. App.tsx 拆分路线（当前仍需继续拆分）
 
 已完成：
 
-- `uiControls.tsx`：6 个通用控件（190 行），App.tsx 从 9347 → 9161。
+- `uiControls.tsx`：6 个通用控件（190 行），App.tsx 从 9347 → 9161；当前 8420 行（`verify-architecture` 计 8421）。
+- `videoStateStore.ts`：视频面板跨窗口状态、轮询和事件监听收口，避免主窗口与独立插件窗口重复请求。
+- `VideoPage`、`ClipboardHistoryPanel`、`MusicLyrics`：从 `App.tsx` 下沉为独立页面模块，主装配文件保持在预算内。
+- `PetChatView`、`petChatStorage`、`usePetChatStateNotices`：聊天渲染、存储和状态提醒分层，避免流式编排与视图互相牵连。
+- `billiardsPhysics.ts`：台球物理常量和瞄准预测从窗口组件中抽出。
+- `petCharacterAssets.generated.<group>.ts`：素材清单按组生成，根清单只负责组合。
 
 接下来按「依赖最少 → 最多」顺序拆（每步都跑 `verify-architecture` / `verify-parity`）：
 
 | 步骤 | 目标模块 | 需要先下沉的共享内容 |
 | --- | --- | --- |
-| 1 | `VideoPage` + `VideoAutomationPanel` | `VideoAutomationSnapshot` / `DEFAULT_VIDEO_AUTOMATION` → `videoAutomationTypes.ts` |
-| 2 | `ClipboardHistoryPanel` | `ClipboardHistoryItem/Snapshot/Image/Settings` → `clipboardTypes.ts` |
-| 3 | `TodoNotebook` + `ArchiveBrowser` | 待办存储键与 `normalizeTodo` 等纯函数 → `todoStore.ts` |
-| 4 | `MusicPlayerPanel` + 歌词 | `parseLrc` / `useLyrics` → `musicLyrics.ts` |
-| 5 | `AssistantPanel`（含快捷方式辅助函数） | `shortcutPathKey`、`load*Shortcuts`、`playPetChirp` → `shortcutStore.ts` / `petSound.ts` |
-| 6 | `LayoutEditor` | 设置项类型与默认值 → `settingsTypes.ts` |
+| 1 | `TodoNotebook` + `ArchiveBrowser` | 待办存储键与 `normalizeTodo` 等纯函数 → `todoStore.ts` |
+| 2 | `AssistantPanel`（含快捷方式辅助函数） | `shortcutPathKey`、`load*Shortcuts`、`playPetChirp` → `shortcutStore.ts` / `petSound.ts` |
+| 3 | `LayoutEditor` | 设置项类型与默认值 → `settingsTypes.ts` |
 
-> 说明：`PinnedPanel.tsx` 目前仍 `import { AssistantPanel } from "./App"`。这是已知债务，
-> `verify-architecture.mjs` 会打印警告但不判失败；完成第 5 步后这个依赖自然消失，届时删掉
-> `KNOWN_APP_DEPENDENCIES` 条目。
+`PinnedPanel.tsx` 与 `AssistantPanel.tsx` 通过独立模块连接，固定窗口不会反向依赖主装配文件。
 
 ## 5. 与旧版本（v1.3.42）的功能对照
 

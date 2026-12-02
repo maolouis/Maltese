@@ -1,8 +1,8 @@
 # 启动与 WebView2 稳定性修复第二轮独立验收报告
 
-- **测试对象**：分支 `maolouis/fix-startup-webview`，最新 commit `486f5028cbf18f2ba52565b386a8f140fef7f9a3`
+- **测试对象**：分支 `refactor/external-resources`，最新 commit `486f5028cbf18f2ba52565b386a8f140fef7f9a3`
 - **测试产物**：`src-tauri\target\release\maltese-assistant.exe`（`32,134,656` 字节，2026-11-29 12:54:36，SHA-256 `1767A29D732F10EEEE42E3252ED430BC958DDFB11F850B0D774E10D837597BE1`）
-- **参考文档**：[startup-autostart-and-webview-recovery.md](file:///E:/Maltese/Maltese/fix-startup-webview/docs/diagnostics/startup-autostart-and-webview-recovery.md)、[local-build-deploy-sop.md](file:///E:/Maltese/docs/local-build-deploy-sop.md)
+- **参考文档**：[startup-autostart-and-webview-recovery.md](startup-autostart-and-webview-recovery.md)、本机 `docs/local-build-deploy-sop.md`（未入库）
 - **测试时间**：2026-11-29 12:59–13:07（UTC+8）
 - **最终结论**：**PASS**（首轮暴露的 `System32` ~10% `web_context` 同线程重入自死锁经 `486f502` 全局串行建窗锁 + HWND 物化屏障彻底根除：B1 常规 20/20 + B2 高 CPU 抖动 20/20 共 **40/40 PASS**，`STARTUP_WATCHDOG=0`、`WINDOW_FACTORY_MAIN_THREAD_REJECTED=0`；Bug 2 崩溃/GPU 自愈、熔断器、2 分钟长稳及 39 项 Rust 单测全部 **PASS**。唯一需说明的非阻塞备注：B1 第 14 轮单次冷启动 `frontend_ready=2010ms`、p95=`1106ms`；`verify-architecture.mjs` 存在 3 个与本次无关的既有超行文件）。
 
@@ -19,7 +19,7 @@
 | **B2. 高负载 CPU 抖动 `System32` 20 轮** | — | **PASS（20/20）** | 3 路 CPU 抖动并发下 **20/20 PASS**，`WatchdogTotal=0`、`MainThreadRejected=0`；`RustReadyMs` min=411 / p50=442 / p95=699 / max=1325 |
 | **C. Bug 2 崩溃/GPU 自愈与熔断** | PASS | **PASS** | C1 强杀 Renderer **695ms** 恢复；C2 强杀 GPU **699ms**（`bongo-pet`/`bubble`）+ `main` `ReloadOnly` 恢复且重建 GPU（PID `41704`）；C3 触发 `circuit=OPEN`，主进程全程 `Responding=True` |
 | **D. 2 分钟连续稳定性监测** | PASS | **PASS** | 12/12 `Responding=True`，Threads 60–63，Handles 513–517，GDI 恒定 35，USER 78–79，`mainPriv` 12.84–13.84MB，`treePriv` 308.57–321.17MB，异常事件 0 |
-| **E. 本地上线 SOP 只读核查** | 已查部署现场 | **已完成** | 已整理 `E:\Maltese\docs\local-build-deploy-sop.md` 关键上线与校验步骤（未改动任何生产目录） |
+| **E. 本地上线 SOP 只读核查** | 已查部署现场 | **已完成** | 已整理本机 `docs/local-build-deploy-sop.md`（未入库）的关键上线与校验步骤（未改动任何生产目录） |
 
 ---
 

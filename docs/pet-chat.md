@@ -1,11 +1,12 @@
-# 桌宠聊天（DSH / 本地模型）
+# 桌宠聊天（DSH / 本地模型 / 豆包 CLI）
 
-展开岛屿后切到「聊天」，可以选择两种后端：
+展开岛屿后切到「聊天」，可以选择三种后端：
 
 - **DSH**：通过本机 DSH CLI 的 `headless` profile 对话，复用已保存的会话。
 - **本地模型**：连接 Strata、Ollama、LM Studio、llama.cpp 等服务的 OpenAI Chat Completions 接口。Strata 是当前桌宠的推荐本地后端。
+- **豆包 CLI**：走本机已登录的 `doubao acp serve`，只做闲聊，不提供工具；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
 
-聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，两种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
+聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，三种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
 
 ## 聊天没反应？先看模型加载状态（排查第一步）
 
@@ -121,10 +122,22 @@
 - 解析 NDJSON：`session` 取 `sessionId`，`final` 取最终文本；没有 `final` 时回退到最后一个 `text`。空回复会报错，由界面显示。
 - `sessionId` 让 DSH 复用同一会话；CLI 返回新 id 时前端自动更新。会话不存在等错误由后端清空 id 后重试一次。
 
+## 豆包 CLI 工作方式
+
+- 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
+- 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`；设置里点「检查 CLI」可以看到版本与登录状态（实测 `doubao 2.38.4`）。
+- 启动命令是 `doubao acp serve --permission-mode default`：握手后按 `session/load` 续会话，`session/set_config_option` 传模型与推理强度。模型名留空表示用 CLI 默认；推理强度可选「跟随 CLI / 浅 / 深 / 最大」（对应 `low` / `high` / `max`）。
+- 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
+- 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
+- 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
+- 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。
+
+> 状态：T-16 的实现提交是 `8466733` + `65db433`（分支 `maolouis/t16-acp-history-fix`），当前 `refactor/external-resources` 还未合入；功能 QA 与框架审查已通过，发布仍走独立发版流程。
+
 ## 形象与聊天提示词
 
 - `src/petCharacters.ts` 是前端唯一的形象来源，`usePetCharacter()` 将当前选择同步到聊天组件。
-- `src-tauri/src/dsh_chat.rs` 和 `src-tauri/src/local_chat.rs` 各自根据 `character` 生成 system prompt；未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
+- `src-tauri/src/dsh_chat.rs`、`local_chat.rs`（以及 T-16 分支的 `doubao_chat.rs`）各自根据 `character` 生成 system prompt；未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
 
 ## 配置覆盖
 
@@ -137,8 +150,8 @@
 
 ## 边界
 
-- DSH 需要本机已安装并登录；本地模型需要对应的本地服务已启动。连接失败时聊天页会显示具体地址和错误，不影响宠物其他功能。
-- DSH 的消息会发送给其当前配置的模型提供方；本地模型的消息只发送到填写的地址。
+- DSH 需要本机已安装并登录；本地模型需要对应的本地服务已启动；豆包 CLI 需要本机已安装并执行过 `doubao login`。连接失败时聊天页会显示具体地址和错误，不影响宠物其他功能。
+- DSH 的消息会发送给其当前配置的模型提供方；本地模型的消息只发送到填写的地址；豆包 CLI 的消息发送给当前登录的豆包账号。
 - 本地模型的 API Key 只保存在本机 `localStorage`，请求时通过 `Authorization: Bearer` 发给配置的服务；不会上传到 GitHub 或 Maltese 服务器。
 - 本功能不注入 DSH GUI 进程，也不依赖 GUI 是否打开。
 
@@ -394,7 +407,7 @@ localStorage[maltese-pet-vitals]，loadVitalsSummary() 返回 null → stateBarV
 现在的规则：
 - **数据缺失/损坏 → 用默认值兜底并写回**：energy 70 / mood 70 / bond 50 / focus 0，
   首次读取（loadVitalsSummary(storage, { writeDefault: true })）就落盘成 petVitals 能读回的完整结构；
-- **只有 ocusd-island-settings.petVitalsEnabled === false 才隐藏**；旧版本没有该字段默认显示；
+- **只有 focusd-island-settings.petVitalsEnabled === false 才隐藏**；旧版本没有该字段默认显示；
 - 数据来源：mount 先同步读一次 + 订阅 maltese-pet-vitals-changed/storage + **2s 轮询兜底**
   （跨窗口事件收不到时也能更新）；
 - usePetVitals 挂载时立即结算一次（含衰减）并落盘，避免「打开聊天时还没有第一次写入」；
@@ -410,7 +423,7 @@ localStorage[maltese-pet-vitals]，loadVitalsSummary() 返回 null → stateBarV
 - **短期**：最近 10 条消息原文（RECENT_TURNS，从 16 收紧；按 token 估算超 6000 或轮次 >12 触发 compact，保留最近 8 条，旧内容交摘要）。
 - **中期**：当日摘要（≤200 字/天，保留 3 天），只存摘要文本，不存原始长对话。
 - **长期事实卡**：{key,value,confidence,updatedAt}，按 key 去重、上限 20 条，注入 top5。
-- **注入走 Rust**：local_chat / local_chat_stream / dsh_chat 新增 memoryContext 参数，拼进 system（本地）或 prompt（DSH），因为前端 history 里的 system 会被 uild_messages 丢掉。
+- **注入走 Rust**：local_chat / local_chat_stream / dsh_chat 新增 memoryContext 参数，拼进 system（本地）或 prompt（DSH），因为前端 history 里的 system 会被 build_messages 丢掉。
 - **顺序与预算**：persona → 事实 top5（≤40 token）→ 摘要 1–2 句（≤30 token）→ 最近 8 轮 → 当前消息；总预算 normal ≤70 token、deep ≤300 token，memoryDepth: off|normal|deep 可在聊天设置里切换。
 - **存储与隐私**：localStorage 键 maltese-pet-memory（facts/summaries/updatedAt），设置页有「清空记忆」（只清摘要与事实，不动聊天记录）；深度存 maltese-pet-memory-depth。
 - **不抢单槽位**：摘要/事实抽取只在聊天 idle ≥30s 时执行，失败即放弃（canRunMaintenance）。
@@ -418,12 +431,12 @@ localStorage[maltese-pet-vitals]，loadVitalsSummary() 返回 null → stateBarV
 
 ### 记忆维护（摘要 / 事实抽取）
 
-- src/petMemoryMaintenance.ts：uildMaintenancePrompt（最近 16 条、要求严格 JSON）、
+- src/petMemoryMaintenance.ts：buildMaintenancePrompt（最近 16 条、要求严格 JSON）、
   parseMaintenanceReply（容错 `json` 围栏/前后解释、摘要 ≤200 字、事实 ≤3 条、confidence 0–1）、
-  pplyMaintenance（当日摘要 + 3 天裁剪 + 事实按 key 合并上限 20）。
+  applyMaintenance（当日摘要 + 3 天裁剪 + 事实按 key 合并上限 20）。
 - **调度**：scheduleMemoryMaintenance 在每次助手回复落盘后调用；默认延迟 30s，到点复核
   canRunMaintenance(now,lastUserAt,busy)，若 30s 内有新消息或请求在跑则直接放弃（不抢聊天单槽位）。
-  模型调用复用 skAgent（按当前后端 local/dsh），失败/超时静默降级（记忆不更新，聊天照常）。
+  模型调用复用 askAgent（按当前后端 local/dsh），失败/超时静默降级（记忆不更新，聊天照常）。
 - 单测：	ests/pet-memory-maintenance.test.mjs（prompt 内容、坏 JSON/围栏解析、摘要与事实上限、
   当日摘要与旧摘要淘汰、busy/近期消息/未到 idle 不调用模型）。
 
@@ -436,7 +449,7 @@ localStorage[maltese-pet-vitals]，loadVitalsSummary() 返回 null → stateBarV
 ### 人设与「求安慰」规则（2026-11-20）
 
 - **人设**：天真烂漫、单纯、心思简单、容易满足、爱撒娇，把开心和难过都写在脸上；口语化、短句、偶尔叠词，不用术语不说教；不装可怜骗互动、不道德绑架。已写入 local_chat 的全部 persona（PERSONA_SUFFIX）与 proactiveChat 的提示词。
-- **求安慰触发**（src/petComfort.ts + App.tsx 主动消息 tick）：mood < 40（或 ond < 40）且要发主动消息时，角度切到 comfort；
+- **求安慰触发**（src/petComfort.ts + App.tsx 主动消息 tick）：mood < 40（或 bond < 40）且要发主动消息时，角度切到 comfort；
   - 每天 ≤2 次、与上一次间隔 ≥3 小时；
   - mood 恢复到 ≥60 后 24 小时内不再求安慰（	rackMoodRecovery）；
   - 用户正在工作（前台 code/document/meeting + 系统空闲 <60s）时跳过；
@@ -462,14 +475,14 @@ localStorage[maltese-pet-vitals]，loadVitalsSummary() 返回 null → stateBarV
 ### 视频口味技能（video_taste）触发与回复
 
 - **关键词快速通道**：消息命中 多刷|少刷|多看|少看|不想看|别看|口味|刷点|来点|推荐…区|(音乐|经济|财经|科技|游戏|纪录|美食|…)区
-  时**跳过模型决策**，直接执行 ideo_taste；未命中才走模型判断。
+  时**跳过模型决策**，直接执行 video_taste；未命中才走模型判断。
 - 触发日志：console.info([SKILL_MATCH], {name, via:keyword|model, confidence})，
   同时写入 localStorage[maltese-skill-debug] 便于取证（区分「没触发」与「触发了但解析失败」）。
 - **回复落地**：技能返回的 
-eply 直接作为聊天确认（由 Rust ideo_update_taste 生成，含实际生效标签），
-  不再让模型自由改写；执行后派发 ideo-taste-changed 刷新面板口味卡片。
+eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际生效标签），
+  不再让模型自由改写；执行后派发 video-taste-changed 刷新面板口味卡片。
 - 老用户迁移：VIDEO_TASTE_MIGRATION_KEY = maltese-skills-migrated-20261119-video-taste，
-  首次加载自动把 ideo_taste 补进启用列表，之后仍可手动关闭。
+  首次加载自动把 video_taste 补进启用列表，之后仍可手动关闭。
 
 
 ## 环回代理绕过、输入聚焦与思考流保活（2026-11-27）
