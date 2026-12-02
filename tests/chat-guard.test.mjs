@@ -113,6 +113,9 @@ test("错误映射：连不上/超时/模板拒绝都有中文原因与错误码
   assert.ok(down.message.includes("模型"));
   const timeout = describeChatError(new Error("已经开始输出后 45 秒没有新内容，已停止。"));
   assert.equal(timeout.code, "CHAT_TIMEOUT");
+  // 负向对照：豆包 CLI 自己的空窗/总时长超时仍单独归类，不能被通用的 CHAT_TIMEOUT 吞掉。
+  assert.equal(describeChatError("豆包已经输出了一部分，但 45 秒没有新内容，已停止。").code, "CHAT_DOUBAO_TIMEOUT");
+  assert.equal(describeChatError("豆包这轮超过 240 秒还没答完，已经停止。").code, "CHAT_DOUBAO_TIMEOUT");
   const bad = describeChatError({ code: 400, message: "Bad Request: messages template invalid" });
   assert.equal(bad.code, "CHAT_BAD_REQUEST");
   assert.equal(isTemplateRejection({ code: 400, message: "template mismatch" }), true);

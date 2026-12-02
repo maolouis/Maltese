@@ -122,7 +122,9 @@ const ERROR_MAP: Array<{ test: RegExp; code: string; message: string }> = [
   { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。" },
   { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。" },
   { test: /豆包 CLI 正忙/i, code: "CHAT_DOUBAO_BUSY", message: "豆包 CLI 正忙：等当前任务结束再发，或点「重试」。" },
-  { test: /豆包 CLI 超过|豆包这轮超过|豆包 CLI 没有回复|豆包 CLI 没有输出|没有新内容|45 秒/i, code: "CHAT_DOUBAO_TIMEOUT", message: "豆包 CLI 这次没在限定时间内回话，已经停止（进程已杀掉），已经生成的部分会保留。可以点「重试」；连续出现就到设置里点「检查 CLI」看登录状态。" },
+  // 只匹配明确带「豆包」上下文的超时文案：通用的「输出后 45 秒没有新内容」（DSH / 本地模型）
+  // 必须落到下面的 CHAT_TIMEOUT，不能被这条豆包规则抢走。
+  { test: /豆包 CLI 超过|豆包这轮超过|豆包 CLI 没有回复|豆包 CLI 没有输出|豆包已经输出/i, code: "CHAT_DOUBAO_TIMEOUT", message: "豆包 CLI 这次没在限定时间内回话，已经停止（进程已杀掉），已经生成的部分会保留。可以点「重试」；连续出现就到设置里点「检查 CLI」看登录状态。" },
   { test: /豆包 CLI 出错/i, code: "CHAT_DOUBAO_ERROR", message: "豆包 CLI 这次返回错误（原因已记录到控制台），可以点「重试」，或换个模型/后端。" },
   { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /排队|模型忙|一直忙|单槽位/i, code: "CHAT_QUEUED", message: "前面还有请求在跑，这次排队太久没轮到（已停止）。可以稍后再发，或调浅思考。" },
