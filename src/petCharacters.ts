@@ -11,6 +11,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { PET_CHARACTER_ASSETS } from "./petCharacterAssets.generated.ts";
 import { petAssetUrl } from "./petAssetBase";
+import { duoEmotionForState, type DuoEmotion } from "./petDuoEmotionTags";
+import { selectDuoEmotionFrames, selectDuoFrames } from "./petDuoEmotionSelect";
 
 export type PetCharacterId = "xiaobai" | "xiaojimao" | "duo";
 
@@ -128,14 +130,6 @@ function collectFrames(character: string, action: string): string[] {
   return [];
 }
 
-function sharedFrames(action: string): string[] {
-  for (const candidate of [action, ...(ACTION_FALLBACK[action] ?? [])]) {
-    const frames = assetsOf("shared", candidate);
-    if (frames.length > 0) return frames;
-  }
-  return [];
-}
-
 function fixedSharedFrame(action: string, character: string): string | undefined {
   const entry = FIXED_SHARED_FILES[action];
   if (!entry) return undefined;
@@ -210,6 +204,7 @@ function computeFrames(
   character: PetCharacterId,
   state: string,
   _ownOnly: boolean,
+  duoEmotion?: DuoEmotion,
 ): string[] {
   const action = STATE_TO_ACTION[state] ?? "idle";
   const fixed = fixedSharedFrame(action, character);
@@ -219,10 +214,12 @@ function computeFrames(
   }
 
   if (character === "duo") {
-    const shared = sharedFrames(action);
-    if (shared.length > 0) return shared;
-    const own = collectFrames("xiaobai", action);
-    return own.length > 0 ? own : fallbackIdle();
+    // T-18：同框帧按情绪筛选；缺同情绪素材时回退单角色帧，绝不跨情绪拼图。
+    return selectDuoFrames(
+      PET_CHARACTER_ASSETS,
+      action,
+      duoEmotion ?? duoEmotionForState(state),
+    );
   }
 
   const own = [...collectFrames(character, action), ...extraPoolFrames(character, action)];
@@ -233,7 +230,8 @@ function computeFrames(
   return xiaobai.length > 0 ? xiaobai : fallbackIdle();
 }
 
-/** 均匀抽样整个素材池，保证一次运行里各个动作的图都能轮到几张。 */function sampleFrames(frames: string[]): string[] {
+/** 均匀抽样整个素材池，保证一次运行里各个动作的图都能轮到几张。 */
+function sampleFrames(frames: string[]): string[] {
   if (frames.length <= MAX_FRAMES_PER_STATE) return frames;
   const stride = frames.length / MAX_FRAMES_PER_STATE;
   const offset = Math.floor(Math.random() * frames.length);
@@ -253,12 +251,12 @@ function computeFrames(
 export function characterFramesForState(
   character: PetCharacterId,
   state: string,
-  { ownOnly = false }: { ownOnly?: boolean } = {},
+  { ownOnly = false, duoEmotion }: { ownOnly?: boolean; duoEmotion?: DuoEmotion } = {},
 ): string[] {
-  const key = `${character}|${state}|${ownOnly ? "own" : "all"}`;
+  const key = `${character}|${state}|${ownOnly ? "own" : "all"}|${duoEmotion ?? ""}`;
   const cached = frameCache.get(key);
   if (cached) return cached;
-  const frames = characterFramePaths(character, state, { ownOnly }).map(petAssetUrl);
+  const frames = characterFramePaths(character, state, { ownOnly, duoEmotion }).map(petAssetUrl);
   frameCache.set(key, frames);
   return frames;
 }
@@ -272,13 +270,23 @@ export function characterFramesForState(
 export function characterFramePaths(
   character: PetCharacterId,
   state: string,
-  { ownOnly = false }: { ownOnly?: boolean } = {},
+  { ownOnly = false, duoEmotion }: { ownOnly?: boolean; duoEmotion?: DuoEmotion } = {},
 ): string[] {
-  const key = `${character}|${state}|${ownOnly ? "own" : "all"}`;
+  const key = `${character}|${state}|${ownOnly ? "own" : "all"}|${duoEmotion ?? ""}`;
   const cached = rawFrameCache.get(key);
   if (cached) return cached;
-  const frames = sampleFrames(computeFrames(character, state, ownOnly));
+  const frames = sampleFrames(computeFrames(character, state, ownOnly, duoEmotion));
   rawFrameCache.set(key, frames);
+  return frames;
+}
+
+/** 剧本场景直接按情绪取同框帧（不按界面状态），供「场景情绪覆盖」使用。 */
+export function duoFramesForEmotion(emotion: DuoEmotion): string[] {
+  const key = `emotion|${emotion}`;
+  const cached = frameCache.get(key);
+  if (cached) return cached;
+  const frames = sampleFrames(selectDuoEmotionFrames(PET_CHARACTER_ASSETS, emotion)).map(petAssetUrl);
+  frameCache.set(key, frames);
   return frames;
 }
 

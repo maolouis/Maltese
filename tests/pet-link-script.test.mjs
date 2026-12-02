@@ -192,6 +192,30 @@ test("S5–S7 场景：显式 sceneId 覆盖（久坐/夜间/回归）", () => {
   }
 });
 
+test("T-18 场景情绪：每个场景都带同框情绪，duo 只按该情绪取帧", () => {
+  const expected = {
+    pet: "comfort",
+    eating: "happy",
+    cheerful: "happy",
+    bongo: "playful",
+    standup: "playful",
+    night: "calm",
+    welcome: "happy",
+  };
+  for (const [sceneId, emotion] of Object.entries(expected)) {
+    const plan = buildLinkPlan({
+      action: "pet",
+      labels: ["companion-1"],
+      bank: bank(),
+      mainCharacter: "duo",
+      recent: [],
+      sceneId,
+    });
+    assert.ok(plan, `${sceneId} 应产出剧本`);
+    assert.equal(plan.emotion, emotion, `${sceneId} 的情绪应为 ${emotion}`);
+  }
+});
+
 test("联动关闭时零事件（总线层）", async () => {
   const { createPetLinkBus } = await import("../src/petLinkBus.ts");
   const posted = [];
