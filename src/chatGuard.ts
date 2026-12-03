@@ -125,6 +125,8 @@ type ChatErrorRule = {
   message: string;
   /** true = 这条规则只对 DSH 上下文生效，避免通用词劫持本地模型 / 豆包 CLI。 */
   dshOnly?: boolean;
+  /** true = 已确认是 DSH 上下文时跳过（豆包规则里的裸词不能抢 DSH 的报错）。 */
+  notDsh?: boolean;
 };
 
 /**
@@ -140,27 +142,68 @@ export function isDshErrorContext(raw: string): boolean {
   return DSH_CONTEXT.test(raw);
 }
 
-/** 诊断详情最多保留的行数：与 Rust 侧「stderr 前 4 行」对齐。 */
+/** 诊断详情默认最多保留的行数：与 Rust 侧「stderr 前 4 行」对齐。 */
 export const DSH_DIAGNOSTIC_MAX_LINES = 4;
-/** 诊断详情字符上限：防止整段 Node 栈把错误提示撑爆。 */
+/** 诊断详情默认字符上限：防止整段 Node 栈把错误提示撑爆。 */
 export const DSH_DIAGNOSTIC_MAX_CHARS = 600;
 
-const ANSI_ESCAPE = /\u001b\[[0-9;]*[A-Za-z]/g;
+export type DshDiagnosticOptions = {
+  /** 最多保留的行数（默认 4）。 */
+  maxLines?: number;
+  /** 总字符上限（默认 600，超出部分以「…」结尾）。 */
+  maxChars?: number;
+  /** 额外数据目录（绝对路径）：只按精确前缀脱敏，不盲匹配所有 *\data\*。 */
+  dataDirs?: string[];
+};
+
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 自定义数据目录 → 精确前缀正则：忽略大小写，分隔符兼容 / 与 \，且不匹配更长的目录名。 */
+function dataDirPattern(dir: string): RegExp | null {
+  const trimmed = dir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const leading = /^[\\/]/.test(trimmed) ? "[\\\\/]" : "";
+  const segments = trimmed.replace(/^[\\/]+/, "").split(/[\\/]+/).filter(Boolean).map(escapeRegExp);
+  if (segments.length === 0) return null;
+  return new RegExp(`${leading}${segments.join("[\\\\/]")}(?=[\\\\/]|$)`, "gi");
+}
+
+/**
+ * 已知数据目录锚点（dsh-chat 裸目录 / dsh-chat.log / 应用数据目录 / MalteseData）：
+ * 只把锚点前的路径前缀换成 `<data>`，保留锚点本身与后续相对路径。
+ * 前缀段禁止空白，避免在 `cmd: E:\dsh\bin\dsh.cmd --patch E:\...\dsh-chat` 里
+ * 从第一个盘符一路吞掉前序命令；用户名段单独允许空格（`C:\Users\John Doe\`）。
+ */
+const DSH_DATA_ANCHOR_PATH = new RegExp(
+  String.raw`(?:[A-Za-z]:[\\/]+Users[\\/][^\\/\r\n"'<>|]+[\\/]|[A-Za-z]:[\\/]|[\\/](?:Users|home)[\\/][^\\/\r\n"'<>|]+[\\/])(?:[^\s\r\n"'<>|\\/]+[\\/])*?(?=(?:dsh-chat(?:\.log)?|com\.maolouis\.maltese|MalteseData)(?:[\\/]|$))`,
+  "gi",
+);
 
 /**
  * DSH 诊断脱敏（纯函数，T-19-S3 的「诊断详情」直接复用）：
- * - 凭据：`DEEPSEEK_API_KEY=...`、`Bearer ...`、`sk-...`、JWT 一律打码；
- * - 路径：Windows / macOS / Linux 用户目录 → `<home>`，数据目录 → `<data>`，
- *   环境变量名保留、值换占位；
- * - 只保留前 `maxLines` 行（默认 4）并截断超长内容。
+ * - 凭据：`DEEPSEEK_API_KEY=...`、JSON 键值（`"apiKey": "..."`）、`Bearer ...`、`sk-...`、JWT 一律打码；
+ * - 路径：用户目录 → `<home>`，已知/自定义数据目录 → `<data>`，环境变量名保留、值换占位；
+ * - 只保留前 `maxLines` 行（默认 4）并截断到 `maxChars` 字符（默认 600）。
+ * 第二个参数兼容旧用法的数字（maxLines）；新调用建议传 `{ maxLines, maxChars, dataDirs }`。
  */
 export function sanitizeDshDiagnostic(
   raw: string | null | undefined,
-  maxLines: number = DSH_DIAGNOSTIC_MAX_LINES,
+  options?: number | DshDiagnosticOptions,
 ): string {
   if (raw === null || raw === undefined) return "";
-  const limit = Number.isFinite(maxLines) ? Math.max(0, Math.floor(maxLines)) : DSH_DIAGNOSTIC_MAX_LINES;
-  if (limit === 0) return "";
+  const resolved: DshDiagnosticOptions = typeof options === "number" ? { maxLines: options } : (options ?? {});
+  const maxLines = Number.isFinite(resolved.maxLines)
+    ? Math.max(0, Math.floor(resolved.maxLines as number))
+    : DSH_DIAGNOSTIC_MAX_LINES;
+  const maxChars = Number.isFinite(resolved.maxChars)
+    ? Math.max(0, Math.floor(resolved.maxChars as number))
+    : DSH_DIAGNOSTIC_MAX_CHARS;
+  if (maxLines === 0 || maxChars === 0) return "";
+
   let text = String(raw).replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE, "");
   text = text
     .replace(/%USERPROFILE%/gi, "<home>")
@@ -170,29 +213,37 @@ export function sanitizeDshDiagnostic(
     .replace(/%TMP%/gi, "<temp>")
     .replace(/\$env:(USERPROFILE|HOME)/gi, "<home>")
     .replace(/\$env:(APPDATA|LOCALAPPDATA)/gi, "<appdata>");
+
+  // 先处理显式传入的数据目录（精确前缀），再处理已知锚点，最后才换用户目录：
+  // 这样 C:\Users\John Doe\AppData\Roaming\com.maolouis.maltese\... 不会因为
+  // 用户名带空格而只脱敏一半。
+  for (const dir of resolved.dataDirs ?? []) {
+    const pattern = dataDirPattern(dir);
+    if (pattern) text = text.replace(pattern, "<data>");
+  }
+  text = text.replace(DSH_DATA_ANCHOR_PATH, (match) => `<data>${match.slice(-1)}`);
   text = text
-    .replace(/\b(DEEPSEEK_API_KEY|DEEPSEEK_KEY)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=<redacted>")
-    .replace(/\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[^\s,;]+/gi, "Authorization: <redacted>")
+    .replace(/[A-Za-z]:[\\/]+Users[\\/][^\\/\r\n"'<>|]+/gi, "<home>")
+    .replace(/[\\/](?:Users|home)[\\/][^\\/\r\n"'<>|]+/g, "<home>");
+
+  // 凭据：JSON 键名可能带引号与空格（{"DEEPSEEK_API_KEY": "..."}），要一起覆盖。
+  text = text
+    .replace(/\bAuthorization\s*[:=]\s*(?:Bearer|Basic)\s+[^\s,;]+/gi, "Authorization: <redacted>")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <redacted>")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "<redacted-key>")
     .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/g, "<redacted-token>")
     .replace(
-      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,
-      "$1$2<redacted>",
+      /(["']?)\b(DEEPSEEK_API_KEY|DEEPSEEK_KEY|api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)\b(["']?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "$1$2$3$4<redacted>",
     );
-  text = text
-    .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n\s"'<>|]+/gi, "<home>")
-    .replace(/[A-Za-z]:([\\/])[^\r\n"'<>|]*?([\\/])dsh-chat([\\/])/gi, (_match: string, _driveSep: string, _beforeSep: string, sep: string) => `<data>${sep}dsh-chat${sep}`)
-    .replace(/(?:\/home|\/Users)\/[^\/\r\n\s"'<>|]+/g, "<home>");
+
   const lines = text
     .split("\n")
     .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0)
-    .slice(0, limit);
+    .slice(0, maxLines);
   const joined = lines.join("\n");
-  return joined.length > DSH_DIAGNOSTIC_MAX_CHARS
-    ? `${joined.slice(0, DSH_DIAGNOSTIC_MAX_CHARS - 1)}…`
-    : joined;
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
 }
 
 /**
@@ -216,17 +267,18 @@ const DSH_ERROR_RULES: ChatErrorRule[] = [
     dshOnly: true,
   },
   {
+    // credential_patch()：配置目录/补丁写不进去。必须排在 PATCH_MISSING 之前：
+    // 报错里同时出现 “无法写入...” 与 “not found” 时，这是写入失败，不是补丁缺失。
+    test: /无法创建 DSH 聊天配置目录|无法写入 DSH 凭据补丁|DSH[^\n]*(?:配置目录|凭据补丁)[^\n]*(?:无法|失败)/i,
+    code: "DSH_PATCH_WRITE_FAILED",
+    message: "DSH 凭据补丁写不进去：检查数据目录权限、是否多开或被杀软占用，然后重开桌宠再试。",
+    dshOnly: true,
+  },
+  {
     // CLI 侧：--patch 指向的 overlay 不存在（Node 栈里通常是 ENOENT + failed to read overlay）。
     test: /failed to read overlay|ENOENT[^\n]*overlay|overlay[^\n]*ENOENT|(?:patch|overlay)[^\n]*(?:not found|missing|不存在|缺失)/i,
     code: "DSH_PATCH_MISSING",
     message: "DSH 的凭据补丁（overlay）缺失：删掉 <数据目录>\\dsh-chat\\headless-credentials.yml 后重开桌宠让它重写，或检查 MALTESE_DSH_CHAT_PATCH 指向的文件是否存在。",
-    dshOnly: true,
-  },
-  {
-    // credential_patch()：配置目录/补丁写不进去。
-    test: /无法创建 DSH 聊天配置目录|无法写入 DSH 凭据补丁|DSH[^\n]*(?:配置目录|凭据补丁)[^\n]*(?:无法|失败)/i,
-    code: "DSH_PATCH_WRITE_FAILED",
-    message: "DSH 凭据补丁写不进去：检查数据目录权限、是否多开或被杀软占用，然后重开桌宠再试。",
     dshOnly: true,
   },
   {
@@ -286,17 +338,26 @@ const DSH_ERROR_RULES: ChatErrorRule[] = [
     message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
   },
   {
-    // 视频评论复用同一条 DSH 通路；该字样豆包也会用，必须有 DSH 上下文才算。
+    // 视频评论复用同一条 DSH 通路；但该字样豆包/本地也会用，真实 DSH 报错里又通常没有
+    // DSH 前缀，所以这条属于「保守死规则」：只在 DSH 上下文命中，宁可漏判也不劫持同名文案。
     test: /评论模型线程失败[：:]/,
     code: "DSH_WORKER_PANIC",
     message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
     dshOnly: true,
   },
   {
-    // 兜底：非零退出但 stderr 为空，或 stderr 是未识别的 `dsh:` 报错。
-    test: /dsh:\s|DSH\s*退出异常|DSH CLI (?:异常退出|提前结束)/i,
+    // 明确带 `dsh:` 或「DSH 退出异常」的兜底（`\b` 防止把 xxxdsh: 之类误判成 DSH）。
+    test: /\bdsh:\s|DSH\s*退出异常|DSH CLI (?:异常退出|提前结束)/i,
     code: "DSH_EXIT",
     message: "DSH CLI 异常退出（退出码与 stderr 前 4 行已记录）。可以点「重试」；反复出现就检查 DSH 安装与登录状态。",
+  },
+  {
+    // 最终兜底：已确认是 DSH 上下文，却没命中上面任何具体码（例如 `.dsh\` 裸 stderr 栈），
+    // 一律落 DSH_EXIT。放在通用规则之前，避免被本地模型的超时/空回复/鉴权规则误劫持。
+    test: /(?:)/,
+    code: "DSH_EXIT",
+    message: "DSH CLI 异常退出（退出码与 stderr 前 4 行已记录）。可以点「重试」；反复出现就检查 DSH 安装与登录状态。",
+    dshOnly: true,
   },
 ];
 
@@ -306,8 +367,8 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
   { test: /豆包想调用工具|安全策略.*拒绝|拒绝并取消|permission_denials|工具被权限策略拒绝/i, code: "CHAT_DOUBAO_TOOL_DENIED", message: "豆包想读写文件或执行命令，桌宠已按安全策略拒绝并取消这一轮（只保留已经生成的正文）。需要动手请切到 DSH / 本地模型；只是闲聊的话换个说法，不要让它看文件。" },
   { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里把「模型」留空或按 `doubao model list` 的名字填；推理强度只选「跟随 CLI / 浅 / 深 / 最大」。" },
-  { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。" },
-  { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。" },
+  { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。", notDsh: true },
+  { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。", notDsh: true },
   { test: /豆包 CLI 正忙/i, code: "CHAT_DOUBAO_BUSY", message: "豆包 CLI 正忙：等当前任务结束再发，或点「重试」。" },
   // 只匹配明确带「豆包」上下文的超时文案：通用的「输出后 45 秒没有新内容」（DSH / 本地模型）
   // 必须落到下面的 CHAT_TIMEOUT，不能被这条豆包规则抢走。
@@ -344,6 +405,8 @@ export function describeChatError(error: unknown): ChatErrorInfo {
   for (const item of ERROR_MAP) {
     // dshOnly 规则只在确认是 DSH 的报错时参与匹配，绝不让通用词劫持本地模型 / 豆包 CLI。
     if (item.dshOnly && !dshContext) continue;
+    // 豆包规则里的裸词（退出码 / sessionId / stopReason 等）不能抢 DSH 的报错。
+    if (item.notDsh && dshContext) continue;
     if (item.test.test(raw)) {
       const info: ChatErrorInfo = { code: item.code, message: item.message, raw };
       // DSH 码附带脱敏后的前 4 行诊断，供 UI 折叠展示；其它后端保持原返回结构。

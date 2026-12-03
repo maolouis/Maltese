@@ -335,3 +335,104 @@ test("T-19-S1 回归：DSH 规则不劫持本地模型 / 豆包 CLI 的既有错
   assert.equal(describeChatError("豆包 CLI ACP 协议错误（-32603）：sessionId 无效").code, "CHAT_DOUBAO_PROTOCOL");
 });
 
+test("P1-1 豆包裸词规则不劫持 DSH，真实豆包零回归", () => {
+  // 裸词「退出码 / sessionId / stopReason / 协议错误」在 DSH 上下文里必须归 DSH_EXIT。
+  assert.equal(describeChatError("DSH CLI 异常退出（退出码 1）").code, "DSH_EXIT");
+  assert.equal(describeChatError("dsh: invalid sessionId abc").code, "DSH_EXIT");
+  assert.equal(describeChatError("dsh: unexpected stopReason turn_end").code, "DSH_EXIT");
+  // `dsh:` 前的 \b 兜底：粘在别的单词后面的 xxxdsh: 不能被当成 DSH。
+  assert.equal(describeChatError("xxxdsh: unknown error").code, "CHAT_UNKNOWN");
+
+  // 带「豆包」上下文的真实报错仍是豆包码。
+  assert.equal(describeChatError("豆包 CLI 异常退出（退出码 2）：模型参数非法").code, "CHAT_DOUBAO_EXIT");
+  assert.equal(describeChatError("豆包 CLI ACP 协议错误（-32603）：sessionId 无效").code, "CHAT_DOUBAO_PROTOCOL");
+  // 豆包自己不带「豆包」前缀的裸词文案也不能回归。
+  assert.equal(describeChatError("输出连接中断").code, "CHAT_DOUBAO_EXIT");
+  assert.equal(describeChatError("协议错误：stopReason=end_turn").code, "CHAT_DOUBAO_PROTOCOL");
+});
+
+test("P1-2 含空格用户名完整脱敏（Windows / macOS / Linux）", () => {
+  const win = sanitizeDshDiagnostic(String.raw`C:\Users\John Doe\AppData\Local\x.log`);
+  assert.equal(win, String.raw`<home>\AppData\Local\x.log`);
+  const mac = sanitizeDshDiagnostic("/Users/John Doe/Library/Application Support/x.log");
+  assert.equal(mac, "<home>/Library/Application Support/x.log");
+  const linux = sanitizeDshDiagnostic("/home/John Doe/.local/share/x.log");
+  assert.equal(linux, "<home>/.local/share/x.log");
+  for (const value of [win, mac, linux]) assert.ok(!value.includes("Doe"), `${value} 不能残留用户名`);
+});
+
+test("P1-2 数据目录脱敏：不吞前序命令、裸目录/日志/锚点、自定义 dataDirs", () => {
+  const line = sanitizeDshDiagnostic(
+    String.raw`cmd: E:\dsh\bin\dsh.cmd --patch E:\Maltese2\data\dsh-chat\headless-credentials.yml`,
+  );
+  assert.ok(line.includes(String.raw`dsh.cmd --patch`), "不能吞掉前序命令");
+  assert.ok(line.includes(String.raw`<data>\dsh-chat\headless-credentials.yml`));
+  assert.ok(!line.includes("Maltese2"));
+
+  assert.equal(sanitizeDshDiagnostic(String.raw`E:\Maltese2\data\dsh-chat`), String.raw`<data>\dsh-chat`);
+  assert.equal(sanitizeDshDiagnostic(String.raw`E:\Maltese2\data\dsh-chat.log`), String.raw`<data>\dsh-chat.log`);
+
+  const app = sanitizeDshDiagnostic(String.raw`C:\Users\Alice\AppData\Roaming\com.maolouis.maltese\paths.log`);
+  assert.equal(app, String.raw`<data>\com.maolouis.maltese\paths.log`);
+  assert.ok(!app.includes("Alice"));
+  assert.equal(sanitizeDshDiagnostic(String.raw`E:\MalteseData\logs\run.log`), String.raw`<data>\MalteseData\logs\run.log`);
+
+  // options.dataDirs 只做精确前缀脱敏，不盲匹配所有 *\data\*。
+  assert.equal(
+    sanitizeDshDiagnostic(String.raw`E:\Maltese2\data\chat.db`, { dataDirs: [String.raw`E:\Maltese2\data`] }),
+    String.raw`<data>\chat.db`,
+  );
+  assert.equal(sanitizeDshDiagnostic(String.raw`E:\other\data\notes.txt`), String.raw`E:\other\data\notes.txt`);
+});
+
+test("P1-2 JSON 凭据脱敏与私有 ANSI CSI 剥离", () => {
+  const json = sanitizeDshDiagnostic(
+    JSON.stringify({ DEEPSEEK_API_KEY: "abc12345", apiKey: "xyz98765", authorization: "Basic dXNlcjpwYXNz" }),
+  );
+  assert.ok(!json.includes("abc12345"));
+  assert.ok(!json.includes("xyz98765"));
+  assert.ok(!json.includes("dXNlcjpwYXNz"));
+  assert.ok(json.includes("DEEPSEEK_API_KEY"));
+  assert.ok(json.includes("apiKey"));
+
+  const ansi = sanitizeDshDiagnostic("\u001b[?25lDSH 退出异常（1）\u001b[?25h");
+  assert.equal(ansi, "DSH 退出异常（1）");
+  assert.ok(!ansi.includes("\u001b"));
+});
+
+test("P1-3 sanitizeDshDiagnostic options：对象签名与旧数字参数兼容", () => {
+  const raw = "l1\nl2\nl3\nl4\nl5";
+  assert.equal(sanitizeDshDiagnostic(raw, 2), "l1\nl2");
+  assert.equal(sanitizeDshDiagnostic(raw, { maxLines: 2 }), "l1\nl2");
+  assert.equal(sanitizeDshDiagnostic(raw), "l1\nl2\nl3\nl4");
+
+  const limited = sanitizeDshDiagnostic("abcdefghijklmnopqrstuvwxyz", { maxChars: 10 });
+  assert.equal(limited.length, 10);
+  assert.ok(limited.endsWith("…"));
+  assert.equal(sanitizeDshDiagnostic("abcdef", { maxChars: 0 }), "");
+  assert.equal(sanitizeDshDiagnostic("abcdef", { maxLines: 0 }), "");
+});
+
+test("P1-4 DSH 内部优先级、.dsh 裸 stderr 兜底与死规则边界", () => {
+  // 写入失败必须优先于「patch not found」。
+  const write = describeChatError(String.raw`无法写入 DSH 凭据补丁：C:\tmp\patch.yml not found`);
+  assert.equal(write.code, "DSH_PATCH_WRITE_FAILED");
+
+  // 没有具体 DSH 码的 `.dsh\` 裸 stderr 也要兜底成 DSH_EXIT，并附带脱敏 detail。
+  const bare = describeChatError(String.raw`Error: ENOENT: open C:\Users\Alice\.dsh\profiles\headless\cordis.yml`);
+  assert.equal(bare.code, "DSH_EXIT");
+  assert.equal(typeof bare.detail, "string");
+  assert.ok(!bare.detail.includes("Alice"));
+  assert.ok(bare.detail.includes(String.raw`<home>\.dsh\profiles`));
+
+  // 具体码优先于兜底。
+  assert.equal(describeChatError("DSH 回复超时了，稍后再试一次。").code, "DSH_TIMEOUT");
+
+  // 无 DSH 上下文的「评论模型线程失败」不误中 DSH_WORKER_PANIC（豆包/本地同名文案）。
+  assert.equal(describeChatError("评论模型线程失败：task panicked").code, "CHAT_UNKNOWN");
+  assert.equal(describeChatError("豆包聊天线程失败：task panicked").code, "CHAT_UNKNOWN");
+  // DSH 专属前缀的「聊天线程失败」仍单独归 DSH_WORKER_PANIC。
+  assert.equal(describeChatError("聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
+});
+
+
