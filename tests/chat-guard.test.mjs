@@ -3,14 +3,17 @@ import test from "node:test";
 import {
   CHAT_BUSY_GRACE_MS,
   CHAT_MIN_REPLY_TOKENS,
+  DSH_DIAGNOSTIC_MAX_LINES,
   chatMaxTokens,
   chatTimeouts,
   clearChatBusy,
   describeChatError,
+  isDshErrorContext,
   isLikelyQueued,
   isQueueing,
   isTemplateRejection,
   markChatBusy,
+  sanitizeDshDiagnostic,
   shouldAbortStream,
   shouldPersistReply,
   shouldSkipProactiveForChat,
@@ -176,3 +179,159 @@ test("两个聊天入口并发：各自计时/取消互不影响", () => {
   assert.equal(takeCancelledForTest(idA), true);
   assert.equal(isCancelledForTest(idA), false, "取走后不残留");
 });
+
+test("T-19-S1 DSH 细分：缺凭据 / 找不到 CLI / 补丁缺失 / 补丁写入失败", () => {
+  // CLI 侧默认 deepseek-official 路由没有 DEEPSEEK_API_KEY：不再被吞成 CHAT_UNKNOWN。
+  const missing = describeChatError(
+    "DSH 退出异常（1）。\ndsh: MISSING_CREDENTIAL: no credential configured for deepseek-official",
+  );
+  assert.equal(missing.code, "DSH_MISSING_CREDENTIAL");
+  assert.match(missing.message, /DSH/);
+  assert.match(missing.message, /凭据/);
+  assert.equal(describeChatError("未配置 DEEPSEEK_API_KEY，无法调用默认官方路由。").code, "DSH_MISSING_CREDENTIAL");
+  assert.equal(describeChatError("deepseek-official 路由缺少凭据").code, "DSH_MISSING_CREDENTIAL");
+  // 只有错误码、没有 DSH 前缀的一行 stderr 也要认得。
+  assert.equal(describeChatError("MISSING_CREDENTIAL").code, "DSH_MISSING_CREDENTIAL");
+
+  // 桌宠 dsh_cli()：全路径 + 常见安装目录都没找到。
+  assert.equal(
+    describeChatError("没找到 DSH CLI。请安装 DeepSeek Harness，或设置环境变量 MALTESE_DSH_CLI 指向 dsh.cmd。").code,
+    "DSH_CLI_NOT_FOUND",
+  );
+  assert.equal(describeChatError("在 PATH 里没找到「dsh.cmd」，请检查安装。").code, "DSH_CLI_NOT_FOUND");
+  assert.equal(describeChatError("dsh.cmd not found in PATH").code, "DSH_CLI_NOT_FOUND");
+
+  // CLI 侧 --patch 指向的 overlay 缺失：Node 栈里的 failed to read overlay + ENOENT。
+  const patchMissing = describeChatError(
+    String.raw`Error: dsh: failed to read overlay C:\Users\Administrator\AppData\Roaming\com.maolouis.maltese\dsh-chat\headless-credentials.yml: ENOENT: no such file or directory`,
+  );
+  assert.equal(patchMissing.code, "DSH_PATCH_MISSING");
+  assert.match(patchMissing.message, /overlay/);
+
+  // credential_patch()：目录/补丁写不进去。
+  assert.equal(describeChatError("无法创建 DSH 聊天配置目录：拒绝访问。 (os error 5)").code, "DSH_PATCH_WRITE_FAILED");
+  assert.equal(describeChatError("无法写入 DSH 凭据补丁：EPERM: operation not permitted").code, "DSH_PATCH_WRITE_FAILED");
+});
+
+test("T-19-S1 DSH 细分：profile 不可写 / 会话失效 / spawn / 管道失败", () => {
+  const profile = describeChatError(
+    String.raw`EPERM: operation not permitted, open 'C:\Users\Administrator\.dsh\profiles\headless\cordis.yml'`,
+  );
+  assert.equal(profile.code, "DSH_PROFILE_UNWRITABLE");
+  assert.match(profile.message, /profile/);
+
+  assert.equal(
+    describeChatError('session "abc" does not exist; omit --session-id to start a new Session').code,
+    "DSH_SESSION_EXPIRED",
+  );
+  assert.equal(describeChatError("无法启动 DSH：系统找不到指定的文件。 (os error 2)").code, "DSH_SPAWN_FAILED");
+  assert.equal(describeChatError("无法读取 DSH 输出。").code, "DSH_PIPE_FAILED");
+  assert.equal(describeChatError("无法读取 DSH 错误输出。").code, "DSH_PIPE_FAILED");
+});
+
+test("T-19-S1 DSH 细分：超时 / 空 final / wait 失败 / 线程 panic / 退出兜底", () => {
+  assert.equal(describeChatError("DSH 回复超时了，稍后再试一次。").code, "DSH_TIMEOUT");
+  assert.equal(describeChatError("DSH 没有返回文字。").code, "DSH_EMPTY_FINAL");
+  assert.equal(describeChatError("等待 DSH 失败：The handle is invalid. (os error 6)").code, "DSH_WAIT_FAILED");
+  // DSH 的聊天线程入口固定以「聊天线程失败：」开头。
+  assert.equal(describeChatError("聊天线程失败：task 42 panicked at 'index out of bounds'").code, "DSH_WORKER_PANIC");
+  assert.equal(describeChatError("Error: 聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
+  assert.equal(describeChatError("DSH 视频评论：评论模型线程失败：task 7 panicked").code, "DSH_WORKER_PANIC");
+  // 未命中的 dsh: 报错与非零退出（stderr 为空）落到 DSH_EXIT。
+  assert.equal(describeChatError("DSH 退出异常（2）。").code, "DSH_EXIT");
+  assert.equal(describeChatError("dsh: INTERNAL_ERROR: unexpected turn_end without final").code, "DSH_EXIT");
+});
+
+test("T-19-S1 DSH 上下文：只认 DSH 专属词，通用词不算", () => {
+  assert.equal(isDshErrorContext("DSH 退出异常（1）"), true);
+  assert.equal(isDshErrorContext("dsh: MISSING_CREDENTIAL"), true);
+  assert.equal(isDshErrorContext("failed to read overlay: ENOENT"), true);
+  assert.equal(isDshErrorContext("session ... omit --session-id to start a new Session"), true);
+  assert.equal(isDshErrorContext(String.raw`C:\Users\x\.dsh\profiles\headless`), true);
+  assert.equal(isDshErrorContext("豆包 CLI 超过 45 秒没有回复"), false);
+  assert.equal(isDshErrorContext("已经开始输出后 45 秒没有新内容"), false);
+  assert.equal(isDshErrorContext("EPERM: operation not permitted"), false);
+});
+
+test("T-19-S1 诊断脱敏：密钥 / Bearer / 用户目录 / 数据目录 / 行数与 ANSI", () => {
+  const cleaned = sanitizeDshDiagnostic(
+    "\u001b[31mDEEPSEEK_API_KEY=sk-abcdef123456\u001b[0m\n" +
+      "Bearer abcdef1234567890\n" +
+      String.raw`C:\Users\Lewis\AppData\Local\x.log` +
+      "\n" +
+      String.raw`E:\Maltese2\data\dsh-chat\headless-credentials.yml` +
+      "\nline5",
+    4,
+  );
+  assert.ok(cleaned.includes("DEEPSEEK_API_KEY=<redacted>"));
+  assert.ok(!cleaned.includes("sk-abcdef123456"), "sk- 密钥要打码");
+  assert.ok(!cleaned.includes("abcdef1234567890"), "Bearer token 要打码");
+  assert.ok(cleaned.includes("Bearer <redacted>"));
+  assert.ok(cleaned.includes("<home>\\AppData\\Local\\x.log"));
+  assert.ok(!cleaned.includes("Lewis"), "用户名不能回显");
+  assert.ok(cleaned.includes("<data>\\dsh-chat\\headless-credentials.yml"));
+  assert.equal(cleaned.split("\n").length, DSH_DIAGNOSTIC_MAX_LINES);
+  assert.ok(!cleaned.includes("line5"));
+  assert.ok(!cleaned.includes("\u001b"), "ANSI 颜色码要清掉");
+
+  // 纯函数边界：空值 / 0 行 / CRLF 不炸。
+  assert.equal(sanitizeDshDiagnostic(null), "");
+  assert.equal(sanitizeDshDiagnostic(undefined), "");
+  assert.equal(sanitizeDshDiagnostic("x", 0), "");
+  assert.equal(sanitizeDshDiagnostic("a\r\nb\r\nc"), "a\nb\nc");
+});
+
+test("T-19-S1 诊断详情字段：仅 DSH 错误附带，且已脱敏、最多 4 行", () => {
+  const raw =
+    "DSH 退出异常（1）。\n" +
+    "DEEPSEEK_API_KEY=sk-live-abcdef123456 Authorization: Bearer abcdef1234567890\n" +
+    String.raw`patch: E:\Maltese2\data\dsh-chat\headless-credentials.yml` +
+    "\n" +
+    String.raw`C:\Users\Administrator\.dsh\profiles\headless\cordis.yml` +
+    "\n第 5 行不该出现";
+  const info = describeChatError(raw);
+  assert.equal(info.code, "DSH_EXIT");
+  assert.equal(typeof info.detail, "string");
+  assert.equal(info.detail.split("\n").length, DSH_DIAGNOSTIC_MAX_LINES);
+  assert.ok(info.detail.includes("DEEPSEEK_API_KEY=<redacted>"));
+  assert.ok(info.detail.includes("Authorization: <redacted>"));
+  assert.ok(!info.detail.includes("sk-live-abcdef123456"));
+  assert.ok(!info.detail.includes("abcdef1234567890"));
+  assert.ok(!info.detail.includes("Administrator"));
+  assert.ok(!info.detail.includes("第 5 行"));
+  // 旧字段仍在：调用方读取 code/message/raw 的契约不变。
+  assert.equal(info.raw, raw);
+  // 非 DSH 错误不附带 detail，保持旧返回结构。
+  assert.equal(describeChatError("401 unauthorized").detail, undefined);
+});
+
+test("T-19-S1 回归：DSH 规则不劫持本地模型 / 豆包 CLI 的既有错误码", () => {
+  const cases = [
+    ["已经开始输出后 45 秒没有新内容，已停止。", "CHAT_TIMEOUT"],
+    ["豆包已经输出了一部分，但 45 秒没有新内容，已停止。", "CHAT_DOUBAO_TIMEOUT"],
+    ["豆包这轮超过 240 秒还没答完，已经停止。", "CHAT_DOUBAO_TIMEOUT"],
+    ["豆包 CLI 超过 45 秒没有回复，已停止（常见原因：CLI 没登录）。", "CHAT_DOUBAO_TIMEOUT"],
+    ["没有返回正文（empty）", "CHAT_EMPTY"],
+    ["401 unauthorized", "CHAT_AUTH"],
+    ["403 forbidden", "CHAT_AUTH"],
+    ["连接不到本地模型服务（ECONNREFUSED）", "CHAT_BACKEND_DOWN"],
+    ["模型还没加载好（unloaded）", "CHAT_MODEL_NOT_READY"],
+    ["服务返回错误：500", "CHAT_BACKEND_ERROR"],
+    ["前面还有请求在跑，排队 240 秒还没轮到，已停止。", "CHAT_QUEUED"],
+    ["Bad Request: messages template invalid", "CHAT_BAD_REQUEST"],
+  ];
+  for (const [raw, code] of cases) {
+    assert.equal(describeChatError(raw).code, code, `${raw} 必须仍是 ${code}`);
+  }
+
+  // 通用词单独出现时不能触发任何 DSH 码。
+  assert.notEqual(describeChatError("session does not exist").code, "DSH_SESSION_EXPIRED");
+  assert.notEqual(describeChatError("EPERM: operation not permitted").code, "DSH_PROFILE_UNWRITABLE");
+  assert.notEqual(describeChatError("ENOENT: no such file or directory").code, "DSH_PATCH_MISSING");
+  assert.notEqual(describeChatError("评论模型线程失败：task panicked").code, "DSH_WORKER_PANIC");
+  assert.notEqual(describeChatError("豆包聊天线程失败：task panicked").code, "DSH_WORKER_PANIC");
+
+  // 豆包 ACP 的 sessionId 依旧走豆包协议码，不会被 DSH_SESSION_EXPIRED 抢走。
+  assert.equal(describeChatError("豆包 CLI ACP 协议错误（-32603）：sessionId 无效").code, "CHAT_DOUBAO_PROTOCOL");
+});
+

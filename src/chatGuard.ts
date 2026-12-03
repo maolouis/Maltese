@@ -111,9 +111,196 @@ export function isLikelyQueued(input: StreamAbortInput): boolean {
   return input.now - input.startedAt >= chatTimeouts(input.depth).firstTokenMs;
 }
 
-export type ChatErrorInfo = { code: string; message: string; raw: string };
+export type ChatErrorInfo = {
+  code: string;
+  message: string;
+  raw: string;
+  /** DSH 错误的脱敏诊断详情（最多 4 行）；其它后端不填，保持旧返回结构不变。 */
+  detail?: string;
+};
 
-const ERROR_MAP: Array<{ test: RegExp; code: string; message: string }> = [
+type ChatErrorRule = {
+  test: RegExp;
+  code: string;
+  message: string;
+  /** true = 这条规则只对 DSH 上下文生效，避免通用词劫持本地模型 / 豆包 CLI。 */
+  dshOnly?: boolean;
+};
+
+/**
+ * DSH 专属上下文：DSH 的报错有时只剩一行 stderr（`MISSING_CREDENTIAL`、
+ * `session ... does not exist`），必须靠这些专属词确认来源，否则「超时 / session /
+ * ENOENT / EPERM / 没有返回」这类通用词会把本地模型和豆包 CLI 的既有错误码抢走。
+ */
+const DSH_CONTEXT =
+  /\bDSH\b|dsh_chat|\.dsh[\\/]|dsh-chat|dsh\.cmd|DeepSeek Harness|MISSING_CREDENTIAL|DEEPSEEK_API_KEY|deepseek-(?:official|account)|headless-credentials|failed to read overlay|--session-id/i;
+
+/** 这条原始错误是否来自 DSH CLI / 桌宠 DSH 后端（T-19-S3 的日志与 UI 也可复用）。 */
+export function isDshErrorContext(raw: string): boolean {
+  return DSH_CONTEXT.test(raw);
+}
+
+/** 诊断详情最多保留的行数：与 Rust 侧「stderr 前 4 行」对齐。 */
+export const DSH_DIAGNOSTIC_MAX_LINES = 4;
+/** 诊断详情字符上限：防止整段 Node 栈把错误提示撑爆。 */
+export const DSH_DIAGNOSTIC_MAX_CHARS = 600;
+
+const ANSI_ESCAPE = /\u001b\[[0-9;]*[A-Za-z]/g;
+
+/**
+ * DSH 诊断脱敏（纯函数，T-19-S3 的「诊断详情」直接复用）：
+ * - 凭据：`DEEPSEEK_API_KEY=...`、`Bearer ...`、`sk-...`、JWT 一律打码；
+ * - 路径：Windows / macOS / Linux 用户目录 → `<home>`，数据目录 → `<data>`，
+ *   环境变量名保留、值换占位；
+ * - 只保留前 `maxLines` 行（默认 4）并截断超长内容。
+ */
+export function sanitizeDshDiagnostic(
+  raw: string | null | undefined,
+  maxLines: number = DSH_DIAGNOSTIC_MAX_LINES,
+): string {
+  if (raw === null || raw === undefined) return "";
+  const limit = Number.isFinite(maxLines) ? Math.max(0, Math.floor(maxLines)) : DSH_DIAGNOSTIC_MAX_LINES;
+  if (limit === 0) return "";
+  let text = String(raw).replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE, "");
+  text = text
+    .replace(/%USERPROFILE%/gi, "<home>")
+    .replace(/%APPDATA%/gi, "<appdata>")
+    .replace(/%LOCALAPPDATA%/gi, "<localappdata>")
+    .replace(/%TEMP%/gi, "<temp>")
+    .replace(/%TMP%/gi, "<temp>")
+    .replace(/\$env:(USERPROFILE|HOME)/gi, "<home>")
+    .replace(/\$env:(APPDATA|LOCALAPPDATA)/gi, "<appdata>");
+  text = text
+    .replace(/\b(DEEPSEEK_API_KEY|DEEPSEEK_KEY)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=<redacted>")
+    .replace(/\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[^\s,;]+/gi, "Authorization: <redacted>")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <redacted>")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "<redacted-key>")
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/g, "<redacted-token>")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1$2<redacted>",
+    );
+  text = text
+    .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n\s"'<>|]+/gi, "<home>")
+    .replace(/[A-Za-z]:([\\/])[^\r\n"'<>|]*?([\\/])dsh-chat([\\/])/gi, (_match: string, _driveSep: string, _beforeSep: string, sep: string) => `<data>${sep}dsh-chat${sep}`)
+    .replace(/(?:\/home|\/Users)\/[^\/\r\n\s"'<>|]+/g, "<home>");
+  const lines = text
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+    .slice(0, limit);
+  const joined = lines.join("\n");
+  return joined.length > DSH_DIAGNOSTIC_MAX_CHARS
+    ? `${joined.slice(0, DSH_DIAGNOSTIC_MAX_CHARS - 1)}…`
+    : joined;
+}
+
+/**
+ * DSH 细分错误（T-19-S1）：DSH CLI 与桌宠 DSH 后端的已知失败不再被吞成 CHAT_UNKNOWN。
+ * 除明确带 DSH 专属词的规则外（dshOnly 规则）一律要求 `isDshErrorContext`，
+ * 避免 `超时` / `session` / `ENOENT` / `EPERM` / `没有返回` 这类通用词劫持本地模型与豆包 CLI。
+ */
+const DSH_ERROR_RULES: ChatErrorRule[] = [
+  {
+    // CLI 侧：默认 deepseek-official 路由没有 DEEPSEEK_API_KEY，且未走账号路由。
+    test: /MISSING_CREDENTIAL|未配置[^\n]*DEEPSEEK_API_KEY|DEEPSEEK_API_KEY[^\n]*(?:未配置|未设置|缺失|missing|not set|not configured)|deepseek-official[^\n]*(?:credential|凭据|api.?key)/i,
+    code: "DSH_MISSING_CREDENTIAL",
+    message: "DSH 没拿到 DeepSeek 凭据：确认凭据补丁走的是账号路由（deepseek-account），或在 DSH 里重新登录 / 设置 DEEPSEEK_API_KEY。",
+    dshOnly: true,
+  },
+  {
+    // 桌宠 dsh_cli()：全路径与常见安装目录都没找到 dsh.cmd。
+    test: /没找到 DSH CLI|DSH CLI[^\n]*(?:没找到|未找到|找不到|not found|missing)|(?:没找到|找不到|未找到|not found|missing)[^\n]*dsh\.cmd|dsh\.cmd[^\n]*(?:not found|找不到|不存在|未找到)/i,
+    code: "DSH_CLI_NOT_FOUND",
+    message: "这台电脑没找到 DSH CLI：先安装 DeepSeek Harness，或用环境变量 MALTESE_DSH_CLI 指向 dsh.cmd，再到聊天设置点「检查 DSH」。",
+    dshOnly: true,
+  },
+  {
+    // CLI 侧：--patch 指向的 overlay 不存在（Node 栈里通常是 ENOENT + failed to read overlay）。
+    test: /failed to read overlay|ENOENT[^\n]*overlay|overlay[^\n]*ENOENT|(?:patch|overlay)[^\n]*(?:not found|missing|不存在|缺失)/i,
+    code: "DSH_PATCH_MISSING",
+    message: "DSH 的凭据补丁（overlay）缺失：删掉 <数据目录>\\dsh-chat\\headless-credentials.yml 后重开桌宠让它重写，或检查 MALTESE_DSH_CHAT_PATCH 指向的文件是否存在。",
+    dshOnly: true,
+  },
+  {
+    // credential_patch()：配置目录/补丁写不进去。
+    test: /无法创建 DSH 聊天配置目录|无法写入 DSH 凭据补丁|DSH[^\n]*(?:配置目录|凭据补丁)[^\n]*(?:无法|失败)/i,
+    code: "DSH_PATCH_WRITE_FAILED",
+    message: "DSH 凭据补丁写不进去：检查数据目录权限、是否多开或被杀软占用，然后重开桌宠再试。",
+    dshOnly: true,
+  },
+  {
+    // CLI 侧：~/.dsh/profiles 不可写 / 被占用（EPERM + .dsh/profiles 路径）。
+    test: /(?:EPERM|EACCES|permission denied|access denied|拒绝访问)[^\n]*(?:\.dsh[\\/]|profiles[\\/])|(?:\.dsh[\\/]profiles?|profiles[\\/]headless)[^\n]*(?:不可写|被占用|占用|locked|EPERM|EACCES|permission)/i,
+    code: "DSH_PROFILE_UNWRITABLE",
+    message: "DSH 的 headless profile 写不了：检查 %USERPROFILE%\\.dsh\\profiles 的权限、杀软占用和是否多开，处理完再重试。",
+    dshOnly: true,
+  },
+  {
+    // CLI 侧：旧 session 被清理/换机器；桌宠会自动换新会话再试一次，仍失败才显示。
+    test: /session[^\n]*(?:does not exist|not found|不存在|已失效|expired)|(?:does not exist|不存在|已失效|expired)[^\n]*session/i,
+    code: "DSH_SESSION_EXPIRED",
+    message: "DSH 会话不存在或已失效：桌宠会自动换新会话；仍失败就清掉聊天设置里的 DSH 会话后重试。",
+    dshOnly: true,
+  },
+  {
+    // run_once()：cmd.exe / dsh.cmd 起不来（含杀软拦截、Node 缺失）。
+    test: /无法启动 DSH|DSH[^\n]*(?:启动失败|spawn failed|failed to spawn)/i,
+    code: "DSH_SPAWN_FAILED",
+    message: "DSH 进程起不来：确认 dsh.cmd 能手动运行、Node 未被杀软拦截；仍失败就检查安全软件隔离区。",
+    dshOnly: true,
+  },
+  {
+    // run_once()：stdout/stderr 管道拿不到。
+    test: /无法读取 DSH 输出|无法读取 DSH 错误输出|DSH[^\n]*输出[^\n]*(?:无法读取|读取失败)/i,
+    code: "DSH_PIPE_FAILED",
+    message: "DSH 的输出管道读不到：先点「重试」；反复出现就结束多余进程、检查杀软后重启桌宠。",
+    dshOnly: true,
+  },
+  {
+    // dsh_chat.rs 的 120 秒总超时。
+    test: /DSH[^\n]*(?:回复)?超时|DSH[^\n]*(?:timeout|timed out)/i,
+    code: "DSH_TIMEOUT",
+    message: "DSH 这次 120 秒内没回完，已停止（进程已杀掉）。可以点「重试」；冷启动慢就稍后再发。",
+    dshOnly: true,
+  },
+  {
+    // 退出码 0 但 final.text 为空。
+    test: /DSH 没有返回文字|DSH[^\n]*没有返回(?:文字|正文|内容)|final[^\n]*(?:empty|为空)/i,
+    code: "DSH_EMPTY_FINAL",
+    message: "DSH 跑完了但没给正文：可能模型路由还在初始化，可以点「重试」或换本地模型。",
+    dshOnly: true,
+  },
+  {
+    // try_wait 的 IO 失败。
+    test: /等待 DSH 失败|DSH[^\n]*wait[^\n]*(?:failed|失败)/i,
+    code: "DSH_WAIT_FAILED",
+    message: "等待 DSH 进程时系统调用失败：重启桌宠再试；反复出现请记录错误码反馈。",
+    dshOnly: true,
+  },
+  {
+    // spawn_blocking 的线程 panic：DSH 聊天入口固定以「聊天线程失败：」开头；
+    // 豆包同名字样是「豆包聊天线程失败」，前面多了「豆包」，不会被这条吃掉。
+    test: /(?:^|[:\n])\s*聊天线程失败[：:]/,
+    code: "DSH_WORKER_PANIC",
+    message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
+  },
+  {
+    // 视频评论复用同一条 DSH 通路；该字样豆包也会用，必须有 DSH 上下文才算。
+    test: /评论模型线程失败[：:]/,
+    code: "DSH_WORKER_PANIC",
+    message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
+    dshOnly: true,
+  },
+  {
+    // 兜底：非零退出但 stderr 为空，或 stderr 是未识别的 `dsh:` 报错。
+    test: /dsh:\s|DSH\s*退出异常|DSH CLI (?:异常退出|提前结束)/i,
+    code: "DSH_EXIT",
+    message: "DSH CLI 异常退出（退出码与 stderr 前 4 行已记录）。可以点「重试」；反复出现就检查 DSH 安装与登录状态。",
+  },
+];
+
+const ERROR_MAP: ChatErrorRule[] = [
   // 豆包 CLI 后端（T-16）：错误文案由 Rust 侧生成，这里再补一句「下一步怎么做」。
   { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
@@ -126,6 +313,8 @@ const ERROR_MAP: Array<{ test: RegExp; code: string; message: string }> = [
   // 必须落到下面的 CHAT_TIMEOUT，不能被这条豆包规则抢走。
   { test: /豆包 CLI 超过|豆包这轮超过|豆包 CLI 没有回复|豆包 CLI 没有输出|豆包已经输出/i, code: "CHAT_DOUBAO_TIMEOUT", message: "豆包 CLI 这次没在限定时间内回话，已经停止（进程已杀掉），已经生成的部分会保留。可以点「重试」；连续出现就到设置里点「检查 CLI」看登录状态。" },
   { test: /豆包 CLI 出错/i, code: "CHAT_DOUBAO_ERROR", message: "豆包 CLI 这次返回错误（原因已记录到控制台），可以点「重试」，或换个模型/后端。" },
+  // T-19-S1：DSH 细分错误（全部 dshOnly 规则都要求 DSH 上下文才生效）。
+  ...DSH_ERROR_RULES,
   { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /排队|模型忙|一直忙|单槽位/i, code: "CHAT_QUEUED", message: "前面还有请求在跑，这次排队太久没轮到（已停止）。可以稍后再发，或调浅思考。" },
   { test: /(?:^|:\s*)已停止/, code: "CHAT_STOPPED", message: "已停止生成。想继续可以点「重试」或再说一句。" },
@@ -151,8 +340,16 @@ export function describeChatError(error: unknown): ChatErrorInfo {
             return String(error);
           }
         })();
+  const dshContext = isDshErrorContext(raw);
   for (const item of ERROR_MAP) {
-    if (item.test.test(raw)) return { code: item.code, message: item.message, raw };
+    // dshOnly 规则只在确认是 DSH 的报错时参与匹配，绝不让通用词劫持本地模型 / 豆包 CLI。
+    if (item.dshOnly && !dshContext) continue;
+    if (item.test.test(raw)) {
+      const info: ChatErrorInfo = { code: item.code, message: item.message, raw };
+      // DSH 码附带脱敏后的前 4 行诊断，供 UI 折叠展示；其它后端保持原返回结构。
+      if (item.code.startsWith("DSH_")) info.detail = sanitizeDshDiagnostic(raw);
+      return info;
+    }
   }
   return { code: "CHAT_UNKNOWN", message: "模型这次没能回答（已记录原因），可以点「重试」再试一次。", raw };
 }
