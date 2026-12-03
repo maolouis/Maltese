@@ -46,6 +46,7 @@
 | T-28 | GIF 镜像选项：设置里新增桌宠 GIF 水平镜像 | 想让素材朝向和真实动作一致时无法调整 | 待做 | `src/PetGifRotationSettings.tsx` + GIF 渲染 | 主人 2026-11-28 提出。当前只有 Bongo 的 `bongoMirror`，桌宠 GIF 没有镜像配置；需确认镜像是否只影响显示、不影响点击热区 |
 | T-29 | 表情轮播快捷打开目录：在表情轮播里加按钮，一键跳到 GIF 存储路径 | 想替换或整理 GIF 时要手动找目录 | 待做 | `src/PetGifRotationSettings.tsx` + 路径命令 | 主人 2026-11-28 提出。当前设置页没有打开目录入口；需区分内置素材目录和自定义 GIF 目录，避免把安装目录暴露成可写入口 |
 | T-30 | 状态与气泡文本融合的 GIF 轮播解耦：按状态和气泡文字共同影响轮播的逻辑要独立成模块 | 轮播逻辑和气泡文案耦合，改一处容易影响另一处 | 待做 | `src/petGifRotation.ts` + 气泡文本 | 主人 2026-11-28 提出。`petGifRotation.ts` 已是独立模块，但「气泡文字影响轮播」尚未实现，需先确认产品口径再拆接口 |
+| T-31 | 关系插件：关系连接上的双方各自看到对方小狗的状态，可加入群组聊天，并支持喝水 / 下班 / 起立提醒；服务器采用长丰云方案 | 目前只有单机桌宠，没有双人关系和群组场景 | 待做（预研，最高优先） | 新增关系插件 + 服务端（长丰云）+ 消息推送；复用现有桌宠状态与气泡能力 | 主人 2026-12-02 提出，优先级最高，先由预研出方案再排期。范围：好友 / 关系绑定与鉴权、双方小狗状态同步（只同步状态，不同步聊天正文）、群组与群聊、定时提醒（喝水 / 下班 / 起立，支持自定义时间与免打扰）、离线与重连。依赖 T-20 公开服务器方案；长丰云的具体产品形态、配额与成本待预研确认。预研文档计划 `docs/research-relationship-plugin.md` |
 
 ## 后续风险（T-16 审查发现，P2 · 不阻塞上线）
 
@@ -54,6 +55,15 @@
 | T-22 | `AcpTurn` 缺显式 `session/load` 回放边界 | 历史回放与当前轮次的边界依赖约定，极端会话可能把旧内容带进当前轮 | 待做 | `src-tauri/src/doubao_acp.rs`（`AcpTurn`） | 2026-12-02 T-16 框架审查发现；建议补显式边界校验与回归用例 |
 | T-23 | Rust 侧 240s 与前端 300s 总超时不一致 | 两端对「多久算超时」口径不同，界面状态可能与实际终止点错位 | 待做 | `src-tauri/src/doubao_stream.rs` / `doubao_chat.rs` / `src/PetChat.tsx` | 同上；建议收成单一常量，或前端从后端读取上限 |
 | T-24 | `CHAT_CANCELS` 进程级 `HashSet` 无 TTL | 长时间运行后取消标记只增不减，可能误伤同 id 的后续请求，并缓慢占用内存 | 待做 | `src-tauri/src/doubao_stream.rs`（`CHAT_CANCELS`） | 同上；建议加 TTL 或按请求生命周期清理 |
+
+## 阶段 C 审查 P2（c8efdb1 · 不阻断本次验收）
+
+| 编号 | 风险 | 影响 | 当前状态 | 归属模块 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| C-P2-1 | `schedulePostFirstFrameMigration` 丢弃 `blocked` / `localOnly` / `pendingConfirmation` 结果，只保留异常日志 | 迁移失败状态对 UI 与诊断不可见，用户只看到「没反应」 | 待做 | `src/stateMigrationClient.ts:737-755` | 2026-12-02 阶段 C 独立复核发现，来源 `c8efdb1`；不影响本次验收 |
+| C-P2-2 | 永久 `not_adopted` / `stale_*` 拒绝仍按 300ms 无限重试，无退避、上限或熔断 | 持续空转与日志噪声，异常场景无法自愈 | 待做 | `src/stateSyncDomainController.ts:51,82-109,149-152` | 同上 |
+| C-P2-3 | 桥二次安装只检查 `authorization` 是否存在，未再次校验四字段非空 | 异常调用可能覆盖有效 capability | 待做 | `src/stateSyncBridge.ts:729-733` | 同上 |
+| C-P2-4 | legacy adopt 分支未校验 `input.process_epoch == self.process_epoch` | 错误 caller 可能覆盖同一 `clientId` 的授权 | 待做 | `src-tauri/src/migration_coordinator.rs:1513-1537` | 同上；条件性 P1 的开关风险见 [releases/phase-c-c8efdb1-notes.md](releases/phase-c-c8efdb1-notes.md) |
 
 ## 已评估 · 暂不实现
 
