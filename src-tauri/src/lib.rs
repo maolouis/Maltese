@@ -3379,6 +3379,50 @@ const BUBBLE_WINDOW_LABEL: &str = "bubble";
 // 气泡窗口的内容缓存：窗口冷启动/事件早于监听器注册时，前端可以主动补取。
 static BUBBLE_PAYLOAD: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
+// T25-1：云朵气泡上一次实测尺寸（mode/width/height）。下一条消息先用它落位，
+// 不再先按 300×180 显示、等前端量高后再收缩一次。
+static BUBBLE_LAST_SIZE: std::sync::Mutex<Option<(String, f64, f64)>> =
+    std::sync::Mutex::new(None);
+
+fn bubble_last_size(mode: &str) -> Option<(f64, f64)> {
+    let guard = BUBBLE_LAST_SIZE.lock().ok()?;
+    guard.as_ref().and_then(|(cached_mode, width, height)| {
+        (cached_mode.as_str() == mode).then_some((*width, *height))
+    })
+}
+
+fn store_bubble_last_size(mode: &str, width: f64, height: f64) {
+    if let Ok(mut guard) = BUBBLE_LAST_SIZE.lock() {
+        *guard = Some((mode.to_string(), width, height));
+    }
+}
+
+// T25-2：可见前测量握手。emit 内容后等前端量完高度（`pet_bubble_ready`），
+// 收到后只落位一次再 show；120ms 等不到就按缓存/默认高度回退。
+static BUBBLE_READY_SLOT: std::sync::Mutex<Option<(u64, tokio::sync::oneshot::Sender<f64>)>> =
+    std::sync::Mutex::new(None);
+static BUBBLE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+// T25-2：最近一次气泡落在小狗哪一侧，供「先 emit 后落位」的 payload 填 side。
+static BUBBLE_LAST_SIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// T25-2 回退开关：设置 `MALTESE_BUBBLE_HANDSHAKE=0` 即回到「先 show 再 resize」的旧路径。
+fn bubble_handshake_enabled() -> bool {
+    !matches!(
+        env::var("MALTESE_BUBBLE_HANDSHAKE").ok().as_deref(),
+        Some("0")
+    )
+}
+
+fn bubble_last_side() -> Option<String> {
+    BUBBLE_LAST_SIDE.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn store_bubble_side(side: &str) {
+    if let Ok(mut guard) = BUBBLE_LAST_SIDE.lock() {
+        *guard = Some(side.to_string());
+    }
+}
+
 // 在小狗侧边显示气泡（mode: "hover" 互动面板 / "cloud" 云朵消息框 / "menu" 右键菜单）。
 // 独立 `bubble` 透明窗口承载浮层后，主窗口完全不需要缩放或移动，从根源上消除
 // Windows WebView2 DirectComposition 扩窗引起的「左上角重影闪动」。
@@ -3406,14 +3450,42 @@ async fn show_pet_bubble(
         let _ = main.show();
     }
 
+    // T25-4：缩边/位移动画没落定时先等，最多 350ms；超时用当前锚点并留日志便于复现。
+    // 唤醒动画 320ms，这段等待刚好覆盖；等不到也不阻塞气泡出现。
+    if read_window_state().is_tucked || POSITION_ANIMATING.load(Ordering::SeqCst) {
+        let started = Instant::now();
+        let mut settled = false;
+        while started.elapsed() < Duration::from_millis(350) {
+            if !read_window_state().is_tucked && !POSITION_ANIMATING.load(Ordering::SeqCst) {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !settled {
+            eprintln!(
+                "BUBBLE_DEFERRED_TIMEOUT mode={mode} waitedMs={}",
+                started.elapsed().as_millis()
+            );
+        }
+    }
+
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
-    let desired = match mode.as_str() {
-        "hover" => LogicalSize::new(300.0, 500.0),
-        "menu" => LogicalSize::new(240.0, 232.0),
-        _ => LogicalSize::new(300.0, 180.0),
+    // T25-1：云朵优先用上次实测高度；已可见时不再按 180 重落位（等前端一次 resize 到位）。
+    let is_cloud = mode == "cloud";
+    let visible_before = bubble.is_visible().unwrap_or(false);
+    let (mut width, mut height, skip_place) = match mode.as_str() {
+        "hover" => (300.0, 500.0, false),
+        "menu" => (240.0, 232.0, false),
+        _ => match bubble_last_size("cloud") {
+            Some((width, height)) if visible_before => (width, height, true),
+            Some((width, height)) => (width, height, false),
+            None => (300.0, 180.0, false),
+        },
     };
 
-    let side = place_bubble_near_main(&app, &bubble, &main, desired)?;
+    let request_id = BUBBLE_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let side_before = bubble_last_side();
     let payload = json!({
         "mode": mode,
         "title": title,
@@ -3423,12 +3495,60 @@ async fn show_pet_bubble(
         "bubbleKind": bubble_kind,
         "todoTitle": todo_title,
         "currentPage": current_page,
-        "side": side,
+        "side": side_before,
+        "requestId": request_id,
     });
+    // T25-2：先注册测量槽，再 emit；否则前端很快返回时可能撞上「槽还没写」的竞态。
+    let mut measured: Option<f64> = None;
+    let ready_receiver = if is_cloud && bubble_handshake_enabled() {
+        let (sender, receiver) = tokio::sync::oneshot::channel::<f64>();
+        if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
+            *slot = Some((request_id, sender));
+        }
+        Some(receiver)
+    } else {
+        None
+    };
+
     if let Ok(mut cached) = BUBBLE_PAYLOAD.lock() {
         *cached = Some(payload.clone());
     }
     let _ = bubble.emit("pet-bubble-content", payload);
+
+    // 云朵先 emit、等前端量高（`pet_bubble_ready`），只落位一次再 show；
+    // 120ms 等不到就回退到缓存/默认高度，前端随后用 resize 兜底一次。
+    if let Some(receiver) = ready_receiver {
+        match tokio::time::timeout(Duration::from_millis(120), receiver).await {
+            Ok(Ok(value)) => measured = Some(value.clamp(120.0, 640.0)),
+            _ => {
+                if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
+                    if slot.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                        *slot = None;
+                    }
+                }
+                eprintln!(
+                    "BUBBLE_READY_TIMEOUT mode={mode} requestId={request_id} fallbackHeight={height}"
+                );
+            }
+        }
+    }
+    if let Some(value) = measured {
+        width = 300.0;
+        height = value;
+    }
+
+    // 可见且在等测量时先不落位，量到高度后只调整这一次；不可见时落位后才 show。
+    if !skip_place || measured.is_some() {
+        let side =
+            place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+        let side_changed = side_before.as_deref() != Some(side);
+        store_bubble_side(side);
+        // 高度变化可能把气泡翻到另一侧：把最终 side 发给前端，尾巴方向才不会停在旧侧。
+        if side_changed {
+            let _ = bubble.emit("pet-bubble-side", json!({ "side": side }));
+        }
+    }
+
     bubble.show().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -3441,8 +3561,36 @@ async fn resize_pet_bubble(app: AppHandle, width: f64, height: f64) -> Result<()
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
     let width = width.clamp(220.0, 420.0);
     let height = height.clamp(120.0, 640.0);
-    let _ = place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+    // T25-1：记下这次实测尺寸，下一条云朵先用它落位，不再先回到 180。
+    store_bubble_last_size("cloud", width, height);
+    let side_before = bubble_last_side();
+    let side = place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+    store_bubble_side(side);
+    // 高度变化可能把气泡翻到另一侧：把最终 side 告诉前端，尾巴方向才不会停在旧侧。
+    if side_before.as_deref() != Some(side) {
+        let _ = bubble.emit("pet-bubble-side", json!({ "side": side }));
+    }
     Ok(())
+}
+
+/// T25-2：气泡前端量好云朵高度后的回调。`true` 表示这次握手被接纳，
+/// native 会立刻完成唯一一次落位并 show；`false` 表示已超时/不匹配，
+/// 前端应改用 `resize_pet_bubble` 兜底。
+#[tauri::command]
+fn pet_bubble_ready(request_id: u64, height: f64) -> bool {
+    let Ok(mut slot) = BUBBLE_READY_SLOT.lock() else {
+        return false;
+    };
+    match slot.take() {
+        Some((pending_id, sender)) if pending_id == request_id => {
+            let _ = sender.send(height);
+            true
+        }
+        other => {
+            *slot = other;
+            false
+        }
+    }
 }
 
 /// 设置气泡尺寸并贴到小狗旁边：优先右侧，放不下翻左侧；上下空间不够就翻面。
@@ -3485,11 +3633,6 @@ fn place_bubble_near_main(
     };
     let max_x = (safe.right - bubble_width).max(safe.left);
     let x = raw_x.clamp(safe.left, max_x);
-    let side = if x + bubble_width / 2 < main_x + main_w / 2 {
-        "left"
-    } else {
-        "right"
-    };
 
     let vertical = expanded_panel_vertical(
         main_y,
@@ -3510,6 +3653,25 @@ fn place_bubble_near_main(
     set_window_rect_atomic(bubble, x, y, desired.width, desired.height, scale)?;
     // 任务栏（含自动隐藏浮出）可能盖住底部：统一夹进 safe rect。
     let _ = clamp_window_above_taskbar(bubble);
+    // T25-5：clamp 可能改变 x；side 必须按 clamp 后的最终矩形重算，
+    // 否则任务栏把气泡推回另一侧时，云朵尾巴还停在旧方向。
+    let side = match (bubble.outer_position(), bubble.outer_size()) {
+        (Ok(position), Ok(size)) => {
+            let final_width = size.width as i32;
+            if position.x + final_width / 2 < main_x + main_w / 2 {
+                "left"
+            } else {
+                "right"
+            }
+        }
+        _ => {
+            if x + bubble_width / 2 < main_x + main_w / 2 {
+                "left"
+            } else {
+                "right"
+            }
+        }
+    };
     Ok(side)
 }
 
@@ -3700,16 +3862,18 @@ fn clamp_window_above_taskbar(window: &tauri::WebviewWindow) -> bool {
     );
     let resized = width != size.width as i32 || height != size.height as i32;
     let moved = x != position.x || y != position.y;
-    if resized {
-        let _ = window.set_size(tauri::Size::Physical(PhysicalSize::new(
-            width as u32,
-            height as u32,
-        )));
-    }
-    if moved {
-        let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-    }
     if moved || resized {
+        // T25-5：位置 + 尺寸一次 SetWindowPos 写完。分两次 set_size / set_position
+        // 会先出现「新尺寸 + 旧位置」的中间帧，任务栏浮出时看起来就是跳一下。
+        let scale = monitor.scale_factor();
+        let _ = set_window_rect_atomic(
+            window,
+            x,
+            y,
+            width as f64 / scale,
+            height as f64 / scale,
+            scale,
+        );
         eprintln!(
             "[taskbar] clamp {} -> ({x},{y}) {width}x{height} safe=({},{},{},{})",
             window.label(),
@@ -3720,6 +3884,23 @@ fn clamp_window_above_taskbar(window: &tauri::WebviewWindow) -> bool {
         );
     }
     moved || resized
+}
+
+/// 窗口当前矩形是否和任一条任务栏相交：只有被盖住才需要上移。
+/// T25-5：500ms watcher 先判相交再 clamp，避免对已经避让好的窗口反复调用。
+fn window_intersects_taskbar(window: &tauri::WebviewWindow) -> bool {
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return false;
+    };
+    let rect = ScreenRect::new(
+        position.x,
+        position.y,
+        position.x + size.width as i32,
+        position.y + size.height as i32,
+    );
+    taskbar_rects()
+        .iter()
+        .any(|taskbar| rect.intersect(*taskbar).is_some())
 }
 
 static TASKBAR_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -3761,7 +3942,8 @@ fn start_taskbar_watch(app: AppHandle) {
         thread::sleep(Duration::from_millis(500));
         for label in [BUBBLE_WINDOW_LABEL, "pinned"] {
             if let Some(window) = app.get_webview_window(label) {
-                if window.is_visible().unwrap_or(false) {
+                // T25-5：只在任务栏真的盖住窗口时才上移；避让完成后不再每 500ms 重夹一次。
+                if window.is_visible().unwrap_or(false) && window_intersects_taskbar(&window) {
                     clamp_window_above_taskbar(&window);
                 }
             }
@@ -3769,7 +3951,7 @@ fn start_taskbar_watch(app: AppHandle) {
         // 主岛只在「展开面板 / 浮层打开」时跟着上移，收起的小狗不因为任务栏浮出而乱动。
         if ISLAND_EXPANDED.load(Ordering::SeqCst) || OVERLAY_ACTIVE.load(Ordering::SeqCst) {
             if let Some(island) = app.get_webview_window(WINDOW_LABEL) {
-                if island.is_visible().unwrap_or(false) {
+                if island.is_visible().unwrap_or(false) && window_intersects_taskbar(&island) {
                     clamp_window_above_taskbar(&island);
                 }
             }
@@ -7646,6 +7828,7 @@ pub fn run() {
             desktop_extras::get_pressed_keys,
             show_pet_bubble,
             resize_pet_bubble,
+            pet_bubble_ready,
             get_pet_bubble_payload,
             hide_pet_bubble,
             lock_island_corner,
