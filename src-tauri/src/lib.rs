@@ -3378,6 +3378,24 @@ const BUBBLE_WINDOW_LABEL: &str = "bubble";
 // 气泡窗口的内容缓存：窗口冷启动/事件早于监听器注册时，前端可以主动补取。
 static BUBBLE_PAYLOAD: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
+// T25-1：云朵气泡上一次实测尺寸（mode/width/height）。下一条消息先用它落位，
+// 不再先按 300×180 显示、等前端量高后再收缩一次。
+static BUBBLE_LAST_SIZE: std::sync::Mutex<Option<(String, f64, f64)>> =
+    std::sync::Mutex::new(None);
+
+fn bubble_last_size(mode: &str) -> Option<(f64, f64)> {
+    let guard = BUBBLE_LAST_SIZE.lock().ok()?;
+    guard.as_ref().and_then(|(cached_mode, width, height)| {
+        (cached_mode.as_str() == mode).then_some((*width, *height))
+    })
+}
+
+fn store_bubble_last_size(mode: &str, width: f64, height: f64) {
+    if let Ok(mut guard) = BUBBLE_LAST_SIZE.lock() {
+        *guard = Some((mode.to_string(), width, height));
+    }
+}
+
 // 在小狗侧边显示气泡（mode: "hover" 互动面板 / "cloud" 云朵消息框 / "menu" 右键菜单）。
 // 独立 `bubble` 透明窗口承载浮层后，主窗口完全不需要缩放或移动，从根源上消除
 // Windows WebView2 DirectComposition 扩窗引起的「左上角重影闪动」。
@@ -3406,10 +3424,14 @@ async fn show_pet_bubble(
     }
 
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
+    // T25-1：云朵优先用上次实测高度；首次仍按 300×180，之后不再先缩回 180 再长高。
     let desired = match mode.as_str() {
         "hover" => LogicalSize::new(300.0, 500.0),
         "menu" => LogicalSize::new(240.0, 232.0),
-        _ => LogicalSize::new(300.0, 180.0),
+        _ => {
+            let (width, height) = bubble_last_size("cloud").unwrap_or((300.0, 180.0));
+            LogicalSize::new(width, height)
+        }
     };
 
     let side = place_bubble_near_main(&app, &bubble, &main, desired)?;
@@ -3440,6 +3462,8 @@ async fn resize_pet_bubble(app: AppHandle, width: f64, height: f64) -> Result<()
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
     let width = width.clamp(220.0, 420.0);
     let height = height.clamp(120.0, 640.0);
+    // T25-1：记下这次实测尺寸，下一条云朵先用它落位，不再先回到 180。
+    store_bubble_last_size("cloud", width, height);
     let _ = place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
     Ok(())
 }
