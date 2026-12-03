@@ -19,6 +19,7 @@ mod paths;
 mod system_fonts;
 mod webview_profile_guard;
 mod usage;
+mod orca_monitor;
 mod local_chat;
 mod icons;
 mod lyrics;
@@ -7857,6 +7858,9 @@ pub fn run() {
             usage::usage_record,
             usage::usage_summary,
             usage::usage_clear,
+            orca_monitor::orca_monitor_approvals,
+            orca_monitor::orca_monitor_desktop_summary,
+            orca_monitor::orca_monitor_usage,
             data_directory_info,
             open_data_directory,
             get_media_state,
