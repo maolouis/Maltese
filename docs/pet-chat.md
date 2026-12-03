@@ -126,18 +126,19 @@
 
 - 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
 - 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`；设置里点「检查 CLI」可以看到版本与登录状态（实测 `doubao 2.38.4`）。
-- 启动命令是 `doubao acp serve --permission-mode default`：握手后按 `session/load` 续会话，`session/set_config_option` 传模型与推理强度。模型名留空表示用 CLI 默认；推理强度可选「跟随 CLI / 浅 / 深 / 最大」（对应 `low` / `high` / `max`）。
+- 启动命令是 `doubao acp serve --permission-mode default`：`session/new` / `session/load` 后调用 `session/set_config_option` 传模型与推理强度；切换模型时刷新 ACP 配置。模型名留空表示用 CLI 默认；推理强度可选「跟随 CLI / 浅 / 中 / 深 / 很高 / 最大」（对应 `low` / `medium` / `high` / `xhigh` / `max`，空串 = 不设置）。
 - 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
 - 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
 - 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
-- 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。
+- 小狗人设：聊天头部可选「跟随当前形象（默认）/ 小白 / 小鸡毛 / 双狗 / 纯助手（关闭人设）」。关闭时前端传 `assistant` 哨兵，豆包 CLI、DSH、本地模型三个后端统一切纯助手 system prompt，不再拼小狗后缀或贴纸指令；默认 follow 保持原角色。选择按发送这一刻读取，存 `localStorage` 的 `maltese-dog-persona`。
+- 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
 
-> 状态：T-16 的实现提交是 `8466733` + `65db433`（分支 `maolouis/t16-acp-history-fix`），当前 `refactor/external-resources` 还未合入；功能 QA 与框架审查已通过，发布仍走独立发版流程。
+> 状态：T-16 的初版接入为 `8466733` + `65db433`；2.0.8 又合入 `15e70f1` / `79d73af`（五档强度、模型快捷区、小狗人设开关），以及 T-19-S1 `aecde73`、T-25 `49c7e16`。当前 `main` 已包含这些提交，发布走独立发版流程。
 
 ## 形象与聊天提示词
 
 - `src/petCharacters.ts` 是前端唯一的形象来源，`usePetCharacter()` 将当前选择同步到聊天组件。
-- `src-tauri/src/dsh_chat.rs`、`local_chat.rs`（以及 T-16 分支的 `doubao_chat.rs`）各自根据 `character` 生成 system prompt；未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
+- `src-tauri/src/dsh_chat.rs`、`local_chat.rs`、`doubao_chat.rs` 都根据 `character` 生成 system prompt；关闭小狗人设时前端传 `assistant` 哨兵，三个后端统一走纯助手提示词。未知值回退到小白，避免旧客户端或异常调用导致聊天不可用。
 
 ## 配置覆盖
 
