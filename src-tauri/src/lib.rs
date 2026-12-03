@@ -3497,19 +3497,26 @@ async fn show_pet_bubble(
         "side": side_before,
         "requestId": request_id,
     });
+    // T25-2：先注册测量槽，再 emit；否则前端很快返回时可能撞上「槽还没写」的竞态。
+    let mut measured: Option<f64> = None;
+    let ready_receiver = if is_cloud && bubble_handshake_enabled() {
+        let (sender, receiver) = tokio::sync::oneshot::channel::<f64>();
+        if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
+            *slot = Some((request_id, sender));
+        }
+        Some(receiver)
+    } else {
+        None
+    };
+
     if let Ok(mut cached) = BUBBLE_PAYLOAD.lock() {
         *cached = Some(payload.clone());
     }
     let _ = bubble.emit("pet-bubble-content", payload);
 
-    // T25-2：云朵先 emit、等前端量高（`pet_bubble_ready`），只落位一次再 show；
+    // 云朵先 emit、等前端量高（`pet_bubble_ready`），只落位一次再 show；
     // 120ms 等不到就回退到缓存/默认高度，前端随后用 resize 兜底一次。
-    let mut measured: Option<f64> = None;
-    if is_cloud && bubble_handshake_enabled() {
-        let (sender, receiver) = tokio::sync::oneshot::channel::<f64>();
-        if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
-            *slot = Some((request_id, sender));
-        }
+    if let Some(receiver) = ready_receiver {
         match tokio::time::timeout(Duration::from_millis(120), receiver).await {
             Ok(Ok(value)) => measured = Some(value.clamp(120.0, 640.0)),
             _ => {
@@ -3625,11 +3632,6 @@ fn place_bubble_near_main(
     };
     let max_x = (safe.right - bubble_width).max(safe.left);
     let x = raw_x.clamp(safe.left, max_x);
-    let side = if x + bubble_width / 2 < main_x + main_w / 2 {
-        "left"
-    } else {
-        "right"
-    };
 
     let vertical = expanded_panel_vertical(
         main_y,
@@ -3650,6 +3652,25 @@ fn place_bubble_near_main(
     set_window_rect_atomic(bubble, x, y, desired.width, desired.height, scale)?;
     // 任务栏（含自动隐藏浮出）可能盖住底部：统一夹进 safe rect。
     let _ = clamp_window_above_taskbar(bubble);
+    // T25-5：clamp 可能改变 x；side 必须按 clamp 后的最终矩形重算，
+    // 否则任务栏把气泡推回另一侧时，云朵尾巴还停在旧方向。
+    let side = match (bubble.outer_position(), bubble.outer_size()) {
+        (Ok(position), Ok(size)) => {
+            let final_width = size.width as i32;
+            if position.x + final_width / 2 < main_x + main_w / 2 {
+                "left"
+            } else {
+                "right"
+            }
+        }
+        _ => {
+            if x + bubble_width / 2 < main_x + main_w / 2 {
+                "left"
+            } else {
+                "right"
+            }
+        }
+    };
     Ok(side)
 }
 
