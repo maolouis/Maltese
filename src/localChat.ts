@@ -1,12 +1,15 @@
 export type ChatBackend = "dsh" | "local" | "doubao";
 
-/** 豆包 CLI（ACP）真正支持的推理强度；空串 = 不设置，跟随 CLI 自己的默认。 */
-export type DoubaoEffort = "" | "low" | "high" | "max";
+/** 豆包 CLI（ACP）真正支持的推理强度；空串 = 不设置，跟随 CLI 自己的默认。
+ * 2.38.4 实测契约是五档 low / medium / high / xhigh / max，别再只写三档。 */
+export type DoubaoEffort = "" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export const DOUBAO_EFFORTS: Array<{ value: DoubaoEffort; label: string; hint: string }> = [
   { value: "", label: "跟随 CLI", hint: "不设置 effort，用豆包 CLI 自己的默认强度" },
   { value: "low", label: "浅", hint: "轻量推理，首字最快" },
+  { value: "medium", label: "中", hint: "速度与质量平衡" },
   { value: "high", label: "深", hint: "多花时间推理，复杂问题更稳" },
+  { value: "xhigh", label: "很高", hint: "比「深」再多一档推理" },
   { value: "max", label: "最大", hint: "最慢，复杂问题/长文才用" },
 ];
 
@@ -78,11 +81,18 @@ export const DEFAULT_LOCAL_CHAT: LocalChatConfig = {
   doubaoEffort: "",
 };
 
-/** 只接受 ACP 真正支持的强度值；旧配置里的 none/minimal/medium/xhigh 做一次有损迁移，避免把非法值传给 CLI。 */
+/** 只接受 CLI 真正支持的档位；旧配置里的 none/minimal 迁移到 low，其余非法值清空。 */
 export function normalizeDoubaoEffort(value: unknown): DoubaoEffort {
-  if (value === "low" || value === "none" || value === "minimal") return "low";
-  if (value === "high" || value === "medium") return "high";
-  if (value === "max" || value === "xhigh") return "max";
+  if (
+    value === "low" ||
+    value === "medium" ||
+    value === "high" ||
+    value === "xhigh" ||
+    value === "max"
+  ) {
+    return value;
+  }
+  if (value === "none" || value === "minimal") return "low";
   return "";
 }
 

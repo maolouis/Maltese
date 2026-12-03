@@ -17,6 +17,7 @@ import { ChatReasoning } from "./ChatReasoning";
 import { ChatText } from "./ChatText";
 import { LocalChatSettings } from "./LocalChatSettings";
 import { PetSkillsSettings } from "./PetSkillsSettings";
+import { PetModelControls } from "./petChatModelControls";
 import { PetStateBar } from "./PetStateBar";
 import type { Translations } from "./i18n";
 import type { LocalChatConfig } from "./localChat";
@@ -187,6 +188,9 @@ export function PetChatView({
           </button>
         </div>
       </header>
+
+      {/* 豆包 CLI：模型与运行强度的快捷入口（其它后端不渲染）。 */}
+      <PetModelControls />
 
       {/* 小狗状态条：一行紧凑显示体力/情绪/亲密/专注；无数据时整行不渲染。 */}
       <PetStateBar busy={busy} waitSeconds={waitSeconds} thinkingOn={thinkingOn} />

@@ -684,12 +684,14 @@ fn open_session(
         }
         Err(error) => return Err(error),
     };
-    let info = parse_session_info(&result, resume)?;
+    let mut info = parse_session_info(&result, resume)?;
     run.session_id = Some(info.session_id.clone());
 
     if let Some(requested) = model {
         if let Some(value) = info.resolve_model(requested)? {
-            set_config(run, &info.session_id, "model", &value, deadline)?;
+            let result = set_config(run, &info.session_id, "model", &value, deadline)?;
+            // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
+            info.update_config(&result);
         }
     }
     if let Some(requested) = effort {
@@ -706,15 +708,14 @@ fn set_config(
     config_id: &str,
     value: &str,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let id = next_request_id();
     run.client.send_request(
         id,
         "session/set_config_option",
         json!({ "sessionId": session_id, "configId": config_id, "value": value }),
     )?;
-    wait_response(run, id, deadline, "设置豆包模型/强度")?;
-    Ok(())
+    wait_response(run, id, deadline, "设置豆包模型/强度")
 }
 
 fn next_request_id() -> u64 {
