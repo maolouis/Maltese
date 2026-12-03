@@ -15,6 +15,7 @@ type BubblePayload = {
   todoTitle?: string | null;
   currentPage?: string | null;
   side?: "left" | "right" | null;
+  requestId?: number | null;
 };
 
 type MediaSummary = {
@@ -30,6 +31,7 @@ export default function PetBubble() {
   const [payload, setPayload] = useState<BubblePayload | null>(null);
   const [todoLeft, setTodoLeft] = useState<number | null>(null);
   const [nowPlaying, setNowPlaying] = useState<string | null>(null);
+  const [side, setSide] = useState<"left" | "right" | null>(null);
   const hideTimer = useRef<number | null>(null);
   const cloudRef = useRef<HTMLDivElement | null>(null);
 
@@ -43,10 +45,28 @@ export default function PetBubble() {
     const element = cloudRef.current;
     if (!element) return;
     let lastHeight = 0;
+    let handshake: number | null =
+      typeof payload?.requestId === "number" ? payload.requestId : null;
     const apply = () => {
       const height = Math.ceil(element.scrollHeight + 28);
       if (Math.abs(height - lastHeight) < 2) return;
       lastHeight = height;
+      // T25-2：第一条消息先告诉原生真实高度，原生只落位一次再 show；
+      // 原生已超时（返回 false）时再用 resize 兜底，避免气泡停在错误高度。
+      if (handshake !== null) {
+        const requestId = handshake;
+        handshake = null;
+        void invoke<boolean>("pet_bubble_ready", { requestId, height })
+          .then((accepted) => {
+            if (!accepted) {
+              void invoke("resize_pet_bubble", { width: 300, height }).catch(() => undefined);
+            }
+          })
+          .catch(() => {
+            void invoke("resize_pet_bubble", { width: 300, height }).catch(() => undefined);
+          });
+        return;
+      }
       void invoke("resize_pet_bubble", { width: 300, height }).catch(() => undefined);
     };
     const frame = window.requestAnimationFrame(apply);
@@ -67,6 +87,7 @@ export default function PetBubble() {
         return;
       }
       setPayload(next);
+      setSide(next.side ?? null);
       try {
         const color = window.localStorage.getItem("maltese-bubble-color");
         if (color) {
@@ -157,6 +178,24 @@ export default function PetBubble() {
     };
   }, [applyPayload]);
 
+  // T25-2：原生在最终落位后可能把气泡翻到另一侧，这里同步尾巴方向。
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<{ side?: "left" | "right" | null }>("pet-bubble-side", (event) => {
+      if (disposed) return;
+      setSide(event.payload.side ?? null);
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const petAction = (action: string) => {
     void emit("maltese-pet-action", { action });
     void invoke("hide_pet_bubble").catch(() => undefined);
@@ -165,7 +204,7 @@ export default function PetBubble() {
     void emit("maltese-open-page", { page });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
-  const sideClass = payload?.side === "left" ? " pet-cloud--side-left" : "";
+  const sideClass = (side ?? payload?.side) === "left" ? " pet-cloud--side-left" : "";
   const activePageLabel = (payload?.currentPage && PAGE_LABELS[payload.currentPage]) || "当前标签";
 
   return (

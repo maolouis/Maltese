@@ -3396,6 +3396,32 @@ fn store_bubble_last_size(mode: &str, width: f64, height: f64) {
     }
 }
 
+// T25-2：可见前测量握手。emit 内容后等前端量完高度（`pet_bubble_ready`），
+// 收到后只落位一次再 show；120ms 等不到就按缓存/默认高度回退。
+static BUBBLE_READY_SLOT: std::sync::Mutex<Option<(u64, tokio::sync::oneshot::Sender<f64>)>> =
+    std::sync::Mutex::new(None);
+static BUBBLE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+// T25-2：最近一次气泡落在小狗哪一侧，供「先 emit 后落位」的 payload 填 side。
+static BUBBLE_LAST_SIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// T25-2 回退开关：设置 `MALTESE_BUBBLE_HANDSHAKE=0` 即回到「先 show 再 resize」的旧路径。
+fn bubble_handshake_enabled() -> bool {
+    !matches!(
+        env::var("MALTESE_BUBBLE_HANDSHAKE").ok().as_deref(),
+        Some("0")
+    )
+}
+
+fn bubble_last_side() -> Option<String> {
+    BUBBLE_LAST_SIDE.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn store_bubble_side(side: &str) {
+    if let Ok(mut guard) = BUBBLE_LAST_SIDE.lock() {
+        *guard = Some(side.to_string());
+    }
+}
+
 // 在小狗侧边显示气泡（mode: "hover" 互动面板 / "cloud" 云朵消息框 / "menu" 右键菜单）。
 // 独立 `bubble` 透明窗口承载浮层后，主窗口完全不需要缩放或移动，从根源上消除
 // Windows WebView2 DirectComposition 扩窗引起的「左上角重影闪动」。
@@ -3424,17 +3450,21 @@ async fn show_pet_bubble(
     }
 
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
-    // T25-1：云朵优先用上次实测高度；首次仍按 300×180，之后不再先缩回 180 再长高。
-    let desired = match mode.as_str() {
-        "hover" => LogicalSize::new(300.0, 500.0),
-        "menu" => LogicalSize::new(240.0, 232.0),
-        _ => {
-            let (width, height) = bubble_last_size("cloud").unwrap_or((300.0, 180.0));
-            LogicalSize::new(width, height)
-        }
+    // T25-1：云朵优先用上次实测高度；已可见时不再按 180 重落位（等前端一次 resize 到位）。
+    let is_cloud = mode == "cloud";
+    let visible_before = bubble.is_visible().unwrap_or(false);
+    let (mut width, mut height, skip_place) = match mode.as_str() {
+        "hover" => (300.0, 500.0, false),
+        "menu" => (240.0, 232.0, false),
+        _ => match bubble_last_size("cloud") {
+            Some((width, height)) if visible_before => (width, height, true),
+            Some((width, height)) => (width, height, false),
+            None => (300.0, 180.0, false),
+        },
     };
 
-    let side = place_bubble_near_main(&app, &bubble, &main, desired)?;
+    let request_id = BUBBLE_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let side_before = bubble_last_side();
     let payload = json!({
         "mode": mode,
         "title": title,
@@ -3444,12 +3474,53 @@ async fn show_pet_bubble(
         "bubbleKind": bubble_kind,
         "todoTitle": todo_title,
         "currentPage": current_page,
-        "side": side,
+        "side": side_before,
+        "requestId": request_id,
     });
     if let Ok(mut cached) = BUBBLE_PAYLOAD.lock() {
         *cached = Some(payload.clone());
     }
     let _ = bubble.emit("pet-bubble-content", payload);
+
+    // T25-2：云朵先 emit、等前端量高（`pet_bubble_ready`），只落位一次再 show；
+    // 120ms 等不到就回退到缓存/默认高度，前端随后用 resize 兜底一次。
+    let mut measured: Option<f64> = None;
+    if is_cloud && bubble_handshake_enabled() {
+        let (sender, receiver) = tokio::sync::oneshot::channel::<f64>();
+        if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
+            *slot = Some((request_id, sender));
+        }
+        match tokio::time::timeout(Duration::from_millis(120), receiver).await {
+            Ok(Ok(value)) => measured = Some(value.clamp(120.0, 640.0)),
+            _ => {
+                if let Ok(mut slot) = BUBBLE_READY_SLOT.lock() {
+                    if slot.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                        *slot = None;
+                    }
+                }
+                eprintln!(
+                    "BUBBLE_READY_TIMEOUT mode={mode} requestId={request_id} fallbackHeight={height}"
+                );
+            }
+        }
+    }
+    if let Some(value) = measured {
+        width = 300.0;
+        height = value;
+    }
+
+    // 可见且在等测量时先不落位，量到高度后只调整这一次；不可见时落位后才 show。
+    if !skip_place || measured.is_some() {
+        let side =
+            place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+        let side_changed = side_before.as_deref() != Some(side);
+        store_bubble_side(side);
+        // 高度变化可能把气泡翻到另一侧：把最终 side 发给前端，尾巴方向才不会停在旧侧。
+        if side_changed {
+            let _ = bubble.emit("pet-bubble-side", json!({ "side": side }));
+        }
+    }
+
     bubble.show().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -3464,8 +3535,34 @@ async fn resize_pet_bubble(app: AppHandle, width: f64, height: f64) -> Result<()
     let height = height.clamp(120.0, 640.0);
     // T25-1：记下这次实测尺寸，下一条云朵先用它落位，不再先回到 180。
     store_bubble_last_size("cloud", width, height);
-    let _ = place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+    let side_before = bubble_last_side();
+    let side = place_bubble_near_main(&app, &bubble, &main, LogicalSize::new(width, height))?;
+    store_bubble_side(side);
+    // 高度变化可能把气泡翻到另一侧：把最终 side 告诉前端，尾巴方向才不会停在旧侧。
+    if side_before.as_deref() != Some(side) {
+        let _ = bubble.emit("pet-bubble-side", json!({ "side": side }));
+    }
     Ok(())
+}
+
+/// T25-2：气泡前端量好云朵高度后的回调。`true` 表示这次握手被接纳，
+/// native 会立刻完成唯一一次落位并 show；`false` 表示已超时/不匹配，
+/// 前端应改用 `resize_pet_bubble` 兜底。
+#[tauri::command]
+fn pet_bubble_ready(request_id: u64, height: f64) -> bool {
+    let Ok(mut slot) = BUBBLE_READY_SLOT.lock() else {
+        return false;
+    };
+    match slot.take() {
+        Some((pending_id, sender)) if pending_id == request_id => {
+            let _ = sender.send(height);
+            true
+        }
+        other => {
+            *slot = other;
+            false
+        }
+    }
 }
 
 /// 设置气泡尺寸并贴到小狗旁边：优先右侧，放不下翻左侧；上下空间不够就翻面。
@@ -7669,6 +7766,7 @@ pub fn run() {
             desktop_extras::get_pressed_keys,
             show_pet_bubble,
             resize_pet_bubble,
+            pet_bubble_ready,
             get_pet_bubble_payload,
             hide_pet_bubble,
             lock_island_corner,
