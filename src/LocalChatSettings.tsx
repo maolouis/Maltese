@@ -1,14 +1,16 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, LoaderCircle, Server, X } from "lucide-react";
 import { useTranslation } from "./i18n";
 import {
+  DOUBAO_EFFORTS,
   loadLocalChatConfig,
   saveLocalChatConfig,
   LOCAL_CHAT_UPDATED_EVENT,
   type LocalChatConfig,
   THINKING_DEPTHS,
 } from "./localChat";
+import type { DoubaoCliInfo } from "./petChatTypes";
 import {
   MEMORY_UPDATED_EVENT,
   clearMemory,
@@ -30,11 +32,17 @@ export function LocalChatSettings({
 }) {
   const t = useTranslation();
   const listId = useId();
+  const doubaoListId = useId();
   const [config, setConfig] = useState<LocalChatConfig>(loadLocalChatConfig);
   const [models, setModels] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
   const [startingStrata, setStartingStrata] = useState(false);
   const [testStatus, setTestStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  /** 豆包 CLI：模型建议、CLI 探测状态。 */
+  const [doubaoModels, setDoubaoModels] = useState<string[]>([]);
+  const [checkingCli, setCheckingCli] = useState(false);
+  const [cliInfo, setCliInfo] = useState<DoubaoCliInfo | null>(null);
+  const doubaoModelsTriedRef = useRef(false);
   const [memoryDepth, setMemoryDepth] = useState<MemoryDepth>(loadMemoryDepth);
   const [memoryCleared, setMemoryCleared] = useState(false);
   const [watchMemory, setWatchMemory] = useState(() => watchMemoryEnabled());
@@ -81,6 +89,38 @@ export function LocalChatSettings({
     setConfig(next);
     saveLocalChatConfig(next);
     setTestStatus(null);
+  };
+
+  // 切到豆包后端时自动拉一次模型建议（只读命令，失败就静默，让用户自己填）。
+  useEffect(() => {
+    if (config.backend !== "doubao" || doubaoModelsTriedRef.current) return;
+    doubaoModelsTriedRef.current = true;
+    let cancelled = false;
+    void invoke<string[]>("doubao_models")
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setDoubaoModels(list);
+      })
+      .catch(() => {
+        if (!cancelled) doubaoModelsTriedRef.current = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config.backend]);
+
+  const checkDoubaoCli = async () => {
+    setCheckingCli(true);
+    setTestStatus(null);
+    try {
+      const info = await invoke<DoubaoCliInfo>("doubao_cli_probe");
+      setCliInfo(info);
+      setTestStatus({ ok: info.installed && info.loggedIn !== false, text: info.message });
+    } catch (error) {
+      setCliInfo(null);
+      setTestStatus({ ok: false, text: String(error) });
+    } finally {
+      setCheckingCli(false);
+    }
   };
 
   const test = async () => {
@@ -159,6 +199,14 @@ export function LocalChatSettings({
           onClick={() => update({ backend: "local" })}
         >
           {t.chat.modelLocal}
+        </button>
+        <button
+          type="button"
+          className={config.backend === "doubao" ? "is-active" : ""}
+          aria-pressed={config.backend === "doubao"}
+          onClick={() => update({ backend: "doubao" })}
+        >
+          {t.chat.modelDoubao}
         </button>
       </div>
 
@@ -396,6 +444,69 @@ export function LocalChatSettings({
               </span>
             )}
           </div>
+        </>
+      ) : config.backend === "doubao" ? (
+        <>
+          <p className="local-chat-settings__hint">{t.chat.modelDoubaoHint}</p>
+          <div className="local-chat-settings__actions">
+            <button
+              type="button"
+              className="local-chat-settings__test"
+              disabled={checkingCli}
+              onClick={() => void checkDoubaoCli()}
+            >
+              {checkingCli
+                ? <LoaderCircle size={13} className="local-chat-settings__spin" />
+                : <Server size={13} />}
+              {checkingCli ? t.chat.modelDoubaoChecking : t.chat.modelDoubaoCheck}
+            </button>
+            {testStatus && (
+              <span
+                className={`local-chat-settings__status${testStatus.ok ? " is-ok" : " is-error"}`}
+                role={testStatus.ok ? "status" : "alert"}
+              >
+                {testStatus.ok && <Check size={12} aria-hidden="true" />}
+                {testStatus.text}
+              </span>
+            )}
+          </div>
+          {cliInfo?.path && (
+            <p className="local-chat-settings__hint" title={cliInfo.path}>
+              {t.chat.modelDoubaoPath}：{cliInfo.path}
+              {cliInfo.version ? `（${cliInfo.version}）` : ""}
+            </p>
+          )}
+          <label className="local-chat-settings__field">
+            <span>{t.chat.modelDoubaoModel}</span>
+            <input
+              type="text"
+              list={doubaoListId}
+              value={config.doubaoModel}
+              placeholder={t.chat.modelDoubaoModelPlaceholder}
+              spellCheck={false}
+              onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
+            />
+            <datalist id={doubaoListId}>
+              {doubaoModels.map((model) => <option key={model} value={model} />)}
+            </datalist>
+          </label>
+          <p className="local-chat-settings__hint">{t.chat.modelDoubaoModelHint}</p>
+          <label className="local-chat-settings__field">
+            <span>{t.chat.modelDoubaoEffort}</span>
+            <select
+              value={config.doubaoEffort}
+              onChange={(event) =>
+                update({ doubaoEffort: event.currentTarget.value as LocalChatConfig["doubaoEffort"] })}
+            >
+              {DOUBAO_EFFORTS.map((effort) => (
+                <option key={effort.value || "auto"} value={effort.value} title={effort.hint}>
+                  {effort.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="local-chat-settings__hint">{t.chat.modelDoubaoTiming}</p>
+          <p className="local-chat-settings__hint">{t.chat.modelDoubaoPermission}</p>
         </>
       ) : (
         <p className="local-chat-settings__hint">{t.chat.modelDshHint}</p>

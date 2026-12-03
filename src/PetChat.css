@@ -609,3 +609,171 @@
   object-fit: contain;
   image-rendering: auto;
 }
+
+/* 豆包 CLI：聊天栏模型 / 运行强度快捷区（不遮挡输入与消息区）。 */
+.pet-chat__model-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 6px 2px 0;
+}
+
+.pet-chat__model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(20, 24, 35, 0.05);
+  color: #4c5566;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.pet-chat__model-chip:hover,
+.pet-chat__model-chip.is-open {
+  background: #fff2e2;
+  color: #a65f1d;
+}
+
+.pet-chat__model-chip-model {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pet-chat__model-chip-effort {
+  flex: 0 0 auto;
+  opacity: 0.78;
+}
+
+.pet-chat__model-chip-arrow {
+  flex: 0 0 auto;
+  opacity: 0.65;
+  transition: transform 0.15s ease;
+}
+
+.pet-chat__model-chip.is-open .pet-chat__model-chip-arrow {
+  transform: rotate(180deg);
+}
+
+.pet-chat__model-pop {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 5px);
+  left: 2px;
+  display: grid;
+  gap: 8px;
+  width: min(286px, calc(100% - 4px));
+  padding: 10px;
+  border: 1px solid rgba(20, 24, 35, 0.1);
+  border-radius: 11px;
+  background: #fff;
+  box-shadow: 0 10px 28px rgba(20, 24, 35, 0.14);
+}
+
+.pet-chat__model-field {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: #6a7385;
+}
+
+.pet-chat__model-field select {
+  width: 100%;
+  padding: 5px 6px;
+  border: 1px solid rgba(20, 24, 35, 0.12);
+  border-radius: 7px;
+  background: #fff;
+  color: #1f2633;
+  font-size: 12px;
+}
+
+.pet-chat__model-note {
+  margin: 0;
+  color: #8a93a3;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+/* 小狗人设开关：头部图标 + 右侧弹层，不遮挡消息与输入。 */
+.pet-chat__persona {
+  position: relative;
+  display: inline-flex;
+}
+
+.pet-chat__persona-pop {
+  position: absolute;
+  z-index: 21;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  gap: 4px;
+  width: min(252px, calc(100vw - 48px));
+  padding: 10px;
+  border: 1px solid rgba(20, 24, 35, 0.1);
+  border-radius: 11px;
+  background: #fff;
+  box-shadow: 0 10px 28px rgba(20, 24, 35, 0.16);
+}
+
+.pet-chat__persona-title {
+  margin: 0 0 2px;
+  color: #4c5566;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pet-chat__persona-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #1f2633;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pet-chat__persona-option:hover,
+.pet-chat__persona-option.is-selected {
+  background: #fff2e2;
+}
+
+.pet-chat__persona-option-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.pet-chat__persona-option-text strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pet-chat__persona-option-text small {
+  color: #8a93a3;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.pet-chat__persona-option.is-selected > svg {
+  color: #a65f1d;
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.pet-chat__persona-note {
+  margin: 4px 0 0;
+  color: #8a93a3;
+  font-size: 10px;
+  line-height: 1.45;
+}

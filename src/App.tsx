@@ -110,6 +110,7 @@ import {
 import { animFrequencyToIntervalMs, usePetGifRotation } from "./usePetGifRotation";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { PET_CHARACTERS, PET_CHARACTER_LABELS, characterFramesForState, savePetCharacter, usePetCharacter } from "./petCharacters";
+import { clearDuoSceneEmotion, publishDuoSceneEmotion, useDuoSceneEmotion } from "./petDuoSceneEmotion";
 import { TuckGifControl } from "./TuckGifControl";
 import { useTuckGifSource } from "./tuckGif";
 import { UpdatePanel } from "./UpdatePanel";
@@ -200,6 +201,7 @@ import {
   readCompanionLabels,
   type PetLinkAction,
   PET_LINK_BONGO_THROTTLE_MS,
+  PET_LINK_ACTION_MS,
   PET_LINK_MAIN_HOP_MS,
   PET_LINK_MAIN_REACTION_MS,
 } from "./petLinkBus";
@@ -1631,6 +1633,11 @@ export function IslandShell({
   const petCharacter = usePetCharacter();
   const gifRotationConfig = usePetGifRotationConfig(petCharacter);
   const gifRotationStates = usePetGifRotationStates();
+  /** T-18：联动剧本场景的临时情绪覆盖；只在 duo 形象下影响同框轮播。 */
+  const duoSceneEmotion = useDuoSceneEmotion();
+  useEffect(() => {
+    if (petCharacter !== "duo") clearDuoSceneEmotion();
+  }, [petCharacter]);
   const [petSquash, setPetSquash] = useState(false);
   /** Bongo 敲击时主狗的轻跳反馈（摇尾巴由 happy 动作负责）。 */
   const [linkHop, setLinkHop] = useState(false);
@@ -1693,26 +1700,36 @@ export function IslandShell({
   const vitalsBucket = petVitals && petVitalsEnabled ? vitalsBucketKey(petVitals) : "";
   // 待机轮播：洗牌袋 + 最近去重 + 权重封顶（袋进度持久化在 localStorage，跨会话保持）。
   const idlePlaylist = useMemo<IdlePlaylistResult | null>(() => {
-    if (petState !== "idle" || !petVitals || !petVitalsEnabled) return null;
+    // 剧本场景情绪覆盖期间不走待机播放列表，否则会把场景指定的同情绪帧冲掉。
+    if (petState !== "idle" || !petVitals || !petVitalsEnabled || duoSceneEmotion) return null;
     return buildIdlePlaylistStateful({
       states: gifRotationStates,
       weights: weightsForVitals(petVitals),
-      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, gifRotationStates, petCharacter),
+      // 逐个状态取帧：合并与权重由 buildIdlePlaylistStateful 负责。
+      // 不能把 gifRotationStates 再传给 rotationFramesForState，否则 idle 槽会把
+      // 其他勾选状态合并第二遍，并沿用 idle 的 calm 情绪。
+      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, [], petCharacter),
       slots: 64,
       store: loadBagStore(window.localStorage),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket]);
+  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion]);
   useEffect(() => {
     if (!idlePlaylist) return;
     saveBagStore(window.localStorage, idlePlaylist.store);
   }, [idlePlaylist]);
   const carouselFrames = useMemo(() => {
-    if (idlePlaylist && idlePlaylist.frames.length > 0) return idlePlaylist.frames;
-    return rotationFramesForState(gifRotationConfig, petState, gifRotationStates, petCharacter);
+    if (!duoSceneEmotion && idlePlaylist && idlePlaylist.frames.length > 0) return idlePlaylist.frames;
+    return rotationFramesForState(
+      gifRotationConfig,
+      petState,
+      gifRotationStates,
+      petCharacter,
+      duoSceneEmotion ?? undefined,
+    );
     // vitalsBucket 是为了「数值小幅变化不重建播放列表」：只在跨分桶时重算。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket]);
+  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion]);
   const stepPetCarouselRef = useRef<(() => string | null) | null>(null);
   const rotationIntervalMs = animFrequencyToIntervalMs(animFrequency);
   const petCarouselSrc = usePetGifRotation(carouselFrames, {
@@ -4593,6 +4610,7 @@ function IslandApp({
   const t = useTranslation();
   useVideoDelivery();
   const proactiveCharacter = usePetCharacter();
+  const petCharacter = usePetCharacter();
   const [onboardingOpen, setOnboardingOpen] = useState(() => isTauri() && !isOnboardingDone());
   const onboardingOpenRef = useRef(onboardingOpen);
   onboardingOpenRef.current = onboardingOpen;
@@ -5839,7 +5857,10 @@ function IslandApp({
       const askOnce = async (extra: string, silent = false) => {
         const prompt = buildProactivePrompt(observe, avoid, angle) + extra;
         const config = loadLocalChatConfig();
-        if (config.backend === "local" && config.model) {
+        if (config.backend === "local") {
+          if (!config.model) {
+            throw new Error("本地模型还没配置：到聊天设置里填模型名，或切回 DSH / 豆包；主动聊天不会静默换后端。");
+          }
           const requestId = `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}`;
           let streamed = "";
           // 先把监听装好，保证第一个字就能拿到。
@@ -5890,6 +5911,22 @@ function IslandApp({
           } finally {
             unlisten();
           }
+        }
+        if (config.backend === "doubao") {
+          // 主动聊天也走同一条 ACP 闲聊链路：固定工作目录、拒绝所有工具、不续主会话。
+          // 失败就抛回 tick 的 catch，由模板台词兜底；绝不静默切 DSH。
+          const reply = await invoke<{ text: string }>("doubao_chat", {
+            message: prompt,
+            sessionId: null,
+            character: proactiveCharacter,
+            sticker: false,
+            memoryContext: null,
+            source: "proactive",
+            requestId: null,
+            model: config.doubaoModel.trim() || null,
+            effort: config.doubaoEffort || "low",
+          });
+          return reply.text;
         }
         const reply = await invoke<{ text: string }>("dsh_chat", {
           source: "proactive",
@@ -7861,6 +7898,10 @@ function IslandApp({
       sceneId,
     });
     if (!plan) return;
+    // T-18：剧本场景自带情绪，duo 主狗在场景持续期间只取同情绪同框帧。
+    if (petCharacter === "duo") {
+      publishDuoSceneEmotion(plan.emotion, PET_LINK_ACTION_MS + 1_600);
+    }
     const lines = plan.lines
       .filter((line) => line.who !== "main")
       .reduce<Record<string, { line: string; speaker: "xiaobai" | "xiaojimao" }>>((acc, line) => {
@@ -7881,7 +7922,7 @@ function IslandApp({
       plan.mainLine ? `main:${plan.mainSpeaker}` : null,
     ].filter(Boolean).join(",");
     console.debug(
-      `[pet-link] scene=${plan.sceneId} speakers=${speakers || "none"} targets=${plan.lines.length} main=${plan.mainLine ? "yes" : "no"}`,
+      `[pet-link] scene=${plan.sceneId} emotion=${plan.emotion} speakers=${speakers || "none"} targets=${plan.lines.length} main=${plan.mainLine ? "yes" : "no"}`,
     );
     if (plan.mainLine && !options?.silent) {
       window.setTimeout(() => {
@@ -7895,7 +7936,7 @@ function IslandApp({
         window.setTimeout(() => showCloudBubble(mainSaysLabel(proactiveCharacter), second), PET_LINK_SOLO_SECOND_MS);
       }
     }
-  }, [proactiveCharacter, showCloudBubble, t]);
+  }, [petCharacter, proactiveCharacter, showCloudBubble, t]);
   const triggerPetAction = useCallback((action: PetAction) => {
     hidePetOverlay();
     if (soundOnRef.current) {

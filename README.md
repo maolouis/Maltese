@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.7-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.8-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -87,7 +87,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 | 想看什么 | 去哪里 |
 | --- | --- |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.7.md](docs/releases/v2.0.7.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.8.md](docs/releases/v2.0.8.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |

@@ -35,6 +35,19 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
 
    任一项不符就**停止发版**：先报告，不要用「删 `node_modules` 重装」或 npm 回退来自行修复。
 
+9. **legacy 迁移开关保持关闭**（2026-12-03 阶段 C `c8efdb1` 后新增）：构建、打包、发布前必须确认
+   `MALTESE_LEGACY_MIGRATION` 未设为 `1`（默认关闭；`1` / `true` / `TRUE` 都会打开）。
+
+   ```powershell
+   [Environment]::GetEnvironmentVariable('MALTESE_LEGACY_MIGRATION','Process')   # 期望：空
+   Select-String -Path scripts\*.ps1, scripts\*.mjs, package.json `
+     -Pattern 'MALTESE_LEGACY_MIGRATION\s*[=:]\s*"?\s*(1|true)\b'                # 期望：无命中
+   ```
+
+   任一项命中就**停止构建与发布**。该开关为 `1` 时 `app_state_store.rs:842-860` 会绕过
+   capability / adoption 闭锁，只用于本地回滚或排障，不得进入构建、打包或发布环境；
+   发布说明必须写明这条风险边界。
+
 ## 关于误报与 SmartScreen
 
 未签名的 NSIS 安装包 + 新哈希 + 自带更新器，容易被 Defender / SmartScreen 或第三方杀软

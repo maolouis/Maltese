@@ -104,7 +104,10 @@ fn comment_quality_issue(text: &str) -> Option<String> {
     if !comment_is_complete(text) {
         return Some("truncated".to_string());
     }
-    Some("ok".to_string()).filter(|value| value == "ok").map(|_| None).unwrap_or_else(|| None)
+    Some("ok".to_string())
+        .filter(|value| value == "ok")
+        .map(|_| None)
+        .unwrap_or_else(|| None)
 }
 
 fn quality_ok(text: &str) -> bool {
@@ -133,9 +136,8 @@ pub fn build_comment_prompt(facts: &PageFacts) -> Option<String> {
         .collect::<Vec<_>>()
         .join("、");
     let author = facts.author.as_deref().unwrap_or("").trim();
-    let mut prompt = String::from(
-        "你是 Maltese 桌宠小狗（小白/小鸡毛），不是运营、不是编辑。\n人设：",
-    );
+    let mut prompt =
+        String::from("你是 Maltese 桌宠小狗（小白/小鸡毛），不是运营、不是编辑。\n人设：");
     prompt.push_str(crate::local_chat::PERSONA_SUFFIX);
     prompt.push_str(
         "\n请读下面的视频事实，用小狗第一人称写一条 20–40 字的简体中文评论。\n\
@@ -213,22 +215,50 @@ async fn call_comment_model(
     thinking: bool,
 ) -> Result<String, String> {
     match model.backend.trim() {
-        "local" => crate::local_chat::generate_video_comment(
-            model.base_url.clone(),
-            model.model.clone(),
-            model.api_key.clone(),
-            prompt.to_string(),
-            model.character.clone(),
-            effective_comment_max_tokens(thinking, 512, model.max_tokens.unwrap_or(160)),
-            model.temperature.unwrap_or(0.7),
-            model.top_p.unwrap_or(0.9),
-            thinking,
-            512,
-        )
-        .await,
+        "local" => {
+            crate::local_chat::generate_video_comment(
+                model.base_url.clone(),
+                model.model.clone(),
+                model.api_key.clone(),
+                prompt.to_string(),
+                model.character.clone(),
+                effective_comment_max_tokens(thinking, 512, model.max_tokens.unwrap_or(160)),
+                model.temperature.unwrap_or(0.7),
+                model.top_p.unwrap_or(0.9),
+                thinking,
+                512,
+            )
+            .await
+        }
         "dsh" | "" => {
-            crate::dsh_chat::generate_video_comment(app.clone(), prompt.to_string(), model.character.clone())
-                .await
+            crate::dsh_chat::generate_video_comment(
+                app.clone(),
+                prompt.to_string(),
+                model.character.clone(),
+            )
+            .await
+        }
+        "doubao" => {
+            // 视频评论也走固定的 ACP 闲聊链路：模型名 / 推理强度必须显式透传，
+            // 不能再像旧实现那样忽略配置、悄悄用 CLI 默认值。
+            let doubao_model = model.doubao_model.trim();
+            let doubao_effort = if model.doubao_effort.trim().is_empty() {
+                if thinking {
+                    "max"
+                } else {
+                    "low"
+                }
+            } else {
+                model.doubao_effort.trim()
+            };
+            crate::doubao_chat::generate_video_comment(
+                app.clone(),
+                prompt.to_string(),
+                model.character.clone(),
+                (!doubao_model.is_empty()).then(|| doubao_model.to_string()),
+                Some(doubao_effort.to_string()),
+            )
+            .await
         }
         backend => Err(format!("不支持的评论模型后端：{backend}")),
     }
@@ -240,7 +270,8 @@ pub async fn generate_quality_comment(
     facts: &PageFacts,
     model: &VideoCommentModelConfig,
 ) -> Result<CommentGeneration, String> {
-    let prompt = build_comment_prompt(facts).ok_or_else(|| "视频标题为空，无法生成评论".to_string())?;
+    let prompt =
+        build_comment_prompt(facts).ok_or_else(|| "视频标题为空，无法生成评论".to_string())?;
     let started = std::time::Instant::now();
     let mut thinking = model.thinking;
     let mut attempts = 0u32;
@@ -883,7 +914,9 @@ pub fn build_xhs_comment_script(text: &str) -> Result<String, String> {
     }
     let count = trimmed.chars().count();
     if count > MAX_COMMENT_CHARS {
-        return Err(format!("评论太长（{count} 字），请控制在 {MAX_COMMENT_CHARS} 字以内"));
+        return Err(format!(
+            "评论太长（{count} 字），请控制在 {MAX_COMMENT_CHARS} 字以内"
+        ));
     }
     Ok(XHS_COMMENT_TEMPLATE.replace("__TEXT__", &js_string_literal(trimmed)))
 }
@@ -895,7 +928,9 @@ pub fn build_comment_script(text: &str) -> Result<String, String> {
     }
     let count = trimmed.chars().count();
     if count > MAX_COMMENT_CHARS {
-        return Err(format!("评论太长（{count} 字），请控制在 {MAX_COMMENT_CHARS} 字以内"));
+        return Err(format!(
+            "评论太长（{count} 字），请控制在 {MAX_COMMENT_CHARS} 字以内"
+        ));
     }
     let literal = js_string_literal(trimmed);
     Ok(COMMENT_SCRIPT_TEMPLATE.replace("__TEXT__", &literal))
@@ -939,7 +974,8 @@ mod tests {
     #[test]
     fn detects_truncated_comment_and_trims_to_complete_sentence() {
         // 用户这条就是被截断的：结尾没有标点。
-        let truncated = "一觉醒来就能看见队友头上的数字，这种缘分太奇妙啦。看着大家这么默契配合，感觉心里";
+        let truncated =
+            "一觉醒来就能看见队友头上的数字，这种缘分太奇妙啦。看着大家这么默契配合，感觉心里";
         assert!(!comment_is_complete(truncated));
         assert_eq!(
             trim_to_complete_sentence(truncated),
@@ -1094,7 +1130,9 @@ mod tests {
 
     #[test]
     fn normalizes_model_comment_and_strips_marker() {
-        let text = normalize_model_comment("评论：\"这段追风筝的镜头好有春天的感觉！\"\n<sticker:happy>").unwrap();
+        let text =
+            normalize_model_comment("评论：\"这段追风筝的镜头好有春天的感觉！\"\n<sticker:happy>")
+                .unwrap();
         assert_eq!(text, "这段追风筝的镜头好有春天的感觉！");
     }
 
