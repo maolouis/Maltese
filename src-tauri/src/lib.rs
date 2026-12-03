@@ -3449,6 +3449,26 @@ async fn show_pet_bubble(
         let _ = main.show();
     }
 
+    // T25-4：缩边/位移动画没落定时先等，最多 350ms；超时用当前锚点并留日志便于复现。
+    // 唤醒动画 320ms，这段等待刚好覆盖；等不到也不阻塞气泡出现。
+    if read_window_state().is_tucked || POSITION_ANIMATING.load(Ordering::SeqCst) {
+        let started = Instant::now();
+        let mut settled = false;
+        while started.elapsed() < Duration::from_millis(350) {
+            if !read_window_state().is_tucked && !POSITION_ANIMATING.load(Ordering::SeqCst) {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !settled {
+            eprintln!(
+                "BUBBLE_DEFERRED_TIMEOUT mode={mode} waitedMs={}",
+                started.elapsed().as_millis()
+            );
+        }
+    }
+
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
     // T25-1：云朵优先用上次实测高度；已可见时不再按 180 重落位（等前端一次 resize 到位）。
     let is_cloud = mode == "cloud";
