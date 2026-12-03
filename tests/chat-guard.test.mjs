@@ -236,7 +236,8 @@ test("T-19-S1 DSH 细分：超时 / 空 final / wait 失败 / 线程 panic / 退
   // DSH 的聊天线程入口固定以「聊天线程失败：」开头。
   assert.equal(describeChatError("聊天线程失败：task 42 panicked at 'index out of bounds'").code, "DSH_WORKER_PANIC");
   assert.equal(describeChatError("Error: 聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
-  assert.equal(describeChatError("DSH 视频评论：评论模型线程失败：task 7 panicked").code, "DSH_WORKER_PANIC");
+  // 视频评论线程失败是三后端同文案，只有调用方确认 backend=dsh 时才归 DSH_WORKER_PANIC。
+  assert.equal(describeChatError("评论模型线程失败：task 7 panicked", { backend: "dsh" }).code, "DSH_WORKER_PANIC");
   // 未命中的 dsh: 报错与非零退出（stderr 为空）落到 DSH_EXIT。
   assert.equal(describeChatError("DSH 退出异常（2）。").code, "DSH_EXIT");
   assert.equal(describeChatError("dsh: INTERNAL_ERROR: unexpected turn_end without final").code, "DSH_EXIT");
@@ -428,11 +429,22 @@ test("P1-4 DSH 内部优先级、.dsh 裸 stderr 兜底与死规则边界", () =
   // 具体码优先于兜底。
   assert.equal(describeChatError("DSH 回复超时了，稍后再试一次。").code, "DSH_TIMEOUT");
 
-  // 无 DSH 上下文的「评论模型线程失败」不误中 DSH_WORKER_PANIC（豆包/本地同名文案）。
-  assert.equal(describeChatError("评论模型线程失败：task panicked").code, "CHAT_UNKNOWN");
+  // 真实 dsh_chat.rs:108 文案「评论模型线程失败：」在 dsh / doubao / local 三处完全同名，
+  // 未传 backend（或传其它后端）时必须保持 CHAT_UNKNOWN，不能盲判成 DSH_WORKER_PANIC。
+  const ambiguous = "评论模型线程失败：task panicked";
+  assert.equal(describeChatError(ambiguous).code, "CHAT_UNKNOWN");
+  assert.equal(describeChatError(ambiguous, { backend: "doubao" }).code, "CHAT_UNKNOWN");
+  assert.equal(describeChatError(ambiguous, { backend: "local" }).code, "CHAT_UNKNOWN");
+  // 调用方明确 backend=dsh 时落 DSH_WORKER_PANIC，并附脱敏 detail（用户名不回显）。
+  const dshPanic = describeChatError(
+    String.raw`评论模型线程失败：task panicked at C:\Users\Alice\AppData\Local\dsh-chat\x.log`,
+    { backend: "dsh" },
+  );
+  assert.equal(dshPanic.code, "DSH_WORKER_PANIC");
+  assert.equal(typeof dshPanic.detail, "string");
+  assert.ok(!dshPanic.detail.includes("Alice"), "detail 不能回显用户名");
+  // 豆包同名的「豆包聊天线程失败」不在这条链路里，仍保持 CHAT_UNKNOWN。
   assert.equal(describeChatError("豆包聊天线程失败：task panicked").code, "CHAT_UNKNOWN");
   // DSH 专属前缀的「聊天线程失败」仍单独归 DSH_WORKER_PANIC。
   assert.equal(describeChatError("聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
 });
-
-

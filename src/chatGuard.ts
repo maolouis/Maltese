@@ -119,6 +119,18 @@ export type ChatErrorInfo = {
   detail?: string;
 };
 
+/** 调用方已知的聊天后端；只用于错误提示归因，不影响任何后端选择。 */
+export type ChatErrorBackend = "dsh" | "local" | "doubao";
+
+export type DescribeChatErrorOptions = {
+  /**
+   * 调用方确认的后端：仅用于区分「多后端共用同一句文案、单看字符串无法判断来源」的报错
+   * （例如 `评论模型线程失败：` 在 dsh / doubao / local 三处 Rust 代码里完全同名）。
+   * 不传时按未知处理，宁可落 CHAT_UNKNOWN，也不把其它后端的同名文案标成 DSH。
+   */
+  backend?: ChatErrorBackend;
+};
+
 type ChatErrorRule = {
   test: RegExp;
   code: string;
@@ -127,6 +139,8 @@ type ChatErrorRule = {
   dshOnly?: boolean;
   /** true = 已确认是 DSH 上下文时跳过（豆包规则里的裸词不能抢 DSH 的报错）。 */
   notDsh?: boolean;
+  /** 只在调用方明确 backend === 该值时生效（用于多后端同名、无法从字符串区分来源的文案）。 */
+  backendOnly?: ChatErrorBackend;
 };
 
 /**
@@ -338,12 +352,15 @@ const DSH_ERROR_RULES: ChatErrorRule[] = [
     message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
   },
   {
-    // 视频评论复用同一条 DSH 通路；但该字样豆包/本地也会用，真实 DSH 报错里又通常没有
-    // DSH 前缀，所以这条属于「保守死规则」：只在 DSH 上下文命中，宁可漏判也不劫持同名文案。
+    // 视频评论线程失败：`dsh_chat.rs:108` / `doubao_chat.rs:184` / `local_chat.rs` 三处的
+    // 报错文案完全同名（`评论模型线程失败：{error}`），字符串里没有任何 backend 标记，
+    // 单看文案无法安全区分来源。所以这条规则只在调用方明确 backend=dsh 时生效；
+    // 未传 backend（或传了其它后端）时保持 CHAT_UNKNOWN，绝不把豆包/本地的同名 panic
+    // 标成 DSH 错误。真实串的回归见 tests/chat-guard.test.mjs 的 P1-4 用例。
     test: /评论模型线程失败[：:]/,
     code: "DSH_WORKER_PANIC",
     message: "DSH 聊天线程异常退出：点「重试」；反复出现请重启桌宠并反馈错误码。",
-    dshOnly: true,
+    backendOnly: "dsh",
   },
   {
     // 明确带 `dsh:` 或「DSH 退出异常」的兜底（`\b` 防止把 xxxdsh: 之类误判成 DSH）。
@@ -388,7 +405,7 @@ const ERROR_MAP: ChatErrorRule[] = [
 ];
 
 /** 把任意错误映射成中文可读原因 + 错误码（原始内容进 console）。 */
-export function describeChatError(error: unknown): ChatErrorInfo {
+export function describeChatError(error: unknown, options?: DescribeChatErrorOptions): ChatErrorInfo {
   // Error 对象直接 JSON.stringify 会得到 "{}"：必须取 message，否则错误详情丢失。
   const raw = error instanceof Error
     ? `${error.name}: ${error.message}`
@@ -402,11 +419,14 @@ export function describeChatError(error: unknown): ChatErrorInfo {
           }
         })();
   const dshContext = isDshErrorContext(raw);
+  const backend = options?.backend;
   for (const item of ERROR_MAP) {
     // dshOnly 规则只在确认是 DSH 的报错时参与匹配，绝不让通用词劫持本地模型 / 豆包 CLI。
     if (item.dshOnly && !dshContext) continue;
     // 豆包规则里的裸词（退出码 / sessionId / stopReason 等）不能抢 DSH 的报错。
     if (item.notDsh && dshContext) continue;
+    // 多后端同名文案（如「评论模型线程失败」）只在调用方确认后端时参与匹配。
+    if (item.backendOnly && item.backendOnly !== backend) continue;
     if (item.test.test(raw)) {
       const info: ChatErrorInfo = { code: item.code, message: item.message, raw };
       // DSH 码附带脱敏后的前 4 行诊断，供 UI 折叠展示；其它后端保持原返回结构。
