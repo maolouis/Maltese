@@ -932,7 +932,7 @@ export function PetChat() {
       setStreamingReply("");
       setStreamingReasoning("");
     } catch (reason) {
-      const info = describeChatError(reason);
+      const info = describeChatError(reason, { backend: chatConfig.backend });
       // 完整错误对象（含 code/raw）打到 console，方便下次直接从控制台取证。
       console.error("[chat] error", { code: info.code, raw: info.raw, error: reason });
       // 持久化最后一次错误，方便用户反馈时直接取证（不含聊天正文）。

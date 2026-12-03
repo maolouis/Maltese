@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -447,4 +448,20 @@ test("P1-4 DSH 内部优先级、.dsh 裸 stderr 兜底与死规则边界", () =
   assert.equal(describeChatError("豆包聊天线程失败：task panicked").code, "CHAT_UNKNOWN");
   // DSH 专属前缀的「聊天线程失败」仍单独归 DSH_WORKER_PANIC。
   assert.equal(describeChatError("聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
+});
+
+test("P1-4 生产调用点契约：chat catch 必须把当前 backend 传给 describeChatError", () => {
+  // 静态契约：多后端同名文案（评论模型线程失败）只有在调用方传入 backend 时才能正确归因，
+  // 所以生产 catch 必须带 { backend: chatConfig.backend }，且不允许退回单参调用。
+  const source = readFileSync(new URL("../src/PetChat.tsx", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /describeChatError\(\s*reason\s*,\s*\{\s*backend:\s*chatConfig\.backend\s*\}\s*\)/,
+    "PetChat.tsx 的 catch 必须调用 describeChatError(reason, { backend: chatConfig.backend })",
+  );
+  assert.doesNotMatch(
+    source,
+    /describeChatError\(\s*reason\s*\)/,
+    "不要退回 describeChatError(reason) 的单参调用：同名文案会失去后端归因",
+  );
 });
