@@ -28,7 +28,7 @@ Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一�
 - 从 [Releases](https://github.com/maolouis/Maltese/releases) 下载最新安装包，或直接跑安装脚本（自动校验 SHA-256、结束旧实例、静默安装）：
 
 ```powershell
-irm https://raw.githubusercontent.com/maolouis/Maltese/main/scripts/install-latest.ps1 | iex
+irm https://raw.githubusercontent.com/maolouis/Maltese/release/scripts/install-latest.ps1 | iex
 ```
 
 - 首次运行被 SmartScreen 拦住：点「更多信息」→「仍要运行」；手动下载的文件可在右键属性里勾「解除锁定」。
