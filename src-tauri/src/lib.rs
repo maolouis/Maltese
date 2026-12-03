@@ -3840,16 +3840,18 @@ fn clamp_window_above_taskbar(window: &tauri::WebviewWindow) -> bool {
     );
     let resized = width != size.width as i32 || height != size.height as i32;
     let moved = x != position.x || y != position.y;
-    if resized {
-        let _ = window.set_size(tauri::Size::Physical(PhysicalSize::new(
-            width as u32,
-            height as u32,
-        )));
-    }
-    if moved {
-        let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-    }
     if moved || resized {
+        // T25-5：位置 + 尺寸一次 SetWindowPos 写完。分两次 set_size / set_position
+        // 会先出现「新尺寸 + 旧位置」的中间帧，任务栏浮出时看起来就是跳一下。
+        let scale = monitor.scale_factor();
+        let _ = set_window_rect_atomic(
+            window,
+            x,
+            y,
+            width as f64 / scale,
+            height as f64 / scale,
+            scale,
+        );
         eprintln!(
             "[taskbar] clamp {} -> ({x},{y}) {width}x{height} safe=({},{},{},{})",
             window.label(),
@@ -3860,6 +3862,23 @@ fn clamp_window_above_taskbar(window: &tauri::WebviewWindow) -> bool {
         );
     }
     moved || resized
+}
+
+/// 窗口当前矩形是否和任一条任务栏相交：只有被盖住才需要上移。
+/// T25-5：500ms watcher 先判相交再 clamp，避免对已经避让好的窗口反复调用。
+fn window_intersects_taskbar(window: &tauri::WebviewWindow) -> bool {
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return false;
+    };
+    let rect = ScreenRect::new(
+        position.x,
+        position.y,
+        position.x + size.width as i32,
+        position.y + size.height as i32,
+    );
+    taskbar_rects()
+        .iter()
+        .any(|taskbar| rect.intersect(*taskbar).is_some())
 }
 
 static TASKBAR_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -3901,7 +3920,8 @@ fn start_taskbar_watch(app: AppHandle) {
         thread::sleep(Duration::from_millis(500));
         for label in [BUBBLE_WINDOW_LABEL, "pinned"] {
             if let Some(window) = app.get_webview_window(label) {
-                if window.is_visible().unwrap_or(false) {
+                // T25-5：只在任务栏真的盖住窗口时才上移；避让完成后不再每 500ms 重夹一次。
+                if window.is_visible().unwrap_or(false) && window_intersects_taskbar(&window) {
                     clamp_window_above_taskbar(&window);
                 }
             }
@@ -3909,7 +3929,7 @@ fn start_taskbar_watch(app: AppHandle) {
         // 主岛只在「展开面板 / 浮层打开」时跟着上移，收起的小狗不因为任务栏浮出而乱动。
         if ISLAND_EXPANDED.load(Ordering::SeqCst) || OVERLAY_ACTIVE.load(Ordering::SeqCst) {
             if let Some(island) = app.get_webview_window(WINDOW_LABEL) {
-                if island.is_visible().unwrap_or(false) {
+                if island.is_visible().unwrap_or(false) && window_intersects_taskbar(&island) {
                     clamp_window_above_taskbar(&island);
                 }
             }
