@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
@@ -79,8 +80,21 @@ pub(crate) struct ParsedDshOutput {
     /// `None` 表示没有任何可用的 step_end.usage（记 precision=unknown）。
     pub usage: Option<DshTokenUsage>,
     pub model: Option<String>,
-    /// 见过的 step_end 事件数（含缺 usage 的），用于测试与诊断。
+    /// 去重后统计的 step_end 事件数（含缺 usage 的），用于精度判定与测试诊断。
     pub step_end_count: u32,
+}
+
+impl ParsedDshOutput {
+    /// 只有「所有 step_end 都拿到有效 usage」时才认为总量完整。
+    /// 部分步骤缺 usage 时，已累计的只是部分和，不能当 exact 总量上报。
+    pub(crate) fn complete_usage(&self) -> Option<&DshTokenUsage> {
+        let usage = self.usage.as_ref()?;
+        if self.step_end_count > 0 && usage.steps == self.step_end_count {
+            Some(usage)
+        } else {
+            None
+        }
+    }
 }
 
 /// 一次成功运行的可记录结果（回复 + 解析 + 耗时）。
@@ -209,7 +223,7 @@ pub(crate) fn usage_record_for(
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_DSH_MODEL)
         .to_string();
-    let (tokens, precision) = match parsed.usage.as_ref() {
+    let (tokens, precision) = match parsed.complete_usage() {
         Some(usage) => (
             (
                 usage.prompt_tokens,
@@ -445,6 +459,13 @@ fn is_step_end(event: &serde_json::Value) -> bool {
         && event.get("phase").and_then(|value| value.as_str()) == Some("step_end")
 }
 
+/// `step_end` 的 `(turn, step)` 身份；字段缺失/类型异常时返回 None（保持向后容错、不去重）。
+fn step_key(event: &serde_json::Value) -> Option<(u64, u64)> {
+    let turn = event.get("turn").and_then(as_u64);
+    let step = event.get("step").and_then(as_u64);
+    turn.zip(step)
+}
+
 /// 解析单个 `status.step_end` 的 usage。字段名兼容两套口径：
 /// 文档里的 promptTokens/completionTokens/cachedTokens 与实机 DSH 0.2.2 的
 /// inputTokens/outputTokens/cacheReadTokens；任一必需字段类型异常都返回 None（走 unknown）。
@@ -504,6 +525,7 @@ fn parse_output(output: &str) -> ParsedDshOutput {
     let mut parsed = ParsedDshOutput::default();
     let mut chunks = Vec::new();
     let mut final_text = None;
+    let mut seen_steps: HashSet<(u64, u64)> = HashSet::new();
     for line in output.lines() {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -523,6 +545,13 @@ fn parse_output(output: &str) -> ParsedDshOutput {
             parsed.model = model_of(&event);
         }
         if is_step_end(&event) {
+            // NDJSON 重放/重复行会让同一 (turn, step) 出现多次，去重后再累计，
+            // 避免 token 与 step_end_count 翻倍。缺 turn/step 时不去重（向后容错）。
+            if let Some(key) = step_key(&event) {
+                if !seen_steps.insert(key) {
+                    continue;
+                }
+            }
             parsed.step_end_count += 1;
             if let Some(step) = step_usage(&event) {
                 let usage = parsed.usage.get_or_insert_with(DshTokenUsage::default);
@@ -650,6 +679,45 @@ mod tests {
         assert_eq!(record.total_tokens, 47);
         assert_eq!(record.source, "video-comment");
         assert_eq!(record.precision, "exact");
+    }
+
+    #[test]
+    fn partial_step_usage_is_unknown_not_exact() {
+        // step1 有 usage、step2 只有 step_end 没有 usage：已累计的只是部分和，
+        // 不能当 exact 总量上报；聊天文本仍要正常返回。
+        let output = concat!(
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}\n",
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":2}\n",
+            "{\"type\":\"final\",\"text\":\"还是正常回复\"}\n",
+        );
+        let parsed = parse_output(output);
+        assert_eq!(parsed.text, "还是正常回复");
+        assert_eq!(parsed.step_end_count, 2);
+        assert_eq!(parsed.usage.clone().expect("应有部分 usage").steps, 1);
+        assert!(parsed.complete_usage().is_none());
+        let record = usage_record_for(&parsed, None, 1, 0, true);
+        assert_eq!(record.precision, "unknown");
+        assert_eq!(record.total_tokens, 0);
+        assert_eq!(record.backend, "dsh");
+        assert!(record.ok);
+    }
+
+    #[test]
+    fn duplicate_turn_step_is_deduplicated() {
+        // 同一 (turn, step) 的 step_end 重复出现（NDJSON 重放/重复行）不能翻倍累加。
+        let output = concat!(
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}\n",
+            "{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":1,\"usage\":{\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}\n",
+            "{\"type\":\"final\",\"text\":\"好\"}\n",
+        );
+        let parsed = parse_output(output);
+        assert_eq!(parsed.step_end_count, 1);
+        let usage = parsed.usage.clone().expect("应有 usage");
+        assert_eq!(usage.steps, 1);
+        assert_eq!(usage.total_tokens, 15);
+        let record = usage_record_for(&parsed, None, 1, 0, true);
+        assert_eq!(record.precision, "exact");
+        assert_eq!(record.total_tokens, 15);
     }
 
     #[test]
