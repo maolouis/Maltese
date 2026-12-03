@@ -62,7 +62,7 @@ test("豆包 CLI 错误映射成可执行的下一步", () => {
   const busy = describeChatError("豆包 CLI 正忙：另一个任务正在跑");
   assert.equal(busy.code, "CHAT_DOUBAO_BUSY");
 
-  const effort = describeChatError("豆包 CLI 只支持 low / high / max 三档推理强度，收到「none」。");
+  const effort = describeChatError("当前豆包模型不支持「ultra」推理强度。可用档位：浅（low）、中（medium）。");
   assert.equal(effort.code, "CHAT_DOUBAO_ARGUMENTS");
 
   const model = describeChatError("豆包 CLI 没有模型「GLM 5.4」。可用模型：Auto / GLM 5.4。");
@@ -95,7 +95,7 @@ test("豆包后端配置可保存、可读回", () => {
   assert.ok(globalThis.window.localStorage.getItem(LOCAL_CHAT_STORAGE_KEY)?.includes("doubao"));
 });
 
-test("未知/非法值回退：后端只认三个值，强度只认 CLI 支持的档位", () => {
+test("未知/非法值回退：后端只认三个值，强度按 CLI 五档原样保留", () => {
   globalThis.window.localStorage.setItem(
     LOCAL_CHAT_STORAGE_KEY,
     JSON.stringify({ backend: "openai", doubaoEffort: "turbo", doubaoModel: 42 }),
@@ -105,16 +105,38 @@ test("未知/非法值回退：后端只认三个值，强度只认 CLI 支持�
   assert.equal(loaded.doubaoEffort, "");
   assert.equal(loaded.doubaoModel, "");
 
+  // CLI 2.38.4 的 configOptions.effort 实际是 low/medium/high/xhigh/max 五档：
+  // 每一档都必须能原样保存、原样透传，不能再被有损映射吃掉。
   for (const effort of DOUBAO_EFFORTS) {
     assert.equal(normalizeDoubaoEffort(effort.value), effort.value);
   }
+  assert.deepEqual(
+    DOUBAO_EFFORTS.map((item) => item.value),
+    ["", "low", "medium", "high", "xhigh", "max"],
+  );
+  assert.equal(DOUBAO_EFFORTS.find((item) => item.value === "medium")?.label, "中");
+  assert.equal(DOUBAO_EFFORTS.find((item) => item.value === "xhigh")?.label, "很高");
+
   assert.equal(normalizeDoubaoEffort(undefined), "");
   assert.equal(normalizeDoubaoEffort("MAX"), "");
-  // 旧版本存过 ACP 不支持的档位：做有损迁移，不能把非法值直接发给 CLI。
+  // 旧版本存过 ACP 不支持的档位：none/minimal 仍然迁移到 low，避免把非法值发给 CLI。
   assert.equal(normalizeDoubaoEffort("none"), "low");
   assert.equal(normalizeDoubaoEffort("minimal"), "low");
-  assert.equal(normalizeDoubaoEffort("medium"), "high");
-  assert.equal(normalizeDoubaoEffort("xhigh"), "max");
+  assert.equal(normalizeDoubaoEffort("turbo"), "");
+});
+
+test("五档强度都能保存并在读回时保持一致", () => {
+  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+    const saved = saveLocalChatConfig({
+      ...DEFAULT_LOCAL_CHAT,
+      backend: "doubao",
+      doubaoModel: "DeepSeek V4.1 Flash",
+      doubaoEffort: effort,
+    });
+    assert.equal(saved.doubaoEffort, effort);
+    const loaded = loadLocalChatConfig();
+    assert.equal(loaded.doubaoEffort, effort, `读回 ${effort} 不应被改写`);
+  }
 });
 
 test("豆包会话与 DSH 会话分开存", () => {

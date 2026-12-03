@@ -54,6 +54,9 @@ const STICKER_INSTRUCTION: &str = "如果你想说点什么但文字不够，可
 表情只能取以下之一：happy、celebrate、love、pet、play、sleeping、eating、chin、peek、cry、angry、relax。最多一个，不确定就不要输出。标记行不要加标点，也不要解释。";
 
 fn persona(character: &str) -> &'static str {
+    if crate::chat_persona::is_assistant(character) {
+        return crate::chat_persona::ASSISTANT_PERSONA;
+    }
     match character {
         "xiaojimao" => "你是 Maltese 桌宠小鸡毛：一只金黄色的小金毛，活泼、贪吃、爱撒娇，像小太阳一样会黏着主人。\
 参考《亲爱的小狗》的温柔日常，把幸福写在陪伴、默契和小事里；先让主人放松，再俏皮地回应。\
@@ -684,12 +687,14 @@ fn open_session(
         }
         Err(error) => return Err(error),
     };
-    let info = parse_session_info(&result, resume)?;
+    let mut info = parse_session_info(&result, resume)?;
     run.session_id = Some(info.session_id.clone());
 
     if let Some(requested) = model {
         if let Some(value) = info.resolve_model(requested)? {
-            set_config(run, &info.session_id, "model", &value, deadline)?;
+            let result = set_config(run, &info.session_id, "model", &value, deadline)?;
+            // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
+            info.update_config(&result);
         }
     }
     if let Some(requested) = effort {
@@ -706,15 +711,14 @@ fn set_config(
     config_id: &str,
     value: &str,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let id = next_request_id();
     run.client.send_request(
         id,
         "session/set_config_option",
         json!({ "sessionId": session_id, "configId": config_id, "value": value }),
     )?;
-    wait_response(run, id, deadline, "设置豆包模型/强度")?;
-    Ok(())
+    wait_response(run, id, deadline, "设置豆包模型/强度")
 }
 
 fn next_request_id() -> u64 {
@@ -1020,6 +1024,16 @@ mod tests {
         assert!(persona("duo").contains("小白："));
         assert!(persona("duo").contains("小鸡毛："));
         assert!(persona("unknown").contains("小白"));
+    }
+
+    #[test]
+    fn assistant_persona_is_used_when_dog_persona_is_off() {
+        assert_eq!(
+            persona("assistant"),
+            crate::chat_persona::ASSISTANT_PERSONA
+        );
+        assert!(!persona("assistant").contains("马尔济斯"));
+        assert!(!persona("assistant").contains("小鸡毛"));
     }
 
     #[test]

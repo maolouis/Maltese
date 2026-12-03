@@ -118,7 +118,7 @@ const ERROR_MAP: Array<{ test: RegExp; code: string; message: string }> = [
   { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
   { test: /豆包想调用工具|安全策略.*拒绝|拒绝并取消|permission_denials|工具被权限策略拒绝/i, code: "CHAT_DOUBAO_TOOL_DENIED", message: "豆包想读写文件或执行命令，桌宠已按安全策略拒绝并取消这一轮（只保留已经生成的正文）。需要动手请切到 DSH / 本地模型；只是闲聊的话换个说法，不要让它看文件。" },
-  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里把「模型」留空或按 `doubao model list` 的名字填；推理强度只选「跟随 CLI / 浅 / 深 / 最大」。" },
+  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里把「模型」留空或按 `doubao model list` 的名字填；推理强度只选「跟随 CLI / 浅 / 中 / 深 / 很高 / 最大」。" },
   { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。" },
   { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。" },
   { test: /豆包 CLI 正忙/i, code: "CHAT_DOUBAO_BUSY", message: "豆包 CLI 正忙：等当前任务结束再发，或点「重试」。" },

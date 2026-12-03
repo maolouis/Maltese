@@ -12,8 +12,8 @@ import {
 } from "./petSkills";
 import { usePetCharacter, PET_CHARACTER_LABELS } from "./petCharacters";
 import { maybeInferTaskProgress } from "./taskProgressInference";
-import { PET_CHARACTER_ASSETS } from "./petCharacterAssets.generated";
-import { petAssetUrl } from "./petAssetBase";
+import { loadDogPersonaChoice, resolvePromptCharacter } from "./petChatPersona";
+import { stickerUrlFor } from "./petChatStickerUrl";
 import { petAvatarUrl } from "./petAvatars";
 import {
   DOUBAO_SESSION_KEY,
@@ -41,9 +41,7 @@ import {
   isStickerId,
   splitAssistantReply,
   STICKER_IDS,
-  stickerPoolOrder,
   stripStickerMarkup,
-  type StickerId,
 } from "./chatSticker";
 import { pickStickerForVitals } from "./petVitals";
 import type {
@@ -254,11 +252,12 @@ export function PetChat() {
       images: string[] | null,
       options?: { maxTokens?: number; temperature?: number; source?: string },
     ) => {
+      const promptCharacter = promptCharacterFor(character);
       if (chatConfig.backend === "dsh") {
         const reply = await invoke<DshChatReply>("dsh_chat", {
           message,
           sessionId,
-          character,
+          character: promptCharacter,
           memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), message),
           source: options?.source ?? "chat",
           sticker: false,
@@ -274,7 +273,7 @@ export function PetChat() {
         const reply = await invoke<DoubaoChatReply>("doubao_chat", {
           message,
           sessionId: doubaoSessionId,
-          character,
+          character: promptCharacter,
           sticker: false,
           memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), message),
           source: options?.source ?? "chat",
@@ -307,7 +306,7 @@ export function PetChat() {
           apiKey: chatConfig.apiKey.trim() || null,
           message,
           history: history.slice(-RECENT_TURNS).map((item) => ({ role: item.role, content: item.text })),
-          character,
+          character: promptCharacter,
           sticker: false,
           images: images && images.length > 0 ? images : null,
           settings: {
@@ -335,7 +334,7 @@ export function PetChat() {
                 apiKey: chatConfig.apiKey.trim() || null,
                 message,
                 history: history.slice(-RECENT_TURNS).map((item) => ({ role: item.role, content: item.text })),
-                character,
+                character: promptCharacter,
                 sticker: false,
                 images: images && images.length > 0 ? images : null,
                 settings: {
@@ -359,7 +358,7 @@ export function PetChat() {
           apiKey: chatConfig.apiKey.trim() || null,
           message,
           history: history.slice(-RECENT_TURNS).map((item) => ({ role: item.role, content: item.text })),
-          character,
+          character: promptCharacter,
           sticker: false,
           images: images && images.length > 0 ? images : null,
         });
@@ -381,21 +380,9 @@ export function PetChat() {
       sessionId,
     ],
   );
-  /** 表情包 id → 素材 GIF 地址：微博 stickers 池（部分 id）→ 当前角色 → duo 回退 shared→xiaobai。
-   * 缺素材/异常返回 null（静默忽略，绝不显示破图）。 */
-  const stickerUrl = (id: StickerId | null | undefined): string | null => {
-    if (!id) return null;
-    try {
-      for (const pool of stickerPoolOrder(id, character)) {
-        const frames = PET_CHARACTER_ASSETS[pool.group]?.[pool.action] ?? [];
-        const first = frames[0];
-        if (first) return petAssetUrl(first);
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  };
+  /** 本次请求实际使用的角色名：小狗人设关闭时传 assistant，三个后端统一切纯助手。 */
+  const promptCharacterFor = (current: string) =>
+    resolvePromptCharacter(loadDogPersonaChoice(), current);
 
   // 带界面的流式回复：边生成边把字显示出来，并把最终文本返回给调用方。
   // 超时策略（实测修正）：用「空闲 watchdog」而不是固定首字 8s —— 本机首次 prefill 可到
@@ -404,6 +391,7 @@ export function PetChat() {
   const streamLocalReply = useCallback(
     async (message: string, history: ChatMessage[], images: string[]) => {
       const depth = chatConfig.thinkingDepth;
+      const promptCharacter = promptCharacterFor(character);
       const historyTurns = history.slice(-RECENT_TURNS).map((item) => ({ role: item.role, content: item.text }));
 
       const runAttempt = async (injectVitals: boolean, useStream = chatConfig.stream): Promise<string> => {
@@ -487,7 +475,7 @@ export function PetChat() {
               : historyTurns,
             // 正常聊天允许模型输出表情包标记；技能判断传 false。
             sticker: true,
-            character,
+            character: promptCharacter,
             images: images.length > 0 ? images : null,
             settings: {
               // 思考预算会吃 token：至少给「预算 + 256」，避免只有思考没有正文。
@@ -574,6 +562,8 @@ export function PetChat() {
     const text = rawInput.trim();
     const sendImages = attachments.map((item) => item.send);
     const thumbnails = attachments.map((item) => item.thumb);
+    // 人设选择按发送这一刻读取：用户在聊天头部切「纯助手」后，下一条立即生效。
+    const promptCharacter = promptCharacterFor(character);
     if (!text && sendImages.length === 0) return;
     // 只发图片没填文字时，给模型一条非空提示，避免后端因 message.is_empty() 拦截。
     const modelPrompt = text || "请看看这张图片并回应我";
@@ -691,12 +681,12 @@ export function PetChat() {
             return askModel(prompt, [], null, { maxTokens, temperature, source });
           }
           // 豆包 CLI：技能判断要快、且不能污染主会话，所以低推理 + 开新会话。
-          // ACP 只支持 low/high/max，旧的 "none" 会直接被 Rust 拒绝，不能静默降级。
+          // ACP 实测支持 low/medium/high/xhigh/max，旧配置里的 "none" 已在设置层迁到 low。
           if (chatConfig.backend === "doubao") {
             const reply = await invoke<DoubaoChatReply>("doubao_chat", {
               message: prompt,
               sessionId: null,
-              character,
+              character: promptCharacter,
               sticker: false,
               memoryContext: null,
               source,
@@ -709,7 +699,7 @@ export function PetChat() {
           const reply = await invoke<DshChatReply>("dsh_chat", {
             message: prompt,
             sessionId: null,
-            character,
+            character: promptCharacter,
             source,
             requestId: null,
           });
@@ -798,7 +788,7 @@ export function PetChat() {
             invoke<DoubaoChatReply>("doubao_chat", {
               message: text,
               sessionId: doubaoSessionId,
-              character,
+              character: promptCharacter,
               sticker: true,
               memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), text),
               source: "chat",
@@ -844,7 +834,7 @@ export function PetChat() {
             invoke<DshChatReply>("dsh_chat", {
               message: text,
               sessionId,
-              character,
+              character: promptCharacter,
               source: "chat",
               requestId,
             }),
@@ -1079,7 +1069,7 @@ export function PetChat() {
       waitSeconds={waitSeconds}
       showThinking={showThinking}
       listRef={listRef}
-      stickerUrl={stickerUrl}
+      stickerUrl={(id) => stickerUrlFor(id, character)}
       stickerWidth={stickerWidth}
       setStickerWidth={setStickerWidth}
       setStickerPreview={setStickerPreview}

@@ -8,6 +8,7 @@ mod geometry_authority;
 mod mutex_trace;
 mod desktop_icons;
 mod web_protocol;
+mod chat_persona;
 mod dsh_api;
 mod dsh_chat;
 mod doubao_acp;

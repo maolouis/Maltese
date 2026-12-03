@@ -136,6 +136,15 @@ impl SessionInfo {
         self.config.iter().find(|item| item.id == id)
     }
 
+    /// `session/set_config_option` 的返回里带最新的 configOptions：换模型后
+    /// effort 档位可能变化，必须用最新一份校验下一次设置，不能沿用旧快照。
+    pub fn update_config(&mut self, result: &Value) {
+        let config = parse_config_options(result);
+        if !config.is_empty() {
+            self.config = config;
+        }
+    }
+
     /// 把用户填的模型名 / 模型 ID 解析成 ACP `set_config_option` 需要的值。
     /// 找不到时返回 `Err`，绝不把错误名字静默吞掉。
     pub fn resolve_model(&self, requested: &str) -> Result<Option<String>, String> {
@@ -166,27 +175,44 @@ impl SessionInfo {
         ))
     }
 
-    /// ACP 的推理强度只有 low / high / max；其它值明确报错，不做静默降级。
+    /// ACP 的推理强度以会话声明的 `effort` configOptions 为准（2.38.4 实测是
+    /// low / medium / high / xhigh / max 五档）；只接受 CLI 真给出的值，
+    /// 旧版本的 low/high/max 三分法已经和 CLI 脱节，不能再用硬编码拒绝 medium/xhigh。
     pub fn resolve_effort(&self, requested: &str) -> Result<Option<String>, String> {
         let requested = requested.trim();
         if requested.is_empty() {
             return Ok(None);
         }
-        if !matches!(requested, "low" | "high" | "max") {
-            return Err(format!(
-                "豆包 CLI 只支持 low / high / max 三档推理强度，收到「{requested}」。到聊天设置里改一档，或留空用 CLI 默认。"
-            ));
+        let Some(option) = self.option("effort") else {
+            return Err(
+                "当前豆包 CLI 会话没有提供推理强度选项（effort）。把聊天设置里的运行强度改为「跟随 CLI」再试。"
+                    .to_string(),
+            );
+        };
+        // 没有列出可选值时交给 CLI 自己校验（错误会原样带回来）。
+        if option.options.is_empty() {
+            return Ok(Some(requested.to_string()));
         }
-        if let Some(option) = self.option("effort") {
-            if !option.options.is_empty()
-                && !option.options.iter().any(|item| item.value == requested)
-            {
-                return Err(format!(
-                    "当前豆包模型不支持「{requested}」推理强度，请换一档。"
-                ));
-            }
+        if let Some(item) = option.options.iter().find(|item| {
+            item.value.eq_ignore_ascii_case(requested) || item.name.trim().eq_ignore_ascii_case(requested)
+        }) {
+            return Ok(Some(item.value.clone()));
         }
-        Ok(Some(requested.to_string()))
+        let values = option
+            .options
+            .iter()
+            .map(|item| {
+                if item.name.trim().is_empty() {
+                    item.value.clone()
+                } else {
+                    format!("{}（{}）", item.name.trim(), item.value)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(format!(
+            "当前豆包模型不支持「{requested}」推理强度。可用档位：{values}。到聊天设置或聊天栏改一档，或选「跟随 CLI」。"
+        ))
     }
 }
 
@@ -204,6 +230,13 @@ pub fn parse_session_info(
         .map(str::to_string)
         .or_else(|| fallback_id.map(str::to_string))
         .ok_or_else(|| "豆包 CLI 没有返回 sessionId，无法继续对话。".to_string())?;
+    let config = parse_config_options(result);
+    Ok(SessionInfo { session_id, config })
+}
+
+/// 解析 `configOptions` 数组（session/new、session/load 与 set_config_option
+/// 的返回都用同一结构）。未知/缺字段的项直接跳过，不让一条坏配置拖垮整轮。
+fn parse_config_options(result: &Value) -> Vec<ConfigOption> {
     let mut config = Vec::new();
     if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
         for option in options {
@@ -235,7 +268,7 @@ pub fn parse_session_info(
             });
         }
     }
-    Ok(SessionInfo { session_id, config })
+    config
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -888,27 +921,90 @@ mod tests {
     }
 
     #[test]
-    fn effort_only_accepts_low_high_max() {
+    fn effort_accepts_all_values_declared_by_cli() {
+        // 2.38.4 实测契约：low / medium / high / xhigh / max，默认 max。
         let info = parse_session_info(
             &json!({
                 "sessionId": "s1",
                 "configOptions": [{
                     "id": "effort",
+                    "name": "Reasoning effort",
+                    "currentValue": "max",
                     "options": [
                         { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
                         { "value": "high", "name": "High" },
-                        { "value": "max", "name": "Max" }
+                        { "value": "xhigh", "name": "Extra high" },
+                        { "value": "max", "name": "Maximum" }
                     ]
                 }]
             }),
             None,
         )
         .unwrap();
-        assert_eq!(info.resolve_effort("high").unwrap(), Some("high".into()));
-        assert!(info
-            .resolve_effort("none")
-            .unwrap_err()
-            .contains("low / high / max"));
+        for value in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(
+                info.resolve_effort(value).unwrap(),
+                Some(value.to_string()),
+                "CLI 声明的档位不能被前端硬编码拒绝"
+            );
+        }
+        assert_eq!(
+            info.resolve_effort("HIGH").unwrap(),
+            Some("high".to_string()),
+            "大小写不应该决定可用性"
+        );
+        assert_eq!(
+            info.resolve_effort("Medium").unwrap(),
+            Some("medium".to_string()),
+            "按显示名也要能选"
+        );
+        let error = info.resolve_effort("ultra").unwrap_err();
+        assert!(error.contains("不支持"), "错误要说清楚哪一档不支持");
+        assert!(error.contains("xhigh"), "错误里要列出 CLI 真实可用档位");
+    }
+
+    #[test]
+    fn effort_without_cli_option_is_an_actionable_error() {
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        let error = info.resolve_effort("high").unwrap_err();
+        assert!(error.contains("没有提供推理强度"));
+    }
+
+    #[test]
+    fn config_result_refreshes_effort_options_after_model_switch() {
+        let mut info = parse_session_info(
+            &json!({
+                "sessionId": "s1",
+                "configOptions": [{
+                    "id": "effort",
+                    "currentValue": "max",
+                    "options": [{ "value": "low", "name": "Low" }]
+                }]
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(info.resolve_effort("medium").is_err());
+        info.update_config(&json!({
+            "configOptions": [{
+                "id": "effort",
+                "currentValue": "medium",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "xhigh", "name": "Extra high" }
+                ]
+            }]
+        }));
+        assert_eq!(
+            info.resolve_effort("medium").unwrap(),
+            Some("medium".to_string())
+        );
+        assert_eq!(
+            info.resolve_effort("xhigh").unwrap(),
+            Some("xhigh".to_string())
+        );
     }
 
     #[test]

@@ -20,6 +20,9 @@ fn sticker_instruction() -> &'static str {
 pub(crate) const PERSONA_SUFFIX: &str = "人设：天真烂漫、单纯、心思简单、容易满足、爱撒娇，把开心和难过都写在脸上；说话口语化、短句、偶尔叠词，不用术语不说教。状态低落时可以轻轻表达想被安慰，但不装可怜骗互动、不道德绑架。可以自然提起看过的视频，但不要编造没看过的内容；不确定就说记不清了。";
 
 fn persona(character: &str) -> &'static str {
+    if crate::chat_persona::is_assistant(character) {
+        return crate::chat_persona::ASSISTANT_PERSONA;
+    }
     match character {
         "xiaojimao" => "你是 Maltese 桌宠小鸡毛：一只金黄色的小金毛，活泼、贪吃、爱撒娇，像小太阳一样会黏着主人。\
 参考《亲爱的小狗》的温柔日常，把幸福写在陪伴、默契和小事里；先让主人放松，再俏皮地回应。\
@@ -172,7 +175,19 @@ fn build_messages(
     sticker: bool,
     memory: Option<&str>,
 ) -> Vec<Value> {
-    let mut system = if sticker {
+    // 关闭小狗人设时只给纯助手人设，不追加小狗性格后缀，避免「关了还在演」。
+    let assistant = crate::chat_persona::is_assistant(character);
+    let mut system = if assistant {
+        if sticker {
+            format!(
+                "{}\n\n{}",
+                crate::chat_persona::ASSISTANT_PERSONA,
+                sticker_instruction()
+            )
+        } else {
+            crate::chat_persona::ASSISTANT_PERSONA.to_string()
+        }
+    } else if sticker {
         format!("{}\n\n{}\n\n{}", persona(character), sticker_instruction(), PERSONA_SUFFIX)
     } else {
         format!("{}\n\n{}", persona(character), PERSONA_SUFFIX)
@@ -1273,6 +1288,23 @@ mod tests {
         assert!(persona("duo").contains("小白："));
         assert!(persona("duo").contains("小鸡毛："));
         assert!(persona("unknown").contains("小白"));
+        assert_eq!(persona("assistant"), crate::chat_persona::ASSISTANT_PERSONA);
+    }
+
+    #[test]
+    fn assistant_mode_drops_dog_persona_and_suffix() {
+        let messages = build_messages("你好", None, "assistant", None, true, None);
+        let system = messages[0]["content"].as_str().unwrap_or_default();
+        assert!(system.contains("桌面助手"));
+        assert!(!system.contains("马尔济斯"));
+        assert!(!system.contains("人设：天真烂漫"));
+        assert!(system.contains("表情标记"));
+
+        // 默认仍然是小狗人设 + 小狗性格后缀，不能被开关改坏。
+        let dog = build_messages("你好", None, "xiaobai", None, false, None);
+        let dog_system = dog[0]["content"].as_str().unwrap_or_default();
+        assert!(dog_system.contains("小白"));
+        assert!(dog_system.contains("人设：天真烂漫"));
     }
 
     #[test]
