@@ -18,6 +18,7 @@ import { ChatText } from "./ChatText";
 import { LocalChatSettings } from "./LocalChatSettings";
 import { PetSkillsSettings } from "./PetSkillsSettings";
 import { PetModelControls } from "./petChatModelControls";
+import { PetPersonaControl } from "./petChatPersonaControl";
 import { PetStateBar } from "./PetStateBar";
 import type { Translations } from "./i18n";
 import type { LocalChatConfig } from "./localChat";
@@ -137,6 +138,9 @@ export function PetChatView({
           </div>
         </div>
         <div className="pet-chat__header-actions">
+
+          {/* 小狗人设：跟随当前形象 / 锁定某只 / 纯助手直答。 */}
+          <PetPersonaControl />
 
           <button
             className={`pet-chat__model-toggle${agentEnabled ? " is-active" : ""}`}

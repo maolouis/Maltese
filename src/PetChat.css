@@ -700,3 +700,80 @@
   font-size: 10.5px;
   line-height: 1.45;
 }
+
+/* 小狗人设开关：头部图标 + 右侧弹层，不遮挡消息与输入。 */
+.pet-chat__persona {
+  position: relative;
+  display: inline-flex;
+}
+
+.pet-chat__persona-pop {
+  position: absolute;
+  z-index: 21;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  gap: 4px;
+  width: min(252px, calc(100vw - 48px));
+  padding: 10px;
+  border: 1px solid rgba(20, 24, 35, 0.1);
+  border-radius: 11px;
+  background: #fff;
+  box-shadow: 0 10px 28px rgba(20, 24, 35, 0.16);
+}
+
+.pet-chat__persona-title {
+  margin: 0 0 2px;
+  color: #4c5566;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pet-chat__persona-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #1f2633;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pet-chat__persona-option:hover,
+.pet-chat__persona-option.is-selected {
+  background: #fff2e2;
+}
+
+.pet-chat__persona-option-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.pet-chat__persona-option-text strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pet-chat__persona-option-text small {
+  color: #8a93a3;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.pet-chat__persona-option.is-selected > svg {
+  color: #a65f1d;
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.pet-chat__persona-note {
+  margin: 4px 0 0;
+  color: #8a93a3;
+  font-size: 10px;
+  line-height: 1.45;
+}
