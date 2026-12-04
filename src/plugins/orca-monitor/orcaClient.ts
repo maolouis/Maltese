@@ -353,6 +353,12 @@ export function formatWindow(window: OrcaRateWindow | null): string {
   return `${Math.round(window.usedPercent)}%`;
 }
 
+// Orca 的 folder 工作区 id 是 `folder:<uuid>`；`orca worktree activate`
+// 不接受这种 id，点击「打开工作区」会被 CLI 以 invalid_argument 拒绝。
+export function isFolderWorkspace(worktreeId: string | null | undefined): boolean {
+  return typeof worktreeId === "string" && worktreeId.trim().toLowerCase().startsWith("folder:");
+}
+
 export function findTerminalForAgent(agent: OrcaRunningAgent): OrcaTerminal | null {
   if (agent.terminals.length === 0) return null;
   return (

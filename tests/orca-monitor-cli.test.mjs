@@ -14,6 +14,7 @@ import {
   fetchOrcaSnapshot,
   findTerminalForAgent,
   formatWindow,
+  isFolderWorkspace,
   normalizeSnapshot,
   orcaActivateWorktree,
   orcaOpen,
@@ -246,6 +247,18 @@ test("terminal selection prefers connected writable handles and handles empty li
     }).handle,
     "term_on",
   );
+});
+
+test("isFolderWorkspace only matches folder workspace ids", () => {
+  assert.equal(isFolderWorkspace("folder:abc"), true);
+  assert.equal(isFolderWorkspace("  FOLDER:abc  "), true);
+  assert.equal(
+    isFolderWorkspace("63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese"),
+    false,
+  );
+  assert.equal(isFolderWorkspace(""), false);
+  assert.equal(isFolderWorkspace(null), false);
+  assert.equal(isFolderWorkspace(undefined), false);
 });
 
 test("fetchOrcaSnapshot uses invoke and propagates errors", async () => {

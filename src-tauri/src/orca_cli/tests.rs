@@ -63,6 +63,23 @@ fn read_whitelist_accepts_only_read_commands() {
 }
 
 #[test]
+fn activate_worktree_rejects_folder_workspaces() {
+    // folder 工作区只能从 Orca 侧边栏打开，CLI activate 不接受 folder id。
+    let error = validate_worktree_id("folder:abc").expect_err("folder id must be rejected");
+    assert!(error.contains("Orca 侧边栏"), "{error}");
+    assert!(validate_worktree_id("").is_err());
+    assert!(validate_worktree_id("   ").is_err());
+
+    // 真实 git worktree id 必须原样保留。
+    let id = "63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese";
+    assert_eq!(validate_worktree_id(id).unwrap(), id);
+    assert_eq!(
+        validate_worktree_id("  folder:abc  ").unwrap_err(),
+        "文件夹工作区不支持从 Maltese 直接打开，请从 Orca 侧边栏打开该工作区。"
+    );
+}
+
+#[test]
 fn action_whitelist_accepts_only_click_actions() {
     assert!(is_allowed_action_args(&[
         "worktree",

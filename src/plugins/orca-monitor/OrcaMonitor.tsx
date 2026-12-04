@@ -7,6 +7,7 @@ import {
   errorText,
   findTerminalForAgent,
   formatClock,
+  isFolderWorkspace,
   orcaActivateWorktree,
   orcaOpen,
   orcaSwitchTerminal,
@@ -65,6 +66,18 @@ export function OrcaMonitor({ onNotice }: Props) {
     }
     const terminal = findTerminalForAgent(agent);
     const key = agent.orcaSessionId || agent.worktreeId;
+    if (isFolderWorkspace(agent.worktreeId)) {
+      // folder 工作区无法通过 CLI activate；有终端时仍允许切终端，否则明确指引。
+      if (!terminal) {
+        showNotice("这是文件夹工作区，不能从 Maltese 直接打开；请在 Orca 侧边栏中打开。");
+        return;
+      }
+      void runWithBusy(key, async () => {
+        await orcaSwitchTerminal(terminal.handle);
+        showNotice("已切到终端；文件夹工作区请在 Orca 侧边栏中打开");
+      });
+      return;
+    }
     void runWithBusy(key, async () => {
       await orcaActivateWorktree(agent.worktreeId);
       if (!terminal) {
@@ -79,6 +92,10 @@ export function OrcaMonitor({ onNotice }: Props) {
   const handleOpenWorktree = (agent: OrcaRunningAgent) => {
     if (!agent.worktreeId) {
       showNotice("该对话没有关联工作区");
+      return;
+    }
+    if (isFolderWorkspace(agent.worktreeId)) {
+      showNotice("这是文件夹工作区，不能从 Maltese 直接打开；请在 Orca 侧边栏中打开。");
       return;
     }
     const key = agent.orcaSessionId || agent.worktreeId;

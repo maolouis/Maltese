@@ -4,6 +4,7 @@ import type { OrcaRunning as OrcaRunningData } from "./types";
 import {
   findTerminalForAgent,
   formatAge,
+  isFolderWorkspace,
   runningHeadline,
   terminalLabel,
 } from "./orcaClient";
@@ -41,6 +42,7 @@ export function OrcaRunning({ running, busyKey, onJump, onOpenWorktree }: Props)
             const key =
               agent.orcaSessionId || agent.worktreeId || `${agent.agent}-${index}`;
             const terminal = findTerminalForAgent(agent);
+            const folderWorkspace = isFolderWorkspace(agent.worktreeId);
             const busy = busyKey === key || busyKey === `${key}-worktree`;
             return (
               <li key={key}>
@@ -66,17 +68,31 @@ export function OrcaRunning({ running, busyKey, onJump, onOpenWorktree }: Props)
                       type="button"
                       className="orca-button"
                       disabled={busy}
+                      title={
+                        folderWorkspace && !terminal
+                          ? "文件夹工作区请在 Orca 侧边栏中打开"
+                          : undefined
+                      }
                       onClick={() => onJump(agent)}
                     >
-                      {busy ? "处理中…" : terminal ? "回到终端" : "打开工作区"}
+                      {busy
+                        ? "处理中…"
+                        : terminal
+                          ? "回到终端"
+                          : folderWorkspace
+                            ? "Orca 中打开"
+                            : "打开工作区"}
                     </button>
                     <button
                       type="button"
                       className="orca-button orca-button--ghost"
                       disabled={busy}
+                      title={
+                        folderWorkspace ? "文件夹工作区请在 Orca 侧边栏中打开" : undefined
+                      }
                       onClick={() => onOpenWorktree(agent)}
                     >
-                      仅开工作区
+                      {folderWorkspace ? "Orca 侧边栏" : "仅开工作区"}
                     </button>
                   </span>
                 </div>

@@ -93,6 +93,30 @@ fn wait_window_materialized(window: &WebviewWindow, label: &str, timeout: Durati
     }
 }
 
+/// 丢弃建 WebView2 失败后留在 Tauri manager 里的“死壳”窗口。
+///
+/// `WebviewWindowBuilder::build()` 只把 `Message::CreateWebview` 投递给主线程，
+/// 原生 HWND 会先建出来；如果主线程里 WebView2 控制器创建失败，manager 仍会
+/// 保留这个窗口。下次 `ensure` 的 `reuse_existing` 会拿到死壳，用户再点也打不开。
+/// 这里主动 destroy，让下一次点击能重新创建。
+fn discard_window_shell(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        match window.destroy() {
+            Ok(()) => eprintln!("WINDOW_FACTORY discard_shell label={label}"),
+            Err(error) => {
+                eprintln!("WINDOW_FACTORY discard_shell_failed label={label} error={error}")
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while app.get_webview_window(label).is_some() && Instant::now() < deadline {
+            thread::sleep(WINDOW_MATERIALIZE_POLL);
+        }
+        if app.get_webview_window(label).is_some() {
+            eprintln!("WINDOW_FACTORY discard_shell_still_registered label={label}");
+        }
+    }
+}
+
 /// 串行执行一次 `WebviewWindowBuilder::build()` 并等待主线程完成 HWND 物化。
 /// 返回 `(window, newly_created)`。
 pub(crate) fn run_serialized_window_create<F>(
@@ -127,11 +151,22 @@ where
         }
     }
 
-    let window = build_fn()?;
+    let window = match build_fn() {
+        Ok(window) => window,
+        Err(error) => {
+            discard_window_shell(app, label);
+            return Err(error);
+        }
+    };
     let materialized = wait_window_materialized(&window, label, WINDOW_MATERIALIZE_TIMEOUT);
     if !materialized {
         crate::paths::startup_log(&format!(
             "WINDOW_FACTORY materialize_incomplete label={label}"
+        ));
+        // 超时说明主线程还在 `create_webview` / `wait_with_pump` 里，此时 destroy
+        // 会和在跑的建窗流程抢同一个 HWND，不能碰；直接返回错误让调用方换 label。
+        return Err(format!(
+            "window {label} did not materialize (WebView2 controller not ready)"
         ));
     }
     Ok((window, true))
@@ -412,12 +447,44 @@ pub fn ensure_if_known(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
     }
 }
 
+/// 懒创建窗口必须和主窗口使用同一个 WebView2 user data folder。
+///
+/// 主窗口建窗前 `webview_profile_guard` 可能因为 `WEBVIEW2_USER_DATA_FOLDER`
+/// 环境变量或 fallback 目录，实际使用了非默认的 profile；而 Tauri 的
+/// `prepare_pending_webview` 会给懒创建窗口强行塞默认
+/// `%LOCALAPPDATA%\<identifier>`。两者不一致时，新 environment 会因同一
+/// WebView2 进程已以不同 profile/options 运行而报 `ERROR_INVALID_STATE`
+/// (`0x8007139F`)，窗口只剩原生壳，设置/Bubble 全部 materialize_timeout。
+pub(crate) fn webview_data_directory(app: &AppHandle) -> std::path::PathBuf {
+    let identifier = app.config().identifier.clone();
+    crate::webview_profile_guard::default_webview2_user_data_dir(&identifier)
+}
+
+/// 配置里的 `ScrollBarStyle` 与 `WebviewWindowBuilder::scroll_bar_style`
+/// 接受的类型不是同一个枚举，手工转一下，保证懒创建窗口和主窗口一致。
+pub(crate) fn webview_scroll_bar_style(
+    style: tauri::utils::config::ScrollBarStyle,
+) -> tauri::webview::ScrollBarStyle {
+    match style {
+        tauri::utils::config::ScrollBarStyle::FluentOverlay => {
+            tauri::webview::ScrollBarStyle::FluentOverlay
+        }
+        _ => tauri::webview::ScrollBarStyle::Default,
+    }
+}
+
 fn build(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
     let Some(window_spec) = spec_for(label) else {
         return Err(format!(
             "window {label} is not configured for lazy creation"
         ));
     };
+
+    let data_dir = webview_data_directory(app);
+    eprintln!(
+        "WINDOW_FACTORY data_directory label={label} dir={}",
+        data_dir.display()
+    );
 
     let mut builder = WebviewWindowBuilder::new(
         app,
@@ -433,7 +500,30 @@ fn build(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
     .skip_taskbar(window_spec.skip_taskbar)
     .focusable(window_spec.focusable)
     .shadow(window_spec.shadow)
-    .visible(false);
+    .visible(false)
+    .data_directory(data_dir);
+
+    // Tauri 文档明确：Windows 下 `additionalBrowserArgs`、`browserExtensionsEnabled`
+    // 或 `scrollBarStyle` 不同的 WebView 必须使用不同的 data directory；反过来，
+    // 要和主窗口共用同一个 data directory，就必须把这些选项也复制成主窗口的值。
+    // 测试构建会通过 tauri.conf.json 给主窗口加 remote-debugging 参数，懒创建窗口
+    // 若仍走 wry 默认参数，就会在同一 profile 上触发 0x8007139F。
+    if let Some(main_config) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == crate::WINDOW_LABEL)
+    {
+        if let Some(args) = main_config.additional_browser_args.as_deref() {
+            builder = builder.additional_browser_args(args);
+        }
+        builder = builder
+            .browser_extensions_enabled(main_config.browser_extensions_enabled)
+            .scroll_bar_style(webview_scroll_bar_style(
+                main_config.scroll_bar_style.clone(),
+            ));
+    }
 
     if let (Some(min_width), Some(min_height)) = (window_spec.min_width, window_spec.min_height) {
         builder = builder.min_inner_size(min_width, min_height);
