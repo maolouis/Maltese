@@ -31,6 +31,7 @@ mod pet_gifs;
 mod plugins;
 mod orca_cli;
 mod orca_cli_data;
+mod orca_cli_worktree;
 mod douyin_open_cli;
 mod douyin_open_cli_accounts;
 mod douyin_open_cli_commands;
@@ -7978,7 +7979,8 @@ pub fn run() {
             plugins::open_plugin_window,
             plugins::get_active_plugin,
             orca_cli::orca_snapshot,
-            orca_cli::orca_activate_worktree,
+            orca_cli_worktree::orca_activate_worktree,
+            orca_cli_worktree::orca_open_worktree,
             orca_cli::orca_switch_terminal,
             orca_cli::orca_open,
             douyin_open_cli_commands::douyin_cli_env,

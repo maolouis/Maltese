@@ -246,6 +246,15 @@ export async function orcaActivateWorktree(
   await callAction("orca_activate_worktree", { worktreeId }, invokeImpl);
 }
 
+// 打开工作区统一走 orca_open_worktree：folder 工作区由后端先解析成真实
+// git worktree id，解析不到返回明确错误；不要把 folder id 直接传给 activate。
+export async function orcaOpenWorktree(
+  worktreeId: string,
+  invokeImpl?: OrcaInvoke,
+): Promise<void> {
+  await callAction("orca_open_worktree", { worktreeId }, invokeImpl);
+}
+
 export async function orcaSwitchTerminal(
   handle: string,
   invokeImpl?: OrcaInvoke,
@@ -354,7 +363,8 @@ export function formatWindow(window: OrcaRateWindow | null): string {
 }
 
 // Orca 的 folder 工作区 id 是 `folder:<uuid>`；`orca worktree activate`
-// 不接受这种 id，点击「打开工作区」会被 CLI 以 invalid_argument 拒绝。
+// 不接受这种 id，必须由后端先经 `worktree show` + `worktree list` 解析成
+// 真实 git worktree id。这个 helper 只用于判断前端是否需要走解析入口。
 export function isFolderWorkspace(worktreeId: string | null | undefined): boolean {
   return typeof worktreeId === "string" && worktreeId.trim().toLowerCase().startsWith("folder:");
 }

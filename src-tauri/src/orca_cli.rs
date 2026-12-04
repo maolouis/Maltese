@@ -82,7 +82,7 @@ fn common_cli_path() -> Option<PathBuf> {
 }
 
 /// 解析顺序：`ORCA_CLI` → PATH 中的 `orca.exe` → 设置页自定义路径 → 本机常见路径。
-fn resolve_cli_path() -> Option<PathBuf> {
+pub(crate) fn resolve_cli_path() -> Option<PathBuf> {
     if let Ok(raw) = env::var("ORCA_CLI") {
         let value = raw.trim().trim_matches('"');
         if !value.is_empty() {
@@ -269,6 +269,10 @@ pub fn is_allowed_read_args(args: &[&str]) -> bool {
         ["bot", "item", "show", uid, "--json"] => !uid.trim().is_empty() && !uid.starts_with('-'),
         ["agent", "list", "--json"] => true,
         ["worktree", "ps", "--json", "--limit", "50"] => true,
+        ["worktree", "show", "--worktree", worktree, "--json"] => {
+            !worktree.trim().is_empty() && !worktree.starts_with('-')
+        }
+        ["worktree", "list", "--json"] => true,
         ["terminal", "list", "--worktree", worktree, "--json"] => {
             !worktree.trim().is_empty() && !worktree.starts_with('-')
         }
@@ -567,7 +571,7 @@ fn build_snapshot(refresh: bool) -> OrcaSnapshot {
     snapshot
 }
 
-fn run_action(args: Vec<String>, label: &str) -> Result<(), String> {
+pub(crate) fn run_action(args: Vec<String>, label: &str) -> Result<(), String> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if !is_allowed_action_args(&refs) {
         return Err("Orca 动作不在允许列表内".to_string());
@@ -595,44 +599,6 @@ pub async fn orca_snapshot(refresh: Option<bool>) -> Result<OrcaSnapshot, String
     tauri::async_runtime::spawn_blocking(move || Ok(build_snapshot(refresh.unwrap_or(false))))
         .await
         .map_err(|error| format!("读取 Orca 快照失败：{error}"))?
-}
-
-/// 校验前端传来的工作区 id。
-///
-/// Orca 的 folder 工作区 id 形如 `folder:<uuid>`，`orca worktree activate`
-/// 只接受带 `::` 的 git worktree id；把 folder id 直接透传会被 CLI 以
-/// `invalid_argument` 拒绝，用户只看到「打开工作区失败」。这里提前拒绝并
-/// 给出可执行的指引，避免用户以为按钮坏了。
-fn validate_worktree_id(worktree_id: &str) -> Result<String, String> {
-    let trimmed = worktree_id.trim();
-    if trimmed.is_empty() {
-        return Err("打开工作区失败：工作区 id 为空。".to_string());
-    }
-    if trimmed.to_ascii_lowercase().starts_with("folder:") {
-        return Err(
-            "文件夹工作区不支持从 Maltese 直接打开，请从 Orca 侧边栏打开该工作区。".to_string(),
-        );
-    }
-    Ok(trimmed.to_string())
-}
-
-#[tauri::command]
-pub async fn orca_activate_worktree(worktree_id: String) -> Result<(), String> {
-    let worktree_id = validate_worktree_id(&worktree_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        run_action(
-            vec![
-                "worktree".to_string(),
-                "activate".to_string(),
-                "--worktree".to_string(),
-                worktree_id,
-                "--json".to_string(),
-            ],
-            "worktree activate",
-        )
-    })
-    .await
-    .map_err(|error| format!("打开工作区失败：{error}"))?
 }
 
 #[tauri::command]

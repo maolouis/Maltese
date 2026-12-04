@@ -8,7 +8,7 @@ import {
   findTerminalForAgent,
   formatClock,
   isFolderWorkspace,
-  orcaActivateWorktree,
+  orcaOpenWorktree,
   orcaOpen,
   orcaSwitchTerminal,
 } from "./orcaClient";
@@ -67,19 +67,22 @@ export function OrcaMonitor({ onNotice }: Props) {
     const terminal = findTerminalForAgent(agent);
     const key = agent.orcaSessionId || agent.worktreeId;
     if (isFolderWorkspace(agent.worktreeId)) {
-      // folder 工作区无法通过 CLI activate；有终端时仍允许切终端，否则明确指引。
-      if (!terminal) {
-        showNotice("这是文件夹工作区，不能从 Maltese 直接打开；请在 Orca 侧边栏中打开。");
+      // 回到终端不需要激活工作区；folder 没有终端时再尝试解析成 Git 工作树。
+      if (terminal) {
+        void runWithBusy(key, async () => {
+          await orcaSwitchTerminal(terminal.handle);
+          showNotice("已切到终端");
+        });
         return;
       }
       void runWithBusy(key, async () => {
-        await orcaSwitchTerminal(terminal.handle);
-        showNotice("已切到终端；文件夹工作区请在 Orca 侧边栏中打开");
+        await orcaOpenWorktree(agent.worktreeId);
+        showNotice("已打开工作区（Git 工作树）；该对话无终端可切");
       });
       return;
     }
     void runWithBusy(key, async () => {
-      await orcaActivateWorktree(agent.worktreeId);
+      await orcaOpenWorktree(agent.worktreeId);
       if (!terminal) {
         showNotice("该对话无终端可切，已打开工作区");
         return;
@@ -94,13 +97,9 @@ export function OrcaMonitor({ onNotice }: Props) {
       showNotice("该对话没有关联工作区");
       return;
     }
-    if (isFolderWorkspace(agent.worktreeId)) {
-      showNotice("这是文件夹工作区，不能从 Maltese 直接打开；请在 Orca 侧边栏中打开。");
-      return;
-    }
     const key = agent.orcaSessionId || agent.worktreeId;
     void runWithBusy(`${key}-worktree`, async () => {
-      await orcaActivateWorktree(agent.worktreeId);
+      await orcaOpenWorktree(agent.worktreeId);
       showNotice("已打开工作区");
     });
   };
