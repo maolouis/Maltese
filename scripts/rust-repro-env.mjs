@@ -56,6 +56,10 @@ function msvcTrimFileFlags(env) {
   for (const value of [env.CARGO_HOME, env.USERPROFILE, env.CARGO_TARGET_DIR]) {
     if (value) prefixes.add(value);
   }
+  // C 依赖（aws-lc-sys 等）的 __FILE__ 可能使用 8.3 短路径
+  // （例如 C:\Users\ADMINI~1\CARGO~1\...）。只 trim 长路径会漏掉这些串，
+  // 因此统一再加一个用户根前缀；它覆盖长用户名、短用户名与不同账号。
+  if (env.USERPROFILE) prefixes.add("C:\\Users");
   const flags = [];
   for (const prefix of prefixes) {
     flags.push(`/d1trimfile:${prefix}\\`);
