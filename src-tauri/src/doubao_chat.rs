@@ -481,6 +481,22 @@ impl<'a> AcpRun<'a> {
     }
 }
 
+/// ACP initialize 参数。
+///
+/// 注意：不要声明 `clientCapabilities.auth`。doubao 2.38.4 在收到 auth 能力后
+/// 会拒绝 `--permission-mode default`（报「所选权限模式不可用」），导致
+/// `session/new` 直接失败。CLI 已在本机登录，客户端不需要 auth 能力。
+fn initialize_params() -> serde_json::Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false
+        },
+        "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION }
+    })
+}
+
 /// ACP 一轮对话：握手 → 建/载会话 → 配置模型/强度 → prompt → 收流。
 fn run_acp(
     cli: &Path,
@@ -502,15 +518,7 @@ fn run_acp(
         .send_request(
             init_id,
             "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                    "auth": { "terminal": false }
-                },
-                "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION }
-            }),
+            initialize_params(),
         )
         .map_err(|error| {
             run.kill();
@@ -1133,6 +1141,17 @@ fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_params_do_not_declare_auth_capability() {
+        let params = initialize_params();
+        let caps = params["clientCapabilities"].as_object().expect("capabilities");
+        assert!(caps.contains_key("terminal"));
+        assert!(
+            !caps.contains_key("auth"),
+            "doubao 2.38.4 rejects session/new with --permission-mode default when client declares auth capability"
+        );
+    }
 
     #[test]
     fn persona_matches_each_pet_character() {

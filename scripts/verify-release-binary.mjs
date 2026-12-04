@@ -44,6 +44,9 @@ export function defaultForbiddenPatterns(env = process.env, userInfoImpl = userI
   }
 
   patterns.push({ label: "Administrator 用户目录", needle: "C:\\Users\\Administrator" });
+  // 任意用户目录：覆盖 8.3 短路径（C:\Users\ADMINI~1\...）与其它账号，
+  // 避免发布包里漏出构建机用户名。
+  patterns.push({ label: "任意用户目录", needle: "C:\\Users\\" });
 
   if (env.USERPROFILE) {
     patterns.push({ label: "桌面快捷方式目录", needle: `${env.USERPROFILE}\\Desktop` });
