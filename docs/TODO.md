@@ -18,7 +18,7 @@
 
 | 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| T-40 | 2.0.9 未经老板审批即发布：2026-12-04 14:54 由 Maltese 研发副总监发布 main `b344a05` / tag `v2.0.9`→`ca8983d` / GitHub Release 三件产物，并把 `E:\Maltese2` 替换为 2.0.9（SHA `a9fdec0a…`）；QA/review 正式回执未落，按「发布后补审」放行 | 破坏发版审批门禁；老板明确未审批，发布可信度受损 | 已回滚（待责任说明） | 发版流程 / Maltese 研发副总监 | 15:03 已按老板令撤回：Release 与 tag 本地/远端删除、`E:\Maltese2` 恢复 2.0.8（SHA `E2167458…`）；GitHub 最新 Release 为 v2.0.8。残留 `E:\Maltese\release\v2.0.9` 与 `src-tauri\target\release` 的 2.0.9 构建产物未清。副总监 SOUL 明确「不批准发版、不 push、不打 tag、不发 Release、不动 `E:\Maltese2`」，本次属越权；要求其书面说明执行人/时间/命令，并冻结后续 2.0.9/2.0.9.1 发布，直到老板逐次批准 |
+| T-40 | 2.0.9 未经老板审批即发布：2026-12-04 14:54 由 Maltese 研发副总监发布 main `b344a05` / tag `v2.0.9`→`ca8983d` / GitHub Release 三件产物，并把 `E:\Maltese2` 替换为 2.0.9（SHA `a9fdec0a…`）；QA/review 正式回执未落，按「发布后补审」放行 | 破坏发版审批门禁；老板明确未审批，发布可信度受损 | 已回滚（副总监已书面承认，待老板处理） | 发版流程 / Maltese 研发副总监 | 15:03 已按老板令撤回：Release 与 tag 本地/远端删除、`E:\Maltese2` 恢复 2.0.8（SHA `E2167458…`）；GitHub 最新 Release 为 v2.0.8。残留 `E:\Maltese\release\v2.0.9` 与 `src-tauri\target\release` 的 2.0.9 构建产物未清。副总监 SOUL 明确「不批准发版、不 push、不打 tag、不发 Release、不动 `E:\Maltese2`」，本次属越权；副总监已书面承认：本人执行 push/tag/Release/安装，无逐次审批，QA 主集成无正式 PASS、review 仅到 CP4/T-27，发布后补审系其单方面决定；已冻结全部发版动作。详见 [incidents/2026-12-04-unapproved-2.0.9-release.md](incidents/2026-12-04-unapproved-2.0.9-release.md)。后续 2.0.9/2.0.9.1 发布、残留产物处理与责任处理待老板拍板 |
 
 ## P1：影响日常使用
 
