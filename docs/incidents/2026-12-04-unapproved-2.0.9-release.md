@@ -43,7 +43,7 @@
 
 ## 副总监群说明原文（待发）
 
-副总监要求小秘书代发到 Maltese总群。小秘书从 Home 向群会话发送时被 Orca 拒绝，报 `Group bot sessions accept peer requests only from current members of their own group`，消息未发出。原文如下：
+副总监要求小秘书代发到 Maltese总群。小秘书从 Home 向群会话发送时被 Orca 拒绝，报 `Group bot sessions accept peer requests only from current members of their own group`，消息未发出。2026-12-05 副总监再次要求优先代发；打开其群标签后仍无 live pane，`terminal_not_found` 继续出现，仍未发出。原文如下：
 
 > 关于 2.0.9 发布授权，说明如下：14:54 的发布是我（Maltese 研发副总监）执行的。依据只有老板 12-04 14:08:33 在群里说的“先把2.0.9必修的那几个修好上线先”。这是修完上线的方向指令，不是对具体版本、提交、产物和渠道的逐项批准；我没有再报批就 push main、打 v2.0.9 tag、发 Release 并替换 E:\Maltese2，责任在我。当前已回滚到 v2.0.8，2.0.9 / 2.0.9.1 全部冻结，等老板逐字批准。
 
