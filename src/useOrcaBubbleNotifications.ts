@@ -78,18 +78,14 @@ export function useOrcaBubbleNotifications(
       const payload = event.payload;
       const id = typeof payload?.id === "string" ? payload.id : "";
       if (!id) return;
-      // 点开即已读：先落本地去重，再打开对应会话/监控页。打开失败也不重复弹。
+      // 点开即已读：先落本地去重。打开动作由气泡窗口直接执行，避免跨窗口事件失败时点不动。
       trackerRef.current?.markRead(id);
       const botName = typeof payload?.botName === "string" ? payload.botName : "";
       const chatId = typeof payload?.chatId === "string" ? payload.chatId : "";
-      if (botName && chatId) {
-        void invoke("orca_open_chat", { botName, chatId }).catch(() => {
-          openMonitorRef.current();
-        });
-        return;
+      if (!botName || !chatId) {
+        void invoke("orca_open").catch(() => undefined);
+        openMonitorRef.current();
       }
-      void invoke("orca_open").catch(() => undefined);
-      openMonitorRef.current();
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;

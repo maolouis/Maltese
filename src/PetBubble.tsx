@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { applyFontVariables } from "./fontSettings";
 import { PAGE_LABELS } from "./assistantSupport";
 import "./PetBubble.css";
@@ -213,7 +213,18 @@ export default function PetBubble() {
   const orcaAction = payload?.mode === "cloud" && payload.action?.kind === "orca" ? payload.action : null;
   const openOrcaMessage = () => {
     if (!orcaAction) return;
-    void emit("maltese-orca-bubble-click", orcaAction.payload ?? {});
+    const payload = orcaAction.payload ?? {};
+    const botName = typeof payload.botName === "string" ? payload.botName : "";
+    const chatId = typeof payload.chatId === "string" ? payload.chatId : "";
+    // 气泡窗口直接执行打开动作，避免只依赖跨窗口事件；事件只负责主窗口记已读。
+    if (botName && chatId) {
+      void invoke("orca_open_chat", { botName, chatId }).catch(() => {
+        void invoke("orca_open").catch(() => undefined);
+      });
+    } else {
+      void invoke("orca_open").catch(() => undefined);
+    }
+    void emitTo("main", "maltese-orca-bubble-click", payload);
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
   const sideClass = (side ?? payload?.side) === "left" ? " pet-cloud--side-left" : "";

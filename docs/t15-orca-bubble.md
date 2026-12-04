@@ -46,13 +46,11 @@ action.kind = "orca"
 action.payload = { id, kind, chatId, botName, orcaSessionId }
 ```
 
-点击后由主窗口：
+点击后：
 
-1. 先把该 id 记已读（打开失败也不重复弹）；
-2. 有 `chatId` + `botName` 时调用 `orca_open_chat`，执行 `orca bot chats open <chat> --bot <bot> --focus --json`；
-3. 没有会话（任务完成/失败）或打开失败时，回到 Agent 监控页；`orca_open` 负责唤起 Orca。
-
-气泡窗口本身是 `focusable: false`，点击只发一个事件并隐藏气泡，不阻塞小狗拖动/点击。
+1. 气泡窗口直接执行打开动作：有 `chatId` + `botName` 时调用 `orca_open_chat`（`orca bot chats open <chat> --bot <bot> --focus --json`）；没有会话（任务完成/失败）或打开失败时调用 `orca_open` 唤起 Orca。
+2. 同时发 `maltese-orca-bubble-click` 给主窗口，把该 id 记已读；主窗口不再重复执行打开，只在没有会话信息时兜底回监控页。
+3. 气泡窗口自身 `focusable: false`，点击只发事件并隐藏气泡，不阻塞小狗拖动/点击。
 
 ## 降级
 
@@ -72,4 +70,4 @@ action.payload = { id, kind, chatId, botName, orcaSessionId }
 
 - Node：`node --experimental-strip-types --test tests/orca-bubble-notifications.test.mjs tests/pet-bubble-queue.test.mjs`
 - Rust：`cargo check --tests`；纯解析函数单测在 `src-tauri/src/orca_cli/tests.rs`。
-- 真实客户端：本机 Orca 有 3 条 `needs_you` 提问（Maltese 研发总经理 / 研发总经理（Codex）/研发副总监），已在真实客户端按串行队列连续展示 3 条（每条 9 秒，`mode=collapsed`），并截取截图；重连去重由单测与二次启动验证覆盖。
+- 真实客户端：本机 Orca 有 3 条 `needs_you` 提问（Maltese 研发总经理 / 研发总经理（Codex）/研发副总监），已在真实客户端按串行队列连续展示 3 条（每条 9 秒，`mode=collapsed`），并截取截图；重连去重由单测与二次启动验证覆盖。可点击气泡在真实客户端 UIA 中暴露为 `打开 Orca 消息` 按钮；实际点击跳转需 QA 用真实鼠标复验（自动化鼠标注入在该环境不可靠）。
