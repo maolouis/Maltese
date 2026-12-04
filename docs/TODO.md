@@ -27,6 +27,7 @@
 | T-09 | 实例联动下线待修复：双狗接话偶发问题，已用 feature flag 关闭 | 设置里的联动区块隐藏、联动不再说话（不报错、不崩） | 已定位待修 | 联动 `petLinkBus` + 设置页 | 下线提交 `fc5bb3a`：`PET_LINK_ENABLED=false`；设计与回开清单见 [multi-instance-linkage-design.md](multi-instance-linkage-design.md) |
 | T-13 | 主窗口自身遇 WebView2 `ERROR_BUSY (0x800700AA)` 无自动恢复 | 上一实例退出慢或默认 `EBWebView` 被占时主窗口建不出句柄 | 已完成 | `src-tauri/src/webview_profile_guard.rs` + `lib.rs` | 建主窗口前做 `lockfile` 独占探测 + 3 级退避重试，仍被锁死或只读时自动切换 `<data_root>\webview2-fallback-N`，实机锁文件压测通过 |
 | T-14 | 新手引导过于简陋、白底浅字看不清且无重开入口 | 新用户无法直观选形象、学手势或调外观，英文界面未翻译 | 已完成 | `src/OnboardingPanel.tsx` + `OnboardingPanel.css` + `i18n` | 重构为高对比度浅色云朵 6 步交互式向导（角色实时切换、经典/液态玻璃与停靠角预览、手势试玩台、百宝箱、热键录制重置、中英双语），并在两个设置入口均支持重新打开 |
+| T-33 | 构建产物带出本机私有路径与 Strata 专用入口：模型启动器写死 `F:\Strata\bin\strata.cmd`，超时提示写死 `F:\Strata\...engine.log`；快捷方式扫描回退写死 `C:\Users\Administrator`；设置页还有「启动 Strata」专用按钮 | 发布包会暴露开发者本机盘符 / 用户名；换一台机器按钮无效或直接报错，不像通用产品 | 待做（2.0.9 必修） | 构建 / 打包 + `src-tauri/src/local_chat.rs` + `src-tauri/src/lib.rs`（快捷方式扫描回退）+ `src/LocalChatSettings.tsx` / `i18n` | 主人 2026-12-03 提出，2.0.9 要修。要求：① 构建产物里不出现本机模型路径、桌面 / 快捷方式绝对路径和 `C:\Users\<用户名>` 回退，改为运行时读环境变量 / 用户配置，缺失时给通用提示而不是猜路径；② 去掉 Strata 专属按钮和硬编码启动器，只保留通用「本地模型地址」；③ 发布前对 exe 做字符串扫描（`F:\Strata`、`C:\Users\`、本机用户名）作为验收项 |
 
 ## P2：待发布验证 / 增强
 
