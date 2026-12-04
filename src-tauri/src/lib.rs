@@ -27,6 +27,8 @@ mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
+mod orca_cli;
+mod orca_cli_data;
 mod relay;
 mod display_surface_watch;
 mod startup_env;
@@ -7898,6 +7900,10 @@ pub fn run() {
             plugins::run_plugin_action,
             plugins::open_plugin_window,
             plugins::get_active_plugin,
+            orca_cli::orca_snapshot,
+            orca_cli::orca_activate_worktree,
+            orca_cli::orca_switch_terminal,
+            orca_cli::orca_open,
             relay::relay_publish,
             relay::relay_fetch,
         web_search::web_search,
