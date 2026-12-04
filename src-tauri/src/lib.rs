@@ -13,6 +13,7 @@ mod dsh_api;
 mod dsh_chat;
 mod doubao_acp;
 mod doubao_chat;
+mod doubao_model_catalog;
 mod doubao_stream;
 mod instance_lock;
 mod paths;
@@ -4584,34 +4585,47 @@ struct DiscoveredShortcut {
     category: String,
 }
 
-/// 当前用户目录：优先 USERPROFILE，其次 HOMEDRIVE + HOMEPATH。
-/// 取不到就返回 None，调用方跳过依赖用户目录的功能，绝不再写死某台机器的用户名。
-fn user_profile_dir() -> Option<PathBuf> {
-    env::var_os("USERPROFILE")
+/// 读取目录类环境变量：空值等同缺失。绝不猜测盘符或用户名，
+/// 缺失时交给调用方安全降级（返回 `None` / 空列表），避免把开发者本机的
+/// 私有路径带进发布产物。
+fn env_dir_from(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    name: &str,
+) -> Option<PathBuf> {
+    lookup(name)
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| {
-            let drive = env::var_os("HOMEDRIVE")?;
-            let path = env::var_os("HOMEPATH")?;
-            Some(PathBuf::from(drive).join(path))
-        })
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    env_dir_from(|key| env::var_os(key), name)
+}
+
+/// 当前用户主目录：只认标准环境变量 `USERPROFILE`。
+fn user_profile_dir() -> Option<PathBuf> {
+    env_dir("USERPROFILE")
+}
+
+fn app_roots_from(
+    user_profile: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    program_data: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(user_profile) = user_profile {
+        roots.push(user_profile.join("Desktop"));
+    }
+    if let Some(app_data) = app_data {
+        roots.push(app_data.join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Some(program_data) = program_data {
+        roots.push(program_data.join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    roots
 }
 
 fn system_app_roots() -> Vec<PathBuf> {
-    let Some(user_profile) = user_profile_dir() else {
-        return Vec::new();
-    };
-    let app_data = env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_profile.join("AppData\\Roaming"));
-    let program_data = env::var("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData"));
-    vec![
-        user_profile.join("Desktop"),
-        app_data.join("Microsoft\\Windows\\Start Menu\\Programs"),
-        program_data.join("Microsoft\\Windows\\Start Menu\\Programs"),
-    ]
+    app_roots_from(user_profile_dir(), env_dir("APPDATA"), env_dir("PROGRAMDATA"))
 }
 
 fn shortcut_scan_roots(scan_dir: Option<&str>) -> Vec<PathBuf> {
@@ -5078,8 +5092,12 @@ async fn launch_custom_shortcut(path: String) -> Result<(), String> {
     launch_shortcut_path(PathBuf::from(path.trim()))
 }
 
+fn common_scripts_dir_from(user_profile: Option<PathBuf>) -> Option<PathBuf> {
+    user_profile.map(|profile| profile.join("Desktop").join("常用脚本"))
+}
+
 fn common_scripts_directory() -> Option<PathBuf> {
-    user_profile_dir().map(|profile| profile.join("Desktop").join("常用脚本"))
+    common_scripts_dir_from(user_profile_dir())
 }
 
 #[tauri::command]
@@ -5123,7 +5141,7 @@ fn list_common_scripts() -> Result<Vec<CommonScript>, String> {
 fn run_common_script(path: String) -> Result<(), String> {
     let requested = PathBuf::from(path.trim());
     let Some(directory) = common_scripts_directory() else {
-        return Err("找不到当前用户的桌面目录，无法定位常用脚本。".to_string());
+        return Err("找不到用户目录，无法定位常用脚本目录。".to_string());
     };
     let canonical_directory = directory
         .canonicalize()
@@ -5146,6 +5164,12 @@ fn run_common_script(path: String) -> Result<(), String> {
     }
 }
 
+fn push_candidate(candidates: &mut Vec<PathBuf>, root: &Option<PathBuf>, relative: &str) {
+    if let Some(root) = root {
+        candidates.push(root.join(relative));
+    }
+}
+
 #[tauri::command]
 async fn launch_tool(tool: String) -> Result<(), String> {
     let normalized = tool.trim().to_ascii_lowercase();
@@ -5153,62 +5177,58 @@ async fn launch_tool(tool: String) -> Result<(), String> {
         return spawn_detached(Command::new("calc.exe"));
     }
     if normalized == "scripts" {
-        let Some(profile) = user_profile_dir() else {
-            return Err("找不到当前用户的桌面目录。".to_string());
+        let Some(desktop) = user_profile_dir() else {
+            return Err("找不到用户目录，无法打开常用脚本目录。".to_string());
         };
-        return open_local_path(profile.join("Desktop").join("常用脚本").to_string_lossy().to_string());
+        return open_local_path(
+            desktop.join("Desktop").join("常用脚本").to_string_lossy().to_string(),
+        );
     }
 
-    let program_files = env::var("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Program Files"));
-    // 取不到 LOCALAPPDATA 时留空：下面的候选路径会自然落空，不会猜某个用户名。
-    let local_app_data = env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let program_files_x86 = env::var("ProgramFiles(x86)")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Program Files (x86)"));
-    let candidates: Vec<PathBuf> = match normalized.as_str() {
-        "youdaodict" => vec![
-            program_files_x86.join("Youdao\\Dict\\YoudaoDict.exe"),
-            program_files.join("Youdao\\Dict\\YoudaoDict.exe"),
-            local_app_data.join("Youdao\\Dict\\Application\\YoudaoDict.exe"),
-            program_files_x86.join("Youdao\\DesktopDict\\YoudaoDict.exe"),
-        ],
-        "clash" => vec![
-            program_files.join("Clash Verge\\Clash Verge.exe"),
-            program_files.join("Clash for Windows\\Clash for Windows.exe"),
-            local_app_data.join("Programs\\Clash Verge\\Clash Verge.exe"),
-        ],
-        "watt" => vec![
-            program_files.join("Watt Toolkit\\Watt Toolkit.exe"),
-            local_app_data.join("Watt Toolkit\\Watt Toolkit.exe"),
-        ],
-        "geek" => vec![
-            program_files.join("Geek Uninstaller\\geek.exe"),
-            program_files.join("Geek Uninstaller\\geek.exe"),
-        ],
-        "powertoys" => vec![
-            program_files.join("PowerToys\\PowerToys.exe"),
-            local_app_data.join("Microsoft\\WindowsApps\\PowerToys.exe"),
-        ],
-        "netease" => vec![
-            program_files_x86.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            program_files.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            program_files_x86.join("NetEase\\CloudMusic\\cloudmusic.exe"),
-            program_files.join("NetEase\\CloudMusic\\cloudmusic.exe"),
-            local_app_data.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            local_app_data.join("Programs\\Netease\\CloudMusic\\cloudmusic.exe"),
-        ],
-        "doubao" => vec![
-            local_app_data.join("Programs\\Doubao\\Doubao.exe"),
-            local_app_data.join("Doubao\\Doubao.exe"),
-            program_files.join("Doubao\\Doubao.exe"),
-            program_files_x86.join("Doubao\\Doubao.exe"),
-        ],
+    // 各安装根目录只从环境变量读取；缺失时跳过对应候选，不用写死的盘符兜底。
+    let program_files = env_dir("ProgramFiles");
+    let local_app_data = env_dir("LOCALAPPDATA");
+    let program_files_x86 = env_dir("ProgramFiles(x86)");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match normalized.as_str() {
+        "youdaodict" => {
+            push_candidate(&mut candidates, &program_files_x86, "Youdao\\Dict\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &program_files, "Youdao\\Dict\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &local_app_data, "Youdao\\Dict\\Application\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &program_files_x86, "Youdao\\DesktopDict\\YoudaoDict.exe");
+        }
+        "clash" => {
+            push_candidate(&mut candidates, &program_files, "Clash Verge\\Clash Verge.exe");
+            push_candidate(&mut candidates, &program_files, "Clash for Windows\\Clash for Windows.exe");
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Clash Verge\\Clash Verge.exe");
+        }
+        "watt" => {
+            push_candidate(&mut candidates, &program_files, "Watt Toolkit\\Watt Toolkit.exe");
+            push_candidate(&mut candidates, &local_app_data, "Watt Toolkit\\Watt Toolkit.exe");
+        }
+        "geek" => {
+            push_candidate(&mut candidates, &program_files, "Geek Uninstaller\\geek.exe");
+        }
+        "powertoys" => {
+            push_candidate(&mut candidates, &program_files, "PowerToys\\PowerToys.exe");
+            push_candidate(&mut candidates, &local_app_data, "Microsoft\\WindowsApps\\PowerToys.exe");
+        }
+        "netease" => {
+            push_candidate(&mut candidates, &program_files_x86, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files_x86, "NetEase\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files, "NetEase\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &local_app_data, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Netease\\CloudMusic\\cloudmusic.exe");
+        }
+        "doubao" => {
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &local_app_data, "Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &program_files, "Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &program_files_x86, "Doubao\\Doubao.exe");
+        }
         _ => return Err(format!("未知工具：{tool}")),
-    };
+    }
 
     let path = candidates
         .into_iter()
@@ -6893,6 +6913,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_user_env_never_falls_back_to_a_hardcoded_profile() {
+        // USERPROFILE / LOCALAPPDATA 缺失时必须是 None，不能回退到
+        // 开发者本机的用户目录（写死用户名或盘符）。
+        assert_eq!(env_dir_from(|_| None, "USERPROFILE"), None);
+        assert_eq!(env_dir_from(|_| None, "LOCALAPPDATA"), None);
+        assert_eq!(env_dir_from(|_| None, "ProgramFiles"), None);
+        assert_eq!(
+            env_dir_from(|_| Some(std::ffi::OsString::new()), "USERPROFILE"),
+            None
+        );
+        assert_eq!(
+            env_dir_from(
+                |name| (name == "USERPROFILE")
+                    .then(|| std::ffi::OsString::from(r"D:\Users\alice")),
+                "USERPROFILE",
+            ),
+            Some(PathBuf::from(r"D:\Users\alice"))
+        );
+    }
+
+    #[test]
+    fn app_roots_and_scripts_dir_degrade_safely_without_user_profile() {
+        assert!(app_roots_from(None, None, None).is_empty());
+        assert_eq!(common_scripts_dir_from(None), None);
+        assert_eq!(
+            common_scripts_dir_from(Some(PathBuf::from(r"E:\Users\alice"))),
+            Some(
+                PathBuf::from(r"E:\Users\alice")
+                    .join("Desktop")
+                    .join("常用脚本")
+            )
+        );
+    }
+
+    #[test]
     fn preview_updater_config_is_valid_without_a_release_key() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
@@ -7795,6 +7850,7 @@ pub fn run() {
             doubao_chat::doubao_chat_cancel,
             doubao_chat::doubao_cli_probe,
             doubao_chat::doubao_models,
+            doubao_chat::doubao_model_catalog,
             local_chat::local_chat,
             local_chat::local_chat_stream,
             local_chat::local_chat_cancel,

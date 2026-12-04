@@ -124,7 +124,7 @@ export function PetChat() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, [showModelSettings, showSkills]);
-  // 打开聊天就后台预热本地模型：Strata 端口在跑但模型可能还是 unloaded，
+  // 打开聊天就后台预热本地模型：本地服务端口在跑但模型可能还是 unloaded，
   // 第一个请求会长时间没有 SSE 事件（用户看到「完全没回复」）。
   useEffect(() => {
     if (!isTauri() || chatConfig.backend !== "local" || !chatConfig.baseUrl.trim()) return;
@@ -320,7 +320,7 @@ export function PetChat() {
           },
         });
       } catch (streamError) {
-        // 连不上：先看是不是 Strata 没开，开了再试一次；仍失败就退回非流式。
+        // 连不上：先确认本地模型服务是否就绪，就绪后再试一次；仍失败就退回非流式。
         const text = String(streamError);
         if (text.includes("连接不到") || text.includes("Connection")) {
           const ready = await ensureModel();
@@ -803,7 +803,7 @@ export function PetChat() {
             window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
           }
           replyText = reply.text;
-          if (toolNotes.length > 0) doubaoNote = toolNotes.join("；");
+          doubaoNote = [toolNotes.join("；"), reply.notice ?? ""].filter((part) => part.trim()).join("；") || undefined;
         } finally {
           if (guardTimer !== null) window.clearTimeout(guardTimer);
           unlisten();

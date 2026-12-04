@@ -51,7 +51,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 摸头、陪玩、追球、庆祝等互动；双击弹气泡，右键开聊天，按住左键直接拖。
 - 体力 / 情绪 / 亲密 / 专注只影响待机时轮播哪张表情，默认开启、可一键关。细节见 [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md)。
 - 可指定主屏 / 副屏，DPI 与拔插恢复都按那块屏算，见 [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md)。
-- 睡觉缩边、Bongo 键盘模式、云朵气泡、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
+- 睡觉缩边、Bongo 键盘模式、云朵气泡（串行排队，聊天与通知不丢条）、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
 
 **快捷面板**
 

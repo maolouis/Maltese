@@ -8,7 +8,7 @@ import { thinkingBudget, type ThinkingDepth } from "./localChat.ts";
 
 /**
  * 超时策略（2026-11-17 实测修正）：
- * - 本机 Strata 首次 prefill 实测可到 16–55s，**首字 8s 会误杀正常请求**；
+ * - 本机本地引擎首次 prefill 实测可到 16–55s，**首字 8s 会误杀正常请求**；
  * - 改为「空闲超时」：只要还有事件（reasoning/delta/progress）就不算卡死；
  * - 首字（无任何事件）15s；思考档 25s；总上限 120s；一旦开始输出，只看空窗与总时长。
  */
@@ -141,6 +141,8 @@ type ChatErrorRule = {
   notDsh?: boolean;
   /** 只在调用方明确 backend === 该值时生效（用于多后端同名、无法从字符串区分来源的文案）。 */
   backendOnly?: ChatErrorBackend;
+  /** true = 实际展示以原始错误为主（参数类错误必须带当前值 / 可用值 / 下一步，不能被一句通用指引盖掉）。 */
+  rawFirst?: boolean;
 };
 
 /**
@@ -383,7 +385,7 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
   { test: /豆包想调用工具|安全策略.*拒绝|拒绝并取消|permission_denials|工具被权限策略拒绝/i, code: "CHAT_DOUBAO_TOOL_DENIED", message: "豆包想读写文件或执行命令，桌宠已按安全策略拒绝并取消这一轮（只保留已经生成的正文）。需要动手请切到 DSH / 本地模型；只是闲聊的话换个说法，不要让它看文件。" },
-  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里把「模型」留空或按 `doubao model list` 的名字填；推理强度只选「跟随 CLI / 浅 / 中 / 深 / 很高 / 最大」。" },
+  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", rawFirst: true, message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里从模型列表重选（留空 = 跟随 CLI 默认），强度选可用档位或「跟随 CLI」。" },
   { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。", notDsh: true },
   { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。", notDsh: true },
   { test: /豆包 CLI 正忙/i, code: "CHAT_DOUBAO_BUSY", message: "豆包 CLI 正忙：等当前任务结束再发，或点「重试」。" },
@@ -403,6 +405,22 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /401|403|api.?key|鉴权|unauthorized/i, code: "CHAT_AUTH", message: "模型接口鉴权失败，请检查聊天设置里的 API Key。" },
   { test: /没有返回|空|empty/i, code: "CHAT_EMPTY", message: "模型没有返回正文，已自动重试；仍无内容请调浅思考再试。" },
 ];
+
+/**
+ * 豆包参数被拒时的可行动文案：必须含「当前值 + 可用值（列表，或明确的“无声明”）+ 下一步」。
+ * Rust 的模型/强度解析已经把三要素写进 raw；前端只负责把它完整展示出来，
+ * 不再用一句通用指引把细节盖掉（T-35 回归的正是这种「只知道参数错了」的提示）。
+ */
+export function doubaoArgumentMessage(raw: string): string {
+  const trimmed = raw.trim();
+  const detail = trimmed.replace(/^豆包 CLI 不接受这次的参数：/, "");
+  const actionable = /当前值：|可用模型：|可用档位：/.test(trimmed);
+  if (actionable) {
+    // Rust 已经把「当前值 + 可用值 + 下一步」写全了：原样展示，别再加一层前缀。
+    return trimmed;
+  }
+  return `豆包 CLI 不接受这次的参数：${detail}。当前值：聊天设置里的模型/强度。可用值：点「刷新模型列表」查看 CLI 实际列表；读不到时留空跟随 CLI 默认。下一步：从模型列表重选，强度选可用档位或「跟随 CLI」。`;
+}
 
 /** 把任意错误映射成中文可读原因 + 错误码（原始内容进 console）。 */
 export function describeChatError(error: unknown, options?: DescribeChatErrorOptions): ChatErrorInfo {
@@ -428,7 +446,8 @@ export function describeChatError(error: unknown, options?: DescribeChatErrorOpt
     // 多后端同名文案（如「评论模型线程失败」）只在调用方确认后端时参与匹配。
     if (item.backendOnly && item.backendOnly !== backend) continue;
     if (item.test.test(raw)) {
-      const info: ChatErrorInfo = { code: item.code, message: item.message, raw };
+      const message = item.rawFirst ? doubaoArgumentMessage(raw) : item.message;
+      const info: ChatErrorInfo = { code: item.code, message, raw };
       // DSH 码附带脱敏后的前 4 行诊断，供 UI 折叠展示；其它后端保持原返回结构。
       if (item.code.startsWith("DSH_")) info.detail = sanitizeDshDiagnostic(raw);
       return info;

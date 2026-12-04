@@ -913,8 +913,9 @@ pub async fn local_model_status(base_url: String) -> Result<LocalModelStatus, St
     Ok(LocalModelStatus { loaded, processing })
 }
 
-/// 确保本地模型服务已经在跑（只检查，不在应用内拉起任何第三方模型进程）。
-/// 主动聊天、聊天发送前调用：服务没起来就返回 false，由调用方给通用提示。
+/// 确保用户配置的本地模型服务已经就绪：只对 `127.0.0.1/localhost:8080`
+/// 做 lazy-load 探测，其它地址直接放行。服务没起来时只返回 `Ok(false)`，
+/// 不代替用户启动任何外部程序。
 #[tauri::command]
 pub async fn ensure_local_model(
     base_url: String,
@@ -925,7 +926,7 @@ pub async fn ensure_local_model(
         Ok(url) => url,
         Err(_) => return Ok(false),
     };
-    // 只对 Strata 的默认本地地址做自动启动，别去拉起别人的服务。
+    // 只对本地默认端口做自动探测，别去打扰别的服务。
     let host = endpoint.host_str().unwrap_or("");
     let port = endpoint.port_or_known_default().unwrap_or(0);
     if !(host == "127.0.0.1" || host == "localhost") || port != 8080 {
@@ -972,7 +973,7 @@ pub async fn ensure_local_model(
         if loaded {
             return Ok(true);
         }
-        // 端口在跑，但模型是 lazy/unloaded（Strata 的 `lazy_load` 预设）：
+        // 端口在跑，但模型是 lazy/unloaded（部分本地服务的 `lazy_load` 预设）：
         // 发一次 HTTP POST /load 让它真正把权重读进显存，然后轮询到 loaded:true。
         let control = format!("{}://{host}:{port}/load", endpoint.scheme());
         let load_client = build_http_client(
@@ -1011,12 +1012,9 @@ pub async fn ensure_local_model(
         }
         return Ok(false);
     }
-    // 没在跑：不再在应用内拉起第三方模型进程。返回 false，由调用方给通用提示，
-    // 让用户自己启动本地模型服务，或在设置里换一个可用地址。
-    log_model_event("ensure: local model service is not running");
+    // 服务没在跑：只报告未就绪，由用户自己启动本地模型服务。
     Ok(false)
 }
-
 
 #[tauri::command]
 pub async fn local_chat_models(

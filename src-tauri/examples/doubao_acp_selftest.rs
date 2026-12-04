@@ -153,8 +153,9 @@ fn main() {
     let info = parse_session_info(&session, None).expect("parse session");
     assert_eq!(info.session_id, "fake-session");
     let model = info
-        .resolve_model("GLM 5.4")
+        .resolve_model_with("GLM 5.4", &[])
         .expect("resolve model")
+        .value
         .expect("model id");
     assert_eq!(model, "person-glm-5-4");
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, LoaderCircle, Server, X } from "lucide-react";
 import { useTranslation } from "./i18n";
@@ -11,6 +11,14 @@ import {
   THINKING_DEPTHS,
 } from "./localChat";
 import type { DoubaoCliInfo } from "./petChatTypes";
+import {
+  catalogStatusText,
+  doubaoModelEfforts,
+  effortSupportHint,
+  effortSupportSummary,
+  useDoubaoModelCatalog,
+} from "./petChatDoubaoModels";
+import { DoubaoModelPicker } from "./DoubaoModelPicker";
 import {
   MEMORY_UPDATED_EVENT,
   clearMemory,
@@ -32,16 +40,14 @@ export function LocalChatSettings({
 }) {
   const t = useTranslation();
   const listId = useId();
-  const doubaoListId = useId();
   const [config, setConfig] = useState<LocalChatConfig>(loadLocalChatConfig);
   const [models, setModels] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
   const [testStatus, setTestStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  /** 豆包 CLI：模型建议、CLI 探测状态。 */
-  const [doubaoModels, setDoubaoModels] = useState<string[]>([]);
+  /** 豆包 CLI：模型清单（来自 `doubao_model_catalog`，只读 + 缓存）与探测状态。 */
+  const doubaoCatalog = useDoubaoModelCatalog(config.backend === "doubao");
   const [checkingCli, setCheckingCli] = useState(false);
   const [cliInfo, setCliInfo] = useState<DoubaoCliInfo | null>(null);
-  const doubaoModelsTriedRef = useRef(false);
   const [memoryDepth, setMemoryDepth] = useState<MemoryDepth>(loadMemoryDepth);
   const [memoryCleared, setMemoryCleared] = useState(false);
   const [watchMemory, setWatchMemory] = useState(() => watchMemoryEnabled());
@@ -89,23 +95,6 @@ export function LocalChatSettings({
     saveLocalChatConfig(next);
     setTestStatus(null);
   };
-
-  // 切到豆包后端时自动拉一次模型建议（只读命令，失败就静默，让用户自己填）。
-  useEffect(() => {
-    if (config.backend !== "doubao" || doubaoModelsTriedRef.current) return;
-    doubaoModelsTriedRef.current = true;
-    let cancelled = false;
-    void invoke<string[]>("doubao_models")
-      .then((list) => {
-        if (!cancelled && Array.isArray(list)) setDoubaoModels(list);
-      })
-      .catch(() => {
-        if (!cancelled) doubaoModelsTriedRef.current = false;
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [config.backend]);
 
   const checkDoubaoCli = async () => {
     setCheckingCli(true);
@@ -437,37 +426,14 @@ export function LocalChatSettings({
               {cliInfo.version ? `（${cliInfo.version}）` : ""}
             </p>
           )}
-          <label className="local-chat-settings__field">
-            <span>{t.chat.modelDoubaoModel}</span>
-            {doubaoModels.length > 0 ? (
-              <select
-                value={config.doubaoModel}
-                onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
-              >
-                <option value="">{t.chat.modelDoubaoModelPlaceholder}</option>
-                {doubaoModels.map((model) => (
-                  <option key={model} value={model}>{model}</option>
-                ))}
-                {config.doubaoModel.trim() &&
-                  !doubaoModels.includes(config.doubaoModel.trim()) && (
-                    <option value={config.doubaoModel.trim()}>{config.doubaoModel.trim()}（当前）</option>
-                  )}
-              </select>
-            ) : (
-              <input
-                type="text"
-                list={doubaoListId}
-                value={config.doubaoModel}
-                placeholder={t.chat.modelDoubaoModelPlaceholder}
-                spellCheck={false}
-                onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
-              />
-            )}
-            <datalist id={doubaoListId}>
-              {doubaoModels.map((model) => <option key={model} value={model} />)}
-            </datalist>
-          </label>
+          <DoubaoModelPicker
+            value={config.doubaoModel}
+            onChange={(doubaoModel) => update({ doubaoModel })}
+            catalog={doubaoCatalog}
+            label={t.chat.modelDoubaoModel}
+          />
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoModelHint}</p>
+          <p className="local-chat-settings__hint">{catalogStatusText(doubaoCatalog)}</p>
           <label className="local-chat-settings__field">
             <span>{t.chat.modelDoubaoEffort}</span>
             <select
@@ -478,10 +444,23 @@ export function LocalChatSettings({
               {DOUBAO_EFFORTS.map((effort) => (
                 <option key={effort.value || "auto"} value={effort.value} title={effort.hint}>
                   {effort.label}
+                  {effortSupportHint(
+                    effort.value,
+                    doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
+                  )
+                    ? "（自动跟随 CLI）"
+                    : ""}
                 </option>
               ))}
             </select>
           </label>
+          {doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel) ? (
+            <p className="local-chat-settings__hint">
+              {effortSupportSummary(
+                doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
+              )}
+            </p>
+          ) : null}
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoTiming}</p>
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoPermission}</p>
         </>

@@ -3,21 +3,21 @@
 展开岛屿后切到「聊天」，可以选择三种后端：
 
 - **DSH**：通过本机 DSH CLI 的 `headless` profile 对话，复用已保存的会话。
-- **本地模型**：连接 Strata、Ollama、LM Studio、llama.cpp 等服务的 OpenAI Chat Completions 接口。Strata 是当前桌宠的推荐本地后端。
+- **本地模型**：连接本地 OpenAI 兼容服务（Ollama、LM Studio、llama.cpp 等）的 Chat Completions 接口，地址与模型名在聊天设置里手动填写。
 - **豆包 CLI**：走本机已登录的 `doubao acp serve`，只做闲聊，不提供工具；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
 
 聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，三种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
 
 ## 聊天没反应？先看模型加载状态（排查第一步）
 
-本机 Strata 默认是 **`lazy_load`**（`serve/runconfig.py:38`）：**进程在跑 ≠ 模型已加载**，
+本机的本地模型服务默认是 **`lazy_load`**：**进程在跑 ≠ 模型已加载**，
 `GET /v1/models` 的 `status.value` 会长时间是 `unloaded`，此时发消息会很久没有任何事件。
 
 1. 查状态：`curl http://127.0.0.1:8080/v1/models`，看 `data[0].status.value`（`loaded` / `unloaded`）。
 2. 立刻加载：`curl -X POST http://127.0.0.1:8080/load -H "content-type: application/json" -d "{}"`
    （实测冷加载约 26–32s，热加载约 8s）。
-3. 重启 Strata：`powershell -ExecutionPolicy Bypass -File F:\Strata\bin\start-qwen36.ps1`
-   （端口占用时它只进监控；先关掉 Strata 窗口或 `POST /stop` 再启动）。
+3. 重启本地服务：用你自己部署目录里的启动脚本
+   （端口占用时它只进监控；先关掉本地模型窗口或 `POST /stop` 再启动）。
 4. 空闲卸载：`serve/server.py:4866` 里 `idle_unload_s` 默认 **0 = 从不在空闲后卸载**；
    只有预设里显式配了才会卸。
 
@@ -67,18 +67,18 @@
 1. 打开 **聊天**，点击右上角的模型设置按钮。
 2. 选择「本地模型」。
    接口地址和模型名称**默认都是空的**——本地服务是每台机器自己装的，程序不预填任何地址或模型名；
-   点下面的 Ollama / LM Studio / Strata 预设按钮可以一键填好地址。
+   点下面的 Ollama / LM Studio 预设按钮可以一键填好地址，也可以手动填写。
 3. 填写接口地址和模型名称：
-   - **Strata**：点击「Strata」预设，地址为 `http://127.0.0.1:8080/v1`，模型通常是 `qwen3.6-35b-a3b-ud-q4_k_xl`。点击「启动 Strata」可以从桌宠内启动 F 盘部署。
    - **Ollama**：`http://127.0.0.1:11434/v1`，模型例如 `qwen2.5:7b`
    - **LM Studio**：`http://127.0.0.1:1234/v1`，模型用 LM Studio 里加载的名称
    - **llama.cpp server**：`http://127.0.0.1:8080/v1`，模型名按服务端 `--model` 配置填写
+   - **其它 OpenAI 兼容服务**：按服务自己的地址和模型名填写
 4. 点「测试连接」，服务返回模型列表后会显示连接成功，并把模型列表加入输入建议。
 5. 发送消息即可。API Key 通常留空；服务开启鉴权时再填。
 
-设置里的「生成参数」会随本地请求发送 `max_tokens`、`temperature`、`top_p`、`enable_thinking`。启用流式输出后，Strata 会通过 SSE 将增量 token 直接显示在桌宠聊天气泡中。
+设置里的「生成参数」会随本地请求发送 `max_tokens`、`temperature`、`top_p`、`enable_thinking`。启用流式输出后，本地服务会通过 SSE 将增量 token 直接显示在桌宠聊天气泡中。
 
-图片按钮位于聊天输入框左侧。图片会以 OpenAI `image_url` 内容块发送给本地服务。当前多模态路径面向本地模型，DSH 后端会提示切换到本地模型。Strata 的 Qwen3.6 部署使用 CPU 视觉编码器，避免从 12 GB 显存中的专家缓存再分配约 1.4 GB。
+图片按钮位于聊天输入框左侧。图片会以 OpenAI `image_url` 内容块发送给本地服务。当前多模态路径面向本地模型，DSH 后端会提示切换到本地模型。视觉编码是否走 CPU 由本地服务自己的配置决定。
 
 接口地址可以只填服务根地址（如 `http://127.0.0.1:11434`），程序会自动补齐 `/v1/chat/completions`；也可以填完整的 `/v1/chat/completions` 地址。
 
@@ -88,23 +88,15 @@
 - Rust `src-tauri/src/local_chat.rs` 向 `POST <base>/v1/chat/completions` 发送 OpenAI 兼容请求，流式响应通过 `local-chat-stream` 事件逐段转发给前端；连接超时为 25 秒，请求超时为 180 秒。
 - 每次请求会带当前形象的桌宠 system prompt，并要求用简体中文、1 到 3 句话回答。小白的设定是安静温柔、细心、略害羞；小鸡毛的设定是活泼、贪吃、爱撒娇；两只一起时，模型必须分别用「小白：」和「小鸡毛：」各说一句，同时保持一静一动的陪伴关系。
 - 「测试连接」调用 `local_chat_models`，读取 `<base>/v1/models`；只用于展示模型列表，不会保存服务返回的其他内容。
-- 「启动 Strata」调用 `strata_launch`，执行带有 Qwen3.6 参数的官方启动命令：
-
-  ```text
-  F:\Strata\bin\strata.cmd launch --family qwen36 --model ud-q4_k_xl --context 8192 --vision cpu --mtp on --tune skip --access local --port 8080 --restart --no-tui --yes
-  ```
-
-  启动完成后，桌宠还会把 Strata 的共享 Chat 设置固定为关闭思考、`max_tokens=256`、`temperature=0.7`、`top_p=0.9`，避免 Strata 网页端遗留的高思考预算拖慢桌宠。该启动器也会设置 Strata 的 F 盘数据目录。
+- 桌宠不再内置任何一台机器专属的模型启动器：T-33 已移除写死本机启动器路径的 `strata_launch` 命令与「启动 Strata」按钮。本地服务由用户自己先启动；`ensure_local_model` 只对 `127.0.0.1/localhost:8080` 做 lazy-load 探测（未加载时 `POST /load` 并轮询），服务没起来时返回未就绪，不会代替用户启动任何外部程序。
 - 接口只接受 `http` / `https`。请求从本机直接发到配置的地址，不经过 DSH 或 Maltese 的服务器。
 
-## Strata 运行路径与 GPU 调度
+## 本机大模型部署备注（示例，不属于仓库配置）
 
-- 控制脚本和 Python 服务位于 `E:\Maltese\work\strata-control-extract`，F 盘启动器是 `F:\Strata\bin\strata.cmd`。
-- 模型文件位于 `F:\Strata\models\qwen36-UD-Q4_K_XL`，tokenizer 位于 `F:\Strata\packs\qwen36-ud-q4_k_xl\tokenizer`，启动配置位于 `F:\Strata\Strata\launch\ud-q4_k_xl-8k.json`。
-- CUDA engine 位于 `F:\Strata\components\engine\0.1.58-windows-x86_64-cuda-cuda13\strata.exe`，视觉投影文件 `mmproj-F16.gguf` 由 CPU 视觉进程读取，避免占用专家缓存显存。
-- 当前启动参数是 `--max-context 8192 --prefill auto --mtp 2 --vision`。Qwen3.6 的 engine 会把 dense 权重和一部分热门专家放入 RTX 4070 显存，其余专家放入 pinned host memory，再由 CPU worker 与 CUDA kernel 交错处理。
-- 当前 12 GB 显卡的官方自动布局稳定地放入约 26 个专家、约 1.90 GiB 专家缓存。Qwen3.6 engine 不接受通用 `--expert-cache`，显式提高 `--expert-vram` 或 `--expert-slots` 在本机测试会触发 pinned host memory 分配失败，所以保留自动布局。
-- `/health` 当前报告上下文上限 8192，视觉服务已开启。运行日志在 `F:\Strata\Strata\launch\ud-q4_k_xl-8k.engine.log`，可用 `strata monitor --url http://127.0.0.1:8080` 查看实时状态。
+- 模型文件、tokenizer、engine 与启动配置都在用户自己的部署目录里；桌宠不读取也不写入这些路径。
+- 当前示例部署用 Qwen3.6 的 engine：`--max-context 8192 --prefill auto --mtp 2 --vision`。dense 权重和一部分热门专家放入显存，其余专家放入 pinned host memory，再由 CPU worker 与 CUDA kernel 交错处理。
+- 12 GB 显卡的自动布局约放入 26 个专家、约 1.90 GiB 专家缓存。Qwen3.6 engine 不接受通用 `--expert-cache`，显式提高 `--expert-vram` 或 `--expert-slots` 可能触发 pinned host memory 分配失败，所以保留自动布局。
+- `/health` 报告上下文上限 8192、视觉服务已开启；实时状态用服务自带的 monitor 命令查看。
 
 ## DSH 工作方式
 
@@ -126,12 +118,13 @@
 
 - 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
 - 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`；设置里点「检查 CLI」可以看到版本与登录状态（实测 `doubao 2.38.4`）。
-- 启动命令是 `doubao acp serve --permission-mode default`：`session/new` / `session/load` 后调用 `session/set_config_option` 传模型与推理强度；切换模型时刷新 ACP 配置。模型名留空表示用 CLI 默认；推理强度可选「跟随 CLI / 浅 / 中 / 深 / 很高 / 最大」（对应 `low` / `medium` / `high` / `xhigh` / `max`，空串 = 不设置）。
+- 启动命令是 `doubao acp serve --permission-mode default`，然后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
+- 参数被拒时的错误文案必须含「当前值 + 可用值（列表或无声明说明）+ 下一步」，由 `src-tauri/src/doubao_acp.rs` 的 `model_error` / effort 提示和 `src/chatGuard.ts` 的 `doubaoArgumentMessage` 共同保证，不再用一句通用指引盖掉细节。
 - 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
 - 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
 - 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
 - 小狗人设：聊天头部可选「跟随当前形象（默认）/ 小白 / 小鸡毛 / 双狗 / 纯助手（关闭人设）」。关闭时前端传 `assistant` 哨兵，豆包 CLI、DSH、本地模型三个后端统一切纯助手 system prompt，不再拼小狗后缀或贴纸指令；默认 follow 保持原角色。选择按发送这一刻读取，存 `localStorage` 的 `maltese-dog-persona`。
-- 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
+- 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受，文案带当前值、可用值与下一步操作）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
 
 > 状态：T-16 的初版接入为 `8466733` + `65db433`；2.0.8 又合入 `15e70f1` / `79d73af`（五档强度、模型快捷区、小狗人设开关），以及 T-19-S1 `aecde73`、T-25 `49c7e16`。当前 `main` 已包含这些提交，发布走独立发版流程。
 
@@ -228,7 +221,7 @@
 
 ## 聊天超时与自检（2026-11-17 实测修正）
 
-本机 Strata 实测（`scripts/probe-chat.mjs`）：流式关思考首个正文 0.4–17s；思考标准
+本机本地模型实测（`scripts/probe-chat.mjs`）：流式关思考首个正文 0.4–17s；思考标准
 首个正文 **25–45s**；带 vitals system 注入首个正文 **44.9s**；非流式 128 token 55s。
 因此旧的「首字 8s / 总 60s」会把正常但慢的请求全部误杀（用户表现：完全没回复→报错）。
 
@@ -266,7 +259,7 @@
 ```
 UI 显示：`模型响应超时，已停止。首次加载会比较慢，稍后重试或调浅思考。`（带「重试」按钮）
 
-真正原因（本机 Strata 实测）：
+真正原因（本机本地模型实测）：
 - 端口活着 ≠ 模型可用：`GET /health` 会出现 `"loaded": false`，此时 `/v1/chat/completions`
   会先**加载模型**，期间长时间没有任何 SSE 事件；旧的前端看门狗把它当成「卡死」取消。
 - 单槽位：`/slots` `is_processing: true` 时新请求排在队头后面，同样长时间无事件。
@@ -280,12 +273,12 @@ UI 显示：`模型响应超时，已停止。首次加载会比较慢，稍后�
 - 失败时把完整错误对象写 `console.error` 并持久化到 `maltese-chat-last-error`（不含聊天正文），
   方便下次直接取证。
 
-## 本地模型一直是 `loaded:false`：Strata 的 lazy_load 与 /load（2026-11-17 定案）
+## 本地模型一直是 `loaded:false`：lazy_load 与 /load（2026-11-17 定案）
 
-用户实测 `http://127.0.0.1:8080/health` 一直 `loaded:false`，等不来。只读排查结论（`E:\Maltese\work\strata-control-extract`）：
+用户实测 `http://127.0.0.1:8080/health` 一直 `loaded:false`，等不来。只读排查结论：
 
 - `serve/runconfig.py:38` → `lazy_load`：「Start without loading the model; the first request loads it (text only)」。
-  这台机器的 Strata 是 lazy 启动：**进程在跑 ≠ 模型已加载**，`/v1/models` 的 `status.value` 长时间是 `unloaded`。
+  这台机器的本地服务是 lazy 启动：**进程在跑 ≠ 模型已加载**，`/v1/models` 的 `status.value` 长时间是 `unloaded`。
 - `serve/server.py:4866` → `idle_unload_s = 0`（默认 0 = 从不在空闲后卸载）；只有显式配置/`--idle-unload`
   才会卸载。所以「加载后又被卸载」只在预设里设过 `idle_unload_s` 时才发生。
 - `serve/server.py:8228` → `POST /load`：「load now, e.g. ahead of a request」，本地控制请求可用；
@@ -296,14 +289,14 @@ UI 显示：`模型响应超时，已停止。首次加载会比较慢，稍后�
   然后**每 2s 轮询 `/v1/models` 直到 `loaded:true`，最多 240s**（只有真加载好才返回 true）。
 - 前端：打开聊天即后台预热；发送前等待预热完成，期间气泡显示
   「正在加载本地模型…（已 Ns，首次约 1–4 分钟）」+「停止生成」；加载失败给中文原因
-  「模型没能加载：请检查 Strata 是否在运行、显存是否够」。
+  「模型没能加载：请检查本地模型服务是否在运行、显存是否够」。
 - 保活：聊天打开期间每 4 分钟轻触一次 `ensure_local_model`，防止预设里配了 `idle_unload_s` 时被卸载。
 
 手动排查/恢复：
 1. `curl http://127.0.0.1:8080/v1/models` 看 `status.value`（`loaded` / `unloaded`）。
 2. 想立刻加载：`curl -X POST http://127.0.0.1:8080/load -H "content-type: application/json" -d "{}"`。
-3. 想彻底重启：`powershell -ExecutionPolicy Bypass -File F:\Strata\bin\start-qwen36.ps1`
-   （端口占用时它只进监控；先 `curl -X POST http://127.0.0.1:8080/stop` 或关掉 Strata 窗口）。
+3. 想彻底重启：用你自己部署目录里的启动脚本（仓库不内置、也不写死任何本机路径），
+   （端口占用时它只进监控；先 `curl -X POST http://127.0.0.1:8080/stop` 或关掉本地模型窗口）。
 
 ## 停止加载 / 错误文案统一（2026-11-17）
 
@@ -311,7 +304,7 @@ UI 显示：`模型响应超时，已停止。首次加载会比较慢，稍后�
   Rust `ensure_local_model` 每 2s 检查取消登记表，取消后**立即返回 `Err("已停止")`**，
   不再 `POST /load` 轮询到 240s、也不会在后台偷偷出结果；下一次发送会自动清掉旧 token。
 - 三类失败统一成同一句可操作文案：`CHAT_MODEL_NOT_READY` / `CHAT_BACKEND_DOWN` /
-  「连不上」都显示「模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。」
+  「连不上」都显示「模型没能加载：请检查本地模型服务是否在运行、显存是否够，或聊天设置里的地址是否正确。」
   + 「重试」按钮；用户主动停止映射为 `CHAT_STOPPED`（「已停止生成。想继续可以点「重试」或再说一句。」）。
 - 日志：`%APPDATA%\com.maolouis.maltese\local-model.log` 会记录 `ensure: call` / `loaded after N ms` /
   `cancelled by user` / `load timeout`，排查先看它。
@@ -369,7 +362,7 @@ UI 显示：`模型响应超时，已停止。首次加载会比较慢，稍后�
 - 多入口（岛内聊天 / 固定标签页聊天）requestId 各自独立，取消登记表按 id 成对登记/取出，不会互相误杀。
 ## 排队与超时分级（2026-11-18）
 
-单槽位模型（Strata 默认 1 个槽）下，连发消息时第二条会在后端排队，**期间没有任何 SSE 事件**；
+单槽位模型（部分本地服务默认 1 个槽）下，连发消息时第二条会在后端排队，**期间没有任何 SSE 事件**；
 旧逻辑把「没有事件」一律当超时（45s 空窗），于是第二条消息必现 `CHAT_TIMEOUT`。
 
 三态判定：
@@ -491,3 +484,10 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 - **环回/内网直连 `.no_proxy()`**：实机开启系统代理（如 Clash `127.0.0.1:7897`）时，Windows WinInet 的 `127.*` 例外规则不会被 `reqwest` 自动识别，导致 `http://127.0.0.1:8080/v1/*` 经代理转发并返回 `502 Bad Gateway`（`Strata` 收不到任何请求）。`src-tauri/src/local_chat.rs` 现统一通过 `build_http_client()` 对 `localhost` / `127.*` / `::1` / 私有网段自动 `.no_proxy()`；`src-tauri/src/video/cdp.rs` 的本机 CDP 客户端同样默认 `.no_proxy()`。
 - **输入框焦点与中文 IME 防误触**：从气泡/右键切到聊天页时解除浮层拦截、主动 `setFocus()` 并聚焦 `textarea`；`onKeyDown` 跳过 `isComposing || keyCode === 229`，避免中文输入法回车上屏时误发送或读到空串；`send()` 读取 `draft || textareaRef.current?.value`，并兼容纯图片发送。
 - **system turn 与 reasoning 保活**：`build_messages` 将前端传入的 `"system"` 上下文条目并入根 `system` prompt 而非丢弃；`stream_once` 收到 `reasoning` 增量时同样刷新 `first_token_at`，防止思考过程超过 12s 被首字超时误杀。
+
+## 聊天气泡串行队列（T-34，2026-12-03）
+
+- **聊天回复必弹**：主动聊天的流式回复统一走 `src/petBubbleQueue.ts`。首个 ≥6 字 delta 用 `streamId` 建一条气泡，后续 delta 原地更新正文并重置 TTL，最终文本 `streamEnd` 落回同一条；面板打开或手动缩边时不再直接 `return` 丢掉，而是排队等门控放开后播完。
+- **严格串行**：同一时刻只显示 1 条云朵气泡，前一条 TTL 结束或原生关闭后再播下一条；连续通知、TTL 内二次触发不会覆盖前一条。
+- **高优不吞普通**：审批/系统提示可传 `priority:"high"` 插到队头；只有显式 `interrupt:true` 才打断当前普通气泡，被打断的那条按剩余 TTL 回队重播。
+- 设计细节、门控策略与诊断日志字段见 [t34-bubble-queue-design.md](t34-bubble-queue-design.md)。

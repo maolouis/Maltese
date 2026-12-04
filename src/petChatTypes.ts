@@ -15,8 +15,13 @@ export type ChatMessage = {
 
 export type DshChatReply = { text: string; sessionId: string | null };
 
-/** 豆包 CLI 后端的返回：text + 会话 id（下一轮用 `--resume` 续接）。 */
-export type DoubaoChatReply = { text: string; sessionId: string | null };
+/** 豆包 CLI 后端的返回：text + 会话 id（下一轮用 `--resume` 续接）+ 非阻断提示。 */
+export type DoubaoChatReply = {
+  text: string;
+  sessionId: string | null;
+  /** 模型/强度按 CLI 实际能力自动回退时的说明，聊天照常继续。 */
+  notice?: string | null;
+};
 
 /** `doubao-chat-stream` 事件：delta 正文增量、tool 工具调用提示、done 收尾。 */
 export type DoubaoStreamEvent = {

@@ -66,7 +66,6 @@ import { previewPetLinkage } from "./petLinkPreview";
 import { applyFontVariables } from "./fontSettings";
 import { SystemFontSelect } from "./SystemFontSelect";
 import { PET_LINK_ENABLED } from "./petLinkBus";
-import { CloudBubbleQueue, type CloudBubbleItem } from "./cloudBubbleQueue";
 // 桌宠自我状态（体力/情绪/亲密/专注）：只影响待机轮播权重 + 设置页卡片。
 import {
   buildIdlePlaylistStateful,
@@ -134,6 +133,7 @@ import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
 import { loadLocalChatConfig } from "./localChat";
+import { createPetBubbleQueue } from "./petBubbleQueue";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
@@ -5386,11 +5386,14 @@ function IslandApp({
   // 手动点「让小狗睡觉」时立即无动画直接缩边，并留 1.5s 鼠标移入宽限防止刚点完就误唤醒。
   const directTuckRef = useRef(false);
   const manualSleepGraceUntilRef = useRef(0);
+  // 手动缩边的响应式镜像：气泡队列要靠它区分「用户主动让狗睡觉」和自动缩边。
+  const [manualTucked, setManualTucked] = useState(false);
 
   const setIslandMode = useCallback((nextMode: IslandMode) => {
     tuckReasonsRef.current = { sleep: false, fullscreen: false, manual: false };
     manualSleepGraceUntilRef.current = 0;
     directTuckRef.current = false;
+    setManualTucked(false);
     setMode(nextMode);
     setIsTucked(false);
   }, []);
@@ -5400,6 +5403,7 @@ function IslandApp({
     // 睡眠原因丢失，醒来时无法恢复。
     setMode("collapsed");
     tuckReasonsRef.current[reason] = true;
+    setManualTucked(tuckReasonsRef.current.manual);
     setIsTucked(true);
   }, []);
 
@@ -5410,6 +5414,7 @@ function IslandApp({
       tuckReasonsRef.current.fullscreen = false;
     }
     const reasons = tuckReasonsRef.current;
+    setManualTucked(reasons.manual);
     if (!reasons.sleep && !reasons.fullscreen && !reasons.manual) {
       manualSleepGraceUntilRef.current = 0;
       setIsTucked(false);
@@ -5455,12 +5460,6 @@ function IslandApp({
   const overlayGenerationRef = useRef(Date.now());
   const overlayHoveredRef = useRef(false);
   const overlayHideTimerRef = useRef<number | null>(null);
-  // T-34：云朵气泡串行队列。同一时刻只播一条，按顺序排队，播放完再取下一条。
-  const cloudBubbleQueueRef = useRef(new CloudBubbleQueue());
-  const cloudBubbleActiveRef = useRef(false);
-  const cloudBubbleTimerRef = useRef<number | null>(null);
-  const cloudBubbleFinishRef = useRef<() => void>(() => undefined);
-  const cloudBubbleStartRef = useRef<(item: CloudBubbleItem) => void>(() => undefined);
   const pageOpenMaskRef = useRef<number | null>(null);
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
@@ -5530,72 +5529,31 @@ function IslandApp({
     setOverlayPlacement(null);
   }, []);
 
-  // 播放一条云朵气泡：只在这里调用原生气泡窗，TTL 结束后再取下一条。
-  const startCloudBubble = useCallback((item: CloudBubbleItem) => {
-    cloudBubbleActiveRef.current = true;
-    applyPetOverlay({
-      mode: "cloud",
-      title: item.title,
-      body: item.body,
-      image: item.image,
-      bubbleKind: item.bubbleKind,
+  // T-34：云朵气泡统一走串行队列；TTL / 排队 / 门控 / 诊断日志都收口在 petBubbleQueue。
+  const bubbleQueueRef = useRef<ReturnType<typeof createPetBubbleQueue> | null>(null);
+  if (!bubbleQueueRef.current) {
+    bubbleQueueRef.current = createPetBubbleQueue({
+      show: (item) => {
+        if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind });
+      },
+      hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
+      reveal: revealIsland,
+      wake: () => { void invoke("show_island_no_focus").catch(() => undefined); },
+      log: (entry) => { console.debug("[cloud-bubble]", entry); try { window.localStorage.setItem("maltese-cloud-bubble-debug", JSON.stringify(entry)); } catch { /* 忽略 */ } },
+      defaultTtlMs: () => bubbleMetaRef.current.bubbleDurationMs,
     });
-    if (cloudBubbleTimerRef.current !== null) {
-      window.clearTimeout(cloudBubbleTimerRef.current);
-    }
-    cloudBubbleTimerRef.current = window.setTimeout(() => {
-      cloudBubbleFinishRef.current();
-    }, settings.bubbleDurationMs);
-    console.debug("[cloud-bubble] show", {
-      id: item.id,
-      kind: item.bubbleKind,
-      priority: item.priority,
-      queue: cloudBubbleQueueRef.current.size,
-    });
-  }, [applyPetOverlay, settings.bubbleDurationMs]);
-  cloudBubbleStartRef.current = startCloudBubble;
-
-  const finishCloudBubble = useCallback(() => {
-    if (cloudBubbleTimerRef.current !== null) {
-      window.clearTimeout(cloudBubbleTimerRef.current);
-      cloudBubbleTimerRef.current = null;
-    }
-    cloudBubbleActiveRef.current = false;
-    applyPetOverlay(null);
-    const next = cloudBubbleQueueRef.current.shift();
-    if (!next) {
-      return;
-    }
-    // 留一点窗口收起的时间，避免两条气泡的原生窗切换时闪烁。
-    window.setTimeout(() => {
-      if (!cloudBubbleActiveRef.current) {
-        cloudBubbleStartRef.current(next);
-      }
-    }, 120);
-  }, [applyPetOverlay]);
-  cloudBubbleFinishRef.current = finishCloudBubble;
-
-  // 流式正文只更新当前这条气泡，不重新入队（T-34 要求②）。
-  const updateCloudBubbleBody = useCallback((body: string) => {
-    if (!cloudBubbleActiveRef.current || petOverlayRef.current?.mode !== "cloud") {
-      return;
-    }
-    applyPetOverlay({ ...petOverlayRef.current, body });
-  }, [applyPetOverlay]);
+  }
+  const bubbleQueue = bubbleQueueRef.current;
 
   // 从气泡/快捷入口切到展开页时，收起独立气泡窗，让主窗口平滑展开。
   const clearPetOverlayForPage = useCallback(() => {
+    // 面板打开：云朵气泡交给队列判定回队/消费，绝不静默丢掉还没看完的内容。
+    if (petOverlayRef.current?.mode === "cloud") bubbleQueue.suspend("page-open");
     if (overlayHideTimerRef.current !== null) {
       window.clearTimeout(overlayHideTimerRef.current);
       overlayHideTimerRef.current = null;
     }
-    // 面板展开时停止气泡播放并清空队列：不再把积压消息弹到主窗口上。
-    if (cloudBubbleTimerRef.current !== null) {
-      window.clearTimeout(cloudBubbleTimerRef.current);
-      cloudBubbleTimerRef.current = null;
-    }
-    cloudBubbleQueueRef.current.clear();
-    cloudBubbleActiveRef.current = false;
     overlayGenerationRef.current = Math.max(Date.now(), overlayGenerationRef.current + 1);
     petOverlayRef.current = null;
     setPetOverlay(null);
@@ -5604,30 +5562,28 @@ function IslandApp({
     if (isTauri()) {
       void invoke("hide_pet_bubble").catch(() => undefined);
     }
-  }, []);
+  }, [bubbleQueue]);
 
   const hidePetOverlay = useCallback(() => {
     if (overlayHideTimerRef.current !== null) {
       window.clearTimeout(overlayHideTimerRef.current);
       overlayHideTimerRef.current = null;
     }
-    // 主动关闭（缩边/展开面板/用户操作）会连队列一起停掉，避免关闭后又冒出下一条。
-    if (cloudBubbleTimerRef.current !== null) {
-      window.clearTimeout(cloudBubbleTimerRef.current);
-      cloudBubbleTimerRef.current = null;
-    }
-    cloudBubbleQueueRef.current.clear();
-    cloudBubbleActiveRef.current = false;
     // 没有气泡时不要再发一次原生 close：右键打开聊天时这次多余的
     // “缩回再展开”会让窗口频闪。关闭请求只在确实有浮层时发。
     if (!petOverlayRef.current) {
       return;
     }
+    if (petOverlayRef.current.mode === "cloud") return void bubbleQueue.dismiss("overlay-hide");
     applyPetOverlay(null);
-  }, [applyPetOverlay]);
+  }, [applyPetOverlay, bubbleQueue]);
 
   const showPetHoverBubble = useCallback(() => {
     if (!isTauri() || mode !== "collapsed") {
+      return;
+    }
+    // 云朵气泡正在展示时不抢占：悬停面板等它播完再来，避免聊天回复被覆盖。
+    if (bubbleQueue.snapshot().currentId !== null) {
       return;
     }
     if (isTucked) {
@@ -5638,7 +5594,7 @@ function IslandApp({
       overlayHideTimerRef.current = null;
     }
     applyPetOverlay({ mode: "hover", todoTitle: activeTodoTitle ?? undefined });
-  }, [activeTodoTitle, applyPetOverlay, isTucked, mode, revealIsland]);
+  }, [activeTodoTitle, applyPetOverlay, bubbleQueue, isTucked, mode, revealIsland]);
 
   // 气泡已经打开时切换“开始”的待办，文字同步更新，不重新放大窗口。
   useEffect(() => {
@@ -5670,18 +5626,16 @@ function IslandApp({
     }, 420);
   }, [hidePetOverlay]);
 
-  // 展开面板或缩边时收起浮层，避免主窗口维持放大的尺寸。
+  // 气泡门控与队列同步；面板打开/缩边时由队列把没看完的气泡回队，而不是直接丢掉。
   useEffect(() => {
-    if (mode !== "collapsed" && petOverlayRef.current) {
-      hidePetOverlay();
-    }
-  }, [hidePetOverlay, mode]);
+    bubbleQueue.setContext({ mode, tucked: isTucked, manualTucked, bubbleOn: settings.bubbleOn, tauri: isTauri() });
+  }, [bubbleQueue, isTucked, manualTucked, mode, settings.bubbleOn]);
 
   useEffect(() => {
-    if (isTucked && petOverlayRef.current) {
-      hidePetOverlay();
-    }
-  }, [hidePetOverlay, isTucked]);
+    if ((mode !== "collapsed" || isTucked) && petOverlayRef.current?.mode === "hover") hidePetOverlay();
+  }, [hidePetOverlay, isTucked, mode]);
+
+  useEffect(() => () => bubbleQueue.dispose(), [bubbleQueue]);
 
   const markOverlayEnter = useCallback(() => {
     overlayHoveredRef.current = true;
@@ -5696,57 +5650,13 @@ function IslandApp({
     scheduleBubbleHide();
   }, [scheduleBubbleHide]);
 
-  // 统一的云朵气泡出口：收起态才浮出；被自动缩边（tucked）时先悄悄把小狗露出来。
-  const showCloudBubble = useCallback((title: string, body: string, image?: string, bubbleKind: "pet" | "system" = "system", force = false) => {
-    console.debug("[cloud-bubble]", { title, mode, bubbleOn: settings.bubbleOn, force });
-    // 取证：记录 showCloudBubble 被调用/被拦截时五个关键值。
-    try {
-      window.localStorage.setItem(
-        "maltese-cloud-bubble-debug",
-        JSON.stringify({
-          at: Date.now(),
-          title,
-          mode,
-          isTucked,
-          bubbleOn: settings.bubbleOn,
-          force,
-          blocked: !isTauri() || mode !== "collapsed" || (!force && !settings.bubbleOn),
-        }),
-      );
-    } catch {
-      // 忽略
-    }
-    if (!isTauri() || mode !== "collapsed" || (!force && !settings.bubbleOn)) {
-      console.debug("[cloud-bubble] skip", { mode, bubbleOn: settings.bubbleOn, force });
-      return;
-    }
-    // 用户手动让小狗睡觉缩边时，普通气泡不吵醒小狗；仅强制提示（如评论结果）例外。
-    if (isTucked && tuckReasonsRef.current.manual && !force) {
-      return;
-    }
-    if (isTucked) {
-      revealIsland();
-    }
-    void invoke("show_island_no_focus").catch(() => undefined);
-    const item = cloudBubbleQueueRef.current.enqueue({ title, body, image, bubbleKind });
-    console.debug("[cloud-bubble] enqueue", {
-      id: item.id,
-      kind: bubbleKind,
-      priority: item.priority,
-      active: cloudBubbleActiveRef.current,
-      queue: cloudBubbleQueueRef.current.size,
-    });
-    if (cloudBubbleActiveRef.current) {
-      return;
-    }
-    const next = cloudBubbleQueueRef.current.shift();
-    if (next) {
-      cloudBubbleStartRef.current(next);
-    }
-  }, [isTucked, mode, revealIsland, settings.bubbleOn]);
+  // 统一的云朵气泡出口：串行队列负责排队、门控与 TTL；这里只传业务字段。
+  const showCloudBubble = useCallback((title: string, body: string, image?: string, bubbleKind: "pet" | "system" = "system", force = false, source = "cloud") => {
+    bubbleQueue.enqueue({ title, body, image, bubbleKind, force, source, trigger: "showCloudBubble", priority: force ? "high" : "normal" });
+  }, [bubbleQueue]);
 
   const showPetSpeech = useCallback(
-    (body: string, image?: string) => showCloudBubble("", body, image, "pet"),
+    (body: string, image?: string) => showCloudBubble("", body, image, "pet", false, "pet-speech"),
     [showCloudBubble],
   );
 
@@ -5935,6 +5845,8 @@ function IslandApp({
       // 流式生成：一有开头就把气泡弹出来，边生成边更新正文。
       // 之前是等整句生成完才弹，本机大模型要好几秒，看起来就是「回话后很久才冒出气泡」。
       const onFirstTextRef = { fired: false };
+      // T-34：整轮回复共用一个 streamId；重试也复用它，最终文本才能落回首次弹出的那条气泡。
+      const proactiveStreamRef = { id: `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}` };
       const askOnce = async (extra: string, silent = false) => {
         const prompt = buildProactivePrompt(observe, avoid, angle) + extra;
         const config = loadLocalChatConfig();
@@ -5942,7 +5854,7 @@ function IslandApp({
           if (!config.model) {
             throw new Error("本地模型还没配置：到聊天设置里填模型名，或切回 DSH / 豆包；主动聊天不会静默换后端。");
           }
-          const requestId = `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          const requestId = proactiveStreamRef.id;
           let streamed = "";
           // 先把监听装好，保证第一个字就能拿到。
           const unlisten = await listen<{ requestId: string; kind: string; text: string }>(
@@ -5954,15 +5866,15 @@ function IslandApp({
               if (silent) return;
               // 够 6 个字就先把气泡弹出来（标题按场景），后面继续补全。
               if (!onFirstTextRef.fired && streamed.trim().length >= 6) {
-                onFirstTextRef.fired = true;
-                const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
-                showPetSpeech(partial);
-              } else if (onFirstTextRef.fired) {
                 const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
                 if (partial) {
-                  // 同一个 mode 只更新 DOM，不会反复调整窗口。
-                  updateCloudBubbleBody(partial);
+                  onFirstTextRef.fired = true;
+                  bubbleQueue.streamDelta(requestId, partial, { trigger: "chat-stream-first", source: "proactive-chat", bubbleKind: "pet" });
                 }
+              } else if (onFirstTextRef.fired) {
+                const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
+                // 同一 streamId 原地更新一条气泡，delta 不单独入队。
+                if (partial) bubbleQueue.streamDelta(requestId, partial, { trigger: "chat-stream-delta", source: "proactive-chat", bubbleKind: "pet" });
               }
             },
           );
@@ -6021,7 +5933,7 @@ function IslandApp({
       let replyEmotion: PetEmotion | undefined;
       let replyInteraction: PetInteractionKind | undefined;
       try {
-        // 本地模型没启动时先拉起 Strata，否则会一路退化成模板台词。
+        // 本地模型没就绪时先确认一次，否则会一路退化成模板台词。
         const config = loadLocalChatConfig();
         if (config.backend === "local" && config.model) {
           const readyAt = Number(window.localStorage.getItem("maltese-local-model-ready") || 0);
@@ -6074,22 +5986,11 @@ function IslandApp({
       replyInteraction ??= interactionFromEmotion(replyEmotion);
       startPetInteraction(replyInteraction, replyEmotion);
       rememberProactiveLine(line, { kind: observe.kind, angle });
+      // 最终文本落回同一条流式气泡；即使首个 delta 没弹过或面板打开，也先入队等门控放行。
+      bubbleQueue.streamEnd(proactiveStreamRef.id || `proactive-${Date.now()}`, line, { trigger: "chat-stream-final", source: "proactive-chat", bubbleKind: "pet" });
       // 模型调用可能花几秒，弹之前再确认一次仍在挂机；没弹出去就不该占用额度。
       if (modeRef.current !== "collapsed") return;
       recordSpeakTime(Date.now());
-      if (onFirstTextRef.fired) {
-        // 气泡已经在流式阶段弹出来了，这里只把正文补成最终版本（不重复弹窗）。
-        updateCloudBubbleBody(line);
-        appendChat(line);
-        try {
-          window.localStorage.setItem("maltese-proactive-last", String(Date.now()));
-          window.dispatchEvent(new Event("maltese-proactive-chat-done"));
-        } catch {
-          // 忽略
-        }
-        return;
-      }
-      showPetSpeech(line);
       appendChat(line);
       try {
         window.localStorage.setItem("maltese-proactive-last", String(Date.now()));
@@ -6196,20 +6097,20 @@ function IslandApp({
     }
     const candidate =
       (qqMail.preview
-        ? { title: qqMail.preview.sender, body: qqMail.preview.subject, at: qqMail.previewReceivedAt ?? 0 }
+        ? { title: qqMail.preview.sender, body: qqMail.preview.subject, at: qqMail.previewReceivedAt ?? 0, source: "qq-mail" }
         : null) ??
       (qqNotifications.preview
-        ? { title: t.messages.qqNotifications, body: t.messages.newNotification, at: qqNotifications.previewReceivedAt ?? 0 }
+        ? { title: t.messages.qqNotifications, body: t.messages.newNotification, at: qqNotifications.previewReceivedAt ?? 0, source: "qq-notification" }
         : null) ??
       (wechatReminders.previewReceivedAt
-        ? { title: t.messages.wechat, body: t.messages.newReminder, at: wechatReminders.previewReceivedAt }
+        ? { title: t.messages.wechat, body: t.messages.newReminder, at: wechatReminders.previewReceivedAt, source: "wechat-reminder" }
         : null);
     if (!candidate || candidate.at <= lastCloudAtRef.current) {
       return;
     }
     lastCloudAtRef.current = candidate.at;
     startPetInteraction("duo-wave", "curious");
-    showCloudBubble(candidate.title, candidate.body);
+    showCloudBubble(candidate.title, candidate.body, undefined, "system", false, candidate.source);
   }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startPetInteraction, wechatReminders.previewReceivedAt]);
 
   // 正在播放的曲目切换 → 云朵气泡（带一点情感互动）
@@ -6262,6 +6163,9 @@ function IslandApp({
           ? "已复制一张图片"
           : "已复制新内容",
       image,
+      "system",
+      false,
+      "clipboard",
     );
   }, [clipboardHistory.items, settings.clipboardBubble, settings.proactiveBubbles, showCloudBubble]);
 
@@ -8007,14 +7911,14 @@ function IslandApp({
     );
     if (plan.mainLine && !options?.silent) {
       window.setTimeout(() => {
-        showCloudBubble(mainSaysLabel(proactiveCharacter), plan.mainLine ?? "");
+        showCloudBubble(mainSaysLabel(proactiveCharacter), plan.mainLine ?? "", undefined, "system", false, "pet-link");
       }, plan.mainDelayMs);
     }
     // 没有随从：主狗再补一句自我回应（气泡错峰 1.2s）。
     if (labels.length === 0 && !options?.silent) {
       const second = bank?.pairs[plan.pairIndex]?.main;
       if (second) {
-        window.setTimeout(() => showCloudBubble(mainSaysLabel(proactiveCharacter), second), PET_LINK_SOLO_SECOND_MS);
+        window.setTimeout(() => showCloudBubble(mainSaysLabel(proactiveCharacter), second, undefined, "system", false, "pet-link"), PET_LINK_SOLO_SECOND_MS);
       }
     }
   }, [petCharacter, proactiveCharacter, showCloudBubble, t]);
@@ -8142,6 +8046,8 @@ function IslandApp({
       void minimizeIsland();
     });
     register("maltese-bubble-closed", () => {
+      // 原生窗口自行收起（PetBubble TTL 兜底 / 用户点关闭）也要让队列推进，否则下一条会卡住。
+      bubbleQueue.notifyClosed("native-close");
       petOverlayRef.current = null;
       setPetOverlay(null);
       setOverlayOpen(false);
@@ -8186,7 +8092,7 @@ function IslandApp({
         return;
       }
       // 评论是功能反馈，不受 bubbleOn 限制；展开态由面板行显示。
-      showCloudBubble(title, text, undefined, "pet", true);
+      showCloudBubble(title, text, undefined, "pet", true, "video-comment");
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;
@@ -8202,7 +8108,7 @@ function IslandApp({
     const pending = pendingCommentBubbleRef.current;
     if (!pending) return;
     pendingCommentBubbleRef.current = null;
-    showCloudBubble(pending.title, pending.text, undefined, "pet", true);
+    showCloudBubble(pending.title, pending.text, undefined, "pet", true, "video-comment");
   }, [mode, showCloudBubble]);
   // 设置窗口里的「试一下联动」把主狗那句转给主窗口显示（预览可能从设置窗口点）。
   useEffect(() => {
@@ -8214,7 +8120,7 @@ function IslandApp({
       if (!line) return;
       const title = event.payload?.title?.trim() || "";
       const delayMs = Math.max(0, Number(event.payload?.delayMs) || 0);
-      window.setTimeout(() => showCloudBubble(title, line), delayMs);
+      window.setTimeout(() => showCloudBubble(title, line, undefined, "system", false, "pet-link-say"), delayMs);
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;

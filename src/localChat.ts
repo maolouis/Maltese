@@ -147,7 +147,7 @@ export function saveLocalChatConfig(config: LocalChatConfig) {
         : config.backend === "doubao"
           ? "doubao"
           : "dsh",
-    // 空值就是空值：以前这里会把清空的地址强行填回默认的 Strata 地址，用户清不掉。
+    // 空值就是空值：以前这里会把清空的地址强行填回默认的本机地址，用户清不掉。
     baseUrl: config.baseUrl.trim(),
     model: config.model.trim(),
     apiKey: config.apiKey,

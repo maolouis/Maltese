@@ -105,6 +105,9 @@ fn is_cancelled(request_id: &str) -> bool {
 pub struct DoubaoChatReply {
     text: String,
     session_id: Option<String>,
+    /// 非阻断提示：模型/强度按 CLI 实际能力自动回退时给用户看，聊天照常继续。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,6 +204,32 @@ pub async fn doubao_models() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(list_models)
         .await
         .map_err(|error| format!("豆包模型列表线程失败：{error}"))?
+}
+
+/// T-35：设置页 / 聊天栏的模型下拉数据源。
+///
+/// 返回每个模型的 id、名称、**该模型实际支持的推理强度**与默认强度；带 3 分钟进程内
+/// 缓存与失败降级（拉取失败时返回过期快照 + `error`，前端提示后继续留空走 CLI 默认）。
+/// 只读、不阻塞启动：前端只在切到豆包后端时才调用。
+#[tauri::command]
+pub async fn doubao_model_catalog(force_refresh: Option<bool>) -> Result<
+    crate::doubao_model_catalog::ModelCatalogView,
+    String,
+> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let force = force_refresh.unwrap_or(false);
+        match doubao_cli() {
+            Ok(cli) => Ok(crate::doubao_model_catalog::catalog_view(force, &|args| {
+                run_capture(&cli, args)
+            })),
+            // 没装 CLI 不是前端崩溃的理由：把原因交回去，由前端提示「留空走 CLI 默认」。
+            Err(error) => Ok(crate::doubao_model_catalog::ModelCatalogView::unavailable(
+                error,
+            )),
+        }
+    })
+    .await
+    .map_err(|error| format!("豆包模型清单线程失败：{error}"))?
 }
 
 fn chat(
@@ -495,6 +524,7 @@ fn run_acp(
     // 2) session/new 或 session/load
     let session = open_session(
         &mut run,
+        cli,
         workspace,
         resume_session,
         model,
@@ -505,7 +535,7 @@ fn run_acp(
         run.kill();
         error
     })?;
-    run.session_id = Some(session.session_id.clone());
+    run.session_id = Some(session.info.session_id.clone());
 
     // 3) prompt
     let prompt_id = next_request_id();
@@ -514,7 +544,7 @@ fn run_acp(
             prompt_id,
             "session/prompt",
             json!({
-                "sessionId": session.session_id,
+                "sessionId": session.info.session_id,
                 "prompt": [{ "type": "text", "text": prompt }]
             }),
         )
@@ -642,6 +672,11 @@ fn run_acp(
     }
 
     let session_id = run.session_id.clone();
+    let notice = if session.notices.is_empty() {
+        None
+    } else {
+        Some(session.notices.join(" "))
+    };
     // 正常结束：关闭 stdin，给 CLI 500ms 收尾；仍在就杀进程树，避免遗留。
     run.client.close_stdin();
     let wait_until = Instant::now() + Duration::from_millis(500);
@@ -652,17 +687,33 @@ fn run_acp(
         thread::sleep(Duration::from_millis(20));
     }
     run.kill();
-    Ok(DoubaoChatReply { text, session_id })
+    Ok(DoubaoChatReply {
+        text,
+        session_id,
+        notice,
+    })
+}
+
+struct OpenSession {
+    info: crate::doubao_acp::SessionInfo,
+    /// 模型 / 强度按 CLI 实际能力自动回退时的非阻断提示。
+    notices: Vec<String>,
+}
+
+/// -32602（Invalid params）在 `parse_acp_error` 里会被翻译成「不接受这次的参数」。
+fn parameter_rejected(error: &str) -> bool {
+    error.contains("不接受这次的参数") || error.contains("Invalid params")
 }
 
 fn open_session(
     run: &mut AcpRun<'_>,
+    cli: &Path,
     workspace: &Path,
     resume: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     deadline: Instant,
-) -> Result<crate::doubao_acp::SessionInfo, String> {
+) -> Result<OpenSession, String> {
     let resume = resume.map(str::trim).filter(|value| !value.is_empty());
     let id = next_request_id();
     let (method, params) = match resume {
@@ -690,19 +741,85 @@ fn open_session(
     let mut info = parse_session_info(&result, resume)?;
     run.session_id = Some(info.session_id.clone());
 
-    if let Some(requested) = model {
-        if let Some(value) = info.resolve_model(requested)? {
-            let result = set_config(run, &info.session_id, "model", &value, deadline)?;
-            // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
-            info.update_config(&result);
+    // T-35：`session/new` 自带 configOptions（但 effort 是**全局五档**，会「骗人」）；
+    // `session/load` 实测只返回 sessionId，必须用 `doubao model list` 校验后才知道
+    // 该模型支持哪些档位。首次会话优先用缓存、不额外跑 CLI；续聊/旧版 CLI 允许拉一次。
+    let session_declares_models = info
+        .option("model")
+        .map(|option| !option.options.is_empty())
+        .unwrap_or(false);
+    let catalog = crate::doubao_model_catalog::models_for_chat(!session_declares_models, &|args| {
+        run_capture(cli, args)
+    });
+    let mut notices: Vec<String> = Vec::new();
+    let mut effective_model = info
+        .option("model")
+        .map(|option| option.current_value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    if let Some(requested) = model.map(str::trim).filter(|value| !value.is_empty()) {
+        // 会话声明 / 模型清单都没有该模型时返回可行动错误（当前值 + 可用值 + 下一步）。
+        let choice = info.resolve_model_with(requested, &catalog)?;
+        if let Some(value) = choice.value {
+            match set_config(run, &info.session_id, "model", &value, deadline) {
+                Ok(result) => {
+                    // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
+                    info.update_config(&result);
+                    effective_model = Some(value);
+                }
+                Err(error) if parameter_rejected(&error) => {
+                    // 清单与实际不一致（模型刚被下线/改名）：回退 CLI 默认，不让聊天中断。
+                    notices.push(format!(
+                        "豆包 CLI 拒绝了模型「{requested}」（{error}）。\
+本轮已回退为 CLI 默认模型、聊天继续；\
+下一步：到聊天设置点「刷新模型列表」后重选。"
+                    ));
+                    effective_model = info
+                        .option("model")
+                        .map(|option| option.current_value.trim().to_string())
+                        .filter(|value| !value.is_empty());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(notice) = choice.notice {
+            notices.push(notice);
         }
     }
-    if let Some(requested) = effort {
-        if let Some(value) = info.resolve_effort(requested)? {
-            set_config(run, &info.session_id, "effort", &value, deadline)?;
+    if effective_model.is_none() {
+        effective_model = catalog
+            .iter()
+            .find(|model| model.is_default)
+            .map(|model| model.id.clone());
+    }
+
+    if let Some(requested) = effort.map(str::trim).filter(|value| !value.is_empty()) {
+        let model_entry = effective_model.as_deref().and_then(|value| {
+            catalog.iter().find(|model| {
+                model.id.eq_ignore_ascii_case(value) || model.name.trim().eq_ignore_ascii_case(value)
+            })
+        });
+        // 只下发 CLI 明确声明支持的档位；其余情况自动回退为「跟随 CLI」并给非阻断提示。
+        let choice = info.resolve_effort_with(requested, model_entry);
+        if let Some(value) = choice.value {
+            match set_config(run, &info.session_id, "effort", &value, deadline) {
+                Ok(result) => info.update_config(&result),
+                Err(error) if parameter_rejected(&error) => {
+                    // 声明与实际不一致（档位表过期）：不下发，聊天继续。
+                    notices.push(format!(
+                        "豆包 CLI 没有接受强度「{value}」（{error}）。\
+本轮已自动回退为「跟随 CLI」、聊天继续；\
+下一步：到聊天设置改一档，或保持「跟随 CLI」。"
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(notice) = choice.notice {
+            notices.push(notice);
         }
     }
-    Ok(info)
+    Ok(OpenSession { info, notices })
 }
 
 fn set_config(
