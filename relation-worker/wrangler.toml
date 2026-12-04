@@ -1,0 +1,18 @@
+# Maltese T-31 relation service — Cloudflare Workers Free tier.
+# M0 只做本地验证，未创建任何 Cloudflare 资源；下面的 database_id 是占位值，
+# 首次 `wrangler d1 create maltese-relation` 后替换（部署前置项见 docs/t31-m0-spike.md）。
+
+name = "maltese-relation"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# 免费层：单账户 100k req/day；2.0.9 规划 20 账号 / 60s 轮询 ≈ 5.76 万 req/day。
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "maltese-relation"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"

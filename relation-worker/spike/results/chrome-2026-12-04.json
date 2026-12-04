@@ -1,0 +1,164 @@
+{
+  "spike": "t31-m0-webrtc",
+  "contract": "1.0.0",
+  "browser": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+  "startedAt": "2026-12-04T03:38:34.807Z",
+  "durationMs": 10132,
+  "policy": {
+    "mode": "p2p-first",
+    "relayFallbackMs": 8000,
+    "stunGatherTimeoutMs": 5000,
+    "paidTurn": false,
+    "relayOnlyToggle": true,
+    "ipDisclosureOnFirstEnable": true,
+    "sdpBytes": 8192,
+    "iceBytes": 2048,
+    "requestBytes": 16384,
+    "datachannelMessageBytes": 2048,
+    "statusTextChars": 40,
+    "signalTtlSeconds": 120,
+    "presencePollSeconds": 60,
+    "presenceOfflineSeconds": 90,
+    "maxAccounts": 20,
+    "stunServers": [
+      "stun:stun.cloudflare.com:3478",
+      "stun:stun.l.google.com:19302",
+      "stun:global.stun.twilio.com:3478"
+    ]
+  },
+  "checks": [
+    {
+      "id": "loopback.datachannel",
+      "ok": true,
+      "ms": 33.9,
+      "detail": {
+        "sentBytes": 173,
+        "receivedBytes": 173,
+        "roundTripMs": 22,
+        "receivedType": "presence",
+        "receivedAction": "working",
+        "receivedKeys": [
+          "action",
+          "online",
+          "seq",
+          "sleep_mode",
+          "status_text",
+          "t",
+          "ts",
+          "vitals"
+        ],
+        "keysInWhitelist": true,
+        "vitalsInWhitelist": true,
+        "ackType": "pong",
+        "datachannelLimitBytes": 2048,
+        "candidates": {
+          "pc1ToPc2": 1,
+          "pc2ToPc1": 1
+        },
+        "transportHint": "candidates: connected/connected"
+      }
+    },
+    {
+      "id": "stun.stun:stun.cloudflare.com:3478",
+      "ok": true,
+      "gatherMs": 535.3,
+      "detail": {
+        "server": "stun:stun.cloudflare.com:3478",
+        "srflx": 1,
+        "host": 1,
+        "prflx": 0,
+        "relay": 0,
+        "unknown": 0,
+        "firstSrflxMs": 534.9,
+        "timeoutMs": 5000,
+        "note": "只记录 candidate 类型计数与耗时，不记录任何地址/IP"
+      }
+    },
+    {
+      "id": "stun.stun:stun.l.google.com:19302",
+      "ok": true,
+      "gatherMs": 644.1,
+      "detail": {
+        "server": "stun:stun.l.google.com:19302",
+        "srflx": 1,
+        "host": 1,
+        "prflx": 0,
+        "relay": 0,
+        "unknown": 0,
+        "firstSrflxMs": 643.8,
+        "timeoutMs": 5000,
+        "note": "只记录 candidate 类型计数与耗时，不记录任何地址/IP"
+      }
+    },
+    {
+      "id": "stun.stun:global.stun.twilio.com:3478",
+      "ok": true,
+      "gatherMs": 897.2,
+      "detail": {
+        "server": "stun:global.stun.twilio.com:3478",
+        "srflx": 1,
+        "host": 1,
+        "prflx": 0,
+        "relay": 0,
+        "unknown": 0,
+        "firstSrflxMs": 896.8,
+        "timeoutMs": 5000,
+        "note": "只记录 candidate 类型计数与耗时，不记录任何地址/IP"
+      }
+    },
+    {
+      "id": "fallback.stun_all_fail",
+      "ok": true,
+      "ms": 8018.1,
+      "detail": {
+        "scenario": "3 组 TEST-NET 不可达 STUN（模拟 NAT/UDP 全失败）+ 8s 状态机回退",
+        "srflx": 0,
+        "gatherEndedMs": 5511.5,
+        "relayAtMs": 8018.1,
+        "finalState": "relay",
+        "reason": "ice_timeout_8s",
+        "transitions": [
+          {
+            "at": 0,
+            "state": "signaling",
+            "reason": "open_panel"
+          },
+          {
+            "at": 8018.1,
+            "state": "relay",
+            "reason": "ice_timeout_8s"
+          }
+        ],
+        "relayFallbackMs": 8000
+      }
+    },
+    {
+      "id": "fallback.webrtc_disabled",
+      "ok": true,
+      "ms": 0,
+      "detail": {
+        "webrtcAvailable": false,
+        "transport": "relay",
+        "reason": "webrtc_unavailable",
+        "relayAtMs": 0,
+        "note": "临时把 RTCPeerConnection/RTCDataChannel 置空，验证能力探测分支"
+      }
+    }
+  ],
+  "summary": {
+    "total": 6,
+    "passed": 6,
+    "failed": 0
+  },
+  "delivery": null,
+  "runner": {
+    "browser": "chrome",
+    "executable": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "headlessVariant": "--headless=new",
+    "port": 59069,
+    "wallClock": "2026-12-04T03:38:45.015Z",
+    "host": "local-windows",
+    "repoRoot": "E:\\Maltese\\Maltese\\t31-m0-cf-webrtc-spike\\relation-worker",
+    "script": "relation-worker/spike/run-spike.mjs"
+  }
+}
