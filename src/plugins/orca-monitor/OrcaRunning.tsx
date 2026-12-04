@@ -1,5 +1,4 @@
-// 运行中列：working Agent；点击回到工作区/终端，无 handle 时只开工作区并提示。
-
+// 运行中面板：working Agent 的 2×2 等高端卡片，统一骨架，点击回到终端/工作区。
 import type { OrcaRunning as OrcaRunningData } from "./types";
 import {
   findTerminalForAgent,
@@ -15,76 +14,101 @@ interface Props {
   onOpenWorktree: (agent: OrcaRunningData["agents"][number]) => void;
 }
 
+function FolderIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.3 5.2a1.4 1.4 0 0 1 1.4-1.4h3l1.2 1.5h3.6a1.4 1.4 0 0 1 1.4 1.4v5.1a1.4 1.4 0 0 1-1.4 1.4H3.7a1.4 1.4 0 0 1-1.4-1.4Z" />
+    </svg>
+  );
+}
+
+function ArrowIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 8h10" />
+      <path d="m9 4 4 4-4 4" />
+    </svg>
+  );
+}
+
 export function OrcaRunning({ running, busyKey, onJump, onOpenWorktree }: Props) {
   return (
-    <section className="orca-column orca-column--running">
-      <header className="orca-column__head">
+    <section className="orca-panel orca-running-panel" aria-label="运行中">
+      <header className="orca-panel-head">
         <div>
-          <h3>运行中</h3>
-          <span className={`orca-column__meta${running.message ? " is-warning" : ""}`}>
-            {runningHeadline(running)}
-          </span>
+          <div className="orca-panel-title">
+            <h2>运行中</h2>
+            <span className="orca-count-badge">{running.agents.length}</span>
+          </div>
+          <p className="orca-panel-sub">working Agent · 点击卡片回到工作区</p>
         </div>
-        {running.truncated && <span className="orca-pill">工作区已截断</span>}
+        <div className="orca-panel-side">
+          {running.truncated ? <span className="orca-pill">工作区已截断</span> : "orca agent list"}
+        </div>
       </header>
 
       {running.message && <p className="orca-warning">{running.message}</p>}
 
       {running.agents.length === 0 ? (
-        <div className="orca-empty">
+        <div className="orca-empty orca-empty--compact">
           <strong>暂无运行中的 Agent</strong>
-          <span>orca agent list 中没有 working 状态的会话</span>
+          <span>{runningHeadline(running)}</span>
         </div>
       ) : (
-        <ul className="orca-list">
+        <div className="orca-run-grid">
           {running.agents.map((agent, index) => {
-            const key =
-              agent.orcaSessionId || agent.worktreeId || `${agent.agent}-${index}`;
+            const key = agent.orcaSessionId || agent.worktreeId || `${agent.agent}-${index}`;
             const terminal = findTerminalForAgent(agent);
             const busy = busyKey === key || busyKey === `${key}-worktree`;
+            const workspace = agent.worktreeName ?? agent.workspace ?? "未知工作区";
+            const meta = agent.branch ? `${workspace} · ${agent.branch}` : workspace;
             return (
-              <li key={key}>
-                <div className="orca-card orca-agent">
-                  <span className="orca-card__top">
-                    <span className="orca-pill orca-pill--agent">{agent.agent}</span>
-                    <span className="orca-card__time">{formatAge(agent.updatedAt)}</span>
+              <article className="orca-card orca-run-card" key={key}>
+                <div className="orca-card__top">
+                  <span className="orca-identity orca-identity--agent">
+                    <i className="orca-identity-mark" />{agent.agent}
                   </span>
-                  <strong className="orca-card__title">
-                    {agent.title?.trim() || agent.worktreeName?.trim() || agent.workspace || "未命名会话"}
-                  </strong>
-                  <span className="orca-card__meta">
-                    {agent.worktreeName ?? agent.workspace ?? "未知工作区"}
-                    {agent.branch ? ` · ${agent.branch}` : ""}
+                  <span className="orca-card__time">{formatAge(agent.updatedAt)}</span>
+                </div>
+                <strong className="orca-card__title" title={agent.title ?? undefined}>
+                  {agent.title?.trim() || agent.worktreeName?.trim() || agent.workspace || "未命名会话"}
+                </strong>
+                <span className="orca-card__sub" title={meta}>
+                  <FolderIcon /><span>{meta}</span>
+                </span>
+                <div className="orca-card__spacer" />
+                <div className="orca-card__foot">
+                  <span className={`orca-foot-status${terminal ? " is-live" : ""}`} title={terminal ? terminalLabel(agent) : undefined}>
+                    <i className="orca-live-dot" />
+                    {terminal ? `运行中 · ${terminal.connected ? "终端已连接" : "终端未连接"}` : "运行中 · 无终端"}
                   </span>
-                  <span className={`orca-terminal${terminal ? "" : " is-missing"}`}>
-                    {terminal
-                      ? `终端：${terminalLabel(agent)}${terminal.connected ? "" : "（未连接）"}`
-                      : "该对话无终端可切"}
-                  </span>
-                  <span className="orca-actions">
+                  <span className="orca-card__actions">
+                    {terminal && (
+                      <button type="button" className="orca-link orca-link--muted" disabled={busy} onClick={() => onOpenWorktree(agent)}>
+                        工作区
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="orca-button"
+                      className="orca-link"
                       disabled={busy}
                       onClick={() => onJump(agent)}
+                      title={terminal ? "切到该会话的终端" : "打开该会话的工作区"}
                     >
                       {busy ? "处理中…" : terminal ? "回到终端" : "打开工作区"}
-                    </button>
-                    <button
-                      type="button"
-                      className="orca-button orca-button--ghost"
-                      disabled={busy}
-                      onClick={() => onOpenWorktree(agent)}
-                    >
-                      仅开工作区
+                      <ArrowIcon />
                     </button>
                   </span>
                 </div>
-              </li>
+              </article>
             );
           })}
-        </ul>
+        </div>
       )}
+
+      <div className="orca-panel-note">
+        <span>仅显示 working 状态的 {running.agents.length} 个会话；done 会话不占用列表。</span>
+      </div>
     </section>
   );
 }

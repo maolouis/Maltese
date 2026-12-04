@@ -1,0 +1,170 @@
+/* 运行卡、审批卡与额度右栏：独立样式，保持单文件行数可控。 */
+
+.orca-approval-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.orca-run-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+.orca-run-card { min-height: 158px; height: 100%; }
+
+.orca-approval-card {
+  width: 100%;
+  gap: 3px;
+  background: var(--orca-surface-soft);
+}
+.orca-approval-card.is-highlighted {
+  border-color: rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14);
+}
+
+.orca-usage-list { display: flex; flex-direction: column; gap: 10px; }
+.orca-usage-card { min-height: 154px; }
+.orca-usage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.orca-usage-provider { display: flex; align-items: center; gap: 7px; min-width: 0; }
+
+.orca-provider-name {
+  margin: 0;
+  color: #223129;
+  font-size: 14px;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.orca-plan-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border: 1px solid #d8e5db;
+  border-radius: 5px;
+  background: #f3f8f4;
+  color: #47705a;
+  font-size: 8.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.orca-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--orca-green-soft);
+  color: #276b4b;
+  font-size: 8.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.orca-status-badge .orca-live-dot { width: 4px; height: 4px; box-shadow: none; }
+
+.orca-meters { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+.orca-meter {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  min-height: 18px;
+  font-size: 9px;
+  line-height: 1.2;
+}
+.orca-meter__label { color: var(--orca-muted); white-space: nowrap; }
+.orca-meter__track { height: 4px; border-radius: 999px; background: #edf1eb; overflow: hidden; }
+.orca-meter__fill { display: block; height: 100%; border-radius: 999px; background: #65ad84; }
+.orca-meter__track.is-warn .orca-meter__fill { background: #d19a45; }
+.orca-meter__track.is-full .orca-meter__fill { background: #c06b5d; }
+.orca-meter__value {
+  min-width: 30px;
+  color: #435248;
+  font-size: 9px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.orca-meter__reset {
+  grid-column: 2 / -1;
+  margin-top: -3px;
+  color: var(--orca-muted-2);
+  font-size: 8px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orca-usage-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid #eef2ec;
+  color: var(--orca-muted-2);
+  font-size: 8.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.orca-usage-foot span:last-child { color: #5f7d6a; font-weight: 600; }
+
+.orca-usage-collapsed {
+  margin-top: 10px;
+  padding: 8px 9px;
+  border: 1px dashed var(--orca-line);
+  border-radius: 9px;
+  background: var(--orca-surface-soft);
+  color: var(--orca-muted-2);
+  font-size: 8.5px;
+  line-height: 1.35;
+}
+.orca-usage-collapsed__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.orca-usage-collapsed__title { display: inline-flex; align-items: center; gap: 6px; color: #657568; font-weight: 650; }
+.orca-collapsed-count {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #edf2eb;
+  color: #7c8a80;
+  font-size: 8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.orca-usage-collapsed p { margin: 5px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 980px) {
+  .orca-usage-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 680px) {
+  .orca-approval-grid,
+  .orca-run-grid,
+  .orca-usage-list { grid-template-columns: 1fr; }
+}
+
+@media (prefers-color-scheme: dark) {
+  .orca-provider-name { color: var(--orca-ink); }
+  .orca-meter__track { background: #35443a; }
+  .orca-plan-badge { border-color: #405247; background: #2a3a31; color: #a9c2b1; }
+  .orca-run-card, .orca-usage-card { border-color: var(--orca-line); }
+  .orca-usage-foot { border-color: #35443a; }
+}

@@ -1,10 +1,10 @@
-// 模型额度列：只展示 account list 的 rateLimits 中 status=ok 的项；全部不可用时显示简短空态。
-
+// 额度右栏：只展示 status=ok 的 provider；不可用项收成底部一行，全部不可用只留短空态。
 import type { OrcaRateLimit, OrcaRateWindow, OrcaUsage as OrcaUsageData } from "./types";
-import { availableUsageProviders, formatClock, formatWindow, usageHeadline } from "./orcaClient";
+import { availableUsageProviders, formatClock, formatWindow } from "./orcaClient";
 
 interface Props {
   usage: OrcaUsageData;
+  updatedAt: number;
 }
 
 const WINDOWS: Array<{ key: "session" | "weekly" | "monthly"; label: string }> = [
@@ -13,18 +13,26 @@ const WINDOWS: Array<{ key: "session" | "weekly" | "monthly"; label: string }> =
   { key: "monthly", label: "本月" },
 ];
 
-function WindowMeter({ label, window }: { label: string; window: OrcaRateWindow | null }) {
-  const percent = window?.usedPercent;
+function meterClass(windowValue: OrcaRateWindow | null): string {
+  const percent = windowValue?.usedPercent;
+  if (percent === null || percent === undefined) return "";
+  if (percent >= 100) return " is-full";
+  if (percent >= 80) return " is-warn";
+  return "";
+}
+
+function WindowMeter({ label, windowValue }: { label: string; windowValue: OrcaRateWindow | null }) {
+  const percent = windowValue?.usedPercent;
   const width = percent === null || percent === undefined ? 0 : Math.min(100, Math.max(0, percent));
   const reset =
-    window?.resetDescription ?? (window?.resetsAt ? `${formatClock(window.resetsAt)} 重置` : "");
+    windowValue?.resetDescription ?? (windowValue?.resetsAt ? `${formatClock(windowValue.resetsAt)} 重置` : "");
   return (
     <div className="orca-meter">
       <span className="orca-meter__label">{label}</span>
-      <span className="orca-meter__value">{formatWindow(window)}</span>
-      <span className="orca-meter__track" aria-hidden="true">
+      <span className={`orca-meter__track${meterClass(windowValue)}`} aria-hidden="true">
         <span className="orca-meter__fill" style={{ width: `${width}%` }} />
       </span>
+      <span className="orca-meter__value">{formatWindow(windowValue)}</span>
       <span className="orca-meter__reset">{reset || "—"}</span>
     </div>
   );
@@ -32,53 +40,63 @@ function WindowMeter({ label, window }: { label: string; window: OrcaRateWindow 
 
 function ProviderCard({ provider }: { provider: OrcaRateLimit }) {
   return (
-    <div className="orca-card orca-provider">
-      <span className="orca-card__top">
-        <span className="orca-pill orca-pill--provider">{provider.provider}</span>
-        <span className="orca-pill orca-pill--ok">可用</span>
-      </span>
-      {provider.planType && <span className="orca-card__meta">套餐：{provider.planType}</span>}
+    <article className="orca-card orca-usage-card">
+      <div className="orca-usage-head">
+        <div className="orca-usage-provider">
+          <h3 className="orca-provider-name">{provider.provider}</h3>
+          {provider.planType && <span className="orca-plan-badge">{provider.planType}</span>}
+        </div>
+        <span className="orca-status-badge"><i className="orca-live-dot" />可用</span>
+      </div>
       <div className="orca-meters">
         {WINDOWS.map(({ key, label }) => (
-          <WindowMeter key={key} label={label} window={provider[key]} />
+          <WindowMeter key={key} label={label} windowValue={provider[key]} />
         ))}
       </div>
-    </div>
+      <div className="orca-usage-foot">
+        <span>套餐额度 · 已用比例</span>
+        <span>已读取</span>
+      </div>
+    </article>
   );
 }
 
-export function OrcaUsage({ usage }: Props) {
+export function OrcaUsage({ usage, updatedAt }: Props) {
   const available = availableUsageProviders(usage);
+  const unavailable = usage.providers.filter((provider) => provider.status !== "ok");
   const empty = usage.allUnavailable || available.length === 0;
+  const unavailableNames = unavailable.map((provider) => provider.provider).join("、");
+
   return (
-    <section className="orca-column orca-column--usage">
-      <header className="orca-column__head">
+    <section className="orca-panel orca-usage-panel" aria-label="模型额度">
+      <header className="orca-panel-head">
         <div>
-          <h3>模型额度</h3>
-          <span className={`orca-column__meta${empty ? " is-warning" : ""}`}>
-            {usageHeadline(usage)}
-          </span>
+          <div className="orca-panel-title"><h2>模型额度</h2><span className="orca-count-badge">{available.length}</span></div>
+          <p className="orca-panel-sub">
+            仅显示可用 provider · {unavailable.length ? `${unavailable.length} 个不可用已隐藏` : "全部可用"}
+          </p>
         </div>
-        <span className="orca-pill">只读</span>
+        <div className="orca-panel-side">{formatClock(updatedAt)} 更新</div>
       </header>
 
       {empty ? (
-        <div className="orca-empty orca-empty--error">
+        <div className="orca-empty orca-empty--compact">
           <strong>暂无可用额度</strong>
-          <span>
-            {usage.message && usage.message !== "未登录/额度不可用"
-              ? usage.message
-              : "请先在 Orca 中登录可用的模型账号。"}
-          </span>
+          <span>请先在 Orca 中登录可用的模型账号。</span>
         </div>
       ) : (
-        <ul className="orca-list">
-          {available.map((provider) => (
-            <li key={provider.provider}>
-              <ProviderCard provider={provider} />
-            </li>
-          ))}
-        </ul>
+        <div className="orca-usage-list">
+          {available.map((provider) => <ProviderCard key={provider.provider} provider={provider} />)}
+        </div>
+      )}
+
+      {!empty && unavailable.length > 0 && (
+        <div className="orca-usage-collapsed">
+          <div className="orca-usage-collapsed__head">
+            <span className="orca-usage-collapsed__title">不可用额度 <span className="orca-collapsed-count">{unavailable.length} 个 · 已折叠</span></span>
+          </div>
+          <p title={unavailableNames}>不占用列表高度。</p>
+        </div>
       )}
     </section>
   );
