@@ -773,7 +773,7 @@ fn cli_approvals(
     }
     items.retain(|item| !is_snoozed_until(item.snoozed_until, now as i64));
     dedupe_items(&mut items);
-    Ok((items, pending == 0, pending))
+    Ok((items, pending == 0 && failures.is_empty(), pending))
 }
 
 fn finish_approvals(mut snapshot: OrcaApprovalsSnapshot) -> OrcaApprovalsSnapshot {
@@ -1302,38 +1302,117 @@ fn lock_state() -> MutexGuard<'static, MonitorState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn snapshot_approvals() -> OrcaApprovalsSnapshot {
-    let mut guard = lock_state();
-    let cached = guard
+/// 审批缓存/CLI 读取的 I/O 串行锁。它只保护“缓存未命中时的刷新”，
+/// 不持有 `MonitorState` 锁，避免 SQLite/CLI 慢查询堵住 Tauri 其他命令。
+fn approvals_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 本地用量文件扫描的 I/O 串行锁，语义同 `approvals_io_lock`。
+fn usage_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn cached_approvals() -> Option<OrcaApprovalsSnapshot> {
+    let guard = lock_state();
+    guard
         .last_approvals
         .as_ref()
         .filter(|snapshot| now_ms().saturating_sub(snapshot.checked_at) <= APPROVAL_SNAPSHOT_TTL_MS)
-        .cloned();
-    if let Some(snapshot) = cached {
+        .cloned()
+}
+
+fn snapshot_approvals() -> OrcaApprovalsSnapshot {
+    if let Some(snapshot) = cached_approvals() {
         return snapshot;
     }
+
+    // 缓存未命中：先拿 I/O 锁，再复核缓存（另一个线程可能刚刷新完），
+    // 但全程不持有 `MonitorState` 的全局锁。
+    let _io_guard = approvals_io_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(snapshot) = cached_approvals() {
+        return snapshot;
+    }
+
     let paths = OrcaPaths::detect();
     let cli = SystemOrcaCli::detect();
-    let snapshot = approvals_snapshot(&mut guard, paths.as_ref(), &cli, now_ms());
-    guard.last_approvals = Some(snapshot.clone());
+    let mut state = {
+        let mut guard = lock_state();
+        MonitorState {
+            approvals: std::mem::take(&mut guard.approvals),
+            ..Default::default()
+        }
+    };
+    let snapshot = approvals_snapshot(&mut state, paths.as_ref(), &cli, now_ms());
+
+    // 短锁提交：只把审批缓存和最后快照写回，不覆盖用量缓存。
+    {
+        let mut guard = lock_state();
+        guard.approvals = state.approvals;
+        guard.last_approvals = Some(snapshot.clone());
+    }
     snapshot
 }
 
-#[tauri::command]
-pub fn orca_monitor_approvals() -> OrcaApprovalsSnapshot {
-    snapshot_approvals()
-}
-
-#[tauri::command]
-pub fn orca_monitor_desktop_summary() -> OrcaDesktopSummary {
-    desktop_summary(&snapshot_approvals())
-}
-
-#[tauri::command]
-pub fn orca_monitor_usage() -> OrcaUsageSnapshot {
-    let mut guard = lock_state();
+fn usage_snapshot_global() -> OrcaUsageSnapshot {
+    let _io_guard = usage_io_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let paths = OrcaPaths::detect();
-    usage_snapshot(&mut guard, paths.as_ref(), now_ms())
+    let mut state = {
+        let mut guard = lock_state();
+        MonitorState {
+            usage: std::mem::take(&mut guard.usage),
+            ..Default::default()
+        }
+    };
+    let snapshot = usage_snapshot(&mut state, paths.as_ref(), now_ms());
+    let mut guard = lock_state();
+    guard.usage = state.usage;
+    snapshot
+}
+
+fn approvals_task_error(error: impl std::fmt::Display) -> OrcaApprovalsSnapshot {
+    OrcaApprovalsSnapshot {
+        mode: MODE_ORCA_UNAVAILABLE.to_string(),
+        error: Some(format!("Orca 监控后台任务失败: {error}")),
+        checked_at: now_ms(),
+        privacy: APPROVAL_PRIVACY_NOTE.to_string(),
+        ..Default::default()
+    }
+}
+
+async fn blocking_approvals() -> OrcaApprovalsSnapshot {
+    match tauri::async_runtime::spawn_blocking(snapshot_approvals).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => approvals_task_error(error),
+    }
+}
+
+#[tauri::command]
+pub async fn orca_monitor_approvals() -> OrcaApprovalsSnapshot {
+    blocking_approvals().await
+}
+
+#[tauri::command]
+pub async fn orca_monitor_desktop_summary() -> OrcaDesktopSummary {
+    let snapshot = blocking_approvals().await;
+    desktop_summary(&snapshot)
+}
+
+#[tauri::command]
+pub async fn orca_monitor_usage() -> OrcaUsageSnapshot {
+    match tauri::async_runtime::spawn_blocking(usage_snapshot_global).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("[orca-monitor] 用量后台任务失败: {error}");
+            usage_snapshot(&mut MonitorState::default(), None, now_ms())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,6 +1517,7 @@ mod tests {
         cost_ms: u64,
         clock: std::rc::Rc<std::cell::Cell<u64>>,
         fail_all: bool,
+        fail_bots: HashSet<String>,
     }
 
     impl FakeCli {
@@ -1449,6 +1529,7 @@ mod tests {
                 cost_ms: 0,
                 clock: std::rc::Rc::new(std::cell::Cell::new(0)),
                 fail_all: false,
+                fail_bots: HashSet::new(),
             }
         }
 
@@ -1465,6 +1546,11 @@ mod tests {
                 name: name.to_string(),
             });
             self.items.insert(name.to_string(), items);
+            self
+        }
+
+        fn failing_bot(mut self, name: &str) -> Self {
+            self.fail_bots.insert(name.to_string());
             self
         }
 
@@ -1488,7 +1574,7 @@ mod tests {
 
         fn list_need_items(&self, bot: &str) -> Result<Vec<OrcaApprovalItem>, String> {
             self.charge();
-            if self.fail_all {
+            if self.fail_all || self.fail_bots.contains(bot) {
                 return Err("fake item list failed".to_string());
             }
             Ok(self.items.get(bot).cloned().unwrap_or_default())
@@ -1687,6 +1773,21 @@ mod tests {
             .expect("CLI 兜底");
         assert!(result.1);
         assert_eq!(result.0.len(), 2);
+    }
+
+    #[test]
+    fn cli_partial_failure_without_pending_is_incomplete() {
+        let mut state = MonitorState::default();
+        let mut cli = FakeCli::new();
+        cli.cost_ms = 100;
+        cli = cli.with_bot("bot-1", "bot-1", vec![sample_item("uid-1", 1, "bot-1")]);
+        cli = cli.with_bot("bot-2", "bot-2", Vec::new()).failing_bot("bot-2");
+        let clock = cli.clock.clone();
+        let result = cli_approvals(&mut state.approvals, &cli, 1_800_000_000_000, &|| clock.get())
+            .expect("部分失败仍有可用结果");
+        assert!(!result.1, "部分 bot 失败且无 pending 时不能标记完整");
+        assert_eq!(result.2, 0);
+        assert_eq!(result.0.len(), 1);
     }
 
     #[test]
