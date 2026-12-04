@@ -10,7 +10,7 @@
 | --- | --- |
 | 点击回跳只到工作区/终端级 | `orca worktree activate` + `orca terminal switch`；审批条目只在本插件页高亮，页面固定提示「无法精确跳到 Orca 审批条目」，不做 UI Automation |
 | 模型消耗只看额度状态 | 只读 `orca account list --json` 的 `rateLimits`；不读 `orca-codex-usage.json` / `orca-claude-usage.json`，不抓外部网页，不展示 token 数 |
-| Agent 页替换 | `src/App.tsx` 的 `page === "agent"` 直接渲染 `<OrcaMonitor />`；`src/AgentConsole.tsx` 保留归档、不再被引用；`App.tsx` 行数净增 0 |
+| Agent 页替换 | `src/App.tsx` 的 `page === "agent"` 直接渲染 `<OrcaMonitor />`；`src/AgentConsole.tsx` / `.css` 已随 QA 条件 C1 删除（全仓无引用）；`App.tsx` 实测 `+2/-2`（净增 0） |
 | 纯 CLI | 只用 `std::process::Command` 调 `orca.exe`；不引入 `rusqlite`，不读 `bot-items.sqlite` 或任何 Orca 私有数据库 |
 
 ## 2. CLI 命令白名单
