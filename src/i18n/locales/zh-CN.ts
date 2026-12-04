@@ -253,11 +253,11 @@ const zhCN: Translations = {
     chat: "聊天",
     video: "看视频",
     plugins: "插件",
-    agentConsole: "Agent",
+    agentConsole: "Orca",
   },
 
   agentHub: {
-    title: "Agent 控制台",
+    title: "Orca 监控",
     hint: "把本机的 codex / claude / 豆包串起来：看谁在跑，也可以直接下一条流水线。",
     refresh: "刷新",
     loading: "正在读取本机 agent 状态…",

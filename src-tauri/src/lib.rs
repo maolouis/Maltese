@@ -29,6 +29,12 @@ mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
+mod orca_cli;
+mod orca_cli_data;
+mod douyin_open_cli;
+mod douyin_open_cli_accounts;
+mod douyin_open_cli_commands;
+mod douyin_open_cli_process;
 mod relay;
 mod display_surface_watch;
 mod startup_env;
@@ -7971,6 +7977,24 @@ pub fn run() {
             plugins::run_plugin_action,
             plugins::open_plugin_window,
             plugins::get_active_plugin,
+            orca_cli::orca_snapshot,
+            orca_cli::orca_activate_worktree,
+            orca_cli::orca_switch_terminal,
+            orca_cli::orca_open,
+            douyin_open_cli_commands::douyin_cli_env,
+            douyin_open_cli_commands::douyin_cli_install,
+            douyin_open_cli_commands::douyin_cli_check_update,
+            douyin_open_cli_commands::douyin_cli_auth_status,
+            douyin_open_cli_commands::douyin_cli_auth_begin,
+            douyin_open_cli_commands::douyin_cli_auth_complete,
+            douyin_open_cli_commands::douyin_cli_auth_logout,
+            douyin_open_cli_commands::douyin_cli_profile,
+            douyin_open_cli_commands::douyin_cli_videos,
+            douyin_open_cli_commands::douyin_cli_comments,
+            douyin_open_cli_commands::douyin_cli_comment_reply,
+            douyin_open_cli_commands::douyin_cli_accounts,
+            douyin_open_cli_commands::douyin_cli_account_remember,
+            douyin_open_cli_commands::douyin_cli_account_forget,
             relay::relay_publish,
             relay::relay_fetch,
         web_search::web_search,

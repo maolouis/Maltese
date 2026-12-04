@@ -1,0 +1,341 @@
+use super::*;
+use crate::orca_cli_data::{
+    agents_truncated, mark_unreachable_bots, missing_cli_snapshot, parse_health,
+    parse_needs_you_items, parse_rate_limits, scan_approvals_with, unreachable_bot_count, CliError,
+};
+use serde_json::json;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[test]
+fn read_whitelist_accepts_only_read_commands() {
+    assert!(is_allowed_read_args(&["status", "--json"]));
+    assert!(is_allowed_read_args(&["bot", "list", "--json"]));
+    assert!(is_allowed_read_args(&[
+        "bot",
+        "item",
+        "list",
+        "--bot",
+        "maltese-dev",
+        "--status",
+        "needs_you",
+        "--json"
+    ]));
+    assert!(is_allowed_read_args(&[
+        "bot", "item", "show", "uid-1", "--json"
+    ]));
+    assert!(is_allowed_read_args(&["agent", "list", "--json"]));
+    assert!(is_allowed_read_args(&[
+        "worktree", "ps", "--json", "--limit", "50"
+    ]));
+    assert!(is_allowed_read_args(&[
+        "terminal",
+        "list",
+        "--worktree",
+        "folder:abc",
+        "--json"
+    ]));
+    assert!(is_allowed_read_args(&["account", "list", "--json"]));
+
+    assert!(!is_allowed_read_args(&[
+        "bot", "item", "set", "uid-1", "--status", "done"
+    ]));
+    assert!(!is_allowed_read_args(&[
+        "terminal",
+        "send",
+        "--terminal",
+        "term_x"
+    ]));
+    assert!(!is_allowed_read_args(&["account", "add"]));
+    assert!(!is_allowed_read_args(&[
+        "worktree",
+        "rm",
+        "--worktree",
+        "x"
+    ]));
+    assert!(!is_allowed_read_args(&[
+        "bot", "item", "list", "--bot", "x", "--status", "waiting", "--json"
+    ]));
+    assert!(!is_allowed_read_args(&["status", "--json", "&&", "calc"]));
+    assert!(!is_allowed_read_args(&[
+        "bot", "item", "list", "--bot", "--status", "x"
+    ]));
+}
+
+#[test]
+fn action_whitelist_accepts_only_click_actions() {
+    assert!(is_allowed_action_args(&[
+        "worktree",
+        "activate",
+        "--worktree",
+        "folder:abc",
+        "--json"
+    ]));
+    assert!(is_allowed_action_args(&[
+        "terminal",
+        "switch",
+        "--terminal",
+        "term_abc123",
+        "--json"
+    ]));
+    assert!(is_allowed_action_args(&["open"]));
+    assert!(is_allowed_action_args(&["open", "--json"]));
+
+    assert!(!is_allowed_action_args(&[
+        "worktree",
+        "rm",
+        "--worktree",
+        "folder:abc"
+    ]));
+    assert!(!is_allowed_action_args(&[
+        "terminal",
+        "send",
+        "--terminal",
+        "term_abc123"
+    ]));
+    assert!(!is_allowed_action_args(&[
+        "account",
+        "select",
+        "--account",
+        "x"
+    ]));
+    assert!(!is_allowed_action_args(&[
+        "terminal",
+        "switch",
+        "--terminal",
+        "pane_abc"
+    ]));
+}
+
+#[test]
+fn envelope_parses_ok_and_error() {
+    let value = parse_envelope(br#"{"ok":true,"result":{"app":{"running":true}}}"#).unwrap();
+    assert_eq!(value.pointer("/app/running"), Some(&json!(true)));
+
+    let error = parse_envelope(
+        r#"{"ok":false,"error":{"code":"NO_LOGIN","message":"请先登录"}}"#.as_bytes(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "cli_error");
+    assert!(error.message.contains("登录"));
+
+    let invalid = parse_envelope(b"not json").unwrap_err();
+    assert_eq!(invalid.code, "invalid_json");
+}
+
+#[test]
+fn needs_you_reads_items_only_and_never_counts_or_waiting() {
+    let value = json!({
+        "items": [
+            {"uid": "u1", "number": 1, "title": "A", "status": "needs_you", "updatedAt": 10},
+            {"uid": "u2", "number": 2, "title": "B", "status": "needs_you", "updatedAt": 20}
+        ],
+        "counts": {"waiting": 9, "done": 3}
+    });
+    let items = parse_needs_you_items(&value, "bot-a").unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].bot_name, "bot-a");
+    assert_eq!(items[0].updated_at, Some(10));
+
+    let empty = json!({"items": [], "counts": {"waiting": 9}});
+    assert_eq!(parse_needs_you_items(&empty, "bot-a").unwrap().len(), 0);
+
+    // 缺少 items 字段时必须报错，不能当成 0 条审批。
+    let malformed = json!({"counts": {"waiting": 3}});
+    assert!(parse_needs_you_items(&malformed, "bot-a").is_err());
+}
+
+#[test]
+fn partial_bot_failure_is_not_zero_approvals() {
+    let bots = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let scan = scan_approvals_with(
+        &bots,
+        Instant::now() + Duration::from_secs(5),
+        |bot| match bot {
+            "a" => Ok(json!({"items": [{"uid": "u1", "title": "A"}]})),
+            "b" => Ok(json!({"items": []})),
+            _ => Err(CliError::new("exit", "Orca CLI 退出码 1")),
+        },
+    );
+    assert_eq!(scan.items.len(), 1);
+    assert_eq!(scan.scanned, 3);
+    assert_eq!(scan.failed, 1);
+    assert_eq!(scan.message.as_deref(), Some("部分 bot 不可达 1/3"));
+}
+
+#[test]
+fn unreachable_bots_are_counted_as_failures() {
+    let bot_list = json!({
+        "bots": [{"name": "a"}],
+        "unreachable": [{"name": "b"}, {"name": "c"}]
+    });
+    assert_eq!(unreachable_bot_count(&bot_list), 2);
+
+    let mut scan = scan_approvals_with(
+        &["a".to_string()],
+        Instant::now() + Duration::from_secs(5),
+        |_| Ok(json!({"items": []})),
+    );
+    mark_unreachable_bots(&mut scan, 2);
+    assert_eq!(scan.scanned, 3);
+    assert_eq!(scan.failed, 2);
+    assert_eq!(scan.message.as_deref(), Some("部分 bot 不可达 2/3"));
+
+    let no_bots: Vec<String> = Vec::new();
+    let mut all = scan_approvals_with(&no_bots, Instant::now() + Duration::from_secs(5), |_| {
+        Ok(json!({"items": []}))
+    });
+    mark_unreachable_bots(&mut all, 2);
+    assert_eq!(all.scanned, 2);
+    assert_eq!(all.failed, 2);
+    assert_eq!(all.message.as_deref(), Some("全部 bot 不可达 2/2"));
+}
+
+#[test]
+fn agent_truncated_flag_is_honored() {
+    assert!(agents_truncated(&json!({"agents": [], "truncated": true})));
+    assert!(!agents_truncated(&json!({"agents": []})));
+}
+
+#[test]
+fn rate_limits_map_unavailable_without_tokens() {
+    let value = json!({
+        "rateLimits": {
+            "claude": {"provider": "claude", "status": "unavailable", "error": "No subscription plan", "session": null},
+            "codex": {
+                "provider": "codex",
+                "status": "ok",
+                "planType": "plus",
+                "session": {"usedPercent": 73.0, "windowMinutes": 300, "resetsAt": 1, "resetDescription": "13:06"},
+                "weekly": null,
+                "monthly": null
+            },
+            // 真实 `rateLimits` 里混着配置开关、目标机器和账号容器，不能当额度卡展示。
+            "minimaxCookieConfigured": true,
+            "codexTarget": {"runtime": "local", "wslDistro": null},
+            "inactiveClaudeAccounts": [],
+        }
+    });
+    let usage = parse_rate_limits(&value);
+    assert_eq!(usage.providers.len(), 2);
+    assert!(usage
+        .providers
+        .iter()
+        .all(|item| item.provider == "claude" || item.provider == "codex"));
+    assert!(!usage.all_unavailable);
+    let codex = usage
+        .providers
+        .iter()
+        .find(|item| item.provider == "codex")
+        .unwrap();
+    assert_eq!(
+        codex
+            .session
+            .as_ref()
+            .and_then(|window| window.used_percent),
+        Some(73.0)
+    );
+
+    let all_unavailable = parse_rate_limits(&json!({
+        "rateLimits": {
+            "claude": {"status": "unavailable"},
+            "kimi": {"status": "unavailable"}
+        }
+    }));
+    assert!(all_unavailable.all_unavailable);
+    assert_eq!(
+        all_unavailable.message.as_deref(),
+        Some("未登录/额度不可用")
+    );
+    let serialized = serde_json::to_string(&usage).unwrap();
+    assert!(!serialized.contains("token"));
+    assert!(!serialized.contains("@"));
+}
+
+#[test]
+fn missing_cli_snapshot_has_empty_states() {
+    let snapshot = missing_cli_snapshot("未检测到 Orca CLI", 42);
+    assert_eq!(snapshot.health.status, "cli_missing");
+    assert!(snapshot.health.cli_path.is_none());
+    assert!(snapshot.approvals.items.is_empty());
+    assert!(snapshot.running.agents.is_empty());
+    assert!(snapshot.usage.all_unavailable);
+    assert_eq!(snapshot.fetched_at, 42);
+    assert!(snapshot.errors[0].contains("Orca CLI"));
+
+    let value = serde_json::to_value(&snapshot).unwrap();
+    for key in [
+        "health",
+        "approvals",
+        "running",
+        "usage",
+        "fetchedAt",
+        "errors",
+    ] {
+        assert!(value.get(key).is_some(), "missing key {key}");
+    }
+    assert!(value["approvals"].get("counts").is_none());
+    assert!(value["approvals"].get("waiting").is_none());
+}
+
+#[test]
+fn health_maps_not_running_and_runtime_unreachable() {
+    let running = json!({
+        "app": {"running": true},
+        "runtime": {"state": "ready", "reachable": true, "connectionState": "connected", "appVersion": "1.4.288"},
+        "graph": {"state": "ready"}
+    });
+    assert_eq!(
+        parse_health(&running, Path::new("C:/orca.exe")).status,
+        "ok"
+    );
+
+    let stopped =
+        json!({"app": {"running": false}, "runtime": {"state": "stopped", "reachable": false}});
+    assert_eq!(
+        parse_health(&stopped, Path::new("C:/orca.exe")).status,
+        "not_running"
+    );
+
+    let unreachable =
+        json!({"app": {"running": true}, "runtime": {"state": "ready", "reachable": false}});
+    assert_eq!(
+        parse_health(&unreachable, Path::new("C:/orca.exe")).status,
+        "runtime_unreachable"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn command_timeout_is_reported() {
+    let args = vec!["/C".to_string(), "ping -n 3 127.0.0.1 > NUL".to_string()];
+    let started = Instant::now();
+    let run = run_cli(
+        Path::new("cmd.exe"),
+        &args,
+        Duration::from_millis(150),
+        "timeout-test",
+    )
+    .unwrap();
+    assert!(run.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// 本机 Orca 在线时才跑：确认真实 CLI 能被解析、快照能返回，且待审批只来自 items[]。
+#[test]
+#[ignore = "需要本机 Orca 在线"]
+fn live_snapshot_reads_real_orca() {
+    let snapshot = build_snapshot(true);
+    assert_ne!(snapshot.health.status, "cli_missing");
+    assert!(snapshot.health.cli_path.is_some());
+    assert!(snapshot.approvals.scanned_bots > 0 || snapshot.approvals.message.is_some());
+    if snapshot.approvals.failed_bots == 0 {
+        assert!(snapshot
+            .approvals
+            .items
+            .iter()
+            .all(|item| item.status.as_deref() != Some("waiting")));
+    }
+    let serialized = serde_json::to_string(&snapshot).unwrap();
+    assert!(!serialized.contains("token"));
+}

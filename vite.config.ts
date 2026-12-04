@@ -55,6 +55,32 @@ export default defineConfig(async () => ({
   //
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
+  // 主包拆到 1 MB 以下：Windows 上部分终端防护会拦截 esbuild 处理超大 chunk 时
+  // 对临时文件的删除（Access is denied），拆分后既绕开该问题，也改善缓存命中。
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules")) {
+            const rest = id.split("node_modules/")[1] ?? "";
+            const pkg = rest
+              .split("/")[0]
+              .replace(/^@/, "at-")
+              .replace(/[^a-zA-Z0-9_-]/g, "_");
+            return `vendor-${pkg}`;
+          }
+          if (
+            id.includes("/src/") &&
+            !id.endsWith("/src/App.tsx") &&
+            !id.endsWith("/src/main.tsx")
+          ) {
+            return "app-features";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
     port: 1420,

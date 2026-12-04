@@ -181,7 +181,7 @@ import { formatTodoElapsed, getTodoElapsedMs } from "./todoTimer";
 import { DiaryTimeline, type DiaryEvent } from "./DiaryTimeline";
 import { ClipboardHistoryPanel } from "./ClipboardHistoryPanel";
 import { VideoPage } from "./VideoPage";
-import { AgentConsole } from "./AgentConsole";
+import { OrcaMonitor } from "./plugins/orca-monitor/OrcaMonitor";
 import { AssistantPanel } from "./AssistantPanel";
 import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
@@ -8378,7 +8378,7 @@ function IslandApp({
         {page === "assistant" && <AssistantPanel onOpenSettingsWindow={openStandaloneSettings} />}
         {page === "video" && <VideoPage />}
         {page === "chat" && <PetChat />}
-        {page === "agent" && <AgentConsole />}
+        {page === "agent" && <OrcaMonitor />}
         {page === "onboarding" && (
           <OnboardingPanel
             onFinish={finishOnboarding}

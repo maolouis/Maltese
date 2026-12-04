@@ -8,6 +8,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { VideoAutomationPanel } from "./video/VideoAutomationPlugin";
 import { RelationshipPlugin } from "./relationship/RelationshipPlugin";
+import { OrcaMonitor } from "./orca-monitor/OrcaMonitor";
+import { DouyinOpenCliPanel } from "./douyin/DouyinOpenCliPlugin";
 import "./PluginWindow.css";
 
 type PluginPayload = {
@@ -30,6 +32,12 @@ function renderBuiltin(id: string, onNotice: (notice: string) => void) {
   }
   if (id === "relationship") {
     return <RelationshipPlugin />;
+  }
+  if (id === "orca-monitor") {
+    return <OrcaMonitor onNotice={onNotice} />;
+  }
+  if (id === "douyin-open-cli") {
+    return <DouyinOpenCliPanel onNotice={onNotice} />;
   }
   return <p className="plugin-window__empty">这个内置插件还没有界面。</p>;
 }
