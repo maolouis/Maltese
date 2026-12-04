@@ -37,6 +37,9 @@ mailparse = "0.17"
 native-tls = "0.2"
 pollster = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls", "stream", "system-proxy"] }
+# T-15：只读读取 Orca 的 bot-items.sqlite。bundled 自带 SQLite 源码，
+# 不依赖系统 sqlite3.dll，离线/锁定构建也不需要额外原生库。
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "net", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
