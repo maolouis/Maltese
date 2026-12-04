@@ -2086,7 +2086,6 @@ export function IslandShell({
             role="button"
             tabIndex={0}
             aria-label={collapsedLabel}
-            title="单击切换下一张表情，双击打开互动面板，按住左键拖动换位置"
             data-pet-hit-box={`${petHitBox.x},${petHitBox.y},${petHitBox.w},${petHitBox.h}`}
           >
             <span className="maltese-pet__stage">
