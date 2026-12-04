@@ -1,4 +1,5 @@
 use super::*;
+use crate::orca_bubble::{parse_agent_notices, parse_item_notices};
 use crate::orca_cli_data::{
     agents_truncated, mark_unreachable_bots, missing_cli_snapshot, parse_health,
     parse_needs_you_items, parse_rate_limits, scan_approvals_with, unreachable_bot_count, CliError,
@@ -105,6 +106,26 @@ fn action_whitelist_accepts_only_click_actions() {
         "--terminal",
         "pane_abc"
     ]));
+    assert!(is_allowed_action_args(&[
+        "bot",
+        "chats",
+        "open",
+        "chat-1",
+        "--bot",
+        "maltese-dev-3",
+        "--focus",
+        "--json"
+    ]));
+    assert!(!is_allowed_action_args(&[
+        "bot",
+        "chats",
+        "open",
+        "--help",
+        "--bot",
+        "maltese-dev-3",
+        "--focus",
+        "--json"
+    ]));
 }
 
 #[test]
@@ -143,6 +164,78 @@ fn needs_you_reads_items_only_and_never_counts_or_waiting() {
     // 缺少 items 字段时必须报错，不能当成 0 条审批。
     let malformed = json!({"counts": {"waiting": 3}});
     assert!(parse_needs_you_items(&malformed, "bot-a").is_err());
+}
+
+#[test]
+fn item_notices_use_question_event_id_and_keep_priority() {
+    let value = json!({
+        "items": [
+            {
+                "uid": "u1",
+                "title": "T-15 排版",
+                "status": "needs_you",
+                "chat": {"id": "chat-1", "title": "Home"},
+                "question": {"eventId": "e1", "text": "按这个方向实现吗？"},
+                "updatedAt": 10
+            },
+            {
+                "uid": "u2",
+                "title": "合并审批",
+                "status": "needs_you",
+                "chat": {"id": "chat-2"},
+                "wait": {"text": "等待主人确认", "at": 20},
+                "updatedAt": 20
+            }
+        ]
+    });
+    let items = parse_needs_you_items(&value, "bot-a").unwrap();
+    assert_eq!(items[0].question_event_id.as_deref(), Some("e1"));
+    assert_eq!(items[0].question_text.as_deref(), Some("按这个方向实现吗？"));
+    let notices = parse_item_notices(&items);
+    assert_eq!(notices[0].id, "item:u1:q:e1");
+    assert_eq!(notices[0].kind, "question");
+    assert_eq!(notices[0].priority, "normal");
+    assert_eq!(notices[0].chat_id.as_deref(), Some("chat-1"));
+    assert_eq!(notices[1].id, "item:u2");
+    assert_eq!(notices[1].kind, "approval");
+    assert_eq!(notices[1].priority, "high");
+}
+
+#[test]
+fn agent_notices_skip_working_and_mark_done_and_failed() {
+    let value = json!({
+        "agents": [
+            {
+                "orcaSessionId": "s1",
+                "agent": "Codex",
+                "state": "done",
+                "updatedAt": 30,
+                "title": "修复 T-15",
+                "lastAssistantMessage": "已完成，等 QA。"
+            },
+            {
+                "orcaSessionId": "s2",
+                "agent": "Kimi",
+                "state": "working",
+                "updatedAt": 31
+            },
+            {
+                "orcaSessionId": "s3",
+                "agent": "Codex",
+                "state": "failed",
+                "updatedAt": 32,
+                "title": "构建失败"
+            }
+        ]
+    });
+    let notices = parse_agent_notices(&value);
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].id, "agent:s1:done");
+    assert_eq!(notices[0].kind, "task_done");
+    assert_eq!(notices[0].title, "Codex · 任务完成");
+    assert_eq!(notices[1].id, "agent:s3:failed");
+    assert_eq!(notices[1].kind, "task_failed");
+    assert_eq!(notices[1].body, "构建失败");
 }
 
 #[test]

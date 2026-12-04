@@ -134,6 +134,7 @@ import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
 import { loadLocalChatConfig } from "./localChat";
 import { createPetBubbleQueue } from "./petBubbleQueue";
+import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
@@ -218,6 +219,10 @@ type PetOverlay = {
   image?: string;
   todoTitle?: string;
   bubbleKind?: "pet" | "system";
+  action?: {
+    kind: string;
+    payload?: Record<string, unknown>;
+  };
 };
 
 type IslandPage =
@@ -5495,6 +5500,7 @@ function IslandApp({
           bubbleKind: next.bubbleKind ?? null,
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
+          action: next.action ?? null,
         }).catch(() => undefined);
       } else {
         void invoke("hide_pet_bubble").catch(() => undefined);
@@ -5535,7 +5541,7 @@ function IslandApp({
     bubbleQueueRef.current = createPetBubbleQueue({
       show: (item) => {
         if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
-        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind });
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action });
       },
       hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
       reveal: revealIsland,
@@ -6393,6 +6399,9 @@ function IslandApp({
       }, 60);
     }
   }, [clearPetOverlayForPage, mode]);
+
+  // T-15：Orca 关注消息接入气泡队列（实现收在 useOrcaBubbleNotifications）。
+  useOrcaBubbleNotifications(bubbleQueue, () => openIslandPage("agent"));
 
   // 快捷面板只有一个系统级热键：打开整个快捷方式面板，而不是逐个启动应用。
   useEffect(() => {

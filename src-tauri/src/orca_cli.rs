@@ -9,8 +9,8 @@
 use crate::orca_cli_data::{
     agents_truncated, error_health, mark_unreachable_bots, missing_cli_snapshot, parallel_map,
     parse_bot_names, parse_health, parse_rate_limits, parse_terminals, parse_working_agents,
-    parse_worktrees, scan_approvals, truncate_text, unreachable_bot_count, CliError, OrcaApprovals,
-    OrcaRunning, OrcaSnapshot, OrcaTerminal, OrcaUsage,
+    parse_worktrees, scan_approvals, truncate_text, unreachable_bot_count, CliError,
+    OrcaApprovals, OrcaRunning, OrcaSnapshot, OrcaTerminal, OrcaUsage,
 };
 use serde_json::Value;
 use std::{
@@ -82,7 +82,7 @@ fn common_cli_path() -> Option<PathBuf> {
 }
 
 /// 解析顺序：`ORCA_CLI` → PATH 中的 `orca.exe` → 设置页自定义路径 → 本机常见路径。
-fn resolve_cli_path() -> Option<PathBuf> {
+pub(crate) fn resolve_cli_path() -> Option<PathBuf> {
     if let Ok(raw) = env::var("ORCA_CLI") {
         let value = raw.trim().trim_matches('"');
         if !value.is_empty() {
@@ -293,6 +293,12 @@ pub fn is_allowed_action_args(args: &[&str]) -> bool {
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
         }
         ["open"] | ["open", "--json"] => true,
+        ["bot", "chats", "open", chat, "--bot", bot, "--focus", "--json"] => {
+            !chat.trim().is_empty()
+                && !chat.starts_with('-')
+                && !bot.trim().is_empty()
+                && !bot.starts_with('-')
+        }
         _ => false,
     }
 }
@@ -331,7 +337,7 @@ fn run_jobs(
     output
 }
 
-fn describe_error(label: &str, error: &CliError) -> String {
+pub(crate) fn describe_error(label: &str, error: &CliError) -> String {
     format!("{label}: {}", error.code)
 }
 
@@ -567,7 +573,8 @@ fn build_snapshot(refresh: bool) -> OrcaSnapshot {
     snapshot
 }
 
-fn run_action(args: Vec<String>, label: &str) -> Result<(), String> {
+
+pub(crate) fn run_action(args: Vec<String>, label: &str) -> Result<(), String> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if !is_allowed_action_args(&refs) {
         return Err("Orca 动作不在允许列表内".to_string());
@@ -596,6 +603,7 @@ pub async fn orca_snapshot(refresh: Option<bool>) -> Result<OrcaSnapshot, String
         .await
         .map_err(|error| format!("读取 Orca 快照失败：{error}"))?
 }
+
 
 #[tauri::command]
 pub async fn orca_activate_worktree(worktree_id: String) -> Result<(), String> {

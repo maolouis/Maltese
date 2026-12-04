@@ -5,6 +5,11 @@ import { applyFontVariables } from "./fontSettings";
 import { PAGE_LABELS } from "./assistantSupport";
 import "./PetBubble.css";
 
+type BubbleAction = {
+  kind: string;
+  payload?: Record<string, unknown>;
+};
+
 type BubblePayload = {
   mode: "hover" | "cloud" | "menu";
   title?: string | null;
@@ -16,6 +21,7 @@ type BubblePayload = {
   currentPage?: string | null;
   side?: "left" | "right" | null;
   requestId?: number | null;
+  action?: BubbleAction | null;
 };
 
 type MediaSummary = {
@@ -204,6 +210,12 @@ export default function PetBubble() {
     void emit("maltese-open-page", { page });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
+  const orcaAction = payload?.mode === "cloud" && payload.action?.kind === "orca" ? payload.action : null;
+  const openOrcaMessage = () => {
+    if (!orcaAction) return;
+    void emit("maltese-orca-bubble-click", orcaAction.payload ?? {});
+    void invoke("hide_pet_bubble").catch(() => undefined);
+  };
   const sideClass = (side ?? payload?.side) === "left" ? " pet-cloud--side-left" : "";
   const activePageLabel = (payload?.currentPage && PAGE_LABELS[payload.currentPage]) || "当前标签";
 
@@ -247,14 +259,29 @@ export default function PetBubble() {
         </div>
       ) : payload?.mode === "cloud" ? (
         <div
-          className={`pet-cloud pet-bubble-cloud${payload.bubbleKind === "pet" ? " pet-bubble-cloud--pet" : " pet-bubble-cloud--system"}${sideClass}`}
+          className={`pet-cloud pet-bubble-cloud${payload.bubbleKind === "pet" ? " pet-bubble-cloud--pet" : " pet-bubble-cloud--system"}${orcaAction ? " pet-bubble-cloud--clickable" : ""}${sideClass}`}
           data-bubble-kind={payload.bubbleKind ?? "system"}
-          role="status"
+          role={orcaAction ? "button" : "status"}
+          tabIndex={orcaAction ? 0 : undefined}
+          title={orcaAction ? "点击打开 Orca 消息" : undefined}
+          aria-label={orcaAction ? "打开 Orca 消息" : undefined}
+          onClick={orcaAction ? openOrcaMessage : undefined}
+          onKeyDown={
+            orcaAction
+              ? (event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openOrcaMessage();
+                  }
+                }
+              : undefined
+          }
           ref={cloudRef}
         >
           {payload.title && <strong className="pet-bubble-cloud__title">{payload.title}</strong>}
           {payload.image && <img className="pet-bubble-cloud__image" src={payload.image} alt="" draggable={false} />}
           {payload.body && <p className="pet-bubble-cloud__body">{payload.body}</p>}
+          {orcaAction && <span className="pet-bubble-cloud__hint">点击打开</span>}
           <span className="pet-cloud__tail pet-cloud__tail--1" aria-hidden="true" />
           <span className="pet-cloud__tail pet-cloud__tail--2" aria-hidden="true" />
         </div>
