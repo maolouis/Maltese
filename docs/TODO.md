@@ -1,6 +1,6 @@
 # Maltese 待办清单（TODO）
 
-> 最后更新：2026-12-03 · 面向用户与协作者。
+> 最后更新：2026-12-04 · 面向用户与协作者。
 > 只记**已复现或已确认**的待办；每条给出现象、影响、状态、归属模块和文档入口，不写猜测。
 > 状态值：**待做**（还没动手）/ **进行中**（已开工或已有部分改动）/ **已定位待修**（现象和停点清楚，缺修复或验证）/ **已完成**（代码落地并通过验证）；
 > 「已评估 · 暂不实现」单独放在最后一节。
@@ -30,6 +30,7 @@
 | T-33 | 构建产物带出本机私有路径与 Strata 专用入口：模型启动器写死 `F:\Strata\bin\strata.cmd`，超时提示写死 `F:\Strata\...engine.log`；快捷方式扫描回退写死 `C:\Users\Administrator`；设置页还有「启动 Strata」专用按钮 | 发布包会暴露开发者本机盘符 / 用户名；换一台机器按钮无效或直接报错，不像通用产品 | 待做（2.0.9 必修） | 构建 / 打包 + `src-tauri/src/local_chat.rs` + `src-tauri/src/lib.rs`（快捷方式扫描回退）+ `src/LocalChatSettings.tsx` / `i18n` | 主人 2026-12-03 提出，2.0.9 要修。要求：① 构建产物里不出现本机模型路径、桌面 / 快捷方式绝对路径和 `C:\Users\<用户名>` 回退，改为运行时读环境变量 / 用户配置，缺失时给通用提示而不是猜路径；② 去掉 Strata 专属按钮和硬编码启动器，只保留通用「本地模型地址」；③ 发布前对 exe 做字符串扫描（`F:\Strata`、`C:\Users\`、本机用户名）作为验收项 |
 | T-34 | 小狗聊天说话时偶发不弹气泡；多个气泡同时触发时没有串行机制，可能互相覆盖或直接丢失 | 聊天回复看不到、通知被吞，用户以为小狗没反应 | 待做（2.0.9 必修，待复现） | 前端气泡调度（`src/App.tsx` `showCloudBubble` / `applyPetOverlay`）+ 原生气泡窗（`src-tauri/src/lib.rs` `show_pet_bubble` / `src/PetBubble.tsx`） | 主人 2026-12-03 反馈，2.0.9 要复现并修。现有代码没有队列：`showCloudBubble` 在 `mode !== "collapsed"`、手动缩边、`bubbleOn` 关闭时直接 return；`applyPetOverlay` 每次调用都直接 `invoke("show_pet_bubble")`；`overlayHideTimerRef` 只有一个计时器，后到的气泡会覆盖前一条。要求改成串行队列：① 同一时刻只显示一条，按触发顺序排队，前一条 TTL 结束后再显示下一条；② 聊天流式增量只更新当前气泡，不重复入队；③ 审批 / 系统提示可设更高优先级，但不丢低优先级；④ 面板打开、缩边、快速连续触发都要有明确策略并写日志。验收：连续触发 5 条气泡按顺序完整展示、无覆盖无丢失；聊天气泡每次都能弹出 |
 | T-35 | 豆包 CLI 聊天报「不接受这次的模型 / 强度参数」：当前模型名或推理强度 CLI 不认，聊天直接失败 | 用户按提示改了仍可能失败；模型 / 强度设置形同虚设 | 待做（2.0.9 必修，待复现） | 豆包 CLI 后端（`src-tauri/src/doubao_acp.rs` `resolve_model` / `resolve_effort`、`doubao_chat.rs`）+ 设置与聊天栏（`src/LocalChatSettings.tsx` / `src/petChatModelControls.tsx`）+ 错误映射（`src/chatGuard.ts`） | 主人 2026-12-03 反馈，2.0.9 要修。现状：`resolve_model` 只在 session 返回 `configOptions` 时校验，找不到就报错；`resolve_effort` 在 CLI 没声明 effort 时直接报错；两者在缺少 configOptions 时会把用户任意值原样交给 CLI，最终由 `chatGuard` 兜成通用文案。要求：① 复现时记录实际 model / effort、CLI 版本、session 的 model / effort 可选项与原始错误；② 模型设置改成从 CLI 实际列表选择（留空 = CLI 默认），不再让用户盲填；③ effort 只发 CLI 声明支持的值，不支持时自动回退「跟随 CLI」并提示，不硬失败；④ 缺 configOptions 时先用 `doubao model list` 校验或干脆不传；⑤ 错误文案带当前值与可用值，不只给通用指引。回归：换模型、换强度、旧版 CLI、空值四种场景 |
+| T-36 | 原生桌宠 Phase 2：主桌宠与云朵气泡改为 Direct2D 原生渲染，展开面板 WebView2 按需挂载、闲置回收 | 现在待机仍常驻 WebView2 进程，内存占用高，DWM / 显卡驱动重置后可能闪烁重建 | 待做（2.1.0） | 原生桌宠 + `native_cloud_bubble` + `WebViewLifecycleManager`；方案见 [architecture-native-pet-refactor-plan.md](architecture-native-pet-refactor-plan.md) | 主人 2026-12-04 拍板排进 **2.1.0**，只做 Phase 2，不含 Phase 3（Bongo / 陪伴狗 / 跟随宠）与 Phase 4（App.tsx / lib.rs 模块化收官）。范围：Win32 + Direct2D + DirectWrite + `UpdateLayeredWindow` 接管收起态主桌宠、双狗合成与 `mode="cloud"` 气泡；`petVitals`、睡眠缩边、全屏避让、闲逛、消息/音乐/剪贴板/待办提醒触发器下沉 `pet_daemon`；废除 `bubble` 预热，主面板改按需挂载并在闲置 TTL 后 `destroy()`。必须带 Feature Flag 一键回滚。验收门禁：单宠默认待机 `msedgewebview2.exe` = 0、整树 Private Bytes ≤ 30 MB、原生首帧 p50 ≤ 65ms / p95 ≤ 120ms；DWM 重启与 GPU 驱动重置 0 闪烁；单击 / 双击 / 右键 / 拖动 / 双狗互动 / 气泡行为不回退。Phase 2 本体未开工，Phase 1 只落了部分状态与几何底座 |
 
 ## P2：待发布验证 / 增强
 
