@@ -1,0 +1,356 @@
+// 抖音开放 CLI 只读数据面的单测。
+//
+// 这些用例只覆盖纯 JSON 解析和本地保护逻辑，不启动真实 CLI、不联网。
+
+use super::*;
+use crate::douyin_open_cli_process::{parse_cli_json, CliProcessOutput};
+use serde_json::json;
+
+#[test]
+fn auth_status_parses_valid_login() {
+    let data = json!({
+        "credential_status": "valid",
+        "expires_at": "2026-12-04T15:53:20.0776849+08:00",
+        "logged_in": true,
+        "missing_scopes": [],
+        "open_id": "_000TEST",
+        "token_expired": false,
+        "reauthorization_required": false
+    });
+    let status = parse_auth_status(&data);
+    assert!(status.logged_in);
+    assert_eq!(status.credential_status, "valid");
+    assert_eq!(status.open_id.as_deref(), Some("_000TEST"));
+    assert!(!status.token_expired);
+}
+
+#[test]
+fn auth_status_parses_logged_out() {
+    let status = parse_auth_status(&json!({ "logged_in": false }));
+    assert!(!status.logged_in);
+    assert!(status.open_id.is_none());
+}
+
+#[test]
+fn login_begin_parses_pending_qr() {
+    let data = json!({
+        "status": "pending",
+        "qr_image_path": "C:/temp/qr.png",
+        "retry_after_seconds": 2,
+        "expires_at": "2026-12-04T16:00:00+08:00"
+    });
+    let begin = parse_login_begin(&data);
+    assert!(begin.pending);
+    assert_eq!(begin.status, "pending");
+    assert_eq!(begin.qr_image_path.as_deref(), Some("C:/temp/qr.png"));
+    assert_eq!(begin.retry_after_seconds, 2);
+    assert!(begin.qr_data_url.is_none());
+}
+
+#[test]
+fn login_begin_treats_reused_login_as_success() {
+    let data = json!({
+        "status": "success",
+        "logged_in": true,
+        "reused": true,
+        "expires_at": "2026-12-04T15:53:20+08:00"
+    });
+    let begin = parse_login_begin(&data);
+    assert!(!begin.pending);
+    assert!(begin.logged_in);
+    assert!(begin.reused);
+}
+
+#[test]
+fn login_begin_infers_pending_from_qr_path() {
+    let begin = parse_login_begin(&json!({
+        "qr_image_path": "C:/temp/qr.png"
+    }));
+    assert!(begin.pending);
+    assert_eq!(begin.status, "pending");
+}
+
+#[test]
+fn qr_data_url_encodes_png() {
+    let path = std::env::temp_dir().join(format!("douyin-qr-{}.png", now_seconds_for_tests()));
+    fs::write(&path, [0x89u8, b'P', b'N', b'G']).expect("write");
+    let data_url = qr_data_url(path.to_string_lossy().as_ref()).expect("data url");
+    assert!(data_url.starts_with("data:image/png;base64,"));
+    let _ = fs::remove_file(path);
+}
+
+fn now_seconds_for_tests() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[test]
+fn profile_parses_fields() {
+    let info = json!({
+        "OpenUid": "_000TEST",
+        "Nickname": "测试账号",
+        "Signature": "签名",
+        "AvatarLarger": { "url_list": ["https://example.com/a.jpg"] },
+        "UniqueId": "123456",
+        "ShortId": "short",
+        "FollowerCount": 12,
+        "FollowingCount": 3,
+        "AwemeCount": 7,
+        "TotalFavorited": 99
+    });
+    let profile = parse_profile(&info);
+    assert_eq!(profile.open_id, "_000TEST");
+    assert_eq!(profile.nickname, "测试账号");
+    assert_eq!(
+        profile.avatar_url.as_deref(),
+        Some("https://example.com/a.jpg")
+    );
+    assert_eq!(profile.follower_count, 12);
+    assert_eq!(profile.aweme_count, 7);
+    assert_eq!(profile.total_favorited, 99);
+}
+
+#[test]
+fn video_list_parses_item_ids_and_aweme_list() {
+    let value = json!({
+        "data": {
+            "data": {
+                "ItemIds": [7712818079331539882_u64],
+                "AwemeList": [{ "AwemeId": "7712818079331539883" }],
+                "HasMore": false,
+                "Cursor": 123
+            }
+        }
+    });
+    let ids = collect_video_ids(&value);
+    assert_eq!(ids, vec!["7712818079331539882", "7712818079331539883"]);
+}
+
+#[test]
+fn video_detail_parses_stats_without_play_count() {
+    let value = json!({
+        "data": {
+            "data": {
+                "VideoInfo": {
+                    "7712818079331539882": {
+                        "ItemInfo": {
+                            "BaseInfo": {
+                                "Id": 7712818079331539882_u64,
+                                "CreateTime": 1795780399,
+                                "ItemTitle": "标题",
+                                "Desc": "描述"
+                            },
+                            "VideoInfo": {
+                                "Cover": { "UrlList": ["https://example.com/cover.jpg"] }
+                            },
+                            "StatisticsInfo": {
+                                "CommentCountI64": 1,
+                                "DiggCountI64": 8,
+                                "ShareCountI64": 3,
+                                "CollectCount": 6
+                            },
+                            "ShareInfo": { "Url": "https://example.com/share" }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let video = parse_video_entry(&value, "7712818079331539882").expect("video");
+    assert_eq!(video.title, "标题");
+    assert_eq!(video.digg_count, 8);
+    assert_eq!(video.comment_count, 1);
+    assert_eq!(video.share_count, 3);
+    assert_eq!(video.collect_count, 6);
+    assert_eq!(video.play_count, None);
+    assert_eq!(video.create_time, 1795780399);
+    assert_eq!(
+        video.cover_url.as_deref(),
+        Some("https://example.com/cover.jpg")
+    );
+    assert_eq!(
+        video.share_url.as_deref(),
+        Some("https://example.com/share")
+    );
+}
+
+#[test]
+fn video_detail_title_falls_back_to_first_line() {
+    let value = json!({
+        "data": { "data": { "VideoInfo": {
+            "123": { "ItemInfo": { "BaseInfo": { "Desc": "第一行\n第二行" } } }
+        }}}
+    });
+    let video = parse_video_entry(&value, "123").expect("video");
+    assert_eq!(video.title, "第一行");
+    assert_eq!(video.id, "123");
+}
+
+#[test]
+fn video_detail_missing_id_returns_none() {
+    let value = json!({
+        "data": { "data": { "VideoInfo": {
+            "123": { "ItemInfo": { "BaseInfo": { "Desc": "第一行" } } }
+        }}}
+    });
+    assert!(parse_video_entry(&value, "456").is_none());
+}
+
+#[test]
+fn comments_parse_http_response_wrapper() {
+    let value = json!({
+        "data": {
+            "http_responses": [{
+                "body": { "data": {
+                    "total": 1,
+                    "has_more": 0,
+                    "cursor": 5,
+                    "comments": [{
+                        "cid": "1001",
+                        "text": "评论内容",
+                        "create_time": 1795780586,
+                        "digg_count": 2,
+                        "reply_id": "0",
+                        "reply_comment": [],
+                        "user": {
+                            "nickname": "用户A",
+                            "avatar_thumb": { "url_list": ["https://example.com/avatar.jpg"] }
+                        }
+                    }]
+                }}
+            }]
+        }
+    });
+    let container = comment_container(&value).expect("container");
+    let page = parse_comment_page(container);
+    assert_eq!(page.total, 1);
+    assert!(!page.has_more);
+    assert_eq!(page.cursor.as_deref(), Some("5"));
+    assert_eq!(page.comments.len(), 1);
+    assert_eq!(page.comments[0].cid, "1001");
+    assert_eq!(page.comments[0].nickname, "用户A");
+    assert_eq!(page.comments[0].reply_id, None);
+    assert_eq!(
+        page.comments[0].avatar_url.as_deref(),
+        Some("https://example.com/avatar.jpg")
+    );
+}
+
+#[test]
+fn comments_parse_direct_data() {
+    let value = json!({ "data": { "data": { "comments": [{ "cid": "1", "text": "x" }] } } });
+    let page = parse_comment_page(comment_container(&value).expect("container"));
+    assert_eq!(page.comments.len(), 1);
+    assert_eq!(page.comments[0].text, "x");
+}
+
+#[test]
+fn comment_business_error_is_surfaced() {
+    let value = json!({
+        "data": {
+            "http_responses": [{
+                "body": { "data": { "err_no": 28001003, "err_msg": "没有权限", "comments": [] } }
+            }]
+        }
+    });
+    let container = comment_container(&value).expect("container");
+    let error = business_error_from(container).expect("error");
+    assert_eq!(error.code, "CLI_FAILED");
+    assert_eq!(error.message, "没有权限");
+}
+
+#[test]
+fn cli_error_maps_auth_required() {
+    let output = CliProcessOutput {
+        stdout: r#"{"ok":false,"error":{"code":"AUTH_REQUIRED","message":"login required"}}"#
+            .to_string(),
+        stderr: String::new(),
+        code: Some(1),
+    };
+    let error = parse_cli_json(&output).expect_err("error");
+    assert_eq!(error.code, "NOT_LOGGED_IN");
+    assert!(error.message.contains("扫码"));
+}
+
+#[test]
+fn cli_error_keeps_invalid_argument_message() {
+    let output = CliProcessOutput {
+        stdout: r#"{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"bad id"}}"#
+            .to_string(),
+        stderr: String::new(),
+        code: Some(1),
+    };
+    let error = parse_cli_json(&output).expect_err("error");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert_eq!(error.message, "bad id");
+}
+
+#[test]
+fn cli_error_maps_pending() {
+    let output = CliProcessOutput {
+        stdout: r#"{"ok":false,"error":{"code":"AUTH_PENDING","message":"pending"}}"#.to_string(),
+        stderr: String::new(),
+        code: Some(1),
+    };
+    let error = parse_cli_json(&output).expect_err("error");
+    assert_eq!(error.code, "AUTH_PENDING");
+}
+
+#[test]
+fn cli_json_tolerates_warning_prefix() {
+    let output = CliProcessOutput {
+        stdout: "update available\n{\"ok\":true,\"data\":{}}".to_string(),
+        stderr: String::new(),
+        code: Some(0),
+    };
+    assert!(parse_cli_json(&output).is_ok());
+}
+
+#[test]
+fn cli_json_reports_unparseable_output() {
+    let output = CliProcessOutput {
+        stdout: String::new(),
+        stderr: "network unreachable".to_string(),
+        code: Some(1),
+    };
+    let error = parse_cli_json(&output).expect_err("error");
+    assert_eq!(error.code, "CLI_FAILED");
+    assert!(error.message.contains("network unreachable"));
+}
+
+#[test]
+fn comment_reply_requires_confirmation() {
+    let error = comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", "回复", false)
+        .expect_err("error");
+    assert_eq!(error.code, "CONFIRMATION_REQUIRED");
+}
+
+#[test]
+fn comment_reply_rejects_empty_text_after_confirmation() {
+    let error =
+        comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", "   ", true).expect_err("error");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn comment_reply_rejects_overlong_text() {
+    let text = "长".repeat(501);
+    let error =
+        comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", &text, true).expect_err("error");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn version_output_takes_last_numeric_token() {
+    assert_eq!(
+        parse_version_output("douyin-open-cli version 0.0.39"),
+        Some("0.0.39".to_string())
+    );
+    assert_eq!(
+        parse_version_output("douyin-open-cli version unknown"),
+        None
+    );
+}

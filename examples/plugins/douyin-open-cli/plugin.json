@@ -1,0 +1,15 @@
+{
+  "id": "douyin-open-cli",
+  "name": "抖音运营",
+  "version": "0.1.0",
+  "description": "接入官方抖音开放 CLI：扫码登录指定账号，查看账号资料、作品与互动数据；回复评论前必须二次确认。登录凭据由 CLI 保存，本插件不落明文 token。",
+  "author": "Maltese",
+  "homepage": "https://github.com/maolouis/Maltese",
+  "ui": "host",
+  "capabilities": [
+    "douyinOpenCli",
+    "accountInsights",
+    "readOnlyData",
+    "confirmedWrites"
+  ]
+}
