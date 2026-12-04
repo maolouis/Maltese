@@ -9,6 +9,7 @@ import ts from "typescript";
 import {
   approvalHeadline,
   approvalsUnavailable,
+  availableUsageProviders,
   createMissingCliSnapshot,
   describeHealth,
   fetchOrcaSnapshot,
@@ -229,6 +230,27 @@ test("usage headline never fabricates token counts", () => {
   assert.equal(formatWindow({ usedPercent: 73, windowMinutes: 300, resetsAt: 1, resetDescription: "13:06" }), "73%");
 });
 
+test("usage panel only lists status ok providers", () => {
+  const usage = {
+    providers: [
+      { provider: "codex", status: "ok" },
+      { provider: "claude", status: "unavailable", error: "未登录" },
+      { provider: "kimi", status: "ok" },
+    ],
+    allUnavailable: false,
+    message: null,
+  };
+  assert.deepEqual(
+    availableUsageProviders(usage).map((provider) => provider.provider),
+    ["codex", "kimi"],
+  );
+  assert.equal(availableUsageProviders({ providers: [], allUnavailable: true, message: null }).length, 0);
+  assert.equal(
+    availableUsageProviders({ providers: [{ provider: "claude", status: "unavailable" }], allUnavailable: false, message: null }).length,
+    0,
+  );
+});
+
 test("terminal selection prefers connected writable handles and handles empty lists", () => {
   const agent = normalizeSnapshot(rawHealthySnapshot).running.agents[0];
   assert.equal(findTerminalForAgent(agent).handle, "term_1");
@@ -303,7 +325,7 @@ test("polling is skipped while the page is hidden", () => {
   assert.equal(hookModule.shouldPollNow(false), true);
 });
 
-test("App.tsx replaces AgentConsole with OrcaMonitor without adding lines", () => {
+test("Orca monitor stays a standalone host plugin, not an App page", () => {
   const current = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const baseline = execFileSync("git", ["show", "e8d3eac:src/App.tsx"], {
     cwd: repoRoot,
@@ -311,9 +333,23 @@ test("App.tsx replaces AgentConsole with OrcaMonitor without adding lines", () =
     maxBuffer: 16 * 1024 * 1024,
   });
   assert.ok(lineCount(current) <= lineCount(baseline), "App.tsx line count must not grow");
-  assert.match(current, /import \{ OrcaMonitor \} from "\.\/plugins\/orca-monitor\/OrcaMonitor";/);
-  assert.match(current, /\{page === "agent" && <OrcaMonitor \/>\}/);
-  assert.doesNotMatch(current, /AgentConsole/);
+  assert.doesNotMatch(current, /OrcaMonitor/);
+  assert.doesNotMatch(current, /page === "agent"/);
+  assert.doesNotMatch(current, /from "\.\/plugins\/orca-monitor/);
+
+  const pluginWindow = readFileSync(
+    new URL("../src/plugins/PluginWindow.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(pluginWindow, /id === "orca-monitor"/);
+  assert.match(pluginWindow, /<OrcaMonitor onNotice=\{onNotice\} \/>/);
+});
+
+test("disabled plugin blocks its open entry", () => {
+  const panel = readFileSync(new URL("../src/PluginsPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /if \(!plugin\.builtin && disabled\.includes\(plugin\.id\)\)/);
+  assert.match(panel, /disabled=\{isDisabled\}/);
+  assert.match(panel, /current\.includes\(plugin\.id\)\s*\? current\.filter/);
 });
 
 test("new modules stay within the 700/600 line budgets", () => {

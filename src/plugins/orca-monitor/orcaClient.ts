@@ -344,8 +344,13 @@ export function runningHeadline(running: OrcaRunning): string {
 
 export function usageHeadline(usage: OrcaUsage): string {
   if (usage.allUnavailable) return usage.message ?? "未登录/额度不可用";
-  const available = usage.providers.filter((provider) => provider.status === "ok").length;
-  return `${available} 个额度可用`;
+  const available = availableUsageProviders(usage).length;
+  return available > 0 ? `${available} 个额度可用` : "暂无可用额度";
+}
+
+/** 额度列只展示可用项；不可用账号不进入列表，避免把面板撑长。 */
+export function availableUsageProviders(usage: OrcaUsage): OrcaRateLimit[] {
+  return usage.providers.filter((provider) => provider.status === "ok");
 }
 
 export function formatWindow(window: OrcaRateWindow | null): string {
