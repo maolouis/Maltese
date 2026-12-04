@@ -253,11 +253,11 @@ const en: Translations = {
     chat: "Chat",
     video: "Watch video",
     plugins: "Plugins",
-    agentConsole: "Agent",
+    agentConsole: "Orca",
   },
 
   agentHub: {
-    title: "Agent console",
+    title: "Orca monitor",
     hint: "Chain the local codex / claude / doubao CLIs: see who is running and launch a pipeline.",
     refresh: "Refresh",
     loading: "Reading local agent status…",

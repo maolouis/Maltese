@@ -1,0 +1,353 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+
+import {
+  approvalHeadline,
+  approvalsUnavailable,
+  createMissingCliSnapshot,
+  describeHealth,
+  fetchOrcaSnapshot,
+  findTerminalForAgent,
+  formatWindow,
+  normalizeSnapshot,
+  orcaActivateWorktree,
+  orcaOpen,
+  orcaSwitchTerminal,
+  runningHeadline,
+  usageHeadline,
+} from "../src/plugins/orca-monitor/orcaClient.ts";
+
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+
+function lineCount(text) {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  return normalized.endsWith("\n") ? lines.length - 1 : lines.length;
+}
+
+function loadTsModule(relativePath, requires) {
+  const source = ts.transpileModule(
+    readFileSync(new URL(relativePath, import.meta.url), "utf8"),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+  const exports = {};
+  runInNewContext(source, {
+    exports,
+    require: (name) => {
+      if (requires[name]) return requires[name];
+      throw new Error(`unexpected require: ${name}`);
+    },
+    console,
+    Date,
+    Number,
+    Math,
+  });
+  return exports;
+}
+
+const hookModule = loadTsModule("../src/plugins/orca-monitor/useOrcaSnapshot.ts", {
+  react: {
+    useCallback: (fn) => fn,
+    useEffect: () => undefined,
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [value, () => undefined],
+  },
+  "./orcaClient": {
+    fetchOrcaSnapshot: async () => createMissingCliSnapshot(),
+    POLL_INTERVAL_MS: 60_000,
+  },
+});
+
+const rawHealthySnapshot = {
+  health: {
+    status: "ok",
+    message: "Orca 运行正常",
+    appRunning: true,
+    runtimeState: "ready",
+    reachable: true,
+    connectionState: "connected",
+    graphState: "ready",
+    appVersion: "1.4.288",
+    cliPath: "C:/orca.exe",
+  },
+  approvals: {
+    items: [
+      {
+        uid: "uid-1",
+        number: 7,
+        botName: "maltese-dev",
+        title: "确认发布",
+        description: "等待老板确认",
+        waitText: "3 分钟",
+        updatedAt: 100,
+      },
+    ],
+    scannedBots: 25,
+    failedBots: 0,
+    message: null,
+  },
+  running: {
+    agents: [
+      {
+        orcaSessionId: "s-1",
+        agent: "codex",
+        state: "working",
+        worktreeId: "folder:abc",
+        worktreeName: "Maltese",
+        branch: "release",
+        workspace: "E:/Maltese",
+        title: "T-15 开发",
+        updatedAt: 200,
+        terminals: [
+          { handle: "term_1", title: "主终端", connected: true, writable: true, worktreeId: "folder:abc" },
+        ],
+      },
+    ],
+    truncated: false,
+    message: null,
+  },
+  usage: {
+    providers: [
+      {
+        provider: "codex",
+        status: "ok",
+        planType: "plus",
+        session: { usedPercent: 73.2, windowMinutes: 300, resetsAt: 1, resetDescription: "13:06" },
+        weekly: null,
+        monthly: null,
+      },
+      { provider: "claude", status: "unavailable", error: "未登录" },
+    ],
+    allUnavailable: false,
+    message: null,
+  },
+  fetchedAt: 1_000,
+  errors: [],
+};
+
+test("normalizeSnapshot keeps camelCase fields and defensive defaults", () => {
+  const snapshot = normalizeSnapshot(rawHealthySnapshot);
+  assert.equal(snapshot.health.status, "ok");
+  assert.equal(snapshot.health.appVersion, "1.4.288");
+  assert.equal(snapshot.approvals.items[0].botName, "maltese-dev");
+  assert.equal(snapshot.approvals.scannedBots, 25);
+  assert.equal(snapshot.running.agents[0].terminals[0].handle, "term_1");
+  assert.equal(snapshot.usage.providers[0].session.usedPercent, 73.2);
+  assert.equal(snapshot.fetchedAt, 1_000);
+
+  const empty = normalizeSnapshot({});
+  assert.equal(empty.health.status, "error");
+  assert.deepEqual(empty.approvals.items, []);
+  assert.deepEqual(empty.running.agents, []);
+  assert.deepEqual(empty.usage.providers, []);
+  assert.equal(empty.errors.length, 0);
+});
+
+test("empty states cover missing CLI, no approvals, no agents and unavailable quota", () => {
+  const missing = createMissingCliSnapshot("未检测到 Orca CLI", 42);
+  assert.equal(missing.health.status, "cli_missing");
+  assert.equal(missing.approvals.items.length, 0);
+  assert.equal(missing.running.agents.length, 0);
+  assert.equal(missing.usage.allUnavailable, true);
+  assert.equal(missing.usage.message, "未登录/额度不可用");
+  assert.equal(approvalHeadline(missing.approvals), "未检测到 Orca CLI");
+  assert.equal(runningHeadline(missing.running), "未检测到 Orca CLI");
+  assert.equal(usageHeadline(missing.usage), "未登录/额度不可用");
+
+  const emptyApprovals = { items: [], scannedBots: 3, failedBots: 0, message: null };
+  assert.equal(approvalHeadline(emptyApprovals), "暂无待审批");
+  assert.equal(approvalsUnavailable(emptyApprovals), false);
+
+  const emptyRunning = { agents: [], truncated: false, message: null };
+  assert.equal(runningHeadline(emptyRunning), "暂无运行中的 Agent");
+});
+
+test("health descriptions provide action for CLI missing and Orca not running", () => {
+  const missing = describeHealth(createMissingCliSnapshot().health);
+  assert.equal(missing.tone, "error");
+  assert.equal(missing.title, "未检测到 Orca CLI");
+  assert.equal(missing.action, "retry");
+
+  const notRunning = describeHealth({
+    status: "not_running",
+    message: "Orca 未运行",
+    appRunning: false,
+    runtimeState: null,
+    reachable: false,
+    connectionState: null,
+    graphState: null,
+    appVersion: null,
+    cliPath: null,
+  });
+  assert.equal(notRunning.tone, "warn");
+  assert.equal(notRunning.action, "open");
+});
+
+test("partial bot failure never collapses to zero approvals", () => {
+  const failing = {
+    items: [{ uid: "u1", botName: "a", title: "A" }],
+    scannedBots: 3,
+    failedBots: 1,
+    message: "部分 bot 不可达 1/3",
+  };
+  assert.equal(approvalsUnavailable(failing), true);
+  assert.equal(approvalHeadline(failing), "部分 bot 不可达 1/3");
+
+  const unknown = {
+    items: [],
+    scannedBots: 0,
+    failedBots: 0,
+    message: "无法读取 bot 清单，待审批数量未知",
+  };
+  assert.equal(approvalsUnavailable(unknown), true);
+  assert.equal(approvalHeadline(unknown), "无法读取 bot 清单，待审批数量未知");
+});
+
+test("usage headline never fabricates token counts", () => {
+  assert.equal(
+    usageHeadline({ providers: [], allUnavailable: true, message: "额度读取失败" }),
+    "额度读取失败",
+  );
+  assert.equal(
+    usageHeadline({ providers: [], allUnavailable: true, message: null }),
+    "未登录/额度不可用",
+  );
+  assert.equal(
+    usageHeadline({
+      providers: [{ provider: "codex", status: "ok" }],
+      allUnavailable: false,
+      message: null,
+    }),
+    "1 个额度可用",
+  );
+  assert.equal(formatWindow(null), "—");
+  assert.equal(formatWindow({ usedPercent: 73, windowMinutes: 300, resetsAt: 1, resetDescription: "13:06" }), "73%");
+});
+
+test("terminal selection prefers connected writable handles and handles empty lists", () => {
+  const agent = normalizeSnapshot(rawHealthySnapshot).running.agents[0];
+  assert.equal(findTerminalForAgent(agent).handle, "term_1");
+  assert.equal(
+    findTerminalForAgent({ ...agent, terminals: [] }),
+    null,
+  );
+  assert.equal(
+    findTerminalForAgent({
+      ...agent,
+      terminals: [
+        { handle: "term_off", title: null, connected: false, writable: false, worktreeId: "folder:abc" },
+        { handle: "term_on", title: null, connected: true, writable: false, worktreeId: "folder:abc" },
+      ],
+    }).handle,
+    "term_on",
+  );
+});
+
+test("fetchOrcaSnapshot uses invoke and propagates errors", async () => {
+  const calls = [];
+  const snapshot = await fetchOrcaSnapshot(false, async (command, args) => {
+    calls.push([command, args]);
+    return rawHealthySnapshot;
+  });
+  assert.deepEqual(calls, [["orca_snapshot", { refresh: false }]]);
+  assert.equal(snapshot.health.status, "ok");
+
+  await assert.rejects(
+    fetchOrcaSnapshot(true, async () => {
+      throw new Error("boom");
+    }),
+    /boom/,
+  );
+});
+
+test("click actions send only whitelisted Tauri commands", async () => {
+  const calls = [];
+  const invoker = async (command, args) => {
+    calls.push([command, args]);
+  };
+  await orcaActivateWorktree("folder:abc", invoker);
+  await orcaSwitchTerminal("term_1", invoker);
+  await orcaOpen(invoker);
+  assert.deepEqual(calls, [
+    ["orca_activate_worktree", { worktreeId: "folder:abc" }],
+    ["orca_switch_terminal", { handle: "term_1" }],
+    ["orca_open", undefined],
+  ]);
+});
+
+test("snapshot state keeps last snapshot on failure and clears error on success", () => {
+  const previous = hookModule.initialSnapshotState;
+  const snapshot = normalizeSnapshot(rawHealthySnapshot);
+  const success = hookModule.applySnapshotSuccess(
+    { ...previous, error: "旧错误", errorAt: 99 },
+    snapshot,
+  );
+  assert.equal(success.error, null);
+  assert.equal(success.errorAt, null);
+  assert.equal(success.snapshot.health.status, "ok");
+
+  const failure = hookModule.applySnapshotFailure(success, "timeout", 1234);
+  assert.equal(failure.error, "timeout");
+  assert.equal(failure.errorAt, 1234);
+  assert.equal(failure.snapshot.health.status, "ok");
+  assert.equal(failure.loading, false);
+});
+
+test("polling is skipped while the page is hidden", () => {
+  assert.equal(hookModule.shouldPollNow(true), false);
+  assert.equal(hookModule.shouldPollNow(false), true);
+});
+
+test("App.tsx replaces AgentConsole with OrcaMonitor without adding lines", () => {
+  const current = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const baseline = execFileSync("git", ["show", "e8d3eac:src/App.tsx"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.ok(lineCount(current) <= lineCount(baseline), "App.tsx line count must not grow");
+  assert.match(current, /import \{ OrcaMonitor \} from "\.\/plugins\/orca-monitor\/OrcaMonitor";/);
+  assert.match(current, /\{page === "agent" && <OrcaMonitor \/>\}/);
+  assert.doesNotMatch(current, /AgentConsole/);
+});
+
+test("new modules stay within the 700/600 line budgets", () => {
+  const files = [
+    ["src-tauri/src/orca_cli.rs", 700],
+    ["src-tauri/src/orca_cli_data.rs", 700],
+    ["src/plugins/orca-monitor/OrcaMonitor.tsx", 600],
+    ["src/plugins/orca-monitor/OrcaApprovals.tsx", 600],
+    ["src/plugins/orca-monitor/OrcaRunning.tsx", 600],
+    ["src/plugins/orca-monitor/OrcaUsage.tsx", 600],
+    ["src/plugins/orca-monitor/orcaClient.ts", 600],
+    ["src/plugins/orca-monitor/useOrcaSnapshot.ts", 600],
+    ["src/plugins/orca-monitor/types.ts", 600],
+    ["src/plugins/orca-monitor/OrcaMonitor.css", 600],
+  ];
+  for (const [path, limit] of files) {
+    const content = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    assert.ok(lineCount(content) <= limit, `${path} exceeds ${limit} lines`);
+  }
+});
+
+test("plugin manifests declare a read-only host plugin", () => {
+  const source = JSON.parse(
+    readFileSync(new URL("../src/plugins/orca-monitor/plugin.json", import.meta.url), "utf8"),
+  );
+  const packaged = JSON.parse(
+    readFileSync(new URL("../examples/plugins/orca-monitor/plugin.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(source, {
+    id: "orca-monitor",
+    name: "Orca 监控",
+    version: "0.1.0",
+    ui: "host",
+    capabilities: ["readOnly"],
+  });
+  assert.deepEqual(packaged, source);
+});
