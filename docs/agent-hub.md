@@ -3,6 +3,10 @@
 > 2026-11-19 · 版本 2.0.3（不改版本号）
 > 目标：把电脑上的 codex、claude、豆包等 agent **串起来**——统一探测、统一运行、串行流水线、在桌宠里看状态。
 > 背景结论见 [research-dify-langchain.md](research-dify-langchain.md)：不接 Dify/LangChain，走原生 CLI + 轻量编排；控制台设计见 [agent-console-design.md](agent-console-design.md)。
+>
+> 2026-12-04 起，Agent 页已替换为纯 `orca` CLI 只读监控（`src/plugins/orca-monitor`，T-15，见
+> [research-t15-orca-cli-plugin.md](research-t15-orca-cli-plugin.md)）。`src/AgentConsole.tsx` 本轮保留归档、
+> 不再被 `App.tsx` 引用；下面的 Agent Hub 适配器代码仍在，供后续复用。
 
 ---
 

@@ -107,9 +107,10 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 第三方插件在清单里写 `"ui": "index.html"`，宿主就把插件目录里的这个文件装进
   iframe 显示。页面可以是任何前端技术写的静态文件，页面内的相对路径资源同样
   会从插件目录加载。
-- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系就是这样分发的**：它们的
-  `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`，
-  用 `scripts/pack-plugins.ps1` 打成 zip 后由用户自行安装，应用本身不内置、不预置任何插件。
+- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控就是这样分发的**：它们的
+  `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、
+  `examples/plugins/orca-monitor`，用 `scripts/pack-plugins.ps1` 打成 zip 后由用户自行安装，
+  应用本身不内置、不预置任何插件。
 - **桌面图标台球也是独立插件**：`examples/plugins/billiards`（`ui: "host"`），装好后插件页出现
   「桌面图标台球」，它的「打开」走覆盖桌面的独立窗口（`open_billiards_window`），
   玩法与安全设计见 `docs/billiards.md`。
@@ -121,9 +122,9 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 - **默认不安装任何插件**，插件中心初始是空的。
 - 每个插件打成一个独立 zip：`powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>`，
-  压缩包里带一层同名目录，根目录含 `plugin.json`。当前仓库产出 4 个：
+  压缩包里带一层同名目录，根目录含 `plugin.json`。当前仓库产出 5 个：
   `billiards.zip`（桌面图标台球）、`video-automation.zip`（自动刷视频）、`relationship.zip`（关系）、
-  `hello-world.zip`（最小示例）。
+  `orca-monitor.zip`（Orca 监控）、`hello-world.zip`（最小示例）。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
 - **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。

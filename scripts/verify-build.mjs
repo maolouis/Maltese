@@ -131,7 +131,7 @@ try {
   if (!pluginSource.includes("run_plugin_action") || !pluginSource.includes("open_plugin_window")) {
     fail("插件系统缺少动作执行或插件窗口入口");
   }
-  for (const id of ["video-automation", "relationship"]) {
+  for (const id of ["video-automation", "relationship", "orca-monitor"]) {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(root, `examples/plugins/${id}/plugin.json`), "utf8"),
     );
