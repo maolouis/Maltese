@@ -48,6 +48,16 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
    capability / adoption 闭锁，只用于本地回滚或排障，不得进入构建、打包或发布环境；
    发布说明必须写明这条风险边界。
 
+10. **发布 exe 私有路径扫描**（T-33 新增）：对便携 exe 同时扫描 ASCII/UTF-8 与 UTF-16LE，
+
+    ```powershell
+    node scripts/verify-release-binary.mjs release\vX.Y.Z\Maltese-assistant.exe
+    ```
+
+    必须 0 命中（`F:\Strata`、`C:\Users\<当前用户名>`、桌面快捷方式绝对路径）。
+    命中说明构建没有走 `scripts/build-windows.mjs` 的 `--remap-path-prefix` 处理，
+    **禁止发布**，用一键脚本重新构建后再扫。
+
 ## 关于误报与 SmartScreen
 
 未签名的 NSIS 安装包 + 新哈希 + 自带更新器，容易被 Defender / SmartScreen 或第三方杀软
