@@ -106,6 +106,10 @@ node scripts/build-windows.mjs   # 一键打包（优先 pnpm，兜底 npm）
   `src-tauri/target/release/bundle/`、`.tmp-*`；**禁止**清理依赖、锁文件与全局包。
   `scripts/build-windows.mjs` 现有「回退 npm 前 `rmSync(node_modules)`」分支属于违规实现，
   后续必须改成报错退出（改动单独提交、用户确认）。
+- **构建完必须清缓存**（2026-12-04 主人定）：Cargo 构建统一把 `CARGO_TARGET_DIR`、`TEMP`、`TMP`
+  放到 `F:\temp` 的独立 `*-target` / `*-cache`，构建或验证一结束即清理；仓库侧只清
+  `src-tauri/target/debug`。清理不得动 `node_modules`、锁文件、全局包、git worktree 与 `release/` 产物，
+  日志落 `.tmp-build/clean-<timestamp>.log`。细节见 [docs/dev-environment-rules.md](docs/dev-environment-rules.md) 第 3.1 节。
 - **清理要可见**：任何清理必须先打印**绝对路径 + 文件数/体积**并要求确认，日志落到
   `.tmp-build/`；禁止新增 `clean:all` / `reset` / `nuke` 这类"万能清空"命令。
 - **发版前环境自检**：`node -v`、`pnpm -v`、`node_modules\typescript` 存在性三项必查

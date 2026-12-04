@@ -58,6 +58,20 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
     命中说明构建没有走 `scripts/build-windows.mjs` 的 `--remap-path-prefix` 处理，
     **禁止发布**，用一键脚本重新构建后再扫。
 
+11. **2.1.0 起发版前先在群里同步**（2026-12-04 主人指令）：正式 push / tag / 打 GitHub Release 之前，
+    必须先在 `Maltese总群` 发一条发版同步，至少包含：
+    - 版本号与目标提交（commit / 分支）
+    - 本版改动范围与已知风险
+    - 产物清单（setup exe / sig / latest.json / 便携 zip / 插件 zip）与 SHA-256
+    - `tsc`、`cargo check`、单测/冒烟、Defender 扫描与私有路径扫描结论
+    - 回滚方式
+
+    群里没有这条同步，或同步后仍有未闭环的反对意见，**不得发版**。
+
+12. **构建缓存清理**（2026-12-04 主人指令）：本次构建/打包完成后清理 `F:\temp` 下的
+    `*-target`、`*-cache` 与仓库 `src-tauri/target/debug`，保留 `release/` 产物与 git worktree；
+    清理日志落 `.tmp-build/clean-<timestamp>.log`，并在发版同步里附上清理前后剩余空间。
+
 ## 关于误报与 SmartScreen
 
 未签名的 NSIS 安装包 + 新哈希 + 自带更新器，容易被 Defender / SmartScreen 或第三方杀软
