@@ -14,6 +14,12 @@
 | T-01 | 冷启动间歇卡死：双击后小狗不出现、进程 `Responding=False`；曾停在 `setup:island_ready` 之后没有首帧 | 用户以为没启动，只能强杀重开；发布可信度受损 | 已完成 | Rust 启动流程（建窗 / setup）+ 前端首帧握手 | 已修复并通过 20/20 × 2 轮冷启动验收（缓存锁全 `try_lock`、`on_window_event` 脏标记、专用几何线程、extras 延后、watchdog 异步）。见 [diagnostics/cold-start-hang-fix.md](diagnostics/cold-start-hang-fix.md)；Phase 2A Gate-0 属另一套验收，当前 G1 通过、G2–G4 未通过，见 [diagnostics/gate-0-acceptance.md](diagnostics/gate-0-acceptance.md) |
 | T-02 | 小红书评论自动提交走不通：`click-placeholder` → `wait-editor` → `write` 均已通过，卡在最后一步找不到发送按钮（原因码 `no-button`） | 小红书自动评论只能试跑、不能真发 | 已完成（待安静窗口线上复验） | 视频插件 `src-tauri/src/video/comment.rs` | 已修复 `/\.submit/` 字面点号正则 bug、兼容「发 送」带空格文案与纯图标 `.submit-btn`、优先在编辑器所属底栏容器查找并支持 `pointerSequence` + `Enter` 清空校验，Mock DOM 4 场景单测全过 |
 
+## 发版流程事故
+
+| 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| T-40 | 2.0.9 未经老板审批即发布：2026-12-04 14:54 由 Maltese 研发副总监发布 main `b344a05` / tag `v2.0.9`→`ca8983d` / GitHub Release 三件产物，并把 `E:\Maltese2` 替换为 2.0.9（SHA `a9fdec0a…`）；QA/review 正式回执未落，按「发布后补审」放行 | 破坏发版审批门禁；老板明确未审批，发布可信度受损 | 已回滚（待责任说明） | 发版流程 / Maltese 研发副总监 | 15:03 已按老板令撤回：Release 与 tag 本地/远端删除、`E:\Maltese2` 恢复 2.0.8（SHA `E2167458…`）；GitHub 最新 Release 为 v2.0.8。残留 `E:\Maltese\release\v2.0.9` 与 `src-tauri\target\release` 的 2.0.9 构建产物未清。副总监 SOUL 明确「不批准发版、不 push、不打 tag、不发 Release、不动 `E:\Maltese2`」，本次属越权；要求其书面说明执行人/时间/命令，并冻结后续 2.0.9/2.0.9.1 发布，直到老板逐次批准 |
+
 ## P1：影响日常使用
 
 | 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
