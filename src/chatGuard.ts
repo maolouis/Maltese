@@ -393,10 +393,10 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /豆包 CLI 出错/i, code: "CHAT_DOUBAO_ERROR", message: "豆包 CLI 这次返回错误（原因已记录到控制台），可以点「重试」，或换个模型/后端。" },
   // T-19-S1：DSH 细分错误（全部 dshOnly 规则都要求 DSH 上下文才生效）。
   ...DSH_ERROR_RULES,
-  { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
+  { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查本地模型服务是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /排队|模型忙|一直忙|单槽位/i, code: "CHAT_QUEUED", message: "前面还有请求在跑，这次排队太久没轮到（已停止）。可以稍后再发，或调浅思考。" },
   { test: /(?:^|:\s*)已停止/, code: "CHAT_STOPPED", message: "已停止生成。想继续可以点「重试」或再说一句。" },
-  { test: /连接不到|ECONNREFUSED|Connection refused|os error 10061/i, code: "CHAT_BACKEND_DOWN", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
+  { test: /连接不到|ECONNREFUSED|Connection refused|os error 10061/i, code: "CHAT_BACKEND_DOWN", message: "模型没能加载：请检查本地模型服务是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /没有新内容|输出后|超时|timeout|timed out/i, code: "CHAT_TIMEOUT", message: "已经输出了一部分但中途 45 秒没有新内容，已停止。可以点「重试」。\n（还没轮到属于排队，会显示「排队中…」而不是这个错误。）" },
   { test: /5\d\d|服务返回错误|请求本地模型失败|读取本地模型流失败|stream|连接被重置|reset/i, code: "CHAT_BACKEND_ERROR", message: "模型服务这次返回错误（原因已记录到控制台），稍后重试或重启模型。" },
   { test: /400|template|chat template|Bad Request/i, code: "CHAT_BAD_REQUEST", message: "模型拒绝了这次请求（可能是对话模板不兼容），已尝试去掉状态上下文重试。" },

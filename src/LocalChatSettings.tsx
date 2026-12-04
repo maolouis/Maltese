@@ -36,7 +36,6 @@ export function LocalChatSettings({
   const [config, setConfig] = useState<LocalChatConfig>(loadLocalChatConfig);
   const [models, setModels] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
-  const [startingStrata, setStartingStrata] = useState(false);
   const [testStatus, setTestStatus] = useState<{ ok: boolean; text: string } | null>(null);
   /** 豆包 CLI：模型建议、CLI 探测状态。 */
   const [doubaoModels, setDoubaoModels] = useState<string[]>([]);
@@ -143,23 +142,6 @@ export function LocalChatSettings({
     }
   };
 
-  const startStrata = async () => {
-    setStartingStrata(true);
-    setTestStatus(null);
-    try {
-      await invoke("strata_launch");
-      update({
-        baseUrl: "http://127.0.0.1:8080/v1",
-        model: "qwen3.6-35b-a3b-ud-q4_k_xl",
-      });
-      setTestStatus({ ok: true, text: t.chat.modelStrataStarted });
-    } catch (error) {
-      setTestStatus({ ok: false, text: String(error) });
-    } finally {
-      setStartingStrata(false);
-    }
-  };
-
   return (
     <section
       className={`local-chat-settings${embedded ? " local-chat-settings--embedded" : ""}`}
@@ -225,27 +207,6 @@ export function LocalChatSettings({
               onClick={() => update({ baseUrl: "http://127.0.0.1:1234/v1" })}
             >
               {t.chat.modelPresetLmStudio}
-            </button>
-            <button
-              type="button"
-              onClick={() => update({
-                baseUrl: "http://127.0.0.1:8080/v1",
-                model: config.model || "qwen3.6-35b-a3b-ud-q4_k_xl",
-              })}
-            >
-              {t.chat.modelPresetStrata}
-            </button>
-          </div>
-          <p className="local-chat-settings__hint">{t.chat.modelStrataHint}</p>
-          <div className="local-chat-settings__actions">
-            <button
-              type="button"
-              className="local-chat-settings__test"
-              disabled={startingStrata}
-              onClick={() => void startStrata()}
-            >
-              <Server size={13} />
-              {startingStrata ? t.chat.modelStartingStrata : t.chat.modelStartStrata}
             </button>
           </div>
           <label className="local-chat-settings__field">
@@ -478,14 +439,30 @@ export function LocalChatSettings({
           )}
           <label className="local-chat-settings__field">
             <span>{t.chat.modelDoubaoModel}</span>
-            <input
-              type="text"
-              list={doubaoListId}
-              value={config.doubaoModel}
-              placeholder={t.chat.modelDoubaoModelPlaceholder}
-              spellCheck={false}
-              onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
-            />
+            {doubaoModels.length > 0 ? (
+              <select
+                value={config.doubaoModel}
+                onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
+              >
+                <option value="">{t.chat.modelDoubaoModelPlaceholder}</option>
+                {doubaoModels.map((model) => (
+                  <option key={model} value={model}>{model}</option>
+                ))}
+                {config.doubaoModel.trim() &&
+                  !doubaoModels.includes(config.doubaoModel.trim()) && (
+                    <option value={config.doubaoModel.trim()}>{config.doubaoModel.trim()}（当前）</option>
+                  )}
+              </select>
+            ) : (
+              <input
+                type="text"
+                list={doubaoListId}
+                value={config.doubaoModel}
+                placeholder={t.chat.modelDoubaoModelPlaceholder}
+                spellCheck={false}
+                onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
+              />
+            )}
             <datalist id={doubaoListId}>
               {doubaoModels.map((model) => <option key={model} value={model} />)}
             </datalist>

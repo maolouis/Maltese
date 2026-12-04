@@ -66,6 +66,7 @@ import { previewPetLinkage } from "./petLinkPreview";
 import { applyFontVariables } from "./fontSettings";
 import { SystemFontSelect } from "./SystemFontSelect";
 import { PET_LINK_ENABLED } from "./petLinkBus";
+import { CloudBubbleQueue, type CloudBubbleItem } from "./cloudBubbleQueue";
 // 桌宠自我状态（体力/情绪/亲密/专注）：只影响待机轮播权重 + 设置页卡片。
 import {
   buildIdlePlaylistStateful,
@@ -5454,6 +5455,12 @@ function IslandApp({
   const overlayGenerationRef = useRef(Date.now());
   const overlayHoveredRef = useRef(false);
   const overlayHideTimerRef = useRef<number | null>(null);
+  // T-34：云朵气泡串行队列。同一时刻只播一条，按顺序排队，播放完再取下一条。
+  const cloudBubbleQueueRef = useRef(new CloudBubbleQueue());
+  const cloudBubbleActiveRef = useRef(false);
+  const cloudBubbleTimerRef = useRef<number | null>(null);
+  const cloudBubbleFinishRef = useRef<() => void>(() => undefined);
+  const cloudBubbleStartRef = useRef<(item: CloudBubbleItem) => void>(() => undefined);
   const pageOpenMaskRef = useRef<number | null>(null);
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
@@ -5523,12 +5530,72 @@ function IslandApp({
     setOverlayPlacement(null);
   }, []);
 
+  // 播放一条云朵气泡：只在这里调用原生气泡窗，TTL 结束后再取下一条。
+  const startCloudBubble = useCallback((item: CloudBubbleItem) => {
+    cloudBubbleActiveRef.current = true;
+    applyPetOverlay({
+      mode: "cloud",
+      title: item.title,
+      body: item.body,
+      image: item.image,
+      bubbleKind: item.bubbleKind,
+    });
+    if (cloudBubbleTimerRef.current !== null) {
+      window.clearTimeout(cloudBubbleTimerRef.current);
+    }
+    cloudBubbleTimerRef.current = window.setTimeout(() => {
+      cloudBubbleFinishRef.current();
+    }, settings.bubbleDurationMs);
+    console.debug("[cloud-bubble] show", {
+      id: item.id,
+      kind: item.bubbleKind,
+      priority: item.priority,
+      queue: cloudBubbleQueueRef.current.size,
+    });
+  }, [applyPetOverlay, settings.bubbleDurationMs]);
+  cloudBubbleStartRef.current = startCloudBubble;
+
+  const finishCloudBubble = useCallback(() => {
+    if (cloudBubbleTimerRef.current !== null) {
+      window.clearTimeout(cloudBubbleTimerRef.current);
+      cloudBubbleTimerRef.current = null;
+    }
+    cloudBubbleActiveRef.current = false;
+    applyPetOverlay(null);
+    const next = cloudBubbleQueueRef.current.shift();
+    if (!next) {
+      return;
+    }
+    // 留一点窗口收起的时间，避免两条气泡的原生窗切换时闪烁。
+    window.setTimeout(() => {
+      if (!cloudBubbleActiveRef.current) {
+        cloudBubbleStartRef.current(next);
+      }
+    }, 120);
+  }, [applyPetOverlay]);
+  cloudBubbleFinishRef.current = finishCloudBubble;
+
+  // 流式正文只更新当前这条气泡，不重新入队（T-34 要求②）。
+  const updateCloudBubbleBody = useCallback((body: string) => {
+    if (!cloudBubbleActiveRef.current || petOverlayRef.current?.mode !== "cloud") {
+      return;
+    }
+    applyPetOverlay({ ...petOverlayRef.current, body });
+  }, [applyPetOverlay]);
+
   // 从气泡/快捷入口切到展开页时，收起独立气泡窗，让主窗口平滑展开。
   const clearPetOverlayForPage = useCallback(() => {
     if (overlayHideTimerRef.current !== null) {
       window.clearTimeout(overlayHideTimerRef.current);
       overlayHideTimerRef.current = null;
     }
+    // 面板展开时停止气泡播放并清空队列：不再把积压消息弹到主窗口上。
+    if (cloudBubbleTimerRef.current !== null) {
+      window.clearTimeout(cloudBubbleTimerRef.current);
+      cloudBubbleTimerRef.current = null;
+    }
+    cloudBubbleQueueRef.current.clear();
+    cloudBubbleActiveRef.current = false;
     overlayGenerationRef.current = Math.max(Date.now(), overlayGenerationRef.current + 1);
     petOverlayRef.current = null;
     setPetOverlay(null);
@@ -5544,6 +5611,13 @@ function IslandApp({
       window.clearTimeout(overlayHideTimerRef.current);
       overlayHideTimerRef.current = null;
     }
+    // 主动关闭（缩边/展开面板/用户操作）会连队列一起停掉，避免关闭后又冒出下一条。
+    if (cloudBubbleTimerRef.current !== null) {
+      window.clearTimeout(cloudBubbleTimerRef.current);
+      cloudBubbleTimerRef.current = null;
+    }
+    cloudBubbleQueueRef.current.clear();
+    cloudBubbleActiveRef.current = false;
     // 没有气泡时不要再发一次原生 close：右键打开聊天时这次多余的
     // “缩回再展开”会让窗口频闪。关闭请求只在确实有浮层时发。
     if (!petOverlayRef.current) {
@@ -5654,14 +5728,22 @@ function IslandApp({
       revealIsland();
     }
     void invoke("show_island_no_focus").catch(() => undefined);
-    applyPetOverlay({ mode: "cloud", title, body, image, bubbleKind });
-    if (overlayHideTimerRef.current !== null) {
-      window.clearTimeout(overlayHideTimerRef.current);
+    const item = cloudBubbleQueueRef.current.enqueue({ title, body, image, bubbleKind });
+    console.debug("[cloud-bubble] enqueue", {
+      id: item.id,
+      kind: bubbleKind,
+      priority: item.priority,
+      active: cloudBubbleActiveRef.current,
+      queue: cloudBubbleQueueRef.current.size,
+    });
+    if (cloudBubbleActiveRef.current) {
+      return;
     }
-    overlayHideTimerRef.current = window.setTimeout(() => {
-      hidePetOverlay();
-    }, settings.bubbleDurationMs);
-  }, [applyPetOverlay, hidePetOverlay, isTucked, mode, revealIsland, settings.bubbleDurationMs, settings.bubbleOn]);
+    const next = cloudBubbleQueueRef.current.shift();
+    if (next) {
+      cloudBubbleStartRef.current(next);
+    }
+  }, [isTucked, mode, revealIsland, settings.bubbleOn]);
 
   const showPetSpeech = useCallback(
     (body: string, image?: string) => showCloudBubble("", body, image, "pet"),
@@ -5879,7 +5961,7 @@ function IslandApp({
                 const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
                 if (partial) {
                   // 同一个 mode 只更新 DOM，不会反复调整窗口。
-                  applyPetOverlay({ mode: "cloud", title: "", body: partial, bubbleKind: "pet" });
+                  updateCloudBubbleBody(partial);
                 }
               }
             },
@@ -5997,7 +6079,7 @@ function IslandApp({
       recordSpeakTime(Date.now());
       if (onFirstTextRef.fired) {
         // 气泡已经在流式阶段弹出来了，这里只把正文补成最终版本（不重复弹窗）。
-        applyPetOverlay({ mode: "cloud", title: "", body: line, bubbleKind: "pet" });
+        updateCloudBubbleBody(line);
         appendChat(line);
         try {
           window.localStorage.setItem("maltese-proactive-last", String(Date.now()));

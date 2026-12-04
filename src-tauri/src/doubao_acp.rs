@@ -154,8 +154,9 @@ impl SessionInfo {
         }
         let option = self.option("model");
         let Some(option) = option else {
-            // 会话响应没带 configOptions 时，让 CLI 自己校验；错误会原样带回来。
-            return Ok(Some(requested.to_string()));
+            // 旧版 CLI 会话没带 configOptions：不再把用户填的值原样丢给 CLI，
+            // 否则 CLI 会报「不接受这次的模型/强度参数」。这里选择不传，走 CLI 默认。
+            return Ok(None);
         };
         for item in &option.options {
             if item.value.eq_ignore_ascii_case(requested) || item.name.trim() == requested {
@@ -184,14 +185,12 @@ impl SessionInfo {
             return Ok(None);
         }
         let Some(option) = self.option("effort") else {
-            return Err(
-                "当前豆包 CLI 会话没有提供推理强度选项（effort）。把聊天设置里的运行强度改为「跟随 CLI」再试。"
-                    .to_string(),
-            );
+            // CLI 没声明 effort：自动回退「跟随 CLI」，不硬失败。
+            return Ok(None);
         };
-        // 没有列出可选值时交给 CLI 自己校验（错误会原样带回来）。
+        // 声明了 effort 却没有任何可选值：同样不猜，跟随 CLI 默认。
         if option.options.is_empty() {
-            return Ok(Some(requested.to_string()));
+            return Ok(None);
         }
         if let Some(item) = option.options.iter().find(|item| {
             item.value.eq_ignore_ascii_case(requested) || item.name.trim().eq_ignore_ascii_case(requested)
@@ -965,10 +964,16 @@ mod tests {
     }
 
     #[test]
-    fn effort_without_cli_option_is_an_actionable_error() {
+    fn effort_without_cli_option_falls_back_to_cli_default() {
         let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
-        let error = info.resolve_effort("high").unwrap_err();
-        assert!(error.contains("没有提供推理强度"));
+        assert_eq!(info.resolve_effort("high").unwrap(), None);
+    }
+
+    #[test]
+    fn model_without_config_options_is_not_sent_to_cli() {
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        assert_eq!(info.resolve_model("GLM 5.4").unwrap(), None);
+        assert_eq!(info.resolve_effort("high").unwrap(), None);
     }
 
     #[test]

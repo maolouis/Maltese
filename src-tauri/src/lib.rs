@@ -4584,10 +4584,23 @@ struct DiscoveredShortcut {
     category: String,
 }
 
-fn system_app_roots() -> Vec<PathBuf> {
-    let user_profile = env::var("USERPROFILE")
+/// 当前用户目录：优先 USERPROFILE，其次 HOMEDRIVE + HOMEPATH。
+/// 取不到就返回 None，调用方跳过依赖用户目录的功能，绝不再写死某台机器的用户名。
+fn user_profile_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"));
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            let drive = env::var_os("HOMEDRIVE")?;
+            let path = env::var_os("HOMEPATH")?;
+            Some(PathBuf::from(drive).join(path))
+        })
+}
+
+fn system_app_roots() -> Vec<PathBuf> {
+    let Some(user_profile) = user_profile_dir() else {
+        return Vec::new();
+    };
     let app_data = env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| user_profile.join("AppData\\Roaming"));
@@ -5065,17 +5078,15 @@ async fn launch_custom_shortcut(path: String) -> Result<(), String> {
     launch_shortcut_path(PathBuf::from(path.trim()))
 }
 
-fn common_scripts_directory() -> PathBuf {
-    env::var("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"))
-        .join("Desktop")
-        .join("常用脚本")
+fn common_scripts_directory() -> Option<PathBuf> {
+    user_profile_dir().map(|profile| profile.join("Desktop").join("常用脚本"))
 }
 
 #[tauri::command]
 fn list_common_scripts() -> Result<Vec<CommonScript>, String> {
-    let directory = common_scripts_directory();
+    let Some(directory) = common_scripts_directory() else {
+        return Ok(Vec::new());
+    };
     if !directory.exists() {
         return Ok(Vec::new());
     }
@@ -5111,7 +5122,9 @@ fn list_common_scripts() -> Result<Vec<CommonScript>, String> {
 #[tauri::command]
 fn run_common_script(path: String) -> Result<(), String> {
     let requested = PathBuf::from(path.trim());
-    let directory = common_scripts_directory();
+    let Some(directory) = common_scripts_directory() else {
+        return Err("找不到当前用户的桌面目录，无法定位常用脚本。".to_string());
+    };
     let canonical_directory = directory
         .canonicalize()
         .map_err(|error| format!("无法读取脚本目录：{error}"))?;
@@ -5140,18 +5153,19 @@ async fn launch_tool(tool: String) -> Result<(), String> {
         return spawn_detached(Command::new("calc.exe"));
     }
     if normalized == "scripts" {
-        let desktop = env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"));
-        return open_local_path(desktop.join("Desktop").join("常用脚本").to_string_lossy().to_string());
+        let Some(profile) = user_profile_dir() else {
+            return Err("找不到当前用户的桌面目录。".to_string());
+        };
+        return open_local_path(profile.join("Desktop").join("常用脚本").to_string_lossy().to_string());
     }
 
     let program_files = env::var("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("C:\\Program Files"));
+    // 取不到 LOCALAPPDATA 时留空：下面的候选路径会自然落空，不会猜某个用户名。
     let local_app_data = env::var("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator\\AppData\\Local"));
+        .unwrap_or_default();
     let program_files_x86 = env::var("ProgramFiles(x86)")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("C:\\Program Files (x86)"));
@@ -7787,7 +7801,6 @@ pub fn run() {
             local_chat::local_model_load_cancel,
             local_chat::local_model_status,
             local_chat::local_chat_models,
-            local_chat::strata_launch,
             local_chat::ensure_local_model,
             wechat_reminders::open_wechat,
             qq_notifications::get_qq_notification_state,

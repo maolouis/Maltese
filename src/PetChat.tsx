@@ -640,7 +640,7 @@ export function PetChat() {
         }
         if (cancelRef.current || activeRequestRef.current?.cancelled) throw new Error("已停止生成。");
         if (!ready) {
-          throw new Error("模型没能加载：请检查 Strata 是否在运行、显存是否够（首次加载约 1–4 分钟）。");
+          throw new Error("模型没能加载：请检查本地模型服务是否在运行、显存是否够（首次加载约 1–4 分钟）。");
         }
       }
       let replyText: string | undefined;
