@@ -13,10 +13,62 @@ use crate::douyin_open_cli::{
 use crate::douyin_open_cli_accounts::{
     forget_account, load_account_book, remember_current, DouyinAccountBook, DouyinAccountView,
 };
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 const INSTALL_URL: &str =
     "https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/install.ps1";
+
+/// 允许下载安装脚本的来源主机（抖音官方 CDN）。重定向到其他主机一律拒绝。
+const INSTALL_ALLOWED_HOSTS: &[&str] = &["lf-aihub.douyinpic.com"];
+
+/// 官方 install.ps1 的 SHA-256 白名单（小写十六进制）。
+/// 官方脚本更新时，在这里追加新值并随版本发布；不在此列表里的一律拒绝执行。
+const INSTALL_SCRIPT_SHA256_ALLOWLIST: &[&str] = &[
+    "9aaf1d088e26bc2d509abb5dd8c8e07f3c8ae0f29698ca5175b6e91041b15cb2",
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn ensure_install_source(url: &reqwest::Url) -> Result<(), DouyinError> {
+    let host = url.host_str().unwrap_or_default();
+    let allowed = url.scheme() == "https"
+        && INSTALL_ALLOWED_HOSTS
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(host));
+    if allowed {
+        return Ok(());
+    }
+    Err(DouyinError::with_detail(
+        "INSTALL_SOURCE_REJECTED",
+        "安装脚本的来源不在允许列表里，已拒绝执行。请改用「查看安装指南」手动安装。",
+        format!("来源：{url}"),
+    ))
+}
+
+fn verify_install_script(
+    bytes: &[u8],
+    allowlist: &[&str],
+) -> Result<(), DouyinError> {
+    let actual = sha256_hex(bytes);
+    if allowlist
+        .iter()
+        .any(|expected| expected.eq_ignore_ascii_case(&actual))
+    {
+        return Ok(());
+    }
+    Err(DouyinError::with_detail(
+        "INSTALL_HASH_MISMATCH",
+        "下载到的安装脚本校验不通过，已拒绝执行。请更新 Maltese 后重试，或打开「查看安装指南」手动安装。",
+        format!(
+            "期望 SHA-256：{}\n实际 SHA-256：{actual}",
+            allowlist.join(" 或 ")
+        ),
+    ))
+}
 
 fn cli_exe() -> Result<PathBuf, DouyinError> {
     locate_cli().exe.ok_or_else(|| {
@@ -48,15 +100,94 @@ where
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn verify_install_script_accepts_allowlisted_hash_case_insensitively() {
+        let hash = sha256_hex(b"abc").to_uppercase();
+        verify_install_script(b"abc", &[hash.as_str()]).expect("allowlisted hash must pass");
+    }
+
+    #[test]
+    fn verify_install_script_rejects_unknown_hash_with_actionable_detail() {
+        let error =
+            verify_install_script(b"abc", &["deadbeef"]).expect_err("unknown hash must fail");
+        assert_eq!(error.code, "INSTALL_HASH_MISMATCH");
+        let detail = error.detail.unwrap_or_default();
+        assert!(detail.contains("期望 SHA-256"), "detail={detail}");
+        assert!(detail.contains("实际 SHA-256"), "detail={detail}");
+        assert!(detail.contains(&sha256_hex(b"abc")), "detail={detail}");
+        assert!(error.message.contains("拒绝执行"));
+    }
+
+    #[test]
+    fn install_source_accepts_official_https_host() {
+        let url = reqwest::Url::parse(INSTALL_URL).expect("install url");
+        ensure_install_source(&url).expect("official https host must pass");
+    }
+
+    #[test]
+    fn install_source_rejects_other_host_and_plain_http() {
+        for raw in [
+            "https://evil.example/install.ps1",
+            "http://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/install.ps1",
+        ] {
+            let url = reqwest::Url::parse(raw).expect("url");
+            let error = ensure_install_source(&url).expect_err("source must be rejected");
+            assert_eq!(error.code, "INSTALL_SOURCE_REJECTED");
+        }
+    }
+
+    #[test]
+    fn pinned_hash_is_lowercase_sha256() {
+        for hash in INSTALL_SCRIPT_SHA256_ALLOWLIST {
+            assert_eq!(hash.len(), 64, "hash={hash}");
+            assert!(
+                hash.chars()
+                    .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+                "hash={hash}"
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn douyin_cli_env() -> Result<DouyinCliEnv, DouyinError> {
     in_background(|| Ok(cli_env())).await
 }
 
 #[tauri::command]
-pub async fn douyin_cli_install() -> Result<DouyinInstallResult, DouyinError> {
+pub async fn douyin_cli_install(confirmed: bool) -> Result<DouyinInstallResult, DouyinError> {
+    if !confirmed {
+        return Err(DouyinError::with_detail(
+            "CONFIRMATION_REQUIRED",
+            "安装远程脚本前需要先确认安装来源，本次未执行。",
+            format!("下载地址：{INSTALL_URL}\n校验方式：SHA-256 固定哈希"),
+        ));
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let host = attempt.url().host_str().unwrap_or_default();
+            if INSTALL_ALLOWED_HOSTS
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(host))
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()
         .map_err(|error| {
             DouyinError::new("INSTALL_FAILED", format!("初始化下载器失败：{error}"))
@@ -70,9 +201,12 @@ pub async fn douyin_cli_install() -> Result<DouyinInstallResult, DouyinError> {
             format!("下载安装脚本失败（HTTP {}）。", response.status()),
         ));
     }
-    let script_text = response.text().await.map_err(|error| {
+    ensure_install_source(response.url())?;
+    let script_bytes = response.bytes().await.map_err(|error| {
         DouyinError::new("INSTALL_FAILED", format!("读取安装脚本失败：{error}"))
     })?;
+    verify_install_script(&script_bytes, INSTALL_SCRIPT_SHA256_ALLOWLIST)?;
+    let script_text = String::from_utf8_lossy(&script_bytes);
     if !script_text.contains("douyin-open-cli") || !script_text.contains("AddToPath") {
         return Err(DouyinError::new(
             "INSTALL_FAILED",
@@ -81,7 +215,7 @@ pub async fn douyin_cli_install() -> Result<DouyinInstallResult, DouyinError> {
     }
     in_background(move || {
         let script = std::env::temp_dir().join("douyin-open-cli-install.ps1");
-        std::fs::write(&script, script_text).map_err(|error| {
+        std::fs::write(&script, script_bytes).map_err(|error| {
             DouyinError::new("INSTALL_FAILED", format!("保存安装脚本失败：{error}"))
         })?;
         run_installer(&script)
