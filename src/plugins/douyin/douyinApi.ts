@@ -59,7 +59,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 
 export const douyinApi = {
   env: () => call<CliEnv>("douyin_cli_env"),
-  install: () => call<InstallResult>("douyin_cli_install"),
+  install: (confirmed: boolean) => call<InstallResult>("douyin_cli_install", { confirmed }),
   checkUpdate: () => call<UpdateCheck>("douyin_cli_check_update"),
   authStatus: () => call<AuthStatus>("douyin_cli_auth_status"),
   authBegin: (force = false) => call<LoginBegin>("douyin_cli_auth_begin", { force }),
@@ -95,6 +95,11 @@ export function describeDouyinError(error: unknown): string {
       return normalized.message;
     case "INSTALL_FAILED":
       return normalized.message;
+    case "INSTALL_HASH_MISMATCH":
+    case "INSTALL_SOURCE_REJECTED":
+      return normalized.detail
+        ? `${normalized.message}\n${normalized.detail}`
+        : normalized.message;
     case "CLI_TIMEOUT":
       return "抖音 CLI 这次没有在限定时间内返回，请稍后重试。";
     default:
