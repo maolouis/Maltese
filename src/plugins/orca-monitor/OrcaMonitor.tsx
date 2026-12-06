@@ -1,6 +1,5 @@
-// Orca 监控主页：三栏（待审批 / 运行中 / 模型额度）+ 健康态 + 点击动作。
-// 所有跳转只到工作区/终端级；审批条目仅高亮，不做 UI Automation 硬跳。
-
+// Orca 监控主页：顶部概览 + 待审批整行 + 运行中 2×2 + 额度右栏。
+// 数据只来自 orca CLI 只读快照；审批仅高亮，跳转只到工作区/终端级。
 import { useState } from "react";
 import {
   describeHealth,
@@ -13,18 +12,61 @@ import {
   orcaSwitchTerminal,
 } from "./orcaClient";
 import { useOrcaSnapshot } from "./useOrcaSnapshot";
+import { OrcaOverview } from "./OrcaOverview";
 import { OrcaApprovals } from "./OrcaApprovals";
 import { OrcaRunning } from "./OrcaRunning";
 import { OrcaUsage } from "./OrcaUsage";
-import type { OrcaRunningAgent } from "./types";
+import type { OrcaRunningAgent, OrcaSnapshot } from "./types";
 import "./OrcaMonitor.css";
+import "./OrcaPanels.css";
 
 interface Props {
   onNotice?: (notice: string) => void;
+  /** 仅用于排版样张渲染；产品运行时始终读实时快照。 */
+  snapshotOverride?: OrcaSnapshot;
 }
 
-export function OrcaMonitor({ onNotice }: Props) {
-  const { snapshot, refreshing, error, errorAt, refresh } = useOrcaSnapshot(true);
+function RefreshIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M13.4 8a5.4 5.4 0 1 1-1.6-3.8" />
+      <path d="M13.7 2.8v3.1h-3.1" />
+    </svg>
+  );
+}
+
+function TopBar({ snapshot, version, updatedAt, healthTitle, tone, refreshing, onRefresh }: {
+  snapshot: boolean;
+  version: string;
+  updatedAt: number;
+  healthTitle: string;
+  tone: string;
+  refreshing: boolean;
+  onRefresh: () => void;
+}) {
+  return (
+    <header className="orca-page-head">
+      <div className="orca-brand">
+        <span className="orca-brand-mark">O</span>
+        <div>
+          <h1>Orca 监控</h1>
+          <p>本机 · Orca {snapshot ? version : "读取中"}</p>
+        </div>
+      </div>
+      <div className="orca-head-right">
+        {snapshot && <span className={`orca-health orca-health--${tone}`}><i className="orca-dot" />{healthTitle}</span>}
+        {snapshot && <span className="orca-updated">{formatClock(updatedAt)} 更新</span>}
+        <button type="button" className="orca-refresh" onClick={onRefresh} disabled={refreshing}>
+          <RefreshIcon />{refreshing ? "刷新中…" : "刷新"}
+        </button>
+      </div>
+    </header>
+  );
+}
+
+export function OrcaMonitor({ onNotice, snapshotOverride }: Props) {
+  const live = useOrcaSnapshot(snapshotOverride === undefined);
+  const snapshot = snapshotOverride ?? live.snapshot;
   const [highlightedUid, setHighlightedUid] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -105,28 +147,24 @@ export function OrcaMonitor({ onNotice }: Props) {
   };
 
   if (!snapshot) {
+    const error = live.error;
     return (
-      <div className="orca-monitor">
-        <header className="orca-head">
-          <div className="orca-head__title">
-            <h2>Orca 监控</h2>
-            <span className={`orca-status orca-status--${error ? "error" : "warn"}`}>
-              {error ? "读取失败" : "正在读取…"}
-            </span>
-          </div>
-          <button type="button" className="orca-button" onClick={refresh} disabled={refreshing}>
-            {refreshing ? "刷新中…" : "重试"}
-          </button>
-        </header>
+      <div className="orca-monitor orca-monitor--loading">
+        <TopBar
+          snapshot={false}
+          version="读取中"
+          updatedAt={0}
+          healthTitle={error ? "读取失败" : "正在读取…"}
+          tone={error ? "error" : "warn"}
+          refreshing={live.refreshing}
+          onRefresh={live.refresh}
+        />
         {error ? (
           <div className="orca-banner orca-banner--error" role="status">
-            <div>
-              <strong>更新失败 {formatClock(errorAt)}</strong>
-              <span>{error}</span>
-            </div>
+            <div><strong>更新失败 {formatClock(live.errorAt)}</strong><span>{error}</span></div>
           </div>
         ) : (
-          <div className="orca-empty">
+          <div className="orca-empty orca-empty--loading">
             <strong>正在读取 Orca 快照</strong>
             <span>CLI 调用最多等待 30 秒</span>
           </div>
@@ -136,79 +174,63 @@ export function OrcaMonitor({ onNotice }: Props) {
   }
 
   const health = describeHealth(snapshot.health);
+  const version = snapshot.health.appVersion ?? "版本未知";
+  const showError = snapshotOverride === undefined && live.error;
 
   return (
     <div className="orca-monitor">
-      <header className="orca-head">
-        <div className="orca-head__title">
-          <h2>Orca 监控</h2>
-          <span className={`orca-status orca-status--${health.tone}`}>{health.title}</span>
-        </div>
-        <div className="orca-head__actions">
-          <span className="orca-updated">{formatClock(snapshot.fetchedAt)} 更新</span>
-          <button type="button" className="orca-button" onClick={refresh} disabled={refreshing}>
-            {refreshing ? "刷新中…" : "刷新"}
-          </button>
-        </div>
-      </header>
+      <TopBar
+        snapshot
+        version={version}
+        updatedAt={snapshot.fetchedAt}
+        healthTitle={health.title}
+        tone={health.tone}
+        refreshing={live.refreshing}
+        onRefresh={live.refresh}
+      />
 
-      {error && (
+      {showError && (
         <div className="orca-banner orca-banner--error" role="status">
-          <div>
-            <strong>更新失败 {formatClock(errorAt)}</strong>
-            <span>保留上次快照：{error}</span>
-          </div>
-          <button type="button" className="orca-button orca-button--ghost" onClick={refresh}>
-            重试
-          </button>
+          <div><strong>更新失败 {formatClock(live.errorAt)}</strong><span>保留上次快照：{live.error}</span></div>
+          <button type="button" className="orca-button orca-button--ghost" onClick={live.refresh}>重试</button>
         </div>
       )}
 
       {health.action && (
         <div className={`orca-banner orca-banner--${health.tone}`} role="status">
-          <div>
-            <strong>{health.title}</strong>
-            <span>{health.detail}</span>
-          </div>
+          <div><strong>{health.title}</strong><span>{health.detail}</span></div>
           {health.action === "open" ? (
-            <button
-              type="button"
-              className="orca-button"
-              disabled={openingOrca}
-              onClick={handleOpenOrca}
-            >
+            <button type="button" className="orca-button" disabled={openingOrca} onClick={handleOpenOrca}>
               {openingOrca ? "启动中…" : "启动 Orca"}
             </button>
           ) : (
-            <button type="button" className="orca-button" onClick={refresh} disabled={refreshing}>
-              重试
-            </button>
+            <button type="button" className="orca-button" onClick={live.refresh} disabled={live.refreshing}>重试</button>
           )}
         </div>
       )}
 
-      <div className="orca-columns">
-        <OrcaApprovals
-          approvals={snapshot.approvals}
-          highlightedUid={highlightedUid}
-          busy={openingOrca}
-          onHighlight={handleHighlight}
-          onOpenOrca={handleOpenOrca}
-        />
+      <OrcaOverview approvals={snapshot.approvals} running={snapshot.running} usage={snapshot.usage} />
+
+      <OrcaApprovals
+        approvals={snapshot.approvals}
+        fetchedAt={snapshot.fetchedAt}
+        highlightedUid={highlightedUid}
+        busy={openingOrca}
+        onHighlight={handleHighlight}
+        onOpenOrca={handleOpenOrca}
+      />
+
+      <div className="orca-dashboard">
         <OrcaRunning
           running={snapshot.running}
           busyKey={busyKey}
           onJump={handleJump}
           onOpenWorktree={handleOpenWorktree}
         />
-        <OrcaUsage usage={snapshot.usage} />
+        <OrcaUsage usage={snapshot.usage} updatedAt={snapshot.fetchedAt} />
       </div>
 
-      {notice && (
-        <div className="orca-toast" role="status">
-          {notice}
-        </div>
-      )}
+      {notice && <div className="orca-toast" role="status">{notice}</div>}
     </div>
   );
 }
