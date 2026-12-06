@@ -1,5 +1,5 @@
 /**
- * Maltese relation-worker —— 入口（M1）。
+ * Maltese relation-worker —— 入口（M2）。
  *
  * 已实现：
  *   GET  /health                        —— 契约/预算/传输策略/DataChannel 协议探针
@@ -9,9 +9,13 @@
  *   POST /v1/relations/accept           —— 接受邀请，建立 1:1 active 关系
  *   GET  /v1/relations                  —— 列出本人关系（peer 只含展示名/形象）
  *   DELETE /v1/relations/:id            —— 解绑（revoke，保留审计行）
- *   PUT  /v1/presence                   —— M0 白名单校验真实运行，合法后 501（M2 落库）
- *   POST /v1/rtc/sessions/:id/signals   —— M0 包体/TTL 校验真实运行，合法后 501（M2 落库）
- * 其余冻结端点（presence GET / RTC sessions / reminders）返回 501 + stage。
+ *   PUT  /v1/presence                   —— 关系内 PetPresence 快照 upsert
+ *   GET  /v1/presence/:relation_id      —— 读取 peer 状态，90s 无心跳派生 offline
+ *   POST /v1/rtc/sessions               —— 创建 1:1 RTC 信令会话（每关系 1 active）
+ *   POST /v1/rtc/sessions/:id/signals   —— offer/answer/ice/bye 信令入库（120s TTL）
+ *   GET  /v1/rtc/sessions/:id/signals   —— 拉取 peer 未消费信令
+ *   POST /v1/rtc/sessions/:id/close     —— 幂等关闭会话并写 bye
+ * 其余冻结端点（reminders）返回 501 + stage。
  */
 
 import {
@@ -26,8 +30,6 @@ import {
   DATACHANNEL_TYPES,
   endpointLabel,
   estimateDailyBudget,
-  validatePetPresence,
-  validateSignalEnvelope,
   type ErrorEnvelope,
   type FrozenEndpoint,
   type HttpMethod,
@@ -39,7 +41,7 @@ import {
   TRANSPORT_STATES,
   stunIceServers,
 } from "./policy.ts";
-import { errorResponse, json, preflightResponse, readJsonBody, validationError, type RouteContext } from "./http.ts";
+import { errorResponse, json, preflightResponse, type RouteContext } from "./http.ts";
 import type { Env } from "./db.ts";
 import { handleRefresh, handleRegister } from "./auth.ts";
 import {
@@ -48,6 +50,13 @@ import {
   handleRelationInvite,
   handleRelationList,
 } from "./relations.ts";
+import { handlePresenceGet, handlePresencePut } from "./presence-api.ts";
+import {
+  handleRtcClose,
+  handleRtcSessionCreate,
+  handleRtcSignalList,
+  handleRtcSignalPost,
+} from "./rtc-api.ts";
 
 export type { D1DatabaseLike, D1PreparedStatementLike, Env } from "./db.ts";
 
@@ -61,7 +70,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
     ok: true,
     service: SERVICE_NAME,
     contract: CONTRACT_VERSION,
-    stage: "M1",
+    stage: "M2",
     server_time_utc: now.toISOString(),
     environment: env.ENVIRONMENT ?? "local",
     features: {
@@ -127,45 +136,14 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       "POST /v1/relations/accept",
       "GET /v1/relations",
       "DELETE /v1/relations/:id",
-      "PUT /v1/presence (validate-only)",
-      "POST /v1/rtc/sessions/:id/signals (validate-only)",
+      "PUT /v1/presence",
+      "GET /v1/presence/:relation_id",
+      "POST /v1/rtc/sessions",
+      "POST /v1/rtc/sessions/:id/signals",
+      "GET /v1/rtc/sessions/:id/signals",
+      "POST /v1/rtc/sessions/:id/close",
     ],
   };
-}
-
-/* ------------------------------------------------------------------ */
-/* M0 校验入口（M2 落库前保持 501）                                      */
-/* ------------------------------------------------------------------ */
-
-async function handlePresencePut(ctx: RouteContext): Promise<Response> {
-  const body = await readJsonBody(ctx.request);
-  if (!body.ok) return body.response;
-  const result = validatePetPresence(body.value, { mode: "put" });
-  if (!result.ok) {
-    return validationError(400, result.issues, "PetPresence 校验失败");
-  }
-  return errorResponse(
-    501,
-    "not_implemented",
-    "PetPresence 已通过白名单校验；D1 落库与 90s 离线判定属 M2",
-    { stage: "M2", issues: [] },
-  );
-}
-
-async function handleSignalPost(ctx: RouteContext): Promise<Response> {
-  const body = await readJsonBody(ctx.request);
-  if (!body.ok) return body.response;
-  const sessionId = ctx.params["id"] ?? "";
-  const result = validateSignalEnvelope(body.value, body.bytes, { sessionId });
-  if (!result.ok) {
-    return validationError(result.status, result.issues, "信令包体校验失败");
-  }
-  return errorResponse(
-    501,
-    "not_implemented",
-    "信令已通过包体/TTL/kind 校验；120s 落库与 since_seq 拉取属 M2",
-    { stage: "M2" },
-  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -227,8 +205,20 @@ async function dispatch(endpoint: FrozenEndpoint, ctx: RouteContext): Promise<Re
   if (endpoint.method === "PUT" && endpoint.path === "/v1/presence") {
     return handlePresencePut(ctx);
   }
+  if (endpoint.method === "GET" && endpoint.path === "/v1/presence/:relation_id") {
+    return handlePresenceGet(ctx);
+  }
+  if (endpoint.method === "POST" && endpoint.path === "/v1/rtc/sessions") {
+    return handleRtcSessionCreate(ctx);
+  }
   if (endpoint.method === "POST" && endpoint.path.endsWith("/signals")) {
-    return handleSignalPost(ctx);
+    return handleRtcSignalPost(ctx);
+  }
+  if (endpoint.method === "GET" && endpoint.path.endsWith("/signals")) {
+    return handleRtcSignalList(ctx);
+  }
+  if (endpoint.method === "POST" && endpoint.path.endsWith("/close")) {
+    return handleRtcClose(ctx);
   }
   return errorResponse(501, "not_implemented", `${endpointLabel(endpoint)} 属 ${endpoint.stage}`, {
     stage: endpoint.stage,
@@ -260,42 +250,48 @@ export default {
 
     for (const endpoint of EXACT_ROUTES) {
       if (endpoint.path !== url.pathname) continue;
-      if (endpoint.method !== method) {
-        const allow = allowedMethodsForPath(url.pathname).join(", ");
-        return json(
-          {
-            error: {
-              code: "method_not_allowed",
-              message: `${url.pathname} 只接受 ${allow}`,
-            },
-          } satisfies ErrorEnvelope,
-          405,
-          { allow },
-        );
+      if (endpoint.method === method) {
+        return dispatch(endpoint, { request, env, url, params: {} });
       }
-      return dispatch(endpoint, { request, env, url, params: {} });
+    }
+    for (const endpoint of EXACT_ROUTES) {
+      if (endpoint.path !== url.pathname) continue;
+      const allow = allowedMethodsForPath(url.pathname).join(", ");
+      return json(
+        {
+          error: {
+            code: "method_not_allowed",
+            message: `${url.pathname} 只接受 ${allow}`,
+          },
+        } satisfies ErrorEnvelope,
+        405,
+        { allow },
+      );
     }
 
+    let matchedParamPath = false;
     for (const route of PARAM_ROUTES) {
       const match = route.regex.exec(url.pathname);
       if (!match) continue;
+      matchedParamPath = true;
+      if (route.endpoint.method !== method) continue;
       const params: Record<string, string> = {};
       for (let index = 0; index < route.names.length; index += 1) {
         const name = route.names[index];
         const value = match[index + 1];
         if (name !== undefined && value !== undefined) params[name] = decodeURIComponent(value);
       }
-      if (route.endpoint.method !== method) {
-        const allow = allowedMethodsForPath(url.pathname).join(", ");
-        return json(
-          {
-            error: { code: "method_not_allowed", message: `${url.pathname} 只接受 ${allow}` },
-          } satisfies ErrorEnvelope,
-          405,
-          { allow },
-        );
-      }
       return dispatch(route.endpoint, { request, env, url, params });
+    }
+    if (matchedParamPath) {
+      const allow = allowedMethodsForPath(url.pathname).join(", ");
+      return json(
+        {
+          error: { code: "method_not_allowed", message: `${url.pathname} 只接受 ${allow}` },
+        } satisfies ErrorEnvelope,
+        405,
+        { allow },
+      );
     }
 
     return errorResponse(404, "not_found", "未知路由（2.0.9 契约不含群聊等其它路径）");

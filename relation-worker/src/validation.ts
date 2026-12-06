@@ -5,6 +5,7 @@
 
 import {
   CONTRACT_VERSION,
+  UUID_PATTERN,
   isPlainObject,
   isSensitiveFieldName,
   type ValidationIssue,
@@ -27,6 +28,10 @@ export interface RefreshInput {
 
 export interface AcceptInput {
   code: string;
+}
+
+export interface RtcSessionInput {
+  relation_id: string;
 }
 
 const INVITE_CODE_PATTERN = /^\d{8}$/;
@@ -158,6 +163,23 @@ export function validateAcceptBody(value: unknown): ValidationResult<AcceptInput
   }
   if (issues.length > 0) return { ok: false, issues };
   return { ok: true, value: { code: String(code).trim() } };
+}
+
+/** RTC 建会话只接受 relation_id；任何来源 IP/设备/聊天类字段都拒绝。 */
+export function validateRtcSessionBody(value: unknown): ValidationResult<RtcSessionInput> {
+  if (!isPlainObject(value)) {
+    return { ok: false, issues: [{ field: "body", code: "invalid_body", detail: "请求体必须是 JSON 对象" }] };
+  }
+  const issues = fieldIssues(value, ["relation_id"]);
+  if (issues.length > 0) return { ok: false, issues };
+  const relationId = value["relation_id"];
+  if (typeof relationId !== "string" || relationId.trim().length === 0) {
+    issues.push({ field: "relation_id", code: "missing_field", detail: "relation_id 必填" });
+  } else if (!UUID_PATTERN.test(relationId)) {
+    issues.push({ field: "relation_id", code: "invalid_format", detail: "relation_id 必须是 UUID" });
+  }
+  if (issues.length > 0) return { ok: false, issues };
+  return { ok: true, value: { relation_id: String(relationId) } };
 }
 
 /** 空请求体（或 `{}`）才合法；拒绝任何字段，避免给未来版本留隐式入口。 */

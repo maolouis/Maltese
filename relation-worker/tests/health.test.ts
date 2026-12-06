@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import worker from "../src/index.ts";
 import { CONTRACT_VERSION, estimateDailyBudget } from "../src/contracts.ts";
+import type { Env } from "../src/db.ts";
+import { BOOTSTRAP_CODE, jsonHeaders, register, setupEnv } from "./support/m1-harness.ts";
 
 const BASE = "http://relation.local";
 const RELATION = "33333333-3333-4333-8333-333333333333";
@@ -10,6 +12,16 @@ const SESSION = "22222222-2222-4222-8222-222222222222";
 
 function call(path: string, init?: RequestInit): Promise<Response> {
   return worker.fetch(new Request(`${BASE}${path}`, init), {});
+}
+
+function callEnv(env: Env, path: string, init?: RequestInit): Promise<Response> {
+  return worker.fetch(new Request(`${BASE}${path}`, init), env);
+}
+
+async function authedEnv(): Promise<{ env: Env; token: string }> {
+  const harness = setupEnv();
+  const account = await register(harness.env, BOOTSTRAP_CODE, "测试设备");
+  return { env: harness.env, token: account.device_token };
 }
 
 function validPresenceBody(overrides: Record<string, unknown> = {}): string {
@@ -35,7 +47,7 @@ test("GET /health 返回 200 与冻结常量", async () => {
   const body = (await response.json()) as Record<string, unknown>;
   assert.equal(body["ok"], true);
   assert.equal(body["contract"], CONTRACT_VERSION);
-  assert.equal(body["stage"], "M1");
+  assert.equal(body["stage"], "M2");
 
   const quota = body["quota"] as Record<string, unknown>;
   assert.equal(quota["max_accounts"], 20);
@@ -122,15 +134,18 @@ test("未知路由返回 404，且不暴露群聊路径", async () => {
   assert.equal(body.error.code, "not_found");
 });
 
-test("M1 已实现 auth/relations；未实现的 rtc/sessions 仍返回 501 + stage M2", async () => {
-  const response = await call("/v1/rtc/sessions", {
-    method: "POST",
-    body: JSON.stringify({ relation_id: RELATION }),
-  });
-  assert.equal(response.status, 501);
-  const body = (await response.json()) as { error: { code: string; stage: string } };
-  assert.equal(body.error.code, "not_implemented");
-  assert.equal(body.error.stage, "M2");
+test("M2 的 rtc/sessions 必须带 Bearer，未认证返回 401", async () => {
+  const { env } = setupEnv();
+  const response = await worker.fetch(
+    new Request(`${BASE}/v1/rtc/sessions`, {
+      method: "POST",
+      body: JSON.stringify({ relation_id: RELATION }),
+    }),
+    env,
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: { code: string } };
+  assert.equal(body.error.code, "unauthorized");
 });
 
 test("冻结端点方法不符返回 405 与 allow", async () => {
@@ -139,21 +154,23 @@ test("冻结端点方法不符返回 405 与 allow", async () => {
   assert.equal(response.headers.get("allow"), "POST");
 });
 
-test("PUT /v1/presence：合法载荷校验通过后返回 501（落库属 M2）", async () => {
-  const response = await call("/v1/presence", {
+test("PUT /v1/presence：合法载荷但无 active 关系返回 403", async () => {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, "/v1/presence", {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: jsonHeaders(token),
     body: validPresenceBody(),
   });
-  assert.equal(response.status, 501);
-  const body = (await response.json()) as { error: { code: string; stage: string } };
-  assert.equal(body.error.code, "not_implemented");
-  assert.equal(body.error.stage, "M2");
+  assert.equal(response.status, 403);
+  const body = (await response.json()) as { error: { code: string } };
+  assert.equal(body.error.code, "forbidden");
 });
 
 test("PUT /v1/presence：未知字段 400 unknown_field", async () => {
-  const response = await call("/v1/presence", {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, "/v1/presence", {
     method: "PUT",
+    headers: jsonHeaders(token),
     body: validPresenceBody({ mood_level: 4 }),
   });
   assert.equal(response.status, 400);
@@ -165,8 +182,10 @@ test("PUT /v1/presence：未知字段 400 unknown_field", async () => {
 });
 
 test("PUT /v1/presence：敏感字段 message 被 400 拦截", async () => {
-  const response = await call("/v1/presence", {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, "/v1/presence", {
     method: "PUT",
+    headers: jsonHeaders(token),
     body: validPresenceBody({ message: "今晚 8 点见" }),
   });
   assert.equal(response.status, 400);
@@ -175,9 +194,11 @@ test("PUT /v1/presence：敏感字段 message 被 400 拦截", async () => {
 });
 
 test("PUT /v1/presence：请求体超过 16KB 返回 413", async () => {
+  const { env, token } = await authedEnv();
   const padding = "a".repeat(20_000);
-  const response = await call("/v1/presence", {
+  const response = await callEnv(env, "/v1/presence", {
     method: "PUT",
+    headers: jsonHeaders(token),
     body: validPresenceBody({ status_text: padding }),
   });
   assert.equal(response.status, 413);
@@ -186,15 +207,22 @@ test("PUT /v1/presence：请求体超过 16KB 返回 413", async () => {
 });
 
 test("PUT /v1/presence：非法 JSON 返回 400", async () => {
-  const response = await call("/v1/presence", { method: "PUT", body: "{not-json" });
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, "/v1/presence", {
+    method: "PUT",
+    headers: jsonHeaders(token),
+    body: "{not-json",
+  });
   assert.equal(response.status, 400);
   const body = (await response.json()) as { error: { code: string } };
   assert.equal(body.error.code, "invalid_json");
 });
 
 test("POST /v1/rtc/sessions/:id/signals：SDP 超过 8KB 返回 413", async () => {
-  const response = await call(`/v1/rtc/sessions/${SESSION}/signals`, {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, `/v1/rtc/sessions/${SESSION}/signals`, {
     method: "POST",
+    headers: jsonHeaders(token),
     body: JSON.stringify({ kind: "offer", payload: "v".repeat(8_193), seq: 0 }),
   });
   assert.equal(response.status, 413);
@@ -203,8 +231,10 @@ test("POST /v1/rtc/sessions/:id/signals：SDP 超过 8KB 返回 413", async () =
 });
 
 test("POST /v1/rtc/sessions/:id/signals：非法 session id 返回 400", async () => {
-  const response = await call(`/v1/rtc/sessions/not-a-uuid/signals`, {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, `/v1/rtc/sessions/not-a-uuid/signals`, {
     method: "POST",
+    headers: jsonHeaders(token),
     body: JSON.stringify({ kind: "ice", payload: "x", seq: 1 }),
   });
   assert.equal(response.status, 400);
@@ -212,12 +242,14 @@ test("POST /v1/rtc/sessions/:id/signals：非法 session id 返回 400", async (
   assert.ok(body.error.issues.some((issue) => issue.field === "session_id"));
 });
 
-test("POST /v1/rtc/sessions/:id/signals：合法 bye 信令返回 501", async () => {
-  const response = await call(`/v1/rtc/sessions/${SESSION}/signals`, {
+test("POST /v1/rtc/sessions/:id/signals：合法 bye 但会话不存在返回 403", async () => {
+  const { env, token } = await authedEnv();
+  const response = await callEnv(env, `/v1/rtc/sessions/${SESSION}/signals`, {
     method: "POST",
+    headers: jsonHeaders(token),
     body: JSON.stringify({ kind: "bye", seq: 9 }),
   });
-  assert.equal(response.status, 501);
-  const body = (await response.json()) as { error: { stage: string } };
-  assert.equal(body.error.stage, "M2");
+  assert.equal(response.status, 403);
+  const body = (await response.json()) as { error: { code: string } };
+  assert.equal(body.error.code, "forbidden");
 });
