@@ -16,7 +16,6 @@ export const PAGE_LABELS: Record<string, string> = {
   music: "音乐",
   clipboard: "剪贴板",
   video: "看视频",
-  agent: "Agent 控制台",
   qq: "消息",
   assistant: "快捷",
   layout: "设置",

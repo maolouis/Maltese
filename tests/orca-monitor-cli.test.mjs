@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
 import {
   approvalHeadline,
   approvalsUnavailable,
+  availableUsageProviders,
   createMissingCliSnapshot,
   describeHealth,
   fetchOrcaSnapshot,
@@ -24,7 +23,9 @@ import {
   usageHeadline,
 } from "../src/plugins/orca-monitor/orcaClient.ts";
 
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+// e085352 的实际父提交 0dd418d 中 App.tsx 为 8448 行（按本测试 lineCount 口径）；
+// 用显式预算锁住，避免测试依赖会随合入方式变化的历史 commit hash。
+const APP_TSX_LINE_BUDGET = 8448;
 
 function lineCount(text) {
   const normalized = text.replace(/\r\n/g, "\n");
@@ -231,6 +232,27 @@ test("usage headline never fabricates token counts", () => {
   assert.equal(formatWindow({ usedPercent: 73, windowMinutes: 300, resetsAt: 1, resetDescription: "13:06" }), "73%");
 });
 
+test("usage panel only lists status ok providers", () => {
+  const usage = {
+    providers: [
+      { provider: "codex", status: "ok" },
+      { provider: "claude", status: "unavailable", error: "未登录" },
+      { provider: "kimi", status: "ok" },
+    ],
+    allUnavailable: false,
+    message: null,
+  };
+  assert.deepEqual(
+    availableUsageProviders(usage).map((provider) => provider.provider),
+    ["codex", "kimi"],
+  );
+  assert.equal(availableUsageProviders({ providers: [], allUnavailable: true, message: null }).length, 0);
+  assert.equal(
+    availableUsageProviders({ providers: [{ provider: "claude", status: "unavailable" }], allUnavailable: false, message: null }).length,
+    0,
+  );
+});
+
 test("terminal selection prefers connected writable handles and handles empty lists", () => {
   const agent = normalizeSnapshot(rawHealthySnapshot).running.agents[0];
   assert.equal(findTerminalForAgent(agent).handle, "term_1");
@@ -331,17 +353,29 @@ test("polling is skipped while the page is hidden", () => {
   assert.equal(hookModule.shouldPollNow(false), true);
 });
 
-test("App.tsx replaces AgentConsole with OrcaMonitor without adding lines", () => {
+test("Orca monitor stays a standalone host plugin, not an App page", () => {
   const current = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  const baseline = execFileSync("git", ["show", "e8d3eac:src/App.tsx"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  assert.ok(lineCount(current) <= lineCount(baseline), "App.tsx line count must not grow");
-  assert.match(current, /import \{ OrcaMonitor \} from "\.\/plugins\/orca-monitor\/OrcaMonitor";/);
-  assert.match(current, /\{page === "agent" && <OrcaMonitor \/>\}/);
-  assert.doesNotMatch(current, /AgentConsole/);
+  assert.ok(
+    lineCount(current) <= APP_TSX_LINE_BUDGET,
+    "App.tsx line count must stay within the e085352 parent budget",
+  );
+  assert.doesNotMatch(current, /OrcaMonitor/);
+  assert.doesNotMatch(current, /page === "agent"/);
+  assert.doesNotMatch(current, /from "\.\/plugins\/orca-monitor/);
+
+  const pluginWindow = readFileSync(
+    new URL("../src/plugins/PluginWindow.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(pluginWindow, /id === "orca-monitor"/);
+  assert.match(pluginWindow, /<OrcaMonitor onNotice=\{onNotice\} \/>/);
+});
+
+test("disabled plugin blocks its open entry", () => {
+  const panel = readFileSync(new URL("../src/PluginsPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /if \(!plugin\.builtin && disabled\.includes\(plugin\.id\)\)/);
+  assert.match(panel, /disabled=\{isDisabled\}/);
+  assert.match(panel, /current\.includes\(plugin\.id\)\s*\? current\.filter/);
 });
 
 test("new modules stay within the 700/600 line budgets", () => {
@@ -360,6 +394,33 @@ test("new modules stay within the 700/600 line budgets", () => {
   for (const [path, limit] of files) {
     const content = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
     assert.ok(lineCount(content) <= limit, `${path} exceeds ${limit} lines`);
+  }
+});
+
+test("long card titles, workspaces and provider names wrap to two lines, never single-line ellipsis", () => {
+  const monitorCss = readFileSync(
+    new URL("../src/plugins/orca-monitor/OrcaMonitor.css", import.meta.url),
+    "utf8",
+  );
+  const panelsCss = readFileSync(
+    new URL("../src/plugins/orca-monitor/OrcaPanels.css", import.meta.url),
+    "utf8",
+  );
+  const rules = [
+    [".orca-card__title", monitorCss],
+    [".orca-card__sub span", monitorCss],
+    [".orca-provider-name", panelsCss],
+  ];
+  for (const [selector, css] of rules) {
+    const start = css.indexOf(`${selector} {`);
+    assert.ok(start >= 0, `${selector} rule missing`);
+    const end = css.indexOf("}", start);
+    assert.ok(end > start, `${selector} rule is not closed`);
+    const body = css.slice(start, end);
+    assert.match(body, /-webkit-line-clamp:\s*2/, `${selector} must clamp to two lines`);
+    assert.match(body, /white-space:\s*normal/, `${selector} must allow wrapping`);
+    assert.match(body, /text-overflow:\s*clip/, `${selector} must not use an ellipsis`);
+    assert.doesNotMatch(body, /white-space:\s*nowrap|text-overflow:\s*ellipsis/, `${selector} regressed to single-line truncation`);
   }
 });
 
