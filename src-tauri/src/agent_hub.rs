@@ -342,13 +342,25 @@ fn seed_config() -> HubConfig {
                 id: "dsh".into(),
                 display_name: "DSH".into(),
                 kind: "dsh".into(),
-                command: "dsh.cmd".into(),
-                args: vec![
-                    "--profile".into(),
-                    "headless".into(),
-                    "--json".into(),
-                    "{{prompt}}".into(),
-                ],
+                command: crate::dsh_diag::dsh_cli()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "dsh.cmd".into()),
+                args: {
+                    // 与桌宠聊天共用同一套解析结果：绝对路径 + 显式 --patch，
+                    // 不再依赖 PATH 与裸 dsh.cmd。
+                    let mut args = vec![
+                        "--patch".to_string(),
+                        crate::dsh_diag::credential_patch_path()
+                            .display()
+                            .to_string(),
+                    ];
+                    args.extend(
+                        ["--profile", "headless", "--json", "{{prompt}}"]
+                            .into_iter()
+                            .map(str::to_string),
+                    );
+                    args
+                },
                 cwd: None,
                 env: HashMap::new(),
                 enabled: false,
@@ -404,12 +416,35 @@ pub(crate) fn read_or_seed_config(dir: &Path) -> Result<HubConfig, String> {
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
-    serde_json::from_str(&text).map_err(|error| {
+    let mut config: HubConfig = serde_json::from_str(&text).map_err(|error| {
         format!(
             "agent 配置解析失败（{}）：{error}。修好它或删掉后重启会重新生成默认配置。",
             path.display()
         )
-    })
+    })?;
+    // 旧配置里 DSH 绑定的是裸 `dsh.cmd` 且没有 --patch；读取时就地迁移，
+    // 用户手动填的绝对路径/自定义命令保持原样。
+    if migrate_legacy_dsh_config(&mut config) {
+        if let Ok(updated) = serde_json::to_string_pretty(&config) {
+            let _ = std::fs::write(&path, updated);
+        }
+    }
+    Ok(config)
+}
+
+/// 只迁移 id/kind 为 dsh 的 agent；其它 agent 与 pipelines 不动。
+fn migrate_legacy_dsh_config(config: &mut HubConfig) -> bool {
+    let mut changed = false;
+    for agent in config
+        .agents
+        .iter_mut()
+        .filter(|agent| agent.id == "dsh" || agent.kind.eq_ignore_ascii_case("dsh"))
+    {
+        if crate::dsh_diag::migrate_legacy_dsh(&mut agent.command, &mut agent.args) {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 命令名安全校验：拒绝元字符与解释器。
@@ -840,7 +875,24 @@ fn build_command(
     resolved: &Path,
     prompt: &str,
 ) -> Result<(Command, String), String> {
-    let args = expand_args(&spec.args, prompt);
+    let mut args = expand_args(&spec.args, prompt);
+    // 运行前确保补丁文件存在；旧配置漏了 --patch 时在这里兜底（用户在 args 里
+    // 手写的 --patch 路径保持原样）。
+    if spec.kind.eq_ignore_ascii_case("dsh") {
+        let patch = crate::dsh_diag::credential_patch()
+            .map_err(|error| format!("DSH 凭据补丁不可用：{error}"))?;
+        if !args.iter().any(|arg| arg == "--patch") {
+            args.insert(0, patch.display().to_string());
+            args.insert(0, "--patch".to_string());
+        }
+    }
+    // DSH 不再走 Agent Hub 自己的 shim/cmd 分支：统一由 dsh_diag 的启动器构造，
+    // 参数与元字符校验和桌宠聊天、自检完全一致。
+    if spec.kind.eq_ignore_ascii_case("dsh") {
+        let mut command = crate::dsh_diag::dsh_command(resolved, &args)?;
+        apply_spec_environment(&mut command, spec)?;
+        return Ok((command, "DSH 统一启动器".to_string()));
+    }
     let extension = resolved
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
@@ -882,6 +934,11 @@ fn build_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_spec_environment(&mut command, spec)?;
+    Ok((command, launcher))
+}
+
+fn apply_spec_environment(command: &mut Command, spec: &AgentSpec) -> Result<(), String> {
     if let Some(cwd) = spec.cwd.as_deref().filter(|value| !value.trim().is_empty()) {
         let dir = PathBuf::from(cwd);
         if !dir.is_dir() {
@@ -892,7 +949,7 @@ fn build_command(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    Ok((command, launcher))
+    Ok(())
 }
 
 fn kill_process_tree(pid: u32) -> bool {
