@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
@@ -23,7 +21,9 @@ import {
   usageHeadline,
 } from "../src/plugins/orca-monitor/orcaClient.ts";
 
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+// e085352 的实际父提交 0dd418d 中 App.tsx 为 8448 行（按本测试 lineCount 口径）；
+// 用显式预算锁住，避免测试依赖会随合入方式变化的历史 commit hash。
+const APP_TSX_LINE_BUDGET = 8448;
 
 function lineCount(text) {
   const normalized = text.replace(/\r\n/g, "\n");
@@ -327,12 +327,10 @@ test("polling is skipped while the page is hidden", () => {
 
 test("Orca monitor stays a standalone host plugin, not an App page", () => {
   const current = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  const baseline = execFileSync("git", ["show", "e8d3eac:src/App.tsx"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  assert.ok(lineCount(current) <= lineCount(baseline), "App.tsx line count must not grow");
+  assert.ok(
+    lineCount(current) <= APP_TSX_LINE_BUDGET,
+    "App.tsx line count must stay within the e085352 parent budget",
+  );
   assert.doesNotMatch(current, /OrcaMonitor/);
   assert.doesNotMatch(current, /page === "agent"/);
   assert.doesNotMatch(current, /from "\.\/plugins\/orca-monitor/);
