@@ -31,6 +31,88 @@ export interface InviteInfo {
   expires_at: number;
 }
 
+export type NetworkAction =
+  | "idle"
+  | "attention"
+  | "working"
+  | "affectionate"
+  | "eating"
+  | "sleeping"
+  | "celebrate"
+  | "playing"
+  | "held"
+  | "shy"
+  | "relax"
+  | "upset";
+
+export type PetSleepMode = "manual" | "idle";
+
+export interface PresenceVitals {
+  energy: number;
+  mood: number;
+  bond: number;
+  focus: number;
+}
+
+export interface PresencePutRequest {
+  relation_id: string;
+  seq: number;
+  character_id: string;
+  online: boolean;
+  action: NetworkAction;
+  vitals: PresenceVitals;
+  sleep_mode: PetSleepMode | null;
+  status_text?: string;
+}
+
+export interface PeerPresence {
+  account_id: string;
+  display_name: string;
+  character_id: string;
+  online: boolean;
+  action: NetworkAction;
+  vitals: PresenceVitals;
+  sleep_mode: PetSleepMode | null;
+  status_text?: string;
+  updated_at: number;
+  seq: number;
+}
+
+export interface RtcSessionInfo {
+  session_id: string;
+  ice_servers: Array<{ urls: string[] }>;
+  expires_at: number;
+  signal_ttl_seconds: number;
+  /** M2 服务端扩展：同一关系复用时用于判断谁是 offer 发起方。 */
+  initiator_account_id?: string;
+}
+
+export type RtcSignalKind = "offer" | "answer" | "ice" | "bye";
+
+export interface RtcSignalInput {
+  kind: RtcSignalKind;
+  seq: number;
+  payload: string;
+  ttl_seconds?: number;
+}
+
+export interface RtcSignal {
+  session_id: string;
+  signal_id: string;
+  kind: RtcSignalKind;
+  seq: number;
+  payload: string;
+  ttl_seconds: number;
+  expires_at: number;
+}
+
+export interface RtcSignalAck {
+  signal_id: string;
+  seq: number;
+  ttl_seconds: number;
+  expires_at: number;
+}
+
 export class RelationApiError extends Error {
   status: number;
   code: string;
@@ -246,6 +328,48 @@ export class RelationApi {
     return this.request<{ relation_id: string; status: string }>(
       `/v1/relations/${encodeURIComponent(relationId)}`,
       { method: "DELETE" },
+    );
+  }
+
+  async putPresence(input: PresencePutRequest): Promise<{ seq: number; updated_at: number; applied: boolean }> {
+    return this.request<{ seq: number; updated_at: number; applied: boolean }>("/v1/presence", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async getPresence(relationId: string, sinceSeq = 0): Promise<{ peer: PeerPresence | null }> {
+    return this.request<{ peer: PeerPresence | null }>(
+      `/v1/presence/${encodeURIComponent(relationId)}?since_seq=${Math.max(0, Math.floor(sinceSeq))}`,
+      { method: "GET" },
+    );
+  }
+
+  async createRtcSession(relationId: string): Promise<RtcSessionInfo> {
+    return this.request<RtcSessionInfo>("/v1/rtc/sessions", {
+      method: "POST",
+      body: JSON.stringify({ relation_id: relationId }),
+    });
+  }
+
+  async postSignal(sessionId: string, signal: RtcSignalInput): Promise<RtcSignalAck> {
+    return this.request<RtcSignalAck>(
+      `/v1/rtc/sessions/${encodeURIComponent(sessionId)}/signals`,
+      { method: "POST", body: JSON.stringify(signal) },
+    );
+  }
+
+  async getSignals(sessionId: string, sinceSeq = 0): Promise<{ signals: RtcSignal[] }> {
+    return this.request<{ signals: RtcSignal[] }>(
+      `/v1/rtc/sessions/${encodeURIComponent(sessionId)}/signals?since_seq=${Math.max(0, Math.floor(sinceSeq))}`,
+      { method: "GET" },
+    );
+  }
+
+  async closeRtcSession(sessionId: string): Promise<{ status: string }> {
+    return this.request<{ status: string }>(
+      `/v1/rtc/sessions/${encodeURIComponent(sessionId)}/close`,
+      { method: "POST", body: "{}" },
     );
   }
 }

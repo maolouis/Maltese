@@ -15,7 +15,7 @@ import {
   setupEnv,
 } from "./support/m1-harness.ts";
 
-test("GET /health 进入 M1 并列出 6 条账号/关系端点", async () => {
+test("GET /health 进入 M2 并列出 M1/M2 端点", async () => {
   const { env } = setupEnv();
   const response = await call(env, "/health");
   await assertStatus(response, 200, "health");
@@ -24,7 +24,7 @@ test("GET /health 进入 M1 并列出 6 条账号/关系端点", async () => {
     auth: { registration: string; max_accounts: number };
     implemented: string[];
   };
-  assert.equal(body.stage, "M1");
+  assert.equal(body.stage, "M2");
   assert.equal(body.auth.registration, "invite-only");
   assert.equal(body.auth.max_accounts, 20);
   for (const endpoint of [
@@ -34,6 +34,12 @@ test("GET /health 进入 M1 并列出 6 条账号/关系端点", async () => {
     "POST /v1/relations/accept",
     "GET /v1/relations",
     "DELETE /v1/relations/:id",
+    "PUT /v1/presence",
+    "GET /v1/presence/:relation_id",
+    "POST /v1/rtc/sessions",
+    "POST /v1/rtc/sessions/:id/signals",
+    "GET /v1/rtc/sessions/:id/signals",
+    "POST /v1/rtc/sessions/:id/close",
   ]) {
     assert.ok(body.implemented.includes(endpoint), `health 缺少 ${endpoint}`);
   }

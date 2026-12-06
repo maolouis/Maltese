@@ -1,7 +1,7 @@
-// 「关系」插件（2.0.9 M1）：邀请制账号注册、恢复码警示、8 位邀请码绑定、解绑。
+// 「关系」插件（2.0.9 M2）：邀请制账号、1:1 关系、对方状态卡、P2P / Workers 中转。
 //
-// 边界：只做账号/关系管理；没有聊天、没有桌面常驻窗口、不展示对方状态（状态属 M2）。
-import { useEffect, useState } from "react";
+// 边界：只做账号/关系与状态；没有聊天、没有桌面常驻窗口、不展示聊天正文。
+import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Check, Copy, KeyRound, Link2, LogOut, RefreshCw, ShieldAlert, Unlink, UserPlus } from "lucide-react";
 import {
@@ -16,13 +16,37 @@ import {
   saveSession,
   sha256Hex,
   type InviteInfo,
+  type PeerPresence,
   type RelationSession,
   type RelationSummary,
 } from "./api";
+import { PresenceTracker, readLocalPresence, type LocalPresence } from "./presence";
+import { PeerRtcClient, type PresenceSignal, type TransportState } from "./rtc";
+import { PeerStatusCard } from "./PeerStatusCard";
+import { IpDisclosure } from "./IpDisclosure";
 import "./RelationPlugin.css";
 
 const RECOVERY_PENDING_KEY = "maltese-relation:pending-recovery";
 const RECOVERY_ACK_KEY = "maltese-relation:recovery-acked";
+const RELAY_ONLY_KEY = "maltese-relation:relay-only";
+const IP_ACK_KEY = "maltese-relation:ip-disclosure-acked";
+
+function readFlag(key: string): boolean {
+  try {
+    return window.localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(key: string, value: boolean): void {
+  try {
+    if (value) window.localStorage.setItem(key, "1");
+    else window.localStorage.removeItem(key);
+  } catch {
+    // 忽略。
+  }
+}
 
 function pendingRecoveryFromStorage(): string | null {
   try {
@@ -114,11 +138,20 @@ export function RelationPlugin() {
   const [acceptCode, setAcceptCode] = useState("");
   const [busyAction, setBusyAction] = useState("");
   const [unbindArmed, setUnbindArmed] = useState("");
+  const [peer, setPeer] = useState<PeerPresence | null>(null);
+  const [transport, setTransport] = useState<TransportState>("idle");
+  const [relayOnly, setRelayOnly] = useState(() => readFlag(RELAY_ONLY_KEY));
+  const [ipAcked, setIpAcked] = useState(() => readFlag(IP_ACK_KEY));
+  const [ipOpen, setIpOpen] = useState(false);
+  const trackerRef = useRef<PresenceTracker | null>(null);
+  const rtcRef = useRef<PeerRtcClient | null>(null);
 
   const api = new RelationApi(baseUrl, session, (next) => {
     setSession(next);
     saveSession(next);
   });
+  const activeRelation = relations.find((item) => item.status === "active") ?? null;
+  const activeRelationId = activeRelation?.relation_id ?? null;
 
   const loadRelations = async (target: RelationApi, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -148,6 +181,114 @@ export function RelationPlugin() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [inviteInfo]);
+
+  /* ------------------------- M2 Presence / RTC ------------------------- */
+  useEffect(() => {
+    if (!session || !activeRelationId) {
+      trackerRef.current?.stop();
+      trackerRef.current = null;
+      rtcRef.current?.stop();
+      rtcRef.current = null;
+      setPeer(null);
+      setTransport("idle");
+      return;
+    }
+
+    const target = new RelationApi(baseUrl, session, (next) => {
+      setSession(next);
+      saveSession(next);
+    });
+    let disposed = false;
+    let activityKind = "";
+    const tracker = new PresenceTracker({
+      api: target,
+      relationId: activeRelationId,
+      getLocal: () => readLocalPresence(activityKind),
+      onPeer: (next) => {
+        if (!disposed) setPeer(next);
+      },
+      onError: (message) => {
+        if (!disposed) setError(message);
+      },
+      onLocal: (local: LocalPresence) => {
+        rtcRef.current?.sendPresence({
+          online: true,
+          action: local.action,
+          vitals: local.vitals,
+          sleep_mode: local.sleep_mode,
+          ...(tracker.getStatusText() ? { status_text: tracker.getStatusText() } : {}),
+        });
+      },
+    });
+    trackerRef.current = tracker;
+    tracker.start();
+
+    const pollActivity = async () => {
+      if (!isTauri()) return;
+      try {
+        const activity = await invoke<{ kind?: string }>("get_active_activity");
+        if (!disposed && activity.kind && activity.kind !== activityKind) {
+          activityKind = activity.kind;
+          void tracker.tick(true);
+        }
+      } catch {
+        // 浏览器预览或权限失败时保持 idle；不影响中转状态同步。
+      }
+    };
+    void pollActivity();
+    const activityTimer = window.setInterval(() => void pollActivity(), 5_000);
+
+    if (!relayOnly && ipAcked) {
+      const rtc = new PeerRtcClient({
+        api: target,
+        relationId: activeRelationId,
+        selfAccountId: session.account_id,
+        relayOnly: false,
+        onState: (next, _reason) => {
+          if (!disposed) setTransport(next);
+        },
+        onPeerPresence: (signal: PresenceSignal) => {
+          if (disposed) return;
+          setPeer((previous) => {
+            if (!previous) return previous;
+            const next: PeerPresence = {
+              ...previous,
+              online: signal.online,
+              action: signal.action,
+              vitals: signal.vitals,
+              sleep_mode: signal.sleep_mode,
+              updated_at: Math.floor(signal.ts / 1000),
+            };
+            if (signal.status_text) next.status_text = signal.status_text;
+            else delete next.status_text;
+            return next;
+          });
+        },
+        onError: (message) => {
+          if (!disposed) setError(message);
+        },
+      });
+      rtcRef.current = rtc;
+      void rtc.start();
+    } else {
+      setTransport("relay");
+    }
+
+    return () => {
+      disposed = true;
+      window.clearInterval(activityTimer);
+      tracker.stop();
+      trackerRef.current = null;
+      rtcRef.current?.stop();
+      rtcRef.current = null;
+    };
+    // api 对象每次 render 重建，依赖用 token/base/关系/开关而不是对象本身。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.device_token, baseUrl, activeRelationId, relayOnly, ipAcked]);
+
+  useEffect(() => {
+    if (activeRelationId && !ipAcked && !relayOnly) setIpOpen(true);
+  }, [activeRelationId, ipAcked, relayOnly]);
 
   const register = async () => {
     const code = inviteCode.trim();
@@ -259,10 +400,46 @@ export function RelationPlugin() {
     setNotice("API 地址已保存");
   };
 
+  const toggleRelayOnly = (value: boolean) => {
+    writeFlag(RELAY_ONLY_KEY, value);
+    setRelayOnly(value);
+    if (value) {
+      rtcRef.current?.setRelayOnly(true);
+      setTransport("relay");
+    } else if (!ipAcked) {
+      setIpOpen(true);
+    } else {
+      rtcRef.current?.setRelayOnly(false);
+    }
+  };
+
+  const confirmIpDisclosure = () => {
+    writeFlag(IP_ACK_KEY, true);
+    setIpAcked(true);
+    setIpOpen(false);
+    if (relayOnly) {
+      writeFlag(RELAY_ONLY_KEY, false);
+      setRelayOnly(false);
+    }
+  };
+
+  const cancelIpDisclosure = () => {
+    writeFlag(RELAY_ONLY_KEY, true);
+    setRelayOnly(true);
+    setIpOpen(false);
+    setTransport("relay");
+  };
+
   const logoutLocal = () => {
+    trackerRef.current?.stop();
+    trackerRef.current = null;
+    rtcRef.current?.stop();
+    rtcRef.current = null;
     clearSession();
     setSession(null);
     setRelations([]);
+    setPeer(null);
+    setTransport("idle");
     setInviteInfo(null);
     setNotice("已清除本机登录；账号仍保留在服务端");
   };
@@ -399,6 +576,16 @@ export function RelationPlugin() {
         </div>
       )}
 
+      {activeRelation && (
+        <PeerStatusCard
+          peer={peer}
+          transport={transport}
+          relayOnly={relayOnly}
+          onToggleRelayOnly={toggleRelayOnly}
+          onRefresh={() => void trackerRef.current?.refreshPeer()}
+        />
+      )}
+
       <div className="relation__grid">
         <div className="relation__card">
           <div className="relation__card-head">
@@ -505,6 +692,7 @@ export function RelationPlugin() {
 
       {error && <p className="relation__error" role="alert">{error}</p>}
       {notice && <p className="relation__notice" role="status">{notice}</p>}
+      <IpDisclosure open={ipOpen} onConfirm={confirmIpDisclosure} onCancel={cancelIpDisclosure} />
     </section>
   );
 }
