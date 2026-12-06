@@ -196,6 +196,11 @@ export function PluginsPanel() {
 
   const openPlugin = async (plugin: PluginInfo) => {
     setNotice("");
+    // 停用状态必须真正拦住入口，不能只把卡片置灰；插件窗口也不应绕过。
+    if (!plugin.builtin && disabled.includes(plugin.id)) {
+      setNotice(`${plugin.name} 已停用，请先在插件中心启用。`);
+      return;
+    }
     try {
       // 台球是覆盖整个桌面的独立窗口，不走普通插件窗口。
       if (plugin.id === BILLIARDS_PLUGIN_ID) {
@@ -389,7 +394,13 @@ export function PluginsPanel() {
                 </button>
               </div>
               <div className="plugin-card__actions">
-                <button type="button" className="plugin-card__primary" onClick={() => void openPlugin(plugin)}>
+                <button
+                  type="button"
+                  className="plugin-card__primary"
+                  disabled={isDisabled}
+                  title={isDisabled ? "插件已停用，先在插件中心启用" : undefined}
+                  onClick={() => void openPlugin(plugin)}
+                >
                   {t.plugins.open}
                 </button>
                 {plugin.actions.map((action) => (
