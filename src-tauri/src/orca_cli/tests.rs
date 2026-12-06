@@ -3,6 +3,10 @@ use crate::orca_cli_data::{
     agents_truncated, mark_unreachable_bots, missing_cli_snapshot, parse_health,
     parse_needs_you_items, parse_rate_limits, scan_approvals_with, unreachable_bot_count, CliError,
 };
+use crate::orca_cli_worktree::{
+    normalize_worktree_path, path_is_same_or_beneath, pick_git_worktree_for_folder_path,
+    validate_worktree_id,
+};
 use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,6 +31,27 @@ fn read_whitelist_accepts_only_read_commands() {
     assert!(is_allowed_read_args(&["agent", "list", "--json"]));
     assert!(is_allowed_read_args(&[
         "worktree", "ps", "--json", "--limit", "50"
+    ]));
+    assert!(is_allowed_read_args(&[
+        "worktree",
+        "show",
+        "--worktree",
+        "folder:abc",
+        "--json"
+    ]));
+    assert!(is_allowed_read_args(&["worktree", "list", "--json"]));
+    assert!(!is_allowed_read_args(&[
+        "worktree",
+        "show",
+        "--worktree",
+        "folder:abc"
+    ]));
+    assert!(!is_allowed_read_args(&[
+        "worktree",
+        "list",
+        "--repo",
+        "id:x",
+        "--json"
     ]));
     assert!(is_allowed_read_args(&[
         "terminal",
@@ -60,6 +85,67 @@ fn read_whitelist_accepts_only_read_commands() {
     assert!(!is_allowed_read_args(&[
         "bot", "item", "list", "--bot", "--status", "x"
     ]));
+}
+
+#[test]
+fn activate_worktree_rejects_folder_workspaces() {
+    // folder 工作区不直接进 activate；需要走 orca_open_worktree 先解析。
+    let error = validate_worktree_id("folder:abc").expect_err("folder id must be rejected");
+    assert!(error.contains("Orca 侧边栏"), "{error}");
+    assert!(validate_worktree_id("").is_err());
+    assert!(validate_worktree_id("   ").is_err());
+
+    // 真实 git worktree id 必须原样保留。
+    let id = "63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese";
+    assert_eq!(validate_worktree_id(id).unwrap(), id);
+    assert_eq!(
+        validate_worktree_id("  folder:abc  ").unwrap_err(),
+        "文件夹工作区不能直接激活，请先解析成 Git 工作树；解析失败时请从 Orca 侧边栏打开该工作区。"
+    );
+}
+
+#[test]
+fn folder_path_resolves_to_most_specific_git_worktree() {
+    let worktrees = vec![
+        json!({"id": "repo-a::E:/Maltese", "path": "E:/Maltese"}),
+        json!({"id": "repo-a::E:/Maltese/sub", "path": "E:/Maltese/sub"}),
+        json!({"id": "folder:abc", "path": "E:/Maltese/sub/deep"}),
+        json!({"id": "repo-b::C:/Other", "path": "C:/Other"}),
+    ];
+
+    // 文件夹在某个工作树内部时取最长（最具体）的祖先，不能被 folder 行抢走。
+    assert_eq!(
+        pick_git_worktree_for_folder_path(&worktrees, "E:\\Maltese\\sub\\deep"),
+        Some("repo-a::E:/Maltese/sub".to_string())
+    );
+    // 没有更具体的匹配时回退到仓库主工作树。
+    assert_eq!(
+        pick_git_worktree_for_folder_path(&worktrees, "E:/Maltese/other"),
+        Some("repo-a::E:/Maltese".to_string())
+    );
+    // 前缀必须落在路径分隔符上，E:/Maltese-other 不能误匹配 E:/Maltese。
+    assert_eq!(
+        pick_git_worktree_for_folder_path(&worktrees, "E:/Maltese-other"),
+        None
+    );
+    assert_eq!(
+        pick_git_worktree_for_folder_path(&worktrees, "C:/Users/Administrator"),
+        None
+    );
+    assert_eq!(pick_git_worktree_for_folder_path(&worktrees, ""), None);
+}
+
+#[test]
+fn folder_path_normalization_handles_windows_forms() {
+    assert_eq!(
+        normalize_worktree_path(r"\\?\E:\Maltese\Sub\"),
+        "e:/maltese/sub"
+    );
+    assert_eq!(normalize_worktree_path("E:/Maltese/Sub/"), "e:/maltese/sub");
+    assert_eq!(normalize_worktree_path("C:\\"), "c:/");
+    assert!(path_is_same_or_beneath("c:/", "c:/foo"));
+    assert!(path_is_same_or_beneath("c:/foo", "c:/foo/bar"));
+    assert!(!path_is_same_or_beneath("c:/foo", "c:/foobar"));
 }
 
 #[test]

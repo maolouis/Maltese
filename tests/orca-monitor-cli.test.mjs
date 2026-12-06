@@ -14,8 +14,10 @@ import {
   fetchOrcaSnapshot,
   findTerminalForAgent,
   formatWindow,
+  isFolderWorkspace,
   normalizeSnapshot,
   orcaActivateWorktree,
+  orcaOpenWorktree,
   orcaOpen,
   orcaSwitchTerminal,
   runningHeadline,
@@ -248,6 +250,18 @@ test("terminal selection prefers connected writable handles and handles empty li
   );
 });
 
+test("isFolderWorkspace only matches folder workspace ids", () => {
+  assert.equal(isFolderWorkspace("folder:abc"), true);
+  assert.equal(isFolderWorkspace("  FOLDER:abc  "), true);
+  assert.equal(
+    isFolderWorkspace("63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese"),
+    false,
+  );
+  assert.equal(isFolderWorkspace(""), false);
+  assert.equal(isFolderWorkspace(null), false);
+  assert.equal(isFolderWorkspace(undefined), false);
+});
+
 test("fetchOrcaSnapshot uses invoke and propagates errors", async () => {
   const calls = [];
   const snapshot = await fetchOrcaSnapshot(false, async (command, args) => {
@@ -270,14 +284,28 @@ test("click actions send only whitelisted Tauri commands", async () => {
   const invoker = async (command, args) => {
     calls.push([command, args]);
   };
-  await orcaActivateWorktree("folder:abc", invoker);
+  await orcaActivateWorktree(
+    "63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese",
+    invoker,
+  );
+  await orcaOpenWorktree("folder:abc", invoker);
   await orcaSwitchTerminal("term_1", invoker);
   await orcaOpen(invoker);
   assert.deepEqual(calls, [
-    ["orca_activate_worktree", { worktreeId: "folder:abc" }],
+    ["orca_activate_worktree", { worktreeId: "63662d88-42a7-4ff9-b946-34da9f249b8e::E:/Maltese" }],
+    ["orca_open_worktree", { worktreeId: "folder:abc" }],
     ["orca_switch_terminal", { handle: "term_1" }],
     ["orca_open", undefined],
   ]);
+});
+
+test("Orca monitor opens workspaces through the resolving entry", () => {
+  const source = readFileSync(
+    new URL("../src/plugins/orca-monitor/OrcaMonitor.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /orcaOpenWorktree/);
+  assert.doesNotMatch(source, /orcaActivateWorktree/);
 });
 
 test("snapshot state keeps last snapshot on failure and clears error on success", () => {

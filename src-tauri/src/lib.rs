@@ -31,6 +31,7 @@ mod pet_gifs;
 mod plugins;
 mod orca_cli;
 mod orca_cli_data;
+mod orca_cli_worktree;
 mod douyin_open_cli;
 mod douyin_open_cli_accounts;
 mod douyin_open_cli_commands;
@@ -86,7 +87,8 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
     UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-        IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE,
+        IsWindowVisible, MessageBoxW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
         SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
         WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
@@ -6903,6 +6905,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_settings_error_message_has_recovery_guidance() {
+        let message = tray_settings_error_message("materialize_timeout");
+        assert!(message.contains("设置窗口打不开"));
+        assert!(message.contains("配置桌宠"));
+        assert!(message.contains("重启 Maltese"));
+    }
+
+    #[test]
     fn shell_execute_path_drops_extended_prefixes() {
         assert_eq!(
             normalize_shell_execute_path(Path::new(r"\\?\C:\tools\start.cmd")),
@@ -7567,6 +7577,31 @@ mod tests {
     }
 }
 
+fn tray_settings_error_message(error: &str) -> String {
+    format!(
+        "设置窗口打不开：{error}\n\n请再次点击托盘菜单「配置桌宠」重试；若仍然失败，请重启 Maltese 后再试。持续失败请把这张提示截图发给开发者。"
+    )
+}
+
+fn show_tray_settings_error(message: &str) {
+    let caption: Vec<u16> = "Maltese 设置窗口"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = message
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
+}
+
 fn build_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示小狗", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "配置桌宠", true, None::<&str>)?;
@@ -7594,6 +7629,8 @@ fn build_tray(app: &App) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     if let Err(error) = open_settings_window(app, Some("tray".to_string())).await {
                         eprintln!("failed to open the settings window from the tray: {error}");
+                        let message = tray_settings_error_message(&error);
+                        let _ = std::thread::spawn(move || show_tray_settings_error(&message));
                     }
                 });
             }
@@ -7978,7 +8015,8 @@ pub fn run() {
             plugins::open_plugin_window,
             plugins::get_active_plugin,
             orca_cli::orca_snapshot,
-            orca_cli::orca_activate_worktree,
+            orca_cli_worktree::orca_activate_worktree,
+            orca_cli_worktree::orca_open_worktree,
             orca_cli::orca_switch_terminal,
             orca_cli::orca_open,
             douyin_open_cli_commands::douyin_cli_env,
