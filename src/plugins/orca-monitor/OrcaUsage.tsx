@@ -1,7 +1,7 @@
-// 模型额度列：只展示 account list 的 rateLimits；全部 unavailable 时显示未登录/额度不可用。
+// 模型额度列：只展示 account list 的 rateLimits 中 status=ok 的项；全部不可用时显示简短空态。
 
 import type { OrcaRateLimit, OrcaRateWindow, OrcaUsage as OrcaUsageData } from "./types";
-import { formatClock, formatWindow, usageHeadline } from "./orcaClient";
+import { availableUsageProviders, formatClock, formatWindow, usageHeadline } from "./orcaClient";
 
 interface Props {
   usage: OrcaUsageData;
@@ -31,56 +31,49 @@ function WindowMeter({ label, window }: { label: string; window: OrcaRateWindow 
 }
 
 function ProviderCard({ provider }: { provider: OrcaRateLimit }) {
-  const available = provider.status === "ok";
   return (
     <div className="orca-card orca-provider">
       <span className="orca-card__top">
         <span className="orca-pill orca-pill--provider">{provider.provider}</span>
-        <span className={`orca-pill${available ? " orca-pill--ok" : " orca-pill--off"}`}>
-          {available ? "可用" : "不可用"}
-        </span>
+        <span className="orca-pill orca-pill--ok">可用</span>
       </span>
       {provider.planType && <span className="orca-card__meta">套餐：{provider.planType}</span>}
-      {available ? (
-        <div className="orca-meters">
-          {WINDOWS.map(({ key, label }) => (
-            <WindowMeter key={key} label={label} window={provider[key]} />
-          ))}
-        </div>
-      ) : (
-        <span className="orca-provider__error">
-          {provider.error ?? "未登录/额度不可用"}
-        </span>
-      )}
+      <div className="orca-meters">
+        {WINDOWS.map(({ key, label }) => (
+          <WindowMeter key={key} label={label} window={provider[key]} />
+        ))}
+      </div>
     </div>
   );
 }
 
 export function OrcaUsage({ usage }: Props) {
+  const available = availableUsageProviders(usage);
+  const empty = usage.allUnavailable || available.length === 0;
   return (
     <section className="orca-column orca-column--usage">
       <header className="orca-column__head">
         <div>
           <h3>模型额度</h3>
-          <span className={`orca-column__meta${usage.allUnavailable ? " is-warning" : ""}`}>
+          <span className={`orca-column__meta${empty ? " is-warning" : ""}`}>
             {usageHeadline(usage)}
           </span>
         </div>
         <span className="orca-pill">只读</span>
       </header>
 
-      {usage.allUnavailable ? (
+      {empty ? (
         <div className="orca-empty orca-empty--error">
-          <strong>未登录/额度不可用</strong>
+          <strong>暂无可用额度</strong>
           <span>
             {usage.message && usage.message !== "未登录/额度不可用"
               ? usage.message
-              : "请先在 Orca 中登录模型账号。"}
+              : "请先在 Orca 中登录可用的模型账号。"}
           </span>
         </div>
       ) : (
         <ul className="orca-list">
-          {usage.providers.map((provider) => (
+          {available.map((provider) => (
             <li key={provider.provider}>
               <ProviderCard provider={provider} />
             </li>

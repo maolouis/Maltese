@@ -4,10 +4,10 @@
 > 目标：把电脑上的 codex、claude、豆包等 agent **串起来**——统一探测、统一运行、串行流水线、在桌宠里看状态。
 > 背景结论见 [research-dify-langchain.md](research-dify-langchain.md)：不接 Dify/LangChain，走原生 CLI + 轻量编排；控制台设计见 [agent-console-design.md](agent-console-design.md)。
 >
-> 2026-12-04 起，Agent 页已替换为纯 `orca` CLI 只读监控（`src/plugins/orca-monitor`，T-15，见
-> [research-t15-orca-cli-plugin.md](research-t15-orca-cli-plugin.md)）。`src/AgentConsole.tsx` 与
-> `AgentConsole.css` 已随 QA 条件 C1 删除，不再被 `App.tsx` 引用（`App.tsx` 实测 `+2/-2`，净增 0）；
-> 下面的 Agent Hub 适配器代码仍在，供后续复用。
+> 2026-12-04 起，`orca` CLI 只读监控改为**独立插件** `orca-monitor`（`src/plugins/orca-monitor`，T-15，见
+> [research-t15-orca-cli-plugin.md](research-t15-orca-cli-plugin.md)），只在插件中心安装/启用后打开，
+> 不再占用 `App.tsx` 的 Agent 页；`App.tsx` 无 `OrcaMonitor` 引用。`src/AgentConsole.tsx` 与
+> `AgentConsole.css` 已随 QA 条件 C1 删除；下面的 Agent Hub 适配器代码仍在，供后续复用。
 
 ---
 

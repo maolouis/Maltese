@@ -181,7 +181,6 @@ import { formatTodoElapsed, getTodoElapsedMs } from "./todoTimer";
 import { DiaryTimeline, type DiaryEvent } from "./DiaryTimeline";
 import { ClipboardHistoryPanel } from "./ClipboardHistoryPanel";
 import { VideoPage } from "./VideoPage";
-import { OrcaMonitor } from "./plugins/orca-monitor/OrcaMonitor";
 import { AssistantPanel } from "./AssistantPanel";
 import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
@@ -229,7 +228,6 @@ type IslandPage =
   | "assistant"
   | "chat"
   | "video"
-  | "agent"
   | "onboarding";
 type PetAction = Exclude<PetState, "idle" | "listening" | "working" | "attention">;
 type TodoPageMode = "today" | "daily" | "archive" | "review";
@@ -1576,7 +1574,7 @@ export function IslandShell({
     if (!isExpanded) {
       return;
     }
-    const order: IslandPage[] = ["todo", "music", "clipboard", "assistant", "chat", "video", "agent"];
+    const order: IslandPage[] = ["todo", "music", "clipboard", "assistant", "chat", "video"];
     const handler = (event: KeyboardEvent) => {
       if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
         return;
@@ -2372,16 +2370,6 @@ export function IslandShell({
                   onPageChange("video");
                 }}
               >{t.island.plugins}</button>
-              <button
-                className={`island-tab ${page === "agent" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.agentHub.title}
-                aria-label={t.island.agentConsole}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("agent");
-                }}
-              >{t.island.agentConsole}</button>
               <button
                 className="island-tab"
                 type="button"
@@ -8022,7 +8010,6 @@ function IslandApp({
       "assistant",
       "video",
       "chat",
-      "agent",
       "onboarding",
     ];
     register<{ hovered?: boolean }>("maltese-bubble-hover", (payload) => {
@@ -8378,7 +8365,6 @@ function IslandApp({
         {page === "assistant" && <AssistantPanel onOpenSettingsWindow={openStandaloneSettings} />}
         {page === "video" && <VideoPage />}
         {page === "chat" && <PetChat />}
-        {page === "agent" && <OrcaMonitor />}
         {page === "onboarding" && (
           <OnboardingPanel
             onFinish={finishOnboarding}
