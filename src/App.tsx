@@ -5682,8 +5682,6 @@ function IslandApp({
   const lastProactiveChatAt = useRef(0);
   const modeRef = useRef(mode);
   modeRef.current = mode;
-  /** 展开态收到的评论气泡先暂存，等岛收起后再显示（点自检时面板必然是展开的）。 */
-  const pendingCommentBubbleRef = useRef<{ title: string; text: string } | null>(null);
   const mediaRef = useRef(mediaState);
   mediaRef.current = mediaState;
   // 状态模式用：上一次的情境、情境开始时间、上次说过的情境。
@@ -8085,12 +8083,8 @@ function IslandApp({
       const title = event.payload?.kind === "dry-run" || event.payload?.kind === "selftest"
         ? "小狗评论（预演）"
         : "小狗评论";
-      // 点自检时面板必然是展开态：先暂存，等岛收起后再弹气泡（否则展态永远不显示）。
-      if (mode === "expanded") {
-        pendingCommentBubbleRef.current = { title, text };
-        return;
-      }
-      // 评论是功能反馈，不受 bubbleOn 限制；展开态由面板行显示。
+      // 评论直接进 petBubbleQueue 的有序待播队列：展开态由队列暂停并保留全部 5 条，
+      // 岛收起后按到达顺序逐条弹出；不再用单槽 pendingCommentBubble 覆盖前一条。
       showCloudBubble(title, text, undefined, "pet", true, "video-comment");
     }).then((cleanup) => {
       if (cancelled) cleanup();
@@ -8101,14 +8095,6 @@ function IslandApp({
       unlisten?.();
     };
   }, [showCloudBubble, mode, isTucked, settings.bubbleOn]);
-  // 岛收起后补弹「暂存的评论气泡」。
-  useEffect(() => {
-    if (mode !== "collapsed") return;
-    const pending = pendingCommentBubbleRef.current;
-    if (!pending) return;
-    pendingCommentBubbleRef.current = null;
-    showCloudBubble(pending.title, pending.text, undefined, "pet", true, "video-comment");
-  }, [mode, showCloudBubble]);
   // 设置窗口里的「试一下联动」把主狗那句转给主窗口显示（预览可能从设置窗口点）。
   useEffect(() => {
     if (!isTauri()) return;
