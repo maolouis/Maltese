@@ -444,7 +444,7 @@ export default function SettingsWindow() {
             onChange={(nextFont) => update(key, nextFont)}
           />
         ))}
-        <p className="sw-hint">自动检测系统字体；聊天/气泡用桌宠字体。</p>
+        <p className="sw-hint">自动检测系统字体；聊天用桌宠字体。</p>
         <Switch label="点击时 Q 弹" checked={settings.clickSquash} onChange={(value) => update("clickSquash", value)} />
       </section>
 
