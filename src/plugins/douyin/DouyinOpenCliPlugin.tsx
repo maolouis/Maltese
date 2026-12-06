@@ -118,11 +118,11 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
     void refresh();
   }, [refresh]);
 
-  const runInstall = async (mode: "install" | "update") => {
+  const runInstall = async (mode: "install" | "update", confirmed: boolean) => {
     setBusy(mode);
     setError(null);
     try {
-      const result = await douyinApi.install();
+      const result = await douyinApi.install(confirmed);
       if (!result.installed) {
         setError("安装脚本执行完成，但没有找到 douyin-open-cli，请打开安装指南按手动方式安装。");
         return;
@@ -135,6 +135,16 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
     } finally {
       setBusy(null);
     }
+  };
+
+  const requestInstall = (mode: "install" | "update") => {
+    setConfirm({
+      title: mode === "update" ? "更新抖音 CLI？" : "安装抖音 CLI？",
+      message:
+        "将从抖音官方 CDN 下载 install.ps1，先用内置固定 SHA-256 校验脚本完整性，再用当前用户权限执行。来源不符或哈希不匹配会直接拒绝，不会运行脚本；需要手动安装时可先看安装指南。",
+      confirmLabel: mode === "update" ? "确认并更新" : "确认并安装",
+      action: () => runInstall(mode, true),
+    });
   };
 
   const checkUpdate = async () => {
@@ -381,7 +391,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
           <button
             type="button"
             className="douyin-button"
-            onClick={() => void runInstall("update")}
+            onClick={() => requestInstall("update")}
             disabled={busy === "update"}
           >
             {busy === "update" ? "更新中…" : "更新 CLI"}
@@ -409,7 +419,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
             <button
               type="button"
               className="douyin-button douyin-button--primary"
-              onClick={() => void runInstall("install")}
+              onClick={() => requestInstall("install")}
               disabled={busy === "install"}
             >
               {busy === "install" ? "正在安装…" : "安装 CLI"}
@@ -417,7 +427,9 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
             <button type="button" className="douyin-button douyin-button--ghost" onClick={openGuide}>
               查看安装指南
             </button>
-            <span className="douyin-muted">安装脚本从抖音官方 CDN 下载，约需几十秒。</span>
+            <span className="douyin-muted">
+              安装前会确认来源并校验脚本 SHA-256；来源或哈希不符时拒绝执行。
+            </span>
           </div>
         </section>
       )}
