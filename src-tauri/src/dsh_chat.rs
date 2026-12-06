@@ -8,7 +8,6 @@ use std::{
     collections::HashSet,
     io::Read,
     path::Path,
-    process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -286,29 +285,33 @@ fn run_once(
         retry,
         prompt: Some(prompt),
     };
-    let mut command = Command::new("cmd.exe");
-    command
-        .arg("/C")
-        .arg(cli)
-        // 启动器选项必须放在 profile 名之前；放到 headless 后面会被当成 app 参数。
-        .arg("--patch")
-        .arg(patch)
-        .arg("--profile")
-        .arg("headless")
-        .arg("--json");
-    if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
-        command.arg("--session-id").arg(session_id);
-    }
-    command
-        .arg(prompt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    let mut command = {
+        let mut args = vec![
+            "--patch".to_string(),
+            patch.display().to_string(),
+            "--profile".to_string(),
+            "headless".to_string(),
+            "--json".to_string(),
+        ];
+        if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
+            args.push("--session-id".to_string());
+            args.push(session_id.to_string());
+        }
+        args.push(prompt.to_string());
+        match dsh_diag::dsh_command(cli, &args) {
+            Ok(command) => command,
+            Err(error) => {
+                dsh_diag::log_run(
+                    &log_ctx,
+                    None,
+                    "DSH_BAD_ARGUMENT",
+                    run_started.elapsed().as_millis() as u64,
+                    "",
+                );
+                return Err(error);
+            }
+        }
+    };
 
     let mut child = match command.spawn() {
         Ok(child) => child,

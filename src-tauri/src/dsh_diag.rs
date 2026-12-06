@@ -3,6 +3,7 @@
 //! 约束（见 `docs/research-t19-dsh-backend.md`）：
 //! - 日志只记元数据：时间、requestId、exit code、错误码、耗时、session 是否存在、
 //!   stderr 前 4 行脱敏摘要；绝不记 prompt、记忆上下文、回复正文与密钥。
+//! - 诊断日志开关默认 `errors`（只记失败），可设 `off` 完全关闭；成功对话默认不落盘。
 //! - 路径统一用 `<data>` / `<home>` / `<appdata>` 占位，避免泄漏本机目录名。
 //! - 桌宠聊天与 Agent Hub 共用同一套 CLI 解析与凭据 patch，旧配置里裸
 //!   `dsh.cmd` 在读取时迁移为绝对路径并显式补 `--patch`，用户手动覆盖不动。
@@ -11,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -19,11 +19,85 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use crate::dsh_launcher::dsh_command;
+use crate::dsh_redact::{sanitize_line, stderr_lines, stderr_lines_for};
+
 pub(crate) const LOG_FILE: &str = "dsh-chat.log";
 pub(crate) const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SUMMARY_LINES: usize = 4;
-const MAX_LINE_CHARS: usize = 200;
+const LOG_MODE_ENV: &str = "MALTESE_DSH_DIAG_LOG";
+const SETTINGS_FILE: &str = "diagnostics.json";
+
+/// 诊断日志开关。默认 `Errors`：成功聊天不落盘，只有失败才留一条，
+/// 既能排障又不把日常对话写进磁盘。`Off` 完全不写，`All` 连成功也写。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DshLogMode {
+    Off,
+    #[default]
+    Errors,
+    All,
+}
+
+impl DshLogMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Errors => "errors",
+            Self::All => "all",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" | "never" => Some(Self::Off),
+            "errors" | "error" | "failures" | "failure" => Some(Self::Errors),
+            "all" | "on" | "1" | "true" | "always" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allows(self, code: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Errors => code != "DSH_OK",
+            Self::All => true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct DshLogSettings {
+    #[serde(default)]
+    mode: DshLogMode,
+}
+
+fn log_mode_path(root: &Path) -> PathBuf {
+    root.join("dsh-chat").join(SETTINGS_FILE)
+}
+
+/// 开关优先级：环境变量 > `<数据目录>\dsh-chat\diagnostics.json` > 默认 `errors`。
+fn log_mode(root: &Path) -> DshLogMode {
+    if let Ok(value) = std::env::var(LOG_MODE_ENV) {
+        if let Some(mode) = DshLogMode::parse(&value) {
+            return mode;
+        }
+    }
+    std::fs::read_to_string(log_mode_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DshLogSettings>(&raw).ok())
+        .map(|settings| settings.mode)
+        .unwrap_or_default()
+}
+
+fn write_log_mode(root: &Path, mode: DshLogMode) -> std::io::Result<()> {
+    let directory = root.join("dsh-chat");
+    std::fs::create_dir_all(&directory)?;
+    let text = serde_json::to_string_pretty(&DshLogSettings { mode })
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))?;
+    std::fs::write(directory.join(SETTINGS_FILE), format!("{text}\n"))
+}
 
 /// DSH 账号路由补丁：默认 `deepseek-official` 需要 `DEEPSEEK_API_KEY`，
 /// 没配过的机器会直接 `MISSING_CREDENTIAL`；这里改用桌面端登录后的账号路由。
@@ -178,10 +252,14 @@ pub(crate) fn log_run(
     stderr: &str,
 ) {
     let root = crate::paths::data_root();
+    let mode = log_mode(&root);
+    if !mode.allows(code) {
+        return;
+    }
     let entry = DshLogEntry {
         at: crate::usage::now_seconds(),
         kind: ctx.kind.to_string(),
-        request_id: log_request_id(ctx.request_id),
+        request_id: sanitize_line(&log_request_id(ctx.request_id), &root),
         exit_code,
         code: code.to_string(),
         duration_ms,
@@ -189,9 +267,18 @@ pub(crate) fn log_run(
         retry: ctx.retry,
         stderr: stderr_lines_for(stderr, &root, ctx.prompt),
     };
-    if let Err(error) = append_entry(&root, &entry) {
+    if let Err(error) = write_entry(&root, mode, &entry) {
         eprintln!("[dsh-diag] 写入诊断日志失败：{error}");
     }
+}
+
+/// 开关判定与写盘分开，单测可以传临时目录，不碰真实数据目录。
+fn write_entry(dir: &Path, mode: DshLogMode, entry: &DshLogEntry) -> std::io::Result<bool> {
+    if !mode.allows(&entry.code) {
+        return Ok(false);
+    }
+    append_entry(dir, entry)?;
+    Ok(true)
 }
 
 /// 追加写入（`dir` 显式传入，便于单测隔离，不碰真实数据目录）。
@@ -222,6 +309,27 @@ pub async fn dsh_clear_log() -> Result<(), String> {
     .map_err(|error| format!("清空 DSH 诊断日志线程失败：{error}"))?
 }
 
+/// 读取当前日志开关，供设置页显示。
+#[tauri::command]
+pub async fn dsh_log_mode() -> Result<String, String> {
+    Ok(log_mode(&crate::paths::data_root()).as_str().to_string())
+}
+
+/// 设置日志开关：`off` / `errors`（默认）/ `all`，写进数据目录的 settings。
+#[tauri::command]
+pub async fn dsh_set_log_mode(mode: String) -> Result<String, String> {
+    let parsed = DshLogMode::parse(&mode)
+        .ok_or_else(|| "DSH 日志开关只支持 off / errors / all。".to_string())?;
+    let root = crate::paths::data_root();
+    tauri::async_runtime::spawn_blocking(move || {
+        write_log_mode(&root, parsed)
+            .map(|_| parsed.as_str().to_string())
+            .map_err(|error| format!("无法保存 DSH 日志开关：{error}"))
+    })
+    .await
+    .map_err(|error| format!("保存 DSH 日志开关线程失败：{error}"))?
+}
+
 fn log_request_id(input: Option<&str>) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(value) = input.map(str::trim).filter(|value| !value.is_empty()) {
@@ -232,116 +340,6 @@ fn log_request_id(input: Option<&str>) -> String {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     format!("dsh-{millis}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
-}
-
-/// 把 stderr 压成最多 4 行脱敏摘要。
-pub(crate) fn stderr_lines(stderr: &str, root: &Path) -> Vec<String> {
-    stderr_lines_for(stderr, root, None)
-}
-
-/// 同上，并额外擦除 stderr 里意外回显的 prompt（只替换、不记录）。
-fn stderr_lines_for(stderr: &str, root: &Path, prompt: Option<&str>) -> Vec<String> {
-    let prompt = prompt
-        .map(str::trim)
-        .filter(|value| value.chars().count() >= 4);
-    stderr
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(MAX_SUMMARY_LINES)
-        .map(|line| match prompt {
-            Some(prompt) if line.contains(prompt) => {
-                sanitize_line(&line.replace(prompt, "<prompt>"), root)
-            }
-            _ => sanitize_line(line, root),
-        })
-        .collect()
-}
-
-/// 单行脱敏：去控制字符、路径占位、密钥打码、截断到 200 字。
-pub(crate) fn sanitize_line(raw: &str, root: &Path) -> String {
-    let mut text: String = raw
-        .replace(['\r', '\n'], " ")
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect();
-    for form in path_forms(root) {
-        if !form.is_empty() {
-            text = text.replace(&form, "<data>");
-        }
-    }
-    for (name, placeholder) in [
-        ("USERPROFILE", "<home>"),
-        ("LOCALAPPDATA", "<appdata>"),
-        ("APPDATA", "<appdata>"),
-        ("TEMP", "<temp>"),
-        ("TMP", "<temp>"),
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            for form in path_forms(Path::new(&value)) {
-                if !form.is_empty() {
-                    text = text.replace(&form, placeholder);
-                }
-            }
-        }
-    }
-    text = mask_secrets(&text);
-    let count = text.chars().count();
-    if count > MAX_LINE_CHARS {
-        text = text.chars().take(MAX_LINE_CHARS).collect::<String>() + "…";
-    }
-    text
-}
-
-fn path_forms(root: &Path) -> Vec<String> {
-    let native = root.display().to_string();
-    let slashed = native.replace('\\', "/");
-    let doubled = native.replace('\\', "\\\\");
-    let mut forms = vec![native];
-    if !slashed.is_empty() {
-        forms.push(slashed);
-    }
-    if !doubled.is_empty() {
-        forms.push(doubled);
-    }
-    forms
-}
-
-/// 打码 `sk-...`、`Bearer ...` 与 `DEEPSEEK_API_KEY=...`，避免密钥进日志。
-fn mask_secrets(text: &str) -> String {
-    let text = mask_runs_after(text, "sk-", "sk-***");
-    let text = mask_runs_after(&text, "Bearer ", "Bearer ***");
-    mask_assignment(&text, "DEEPSEEK_API_KEY=")
-}
-
-fn mask_runs_after(text: &str, marker: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(position) = rest.find(marker) {
-        out.push_str(&rest[..position]);
-        out.push_str(replacement);
-        let after = &rest[position + marker.len()..];
-        let keep = after
-            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
-            .unwrap_or(after.len());
-        rest = &after[keep..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn mask_assignment(text: &str, marker: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(position) = rest.find(marker) {
-        out.push_str(&rest[..position]);
-        out.push_str(marker);
-        out.push_str("***");
-        let after = &rest[position + marker.len()..];
-        let keep = after.find(char::is_whitespace).unwrap_or(after.len());
-        rest = &after[keep..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// 把 DSH 失败文本归类成稳定的 `DSH_*` 码（用于日志与自检，不改聊天文案）。
@@ -435,6 +433,7 @@ pub(crate) fn run_selftest() -> DshSelfTest {
     let version_run = capture(&cli, &["--version".to_string()], VERSION_TIMEOUT);
     let version = first_nonempty(&version_run.stdout)
         .or_else(|| first_nonempty(&version_run.stderr))
+        .map(|line| sanitize_line(&line, &root))
         .unwrap_or_default();
     summary.push(format!(
         "--version exit={:?} / {} ms",
@@ -551,8 +550,19 @@ struct Capture {
 /// 无流式需求的短命令捕获：并发读 stdout/stderr，带超时与 CREATE_NO_WINDOW。
 fn capture(cli: &Path, args: &[String], timeout: Duration) -> Capture {
     let started = Instant::now();
-    let mut command = dsh_command(cli);
-    command.args(args);
+    let mut command = match dsh_command(cli, args) {
+        Ok(command) => command,
+        Err(error) => {
+            return Capture {
+                exit: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(error),
+                duration_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -624,229 +634,6 @@ fn capture(cli: &Path, args: &[String], timeout: Duration) -> Capture {
     }
 }
 
-/// `.cmd/.bat` 走 `cmd.exe /C`，其余直接启动；统一隐藏窗口。
-fn dsh_command(cli: &Path) -> Command {
-    let extension = cli
-        .extension()
-        .map(|value| value.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let mut command = if extension == "cmd" || extension == "bat" {
-        let mut command = Command::new("cmd.exe");
-        command.arg("/C").arg(cli);
-        command
-    } else {
-        Command::new(cli)
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    command
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "maltese-dsh-diag-{tag}-{}-{}",
-            std::process::id(),
-            crate::usage::now_seconds()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("创建测试目录");
-        dir
-    }
-
-    #[test]
-    fn sanitizes_paths_secrets_and_long_lines() {
-        let root = Path::new(r"C:\Users\Someone\AppData\Local\Maltese\data");
-        let raw = format!(
-            "failed at {}\\dsh-chat\\headless-credentials.yml key=sk-abcdef1234567890 Bearer tok_ABC123456789 DEEPSEEK_API_KEY=plain-secret {}",
-            root.display(),
-            "x".repeat(400)
-        );
-        let line = sanitize_line(&raw, root);
-        assert!(!line.contains("Someone"), "用户目录不能进日志：{line}");
-        assert!(line.contains("<data>"), "数据目录应替换为占位：{line}");
-        assert!(!line.contains("sk-abcdef"), "sk- 密钥应打码：{line}");
-        assert!(
-            !line.contains("tok_ABC123456789"),
-            "Bearer token 应打码：{line}"
-        );
-        assert!(!line.contains("plain-secret"), "API key 应打码：{line}");
-        assert!(line.chars().count() <= MAX_LINE_CHARS + 1, "行长度应受限");
-    }
-
-    #[test]
-    fn stderr_summary_is_capped_to_four_sanitized_lines() {
-        let root = Path::new(r"E:\Maltese2\data");
-        let stderr = "dsh: MISSING_CREDENTIAL\r\n\nline2 E:\\Maltese2\\data\\dsh-chat\\x.yml\nline3\nline4\nline5\n";
-        let lines = stderr_lines(stderr, root);
-        assert_eq!(lines.len(), 4);
-        assert!(!lines.join(" ").contains(r"E:\Maltese2\data"));
-        assert!(lines[0].contains("MISSING_CREDENTIAL"));
-    }
-
-    #[test]
-    fn appends_one_sanitized_line_per_run() {
-        let dir = temp_dir("log");
-        let entry = DshLogEntry {
-            at: 1_700_000_000,
-            kind: "chat".into(),
-            request_id: "req-1".into(),
-            exit_code: Some(1),
-            code: "DSH_MISSING_CREDENTIAL".into(),
-            duration_ms: 1234,
-            session: true,
-            retry: false,
-            stderr: vec!["dsh: MISSING_CREDENTIAL".into()],
-        };
-        append_entry(&dir, &entry).expect("写入日志");
-        append_entry(&dir, &entry).expect("追加日志");
-        let raw = std::fs::read_to_string(dir.join(LOG_FILE)).expect("读取日志");
-        assert_eq!(raw.lines().count(), 2, "两次运行应各占一行");
-        assert!(raw.contains("\"requestId\":\"req-1\""));
-        assert!(raw.contains("\"code\":\"DSH_MISSING_CREDENTIAL\""));
-        assert!(!raw.contains("prompt"), "日志结构里不应有 prompt 字段");
-        assert!(!raw.contains("sk-"), "日志里不应出现密钥");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stderr_summary_redacts_echoed_prompt() {
-        let root = Path::new(r"E:\Maltese2\data");
-        let prompt = "【关于主人的记忆】他喜欢打羽毛球";
-        let stderr = format!("dsh: failed while reading {prompt} from argv");
-        let lines = stderr_lines_for(&stderr, root, Some(prompt));
-        assert_eq!(lines.len(), 1);
-        assert!(
-            !lines[0].contains("羽毛球"),
-            "prompt 正文不能进日志：{lines:?}"
-        );
-        assert!(lines[0].contains("<prompt>"));
-    }
-
-    #[test]
-    fn classifies_known_dsh_failures() {
-        assert_eq!(
-            classify_failure(Some(1), "dsh: MISSING_CREDENTIAL for deepseek-official"),
-            "DSH_MISSING_CREDENTIAL"
-        );
-        assert_eq!(
-            classify_failure(Some(1), "error: session \"abc\" does not exist"),
-            "DSH_SESSION_EXPIRED"
-        );
-        assert_eq!(
-            classify_failure(Some(1), "failed to read overlay: ENOENT: no such file"),
-            "DSH_PATCH_MISSING"
-        );
-        assert_eq!(
-            classify_failure(Some(1), "EPERM: operation not permitted, open cordis.yml"),
-            "DSH_PROFILE_UNWRITABLE"
-        );
-        assert_eq!(classify_failure(Some(7), "boom"), "DSH_EXIT_7");
-        assert_eq!(classify_failure(None, ""), "DSH_UNKNOWN");
-    }
-
-    #[test]
-    fn migrates_legacy_dsh_command_and_args_without_manual_override() {
-        let resolved = std::env::temp_dir().join("maltese-dsh-cli-test.cmd");
-        std::fs::write(&resolved, "").expect("写假 CLI");
-        let patch = Path::new(r"E:\Maltese2\data\dsh-chat\headless-credentials.yml");
-
-        // 旧配置：裸 dsh.cmd + 无 --patch → 绝对路径 + 显式 patch。
-        let mut command = "dsh.cmd".to_string();
-        let mut args = vec![
-            "--profile".to_string(),
-            "headless".to_string(),
-            "--json".to_string(),
-            "{{prompt}}".to_string(),
-        ];
-        assert!(apply_dsh_launcher(
-            &mut command,
-            &mut args,
-            &resolved,
-            patch
-        ));
-        assert_eq!(command, resolved.display().to_string());
-        assert_eq!(args[0], "--patch");
-        assert_eq!(Path::new(&args[1]), patch);
-        assert!(args.iter().any(|arg| arg == "--profile"));
-
-        // 用户手动覆盖的绝对路径：command 不动，只补缺失的 --patch。
-        let manual = r"D:\tools\my-dsh.cmd".to_string();
-        let mut command = manual.clone();
-        let mut args = vec!["--profile".to_string(), "headless".to_string()];
-        assert!(apply_dsh_launcher(
-            &mut command,
-            &mut args,
-            &resolved,
-            patch
-        ));
-        assert_eq!(command, manual);
-        assert_eq!(args[0], "--patch");
-
-        // 已有 --patch 时不重复插入。
-        let mut command = "dsh.cmd".to_string();
-        let mut args = vec![
-            "--patch".to_string(),
-            "old.yml".to_string(),
-            "--profile".to_string(),
-        ];
-        assert!(apply_dsh_launcher(
-            &mut command,
-            &mut args,
-            &resolved,
-            patch
-        ));
-        assert_eq!(args.iter().filter(|arg| *arg == "--patch").count(), 1);
-        let _ = std::fs::remove_file(&resolved);
-    }
-
-    #[test]
-    fn selftest_codes_pass_through_for_failure_and_success() {
-        // headless 自检：成功只认「退出 0 且有 final 文本」，其余按 DSH_* 码透传。
-        assert_eq!(
-            headless_status_code(Some(0), "", "{\"type\":\"final\",\"text\":\"在\"}"),
-            "DSH_OK"
-        );
-        assert_eq!(headless_status_code(Some(0), "", ""), "DSH_EMPTY_FINAL");
-        assert_eq!(
-            headless_status_code(Some(1), "dsh: MISSING_CREDENTIAL", ""),
-            "DSH_MISSING_CREDENTIAL"
-        );
-        assert_eq!(
-            headless_status_code(Some(1), "EPERM cordis.yml", ""),
-            "DSH_PROFILE_UNWRITABLE"
-        );
-        let failed = DshSelfTest {
-            ok: false,
-            version: "0.2.2-rc.5".into(),
-            duration_ms: 900,
-            code: classify_failure(Some(1), "dsh: MISSING_CREDENTIAL"),
-            summary: vec!["--version exit=Some(0)".into()],
-        };
-        assert_eq!(failed.code, "DSH_MISSING_CREDENTIAL");
-        assert!(!failed.ok);
-    }
-
-    /// 实机自检（手动触发，会消耗一次 DSH 模型调用）：
-    /// `cargo test --lib dsh_diag::tests::real_selftest_probe -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn real_selftest_probe() {
-        let result = run_selftest();
-        println!(
-            "selftest code={} ok={} version={} duration={}ms summary={:?}",
-            result.code, result.ok, result.version, result.duration_ms, result.summary
-        );
-        assert!(!result.code.is_empty());
-    }
-}
+#[path = "dsh_diag_tests.rs"]
+mod tests;

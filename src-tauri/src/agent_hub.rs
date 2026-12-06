@@ -886,6 +886,13 @@ fn build_command(
             args.insert(0, "--patch".to_string());
         }
     }
+    // DSH 不再走 Agent Hub 自己的 shim/cmd 分支：统一由 dsh_diag 的启动器构造，
+    // 参数与元字符校验和桌宠聊天、自检完全一致。
+    if spec.kind.eq_ignore_ascii_case("dsh") {
+        let mut command = crate::dsh_diag::dsh_command(resolved, &args)?;
+        apply_spec_environment(&mut command, spec)?;
+        return Ok((command, "DSH 统一启动器".to_string()));
+    }
     let extension = resolved
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
@@ -927,6 +934,11 @@ fn build_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_spec_environment(&mut command, spec)?;
+    Ok((command, launcher))
+}
+
+fn apply_spec_environment(command: &mut Command, spec: &AgentSpec) -> Result<(), String> {
     if let Some(cwd) = spec.cwd.as_deref().filter(|value| !value.trim().is_empty()) {
         let dir = PathBuf::from(cwd);
         if !dir.is_dir() {
@@ -937,7 +949,7 @@ fn build_command(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    Ok((command, launcher))
+    Ok(())
 }
 
 fn kill_process_tree(pid: u32) -> bool {
