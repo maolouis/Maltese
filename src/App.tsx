@@ -133,7 +133,7 @@ import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
 import { loadLocalChatConfig } from "./localChat";
-import { createPetBubbleQueue } from "./petBubbleQueue";
+import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
 import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import {
   buildPrompt as buildProactivePrompt,
@@ -5479,7 +5479,7 @@ function IslandApp({
     page,
   };
 
-  const applyPetOverlay = useCallback((next: PetOverlay | null) => {
+  const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
     const current = petOverlayRef.current;
     overlayGenerationRef.current = Math.max(Date.now(), overlayGenerationRef.current + 1);
     const generation = overlayGenerationRef.current;
@@ -5495,7 +5495,7 @@ function IslandApp({
           mode: next.mode,
           title: next.title ?? null,
           body: next.body ?? null,
-          ttlMs: next.mode === "cloud" ? meta.bubbleDurationMs : null,
+          ttlMs: nativeBubbleTtl(next.mode, ttlMs, meta.bubbleDurationMs),
           image: next.image ?? null,
           bubbleKind: next.bubbleKind ?? null,
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
@@ -5541,7 +5541,7 @@ function IslandApp({
     bubbleQueueRef.current = createPetBubbleQueue({
       show: (item) => {
         if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
-        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action });
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action }, item.remainingMs ?? item.ttlMs);
       },
       hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
       reveal: revealIsland,
