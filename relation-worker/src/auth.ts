@@ -204,6 +204,33 @@ interface RegistrationPlan {
   inviteCodeHash: string;
 }
 
+async function reserveAccountSlot(
+  db: D1DatabaseLike,
+  plan: RegistrationPlan,
+  input: { invite_code: string; device_name: string; display_name: string; recovery_code_hash?: string },
+  now: number,
+): Promise<boolean> {
+  // 关键：计数与插入必须在同一条写语句里完成，不能 count-then-insert。
+  // SQLite/D1 的写事务会把并发注册串行化，第 21 个会因 WHERE 不成立而插入 0 行。
+  const result = await db
+    .prepare(
+      `INSERT INTO accounts
+         (account_id, display_name, invite_code_hash, recovery_code_hash, status, created_at, revoked_at)
+       SELECT ?, ?, ?, ?, 'active', ?, NULL
+        WHERE (SELECT COUNT(*) FROM accounts) < ?`,
+    )
+    .bind(
+      plan.accountId,
+      input.display_name,
+      plan.inviteCodeHash,
+      input.recovery_code_hash ?? null,
+      now,
+      MAX_ACCOUNTS,
+    )
+    .run();
+  return changedRows(result) === 1;
+}
+
 async function insertRegistration(
   db: D1DatabaseLike,
   plan: RegistrationPlan,
@@ -214,19 +241,6 @@ async function insertRegistration(
   const platform = detectPlatform(request);
   const appVersion = sanitizeAppVersion(request);
   const statements: D1PreparedStatementLike[] = [
-    db
-      .prepare(
-        `INSERT INTO accounts
-           (account_id, display_name, invite_code_hash, recovery_code_hash, status, created_at, revoked_at)
-         VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
-      )
-      .bind(
-        plan.accountId,
-        input.display_name,
-        plan.inviteCodeHash,
-        input.recovery_code_hash ?? null,
-        now,
-      ),
     db
       .prepare(
         `INSERT INTO devices
@@ -294,13 +308,12 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
 
   const now = nowSeconds();
   const codeHash = await sha256Hex(parsed.value.invite_code);
-  const accountCountRow = await db
-    .prepare("SELECT COUNT(*) AS total FROM accounts")
-    .first<{ total: number | string }>();
-  const accountCount = Number(accountCountRow?.total ?? 0);
-  if (accountCount >= MAX_ACCOUNTS) {
-    return errorResponse(403, "account_limit_reached", `M1 内部邀请制最多 ${MAX_ACCOUNTS} 个账号`);
-  }
+  // 只用于判断是否为库中首个账号（bootstrap 引导码）；上限闸门不在这里做，
+  // 避免 count-then-insert 的竞态。
+  const existingAccount = await db
+    .prepare("SELECT 1 AS found FROM accounts LIMIT 1")
+    .first<{ found: number }>();
+  const isFirstAccount = !existingAccount;
 
   const invite = await db
     .prepare(
@@ -329,7 +342,7 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
     inviterAccountId = invite.inviter_account_id;
   } else {
     const bootstrap = ctx.env.BOOTSTRAP_INVITE_CODE?.trim();
-    if (accountCount === 0 && bootstrap) {
+    if (isFirstAccount && bootstrap) {
       const bootstrapHash = await sha256Hex(bootstrap);
       if (bootstrapHash === codeHash) {
         isBootstrap = true;
@@ -356,8 +369,34 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
   };
 
   try {
+    const reserved = await reserveAccountSlot(db, plan, parsed.value, now);
+    if (!reserved) {
+      // 满额时如果同一邀请码已被并发请求用掉，优先按重放返回 409。
+      const used = await db
+        .prepare("SELECT used_at FROM relation_invites WHERE code_hash = ? LIMIT 1")
+        .bind(codeHash)
+        .first<{ used_at: number | null }>();
+      if (used && used.used_at !== null) {
+        return errorResponse(409, "invite_replayed", "该邀请码已被使用");
+      }
+      return errorResponse(403, "account_limit_reached", `M1 内部邀请制最多 ${MAX_ACCOUNTS} 个账号`);
+    }
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      return errorResponse(409, "invite_replayed", "该邀请码已被使用");
+    }
+    return errorResponse(500, "internal_error", "账号预留失败");
+  }
+
+  try {
     await insertRegistration(db, plan, parsed.value, ctx.request, now);
   } catch (error) {
+    // 预留成功但后续设备/关系写入失败：回滚账号槽位，避免占位。
+    await db
+      .prepare("DELETE FROM accounts WHERE account_id = ?")
+      .bind(plan.accountId)
+      .run()
+      .catch(() => undefined);
     if (isUniqueViolation(error)) {
       return errorResponse(409, "invite_replayed", "该邀请码已被使用");
     }

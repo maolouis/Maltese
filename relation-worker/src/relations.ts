@@ -104,17 +104,6 @@ export async function handleRelationInvite(ctx: RouteContext): Promise<Response>
 
   const now = nowSeconds();
   const windowStart = now - INVITE_WINDOW_SECONDS;
-  const windowRow = await db
-    .prepare("SELECT COUNT(*) AS total FROM relation_invites WHERE inviter_account_id = ? AND created_at > ?")
-    .bind(auth.account_id, windowStart)
-    .first<{ total: number | string }>();
-  const recent = Number(windowRow?.total ?? 0);
-  if (recent >= INVITE_WINDOW_LIMIT) {
-    return errorResponse(429, "rate_limited", "邀请码生成过于频繁", {
-      retry_after_seconds: INVITE_WINDOW_SECONDS,
-    });
-  }
-
   const expiresAt = now + INVITE_TTL_SECONDS;
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const code = generateInviteCode();
@@ -125,14 +114,34 @@ export async function handleRelationInvite(ctx: RouteContext): Promise<Response>
       .first<{ found: number }>();
     if (exists) continue;
     try {
-      await db
+      // 关键：配额计数与插入在同一条写语句里，10 个并发只会成功 5 个；
+      // 先 count 再 insert 会让并发请求都看到旧计数。
+      const inserted = await db
         .prepare(
           `INSERT INTO relation_invites
              (invite_id, inviter_account_id, code_hash, expires_at, used_at, created_at)
-           VALUES (?, ?, ?, ?, NULL, ?)`,
+           SELECT ?, ?, ?, ?, NULL, ?
+            WHERE (
+              SELECT COUNT(*) FROM relation_invites
+               WHERE inviter_account_id = ? AND created_at > ?
+            ) < ?`,
         )
-        .bind(crypto.randomUUID(), auth.account_id, codeHash, expiresAt, now)
+        .bind(
+          crypto.randomUUID(),
+          auth.account_id,
+          codeHash,
+          expiresAt,
+          now,
+          auth.account_id,
+          windowStart,
+          INVITE_WINDOW_LIMIT,
+        )
         .run();
+      if (changedRows(inserted) === 0) {
+        return errorResponse(429, "rate_limited", "邀请码生成过于频繁", {
+          retry_after_seconds: INVITE_WINDOW_SECONDS,
+        });
+      }
       const payload: RelationInviteResponse = { code, expires_at: expiresAt };
       return json(payload);
     } catch (error) {

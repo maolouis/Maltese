@@ -23,7 +23,8 @@ Maltese 2.0.9 关系插件的独立服务端，**与主应用完全解耦**：�
 
 - **首个账号**：`BOOTSTRAP_INVITE_CODE` 环境变量（8 位数字，建议用 `wrangler secret` 注入）。只在库中账号数为 0 时生效；之后自动失效。
 - **后续账号**：任一已注册账号调用 `POST /v1/relations/invite` 生成 8 位码；未注册者用该码调用 `POST /v1/auth/register`，注册成功即与该邀请人建立 `active` 关系。已注册账号之间走 `POST /v1/relations/accept`。
-- **20 账号硬上限**：应用层在注册路径拒绝第 21 个账号（`403 account_limit_reached`）。
+- **20 账号硬上限**：注册用 `INSERT ... SELECT ... WHERE COUNT < 20` 原子预留账号槽位，第 21 个插入 0 行并返回 `403 account_limit_reached`；不再 count-then-insert。
+- **邀请码限流**：同样用单条 `INSERT ... SELECT ... WHERE COUNT < 5` 原子占用配额，并发只放行 5 个。
 - **令牌**：`device_token` / `refresh_token` 均为 256-bit 随机值，D1 **只存 SHA-256**；明文只在注册/刷新响应里出现一次。refresh 轮换 `device_token`，旧 token 立即 401。
 - **恢复码**：客户端本地生成 24 字符 Crockford Base32，只把 SHA-256 哈希随注册请求上传（`recovery_code_hash`）；服务端不存明文。M1 没有恢复端点，UI 必须一次性警示。
 - **邀请码**：哈希入库、10 分钟过期、一次性；重放 409、过期/自己接受/已存在关系 403。

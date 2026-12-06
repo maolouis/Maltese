@@ -28,7 +28,7 @@
 | `tests/support/sqlite-d1.ts` | `node:sqlite` 实现的 D1 适配层（batch 事务 / 外键） |
 | `tests/support/m1-harness.ts` | 内存库 + migration + 请求夹具 |
 | `tests/m1-auth.test.ts` | 9 例：注册/双 token/refresh/上限/CORS/限流等 |
-| `tests/m1-relations.test.ts` | 11 例：邀请/过期/重放/解绑/列表等 |
+| `tests/m1-relations.test.ts` | 13 例：邀请/过期/重放/解绑/列表 + 2 条并发配额 |
 | `README.md` | 更新为 M1 端点、注册口径、测试与部署前置 |
 
 ### 客户端（`src/plugins/relation/`）
@@ -64,10 +64,16 @@
 
 1. **Token 不落明文**：`device_token_hash` / `refresh_token_hash` 都是 64 位 SHA-256；鉴权按哈希查询，refresh 只轮换 device token（契约响应只有 `device_token`，`refresh_token` 保留）。
 2. **邀请码一次性**：先在 `relation_invites` 查未使用且未过期，`accept` 用 `UPDATE ... WHERE used_at IS NULL` 条件更新，`changes=1` 才继续插入关系；并发重放由条件更新 + `relations UNIQUE(account_lo, account_hi)` 双重兜底。
-3. **20 账号上限**：注册路径 `COUNT(*)` 后拒绝第 21 个，返回 403；不依赖数据库自增。
-4. **解绑语义**：关系行置 `revoked`，不物理删除；`DELETE` 重复调用、再次 `accept` 同一对账号都返回 403 `relation_revoked`。
-5. **CORS**：桌面 WebView 与 Worker 不同源，`/v1/*` 支持 `OPTIONS` 预检（204）且所有 JSON 响应带 `access-control-allow-origin: *`；不用 Cookie。
-6. **本机 D1**：`workerd` 在本机无法启动（M0 §10.2），集成测试改用 `node:sqlite` 实现的 `D1DatabaseLike`，在同一 SQLite 引擎上真实跑表约束、事务和 CRUD；生产代码只依赖接口，远端 `wrangler.toml` / migration 未改。
+3. **20 账号上限（原子配额）**：注册不再 `COUNT(*)` 后再插入。账号行用
+   `INSERT ... SELECT ... WHERE (SELECT COUNT(*) FROM accounts) < 20` 一条写语句完成
+   “条件计数 + 插入”，并发写由 SQLite/D1 串行化；第 21 个插入 0 行，返回 403。
+   账号槽位预留成功后再写设备/关系；若后者失败则删除预留账号，避免占位。
+4. **邀请码限流（原子配额）**：每账号 10 分钟 5 次的计数与 `INSERT` 合并为
+   `INSERT ... SELECT ... WHERE (SELECT COUNT(*) ...) < 5`；并发 10 个请求只成功 5 个，
+   其余 429，不再出现 check-then-insert 全过。
+5. **解绑语义**：关系行置 `revoked`，不物理删除；`DELETE` 重复调用、再次 `accept` 同一对账号都返回 403 `relation_revoked`。
+6. **CORS**：桌面 WebView 与 Worker 不同源，`/v1/*` 支持 `OPTIONS` 预检（204）且所有 JSON 响应带 `access-control-allow-origin: *`；不用 Cookie。
+7. **本机 D1**：`workerd` 在本机无法启动（M0 §10.2），集成测试改用 `node:sqlite` 实现的 `D1DatabaseLike`，在同一 SQLite 引擎上真实跑表约束、事务和 CRUD；生产代码只依赖接口，远端 `wrangler.toml` / migration 未改。
 
 ## 5. 验证结果
 
@@ -81,8 +87,8 @@ Vite 打包：✓ built in 2.95s（outDir=E:\temp\t31-m1-dist，已清理）
     0.28.2 副本（F:\temp\dev9-build-gate）经 ESBUILD_BINARY_PATH 绕过，产物未进仓库。
 
 node scripts/run-tests.mjs
-ℹ tests 105
-ℹ pass 105
+ℹ tests 107
+ℹ pass 107
 ℹ fail 0
 ℹ duration_ms ≈ 268ms
 ```
@@ -92,6 +98,8 @@ node scripts/run-tests.mjs
 - 注册返回双 token；`refresh` 后旧 device token 401、新 token 可用。
 - 邀请码 10 分钟过期；重复使用 409 `invite_replayed`；解绑后再解绑 403 `relation_revoked`；跨关系删除 403。
 - 第 21 个账号被拒（`account_limit_reached`）。
+- **并发 P1**：19 账号 + 2 个并发注册 → 1 个 200 + 1 个 403，最终恰好 20，不落库第 21 个。
+- **并发 P2**：同一账号 10 个并发邀请码请求 → 5 个 200 + 5 个 429，D1 只落 5 行。
 - 不存在 `/v1/groups` 等群聊端点（404）；schema 仍为 8 表。
 - CORS 预检 204、响应带 allow-origin。
 - 请求体白名单：未知字段 400、敏感字段 400。
@@ -122,3 +130,18 @@ cd E:\Maltese\Maltese\t31-m1-auth-relations\relation-worker
 cd E:\Maltese\Maltese\t31-m1-auth-relations
 & E:\node.js\node.exe node_modules\typescript\bin\tsc -p tsconfig.json
 ```
+
+## 9. QA Gate 1 返工记录（2026-12-06）
+
+QA 结论 FAIL：1 项 P1（19 账号 + 2 并发注册均 200，最终 21 账号）与 1 项 P2
+（同账号 10 个并发邀请码请求全部 200）。
+
+- **根因**：`register` 与 `relations/invite` 都是 check-then-insert，并发请求在
+  `await` 之间都读到旧计数。
+- **P1 修复**：账号槽位改为单条 `INSERT ... SELECT ... WHERE COUNT < 20` 条件插入；
+  插入 0 行即 403 `account_limit_reached`；设备/关系写入失败时删除预留账号。
+- **P2 修复**：邀请码配额改为单条 `INSERT ... SELECT ... WHERE COUNT < 5`；0 行即 429；
+  唯一码冲突仍重试。
+- **回归**：新增 2 条并发集成测试，全量 107/107 pass；worker tsc、前端 tsc 0 error。
+- **测试有效性回放**：临时恢复 `7fe74e5` 的旧 `auth.ts`/`relations.ts` 后跑新用例，
+  两个并发用例正好失败（P1 得到 `200,200`；P2 得到 10 个 200）；恢复修复后 107/107 pass。

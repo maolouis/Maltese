@@ -187,6 +187,28 @@ test("每账号每 10 分钟最多 5 次邀请，第 6 次 429", async () => {
   assert.ok((body.error.retry_after_seconds ?? 0) > 0);
 });
 
+test("邀请码限流并发：10 个并发请求最多 5 个 200", async () => {
+  const { d1, env } = setupEnv();
+  const a = await register(env, BOOTSTRAP_CODE, "A");
+  const responses = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      call(env, "/v1/relations/invite", {
+        method: "POST",
+        headers: jsonHeaders(a.device_token),
+        body: "{}",
+      }),
+    ),
+  );
+  const statuses = responses.map((response) => response.status);
+  assert.equal(statuses.filter((status) => status === 200).length, 5, `并发结果：${statuses.join(",")}`);
+  assert.equal(statuses.filter((status) => status === 429).length, 5, `并发结果：${statuses.join(",")}`);
+  assert.equal(
+    Number(d1.scalar<number>("SELECT COUNT(*) FROM relation_invites WHERE inviter_account_id = ?", a.account_id)),
+    5,
+    "并发下只能落库 5 个邀请码",
+  );
+});
+
 test("邀请/接受请求收紧：未知字段 400、邀请码格式 400、relation id 非法 400", async () => {
   const { env } = setupEnv();
   const a = await register(env, BOOTSTRAP_CODE, "A");
@@ -252,6 +274,38 @@ test("20 账号硬上限：第 21 个账号注册被拒绝且不落库", async (
   await assertStatus(response, 403, "21st account");
   assert.equal((await errorBody(response)).error.code, "account_limit_reached");
   assert.equal(countAccounts(d1), 20);
+});
+
+test("20 账号并发上限：19 账号 + 2 并发注册 → 1 个 200 + 1 个 403，最终 20", async () => {
+  const { d1, env } = setupEnv();
+  const accounts: Account[] = [await register(env, BOOTSTRAP_CODE, "账号 1", "10.3.0.1")];
+  for (let index = 2; index <= 19; index += 1) {
+    const previous = accounts[index - 2];
+    assert.ok(previous, "previous account");
+    const code = await invite(env, previous);
+    accounts.push(await register(env, code.code, `账号 ${index}`, `10.3.0.${index}`));
+  }
+  assert.equal(countAccounts(d1), 19);
+
+  const inviteA = await invite(env, accounts[17]!);
+  const inviteB = await invite(env, accounts[18]!);
+  const registerWith = (code: string, ip: string, name: string) =>
+    call(env, "/v1/auth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+      body: JSON.stringify({ invite_code: code, device_name: name }),
+    });
+  const responses = await Promise.all([
+    registerWith(inviteA.code, "10.3.1.1", "并发账号 A"),
+    registerWith(inviteB.code, "10.3.1.2", "并发账号 B"),
+  ]);
+  const statuses = responses.map((response) => response.status).sort((left, right) => left - right);
+  assert.deepEqual(statuses, [200, 403], `并发注册结果：${statuses.join(",")}`);
+
+  const denied = responses.find((response) => response.status === 403);
+  assert.ok(denied, "应有一个 403");
+  assert.equal((await errorBody(denied)).error.code, "account_limit_reached");
+  assert.equal(countAccounts(d1), 20, "最终只能有 20 个账号，不能落库第 21 个");
 });
 
 test("2.0.9 不含群聊：群聊路径全部 404", async () => {
