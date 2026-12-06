@@ -84,6 +84,8 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - Agent 页直接读本机 `orca` CLI 的只读 JSON：待审批（仅 `needs_you` 的 `items[]`）、运行中会话与
   模型额度；点击只回到工作区/终端级，审批条目仅在本页高亮。边界与实测口径见
   [docs/research-t15-orca-cli-plugin.md](docs/research-t15-orca-cli-plugin.md)。
+- T-15 追加的桌宠气泡会提醒待审批、待回复提问和任务完成/失败；点气泡打开对应会话或监控页，
+  同一稳定 id 不重复弹，重启不补播。见 [docs/t15-orca-bubble.md](docs/t15-orca-bubble.md)。
 
 ## 文档入口
 

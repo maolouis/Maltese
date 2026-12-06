@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createPetBubbleQueue } from "../src/petBubbleQueue.ts";
+import { createPetBubbleQueue, nativeBubbleTtl } from "../src/petBubbleQueue.ts";
 
 // T-34 单测：串行、流式原地更新、高优不吞低优、门控策略、诊断日志。
 // 用可控的假时钟驱动 TTL / 过渡间隔，不依赖真实等待。
@@ -290,4 +291,15 @@ test("外部 dismiss 先收起原生窗口，再消费当前并推进下一条",
   assert.equal(hidden.length, 1);
   clock.advance(60);
   assert.deepEqual(bodies(shown), ["第一条", "第二条"]);
+});
+
+test("原生气泡 TTL 使用队列 item.ttlMs，9s 不被 6s 默认覆盖", () => {
+  assert.equal(nativeBubbleTtl("cloud", 9_000, 6_000), 9_000);
+  assert.equal(nativeBubbleTtl("cloud", undefined, 6_000), 6_000);
+  assert.equal(nativeBubbleTtl("hover", 9_000, 6_000), null);
+
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /nativeBubbleTtl\(next\.mode, ttlMs, meta\.bubbleDurationMs\)/);
+  assert.match(app, /applyPetOverlay\(\{[^;]*?\}, item\.remainingMs \?\? item\.ttlMs\)/);
+  assert.doesNotMatch(app, /ttlMs: next\.mode === "cloud" \? meta\.bubbleDurationMs : null/);
 });

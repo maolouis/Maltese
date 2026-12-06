@@ -21,6 +21,15 @@ export type BubblePriority = "high" | "normal";
 export type BubbleKind = "pet" | "system";
 export type BubbleMode = "collapsed" | "expanded" | string;
 
+/** 原生气泡窗 TTL：只对云朵生效；显式 TTL 优先，缺省才回落到设置默认值。 */
+export function nativeBubbleTtl(
+  mode: "hover" | "cloud",
+  ttlMs: number | undefined,
+  fallbackMs: number,
+): number | null {
+  return mode === "cloud" ? Math.max(400, ttlMs ?? fallbackMs) : null;
+}
+
 /** 点击动作元数据：T-15 审批气泡等后续场景可直接复用。 */
 export interface BubbleAction {
   kind: string;

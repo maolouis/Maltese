@@ -9,8 +9,8 @@
 use crate::orca_cli_data::{
     agents_truncated, error_health, mark_unreachable_bots, missing_cli_snapshot, parallel_map,
     parse_bot_names, parse_health, parse_rate_limits, parse_terminals, parse_working_agents,
-    parse_worktrees, scan_approvals, truncate_text, unreachable_bot_count, CliError, OrcaApprovals,
-    OrcaRunning, OrcaSnapshot, OrcaTerminal, OrcaUsage,
+    parse_worktrees, scan_approvals, truncate_text, unreachable_bot_count, CliError,
+    OrcaApprovals, OrcaRunning, OrcaSnapshot, OrcaTerminal, OrcaUsage,
 };
 use serde_json::Value;
 use std::{
@@ -297,6 +297,12 @@ pub fn is_allowed_action_args(args: &[&str]) -> bool {
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
         }
         ["open"] | ["open", "--json"] => true,
+        ["bot", "chats", "open", chat, "--bot", bot, "--focus", "--json"] => {
+            !chat.trim().is_empty()
+                && !chat.starts_with('-')
+                && !bot.trim().is_empty()
+                && !bot.starts_with('-')
+        }
         _ => false,
     }
 }
@@ -335,7 +341,7 @@ fn run_jobs(
     output
 }
 
-fn describe_error(label: &str, error: &CliError) -> String {
+pub(crate) fn describe_error(label: &str, error: &CliError) -> String {
     format!("{label}: {}", error.code)
 }
 
@@ -600,6 +606,7 @@ pub async fn orca_snapshot(refresh: Option<bool>) -> Result<OrcaSnapshot, String
         .await
         .map_err(|error| format!("读取 Orca 快照失败：{error}"))?
 }
+
 
 #[tauri::command]
 pub async fn orca_switch_terminal(handle: String) -> Result<(), String> {

@@ -133,7 +133,8 @@ import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
 import { loadLocalChatConfig } from "./localChat";
-import { createPetBubbleQueue } from "./petBubbleQueue";
+import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
+import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
@@ -217,6 +218,10 @@ type PetOverlay = {
   image?: string;
   todoTitle?: string;
   bubbleKind?: "pet" | "system";
+  action?: {
+    kind: string;
+    payload?: Record<string, unknown>;
+  };
 };
 
 type IslandPage =
@@ -5462,7 +5467,7 @@ function IslandApp({
     page,
   };
 
-  const applyPetOverlay = useCallback((next: PetOverlay | null) => {
+  const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
     const current = petOverlayRef.current;
     overlayGenerationRef.current = Math.max(Date.now(), overlayGenerationRef.current + 1);
     const generation = overlayGenerationRef.current;
@@ -5478,11 +5483,12 @@ function IslandApp({
           mode: next.mode,
           title: next.title ?? null,
           body: next.body ?? null,
-          ttlMs: next.mode === "cloud" ? meta.bubbleDurationMs : null,
+          ttlMs: nativeBubbleTtl(next.mode, ttlMs, meta.bubbleDurationMs),
           image: next.image ?? null,
           bubbleKind: next.bubbleKind ?? null,
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
+          action: next.action ?? null,
         }).catch(() => undefined);
       } else {
         void invoke("hide_pet_bubble").catch(() => undefined);
@@ -5523,7 +5529,7 @@ function IslandApp({
     bubbleQueueRef.current = createPetBubbleQueue({
       show: (item) => {
         if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
-        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind });
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action }, item.remainingMs ?? item.ttlMs);
       },
       hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
       reveal: revealIsland,
@@ -6381,6 +6387,12 @@ function IslandApp({
       }, 60);
     }
   }, [clearPetOverlayForPage, mode]);
+
+  // T-15：Orca 关注消息接入气泡队列（实现收在 useOrcaBubbleNotifications）。
+  // 纯插件形态没有 Agent 页，缺少会话定位时回退到打开 orca-monitor 插件窗口。
+  useOrcaBubbleNotifications(bubbleQueue, () => {
+    void invoke("open_plugin_window", { id: "orca-monitor" }).catch(() => undefined);
+  });
 
   // 快捷面板只有一个系统级热键：打开整个快捷方式面板，而不是逐个启动应用。
   useEffect(() => {
