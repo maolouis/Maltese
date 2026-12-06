@@ -15,7 +15,7 @@ import {
   setupEnv,
 } from "./support/m1-harness.ts";
 
-test("GET /health 进入 M2 并列出 M1/M2 端点", async () => {
+test("GET /health 进入 M3 并列出账号/关系/提醒端点", async () => {
   const { env } = setupEnv();
   const response = await call(env, "/health");
   await assertStatus(response, 200, "health");
@@ -24,7 +24,7 @@ test("GET /health 进入 M2 并列出 M1/M2 端点", async () => {
     auth: { registration: string; max_accounts: number };
     implemented: string[];
   };
-  assert.equal(body.stage, "M2");
+  assert.equal(body.stage, "M3");
   assert.equal(body.auth.registration, "invite-only");
   assert.equal(body.auth.max_accounts, 20);
   for (const endpoint of [
