@@ -54,7 +54,6 @@ type PetChatViewProps = {
   modelLoading: boolean;
   sendQueue: string[];
   queueing: boolean;
-  thinkingLabel: string;
   stopGeneration: () => void;
   stateNotices: string[];
   error: string | null;
@@ -97,7 +96,6 @@ export function PetChatView({
   modelLoading,
   sendQueue,
   queueing,
-  thinkingLabel,
   stopGeneration,
   stateNotices,
   error,
@@ -366,7 +364,7 @@ export function PetChatView({
         )}
         {busy && thinkingOn && waitSeconds >= 3 && !streamingReasoning && (
           <p className="pet-chat__hint">
-            思考深度：{thinkingLabel}，模型在推理；深度越大首字越慢，可在设置里调到「关」或「浅」加快回复。
+            思考中：深度越大首字越慢，可在设置调低。
           </p>
         )}
         {/* 状态阈值跨越的灰色小字：不写进消息、不发给模型 */}

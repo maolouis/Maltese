@@ -298,8 +298,8 @@ export function LocalChatSettings({
             </div>
               <p className="local-chat-settings__hint">
                 {config.thinkingDepth === "off"
-                  ? "当前：关 —— 不推理，回复最快。"
-                  : `当前：${THINKING_DEPTHS.find((item) => item.value === config.thinkingDepth)?.label ?? "标准"} —— 先推理再回答；等待时聊天里显示「小狗正在思考…（Ns）」。`}
+                  ? "当前：关，不推理，最快。"
+                  : `当前：${THINKING_DEPTHS.find((item) => item.value === config.thinkingDepth)?.label ?? "标准"}，先推理再回答。`}
               </p>
             <div className="local-chat-settings__row">
               <span>记忆深度</span>
@@ -351,10 +351,10 @@ export function LocalChatSettings({
                   setWatchMemoryEnabled(next);
                 }}
               />
-              把看过的视频写进记忆（只记强兴趣/看较久的）
+              把看过的视频写进记忆（强兴趣/久看）
             </label>
             <p className="local-chat-settings__hint">
-              普通：最多注入约 70 token（事实 5 条 + 最近摘要）；深入：约 300 token。清空只删摘要与事实，不删聊天记录。
+              普通约 70 token；深入约 300；清空不删聊天。
             </p>
             <label className="local-chat-settings__check">
               <input
@@ -370,7 +370,7 @@ export function LocalChatSettings({
                 checked={config.showThinking}
                 onChange={(event) => update({ showThinking: event.currentTarget.checked })}
               />
-              <span>展示思考过程（默认折叠，可点开）</span>
+              <span>展示思考过程（默认折叠）</span>
             </label>
             <p className="local-chat-settings__hint">{t.chat.modelVision}</p>
           </fieldset>

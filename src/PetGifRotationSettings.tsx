@@ -539,7 +539,7 @@ export function PetGifRotationSettings() {
         <div>
           <h2>{t.petGifs.title}</h2>
           <p className="pet-gif-settings__subtitle">
-            {t.petGifs.subtitle} · {t.petGifs.characterLabel(PET_CHARACTER_LABELS[character])}
+            {t.petGifs.subtitle}
           </p>
         </div>
         <div className="pet-gif-settings__head-actions">
@@ -620,7 +620,6 @@ export function PetGifRotationSettings() {
             <p className="pet-gif-settings__library-line">
               {t.petGifs.librarySampled(Math.min(PET_ROTATION_FRAMES_PER_STATE, availableItems.length), availableItems.length)}
             </p>
-            <p className="pet-gif-settings__library-line">{t.petGifs.librarySharedOnly}</p>
           </div>
 
           {error && <p className="pet-gif-settings__error">{error}</p>}
