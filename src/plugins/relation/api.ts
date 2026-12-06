@@ -1,5 +1,6 @@
 // 关系插件的 M1 客户端：只做账号与 1:1 关系管理，不做聊天。
 // 服务端契约见 relation-worker/src/contracts.ts（2.0.9 冻结 v1）。
+import type { ReminderConfig } from "./reminders";
 
 const BASE_KEY = "maltese-relation:base-url";
 const SESSION_KEY = "maltese-relation:session";
@@ -245,6 +246,24 @@ export class RelationApi {
   async revoke(relationId: string): Promise<{ relation_id: string; status: string }> {
     return this.request<{ relation_id: string; status: string }>(
       `/v1/relations/${encodeURIComponent(relationId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  async listReminders(): Promise<ReminderConfig[]> {
+    return this.request<ReminderConfig[]>("/v1/reminders", { method: "GET" });
+  }
+
+  async putReminder(config: ReminderConfig): Promise<ReminderConfig> {
+    return this.request<ReminderConfig>("/v1/reminders", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  async deleteReminder(reminderId: string): Promise<{ reminder_id: string; deleted: boolean }> {
+    return this.request<{ reminder_id: string; deleted: boolean }>(
+      `/v1/reminders/${encodeURIComponent(reminderId)}`,
       { method: "DELETE" },
     );
   }

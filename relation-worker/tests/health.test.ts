@@ -35,7 +35,7 @@ test("GET /health 返回 200 与冻结常量", async () => {
   const body = (await response.json()) as Record<string, unknown>;
   assert.equal(body["ok"], true);
   assert.equal(body["contract"], CONTRACT_VERSION);
-  assert.equal(body["stage"], "M1");
+  assert.equal(body["stage"], "M3");
 
   const quota = body["quota"] as Record<string, unknown>;
   assert.equal(quota["max_accounts"], 20);
@@ -92,6 +92,9 @@ test("GET /health 返回 200 与冻结常量", async () => {
   assert.ok(endpoints.includes("PUT /v1/presence"));
   assert.ok(endpoints.includes("POST /v1/rtc/sessions/:id/signals"));
   assert.ok(endpoints.includes("POST /v1/auth/register"));
+  assert.ok(endpoints.includes("GET /v1/reminders"));
+  assert.ok(endpoints.includes("PUT /v1/reminders"));
+  assert.ok(endpoints.includes("DELETE /v1/reminders/:id"));
   assert.equal(
     endpoints.some((endpoint) => endpoint.toLowerCase().includes("group")),
     false,

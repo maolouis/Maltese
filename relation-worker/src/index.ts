@@ -48,6 +48,11 @@ import {
   handleRelationInvite,
   handleRelationList,
 } from "./relations.ts";
+import {
+  handleReminderDelete,
+  handleReminderList,
+  handleReminderPut,
+} from "./reminders.ts";
 
 export type { D1DatabaseLike, D1PreparedStatementLike, Env } from "./db.ts";
 
@@ -61,7 +66,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
     ok: true,
     service: SERVICE_NAME,
     contract: CONTRACT_VERSION,
-    stage: "M1",
+    stage: "M3",
     server_time_utc: now.toISOString(),
     environment: env.ENVIRONMENT ?? "local",
     features: {
@@ -129,6 +134,9 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       "DELETE /v1/relations/:id",
       "PUT /v1/presence (validate-only)",
       "POST /v1/rtc/sessions/:id/signals (validate-only)",
+      "GET /v1/reminders",
+      "PUT /v1/reminders",
+      "DELETE /v1/reminders/:id",
     ],
   };
 }
@@ -224,6 +232,15 @@ async function dispatch(endpoint: FrozenEndpoint, ctx: RouteContext): Promise<Re
   if (endpoint.method === "DELETE" && endpoint.path === "/v1/relations/:id") {
     return handleRelationDelete(ctx);
   }
+  if (endpoint.method === "GET" && endpoint.path === "/v1/reminders") {
+    return handleReminderList(ctx);
+  }
+  if (endpoint.method === "PUT" && endpoint.path === "/v1/reminders") {
+    return handleReminderPut(ctx);
+  }
+  if (endpoint.method === "DELETE" && endpoint.path === "/v1/reminders/:id") {
+    return handleReminderDelete(ctx);
+  }
   if (endpoint.method === "PUT" && endpoint.path === "/v1/presence") {
     return handlePresencePut(ctx);
   }
@@ -258,22 +275,21 @@ export default {
       return preflightResponse();
     }
 
-    for (const endpoint of EXACT_ROUTES) {
-      if (endpoint.path !== url.pathname) continue;
-      if (endpoint.method !== method) {
-        const allow = allowedMethodsForPath(url.pathname).join(", ");
-        return json(
-          {
-            error: {
-              code: "method_not_allowed",
-              message: `${url.pathname} 只接受 ${allow}`,
-            },
-          } satisfies ErrorEnvelope,
-          405,
-          { allow },
-        );
-      }
-      return dispatch(endpoint, { request, env, url, params: {} });
+    const exactMatches = EXACT_ROUTES.filter((endpoint) => endpoint.path === url.pathname);
+    if (exactMatches.length > 0) {
+      const matched = exactMatches.find((endpoint) => endpoint.method === method);
+      if (matched) return dispatch(matched, { request, env, url, params: {} });
+      const allow = allowedMethodsForPath(url.pathname).join(", ");
+      return json(
+        {
+          error: {
+            code: "method_not_allowed",
+            message: `${url.pathname} 只接受 ${allow}`,
+          },
+        } satisfies ErrorEnvelope,
+        405,
+        { allow },
+      );
     }
 
     for (const route of PARAM_ROUTES) {

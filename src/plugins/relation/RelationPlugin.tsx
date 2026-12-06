@@ -19,6 +19,8 @@ import {
   type RelationSession,
   type RelationSummary,
 } from "./api";
+import { RemindersPanel } from "./RemindersPanel";
+import { clearReminderData, pauseReminders } from "./reminderRuntime";
 import "./RelationPlugin.css";
 
 const RECOVERY_PENDING_KEY = "maltese-relation:pending-recovery";
@@ -235,7 +237,9 @@ export function RelationPlugin() {
     setBusyAction(relationId);
     setError("");
     try {
+      const lastActive = relations.filter((item) => item.status === "active").length <= 1;
       await api.revoke(relationId);
+      if (lastActive && session) pauseReminders(session.account_id, "relation_unbound");
       setUnbindArmed("");
       setNotice("已解绑；对方不会再看到这段关系");
       await loadRelations(api, true);
@@ -260,6 +264,7 @@ export function RelationPlugin() {
   };
 
   const logoutLocal = () => {
+    if (session) clearReminderData(session.account_id);
     clearSession();
     setSession(null);
     setRelations([]);
@@ -398,6 +403,8 @@ export function RelationPlugin() {
           </button>
         </div>
       )}
+
+      <RemindersPanel api={api} accountId={session.account_id} />
 
       <div className="relation__grid">
         <div className="relation__card">
