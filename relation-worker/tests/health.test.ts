@@ -35,7 +35,7 @@ test("GET /health 返回 200 与冻结常量", async () => {
   const body = (await response.json()) as Record<string, unknown>;
   assert.equal(body["ok"], true);
   assert.equal(body["contract"], CONTRACT_VERSION);
-  assert.equal(body["stage"], "M0");
+  assert.equal(body["stage"], "M1");
 
   const quota = body["quota"] as Record<string, unknown>;
   assert.equal(quota["max_accounts"], 20);
@@ -122,15 +122,15 @@ test("未知路由返回 404，且不暴露群聊路径", async () => {
   assert.equal(body.error.code, "not_found");
 });
 
-test("冻结端点返回 501 并标注 stage（auth→M1）", async () => {
-  const response = await call("/v1/auth/register", {
+test("M1 已实现 auth/relations；未实现的 rtc/sessions 仍返回 501 + stage M2", async () => {
+  const response = await call("/v1/rtc/sessions", {
     method: "POST",
-    body: JSON.stringify({ invite_code: "invite-1", device_name: "PC" }),
+    body: JSON.stringify({ relation_id: RELATION }),
   });
   assert.equal(response.status, 501);
   const body = (await response.json()) as { error: { code: string; stage: string } };
   assert.equal(body.error.code, "not_implemented");
-  assert.equal(body.error.stage, "M1");
+  assert.equal(body.error.stage, "M2");
 });
 
 test("冻结端点方法不符返回 405 与 allow", async () => {

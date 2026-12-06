@@ -1,11 +1,17 @@
 /**
- * Maltese relation-worker —— M0 入口。
+ * Maltese relation-worker —— 入口（M1）。
  *
- * M0 只实现：
- *   GET /health                        —— 契约/预算/传输策略/DataChannel 协议探针
- *   PUT /v1/presence                   —— PetPresence(put) 白名单校验真实运行，合法后 501（落库属 M2）
- *   POST /v1/rtc/sessions/:id/signals  —— 包体/TTL/kind 校验真实运行，合法后 501（属 M2）
- * 其余冻结端点一律返回 501 + stage，证明路径已冻结但实现留给 M1/M2/M3。
+ * 已实现：
+ *   GET  /health                        —— 契约/预算/传输策略/DataChannel 协议探针
+ *   POST /v1/auth/register              —— 邀请制注册，签发 device_token + refresh_token
+ *   POST /v1/auth/refresh               —— 轮换 device_token
+ *   POST /v1/relations/invite           —— 8 位一次性邀请码（10 分钟）
+ *   POST /v1/relations/accept           —— 接受邀请，建立 1:1 active 关系
+ *   GET  /v1/relations                  —— 列出本人关系（peer 只含展示名/形象）
+ *   DELETE /v1/relations/:id            —— 解绑（revoke，保留审计行）
+ *   PUT  /v1/presence                   —— M0 白名单校验真实运行，合法后 501（M2 落库）
+ *   POST /v1/rtc/sessions/:id/signals   —— M0 包体/TTL 校验真实运行，合法后 501（M2 落库）
+ * 其余冻结端点（presence GET / RTC sessions / reminders）返回 501 + stage。
  */
 
 import {
@@ -20,13 +26,11 @@ import {
   DATACHANNEL_TYPES,
   endpointLabel,
   estimateDailyBudget,
-  primaryErrorCode,
   validatePetPresence,
   validateSignalEnvelope,
   type ErrorEnvelope,
   type FrozenEndpoint,
   type HttpMethod,
-  type ValidationIssue,
 } from "./contracts.ts";
 import {
   CONNECTION_POLICY,
@@ -35,58 +39,17 @@ import {
   TRANSPORT_STATES,
   stunIceServers,
 } from "./policy.ts";
+import { errorResponse, json, preflightResponse, readJsonBody, validationError, type RouteContext } from "./http.ts";
+import type { Env } from "./db.ts";
+import { handleRefresh, handleRegister } from "./auth.ts";
+import {
+  handleRelationAccept,
+  handleRelationDelete,
+  handleRelationInvite,
+  handleRelationList,
+} from "./relations.ts";
 
-/** D1 的结构化最小子集：M0 不碰库，M1 可换成 @cloudflare/workers-types 的 D1Database。 */
-export interface D1PreparedStatementLike {
-  bind(...values: unknown[]): D1PreparedStatementLike;
-  first<T = unknown>(): Promise<T | null>;
-  all<T = unknown>(): Promise<{ results: T[] }>;
-  run(): Promise<unknown>;
-}
-export interface D1DatabaseLike {
-  prepare(query: string): D1PreparedStatementLike;
-  batch(statements: D1PreparedStatementLike[]): Promise<unknown>;
-  exec(query: string): Promise<unknown>;
-}
-
-export interface Env {
-  DB?: D1DatabaseLike;
-  ENVIRONMENT?: string;
-}
-
-interface RouteContext {
-  request: Request;
-  env: Env;
-  url: URL;
-  params: Record<string, string>;
-}
-
-const JSON_HEADERS = {
-  "content-type": "application/json; charset=utf-8",
-  "cache-control": "no-store",
-  "x-contract-version": CONTRACT_VERSION,
-} as const;
-
-function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...JSON_HEADERS, ...extraHeaders },
-  });
-}
-
-function errorResponse(
-  status: number,
-  code: string,
-  message: string,
-  extra: Partial<ErrorEnvelope["error"]> = {},
-): Response {
-  const envelope: ErrorEnvelope = { error: { code, message, ...extra } };
-  return json(envelope, status);
-}
-
-function validationError(status: 400 | 413, issues: ValidationIssue[], message: string): Response {
-  return errorResponse(status, primaryErrorCode(issues), message, { issues });
-}
+export type { D1DatabaseLike, D1PreparedStatementLike, Env } from "./db.ts";
 
 /* ------------------------------------------------------------------ */
 /* /health                                                             */
@@ -98,7 +61,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
     ok: true,
     service: SERVICE_NAME,
     contract: CONTRACT_VERSION,
-    stage: "M0",
+    stage: "M1",
     server_time_utc: now.toISOString(),
     environment: env.ENVIRONMENT ?? "local",
     features: {
@@ -107,6 +70,11 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       paid_turn: false,
       presence_relay: true,
       webrtc_p2p: true,
+    },
+    auth: {
+      registration: "invite-only",
+      max_accounts: MAX_ACCOUNTS,
+      bootstrap_invite_code: Boolean(env.BOOTSTRAP_INVITE_CODE),
     },
     limits: {
       sdp_bytes: LIMITS.sdpBytes,
@@ -153,6 +121,12 @@ export function healthPayload(env: Env, now: Date = new Date()) {
     endpoints: FROZEN_ENDPOINTS.map(endpointLabel),
     implemented: [
       "GET /health",
+      "POST /v1/auth/register",
+      "POST /v1/auth/refresh",
+      "POST /v1/relations/invite",
+      "POST /v1/relations/accept",
+      "GET /v1/relations",
+      "DELETE /v1/relations/:id",
       "PUT /v1/presence (validate-only)",
       "POST /v1/rtc/sessions/:id/signals (validate-only)",
     ],
@@ -160,51 +134,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 请求体读取（16KB 硬上限）                                            */
-/* ------------------------------------------------------------------ */
-
-type BodyResult =
-  | { ok: true; value: unknown; bytes: number }
-  | { ok: false; response: Response };
-
-async function readJsonBody(
-  request: Request,
-  maxBytes: number = LIMITS.requestBytes,
-): Promise<BodyResult> {
-  const declared = request.headers.get("content-length");
-  if (declared !== null && Number(declared) > maxBytes) {
-    return {
-      ok: false,
-      response: errorResponse(413, "payload_too_large", `请求体超过 ${maxBytes}B 上限`),
-    };
-  }
-  const buffer = await request.arrayBuffer();
-  if (buffer.byteLength > maxBytes) {
-    return {
-      ok: false,
-      response: errorResponse(
-        413,
-        "payload_too_large",
-        `请求体 ${buffer.byteLength}B 超过 ${maxBytes}B 上限`,
-      ),
-    };
-  }
-  if (buffer.byteLength === 0) {
-    return { ok: false, response: errorResponse(400, "invalid_json", "请求体为空") };
-  }
-  try {
-    return {
-      ok: true,
-      value: JSON.parse(new TextDecoder().decode(buffer)) as unknown,
-      bytes: buffer.byteLength,
-    };
-  } catch {
-    return { ok: false, response: errorResponse(400, "invalid_json", "请求体不是合法 JSON") };
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* M0 校验入口                                                         */
+/* M0 校验入口（M2 落库前保持 501）                                      */
 /* ------------------------------------------------------------------ */
 
 async function handlePresencePut(ctx: RouteContext): Promise<Response> {
@@ -276,6 +206,24 @@ function allowedMethodsForPath(pathname: string): string[] {
 }
 
 async function dispatch(endpoint: FrozenEndpoint, ctx: RouteContext): Promise<Response> {
+  if (endpoint.method === "POST" && endpoint.path === "/v1/auth/register") {
+    return handleRegister(ctx);
+  }
+  if (endpoint.method === "POST" && endpoint.path === "/v1/auth/refresh") {
+    return handleRefresh(ctx);
+  }
+  if (endpoint.method === "POST" && endpoint.path === "/v1/relations/invite") {
+    return handleRelationInvite(ctx);
+  }
+  if (endpoint.method === "POST" && endpoint.path === "/v1/relations/accept") {
+    return handleRelationAccept(ctx);
+  }
+  if (endpoint.method === "GET" && endpoint.path === "/v1/relations") {
+    return handleRelationList(ctx);
+  }
+  if (endpoint.method === "DELETE" && endpoint.path === "/v1/relations/:id") {
+    return handleRelationDelete(ctx);
+  }
   if (endpoint.method === "PUT" && endpoint.path === "/v1/presence") {
     return handlePresencePut(ctx);
   }
@@ -291,7 +239,8 @@ async function dispatch(endpoint: FrozenEndpoint, ctx: RouteContext): Promise<Re
 export default {
   async fetch(request: Request, env: Env = {}): Promise<Response> {
     const url = new URL(request.url);
-    const method = request.method.toUpperCase() as HttpMethod;
+    const rawMethod = request.method.toUpperCase();
+    const method = rawMethod as HttpMethod;
 
     if (url.pathname === "/health") {
       if (method !== "GET") {
@@ -302,6 +251,11 @@ export default {
         );
       }
       return json(healthPayload(env));
+    }
+
+    // 桌面端 WebView 与 Workers 不同源：所有 /v1 接口支持 CORS 预检。
+    if (rawMethod === "OPTIONS" && url.pathname.startsWith("/v1/")) {
+      return preflightResponse();
     }
 
     for (const endpoint of EXACT_ROUTES) {
