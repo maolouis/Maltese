@@ -11,6 +11,9 @@ mod web_protocol;
 mod chat_persona;
 mod dsh_api;
 mod dsh_chat;
+mod dsh_diag;
+mod dsh_launcher;
+mod dsh_redact;
 mod doubao_acp;
 mod doubao_chat;
 mod doubao_model_catalog;
@@ -7892,6 +7895,10 @@ pub fn run() {
             netease::netease_focus,
             wechat_reminders::set_wechat_reminders_enabled,
             dsh_chat::dsh_chat,
+            dsh_diag::dsh_selftest,
+            dsh_diag::dsh_clear_log,
+            dsh_diag::dsh_log_mode,
+            dsh_diag::dsh_set_log_mode,
             doubao_chat::doubao_chat,
             doubao_chat::doubao_chat_cancel,
             doubao_chat::doubao_cli_probe,

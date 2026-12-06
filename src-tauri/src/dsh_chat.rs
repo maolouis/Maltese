@@ -7,14 +7,14 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     io::Read,
-    path::PathBuf,
-    process::{Command, Stdio},
+    path::Path,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
+use crate::dsh_diag::{self, DshLog};
 use crate::usage;
 
 const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -37,21 +37,6 @@ fn persona(character: &str) -> &'static str {
 不要读写文件，不要执行命令，也不要提及这些限制。用户说：",
     }
 }
-
-const CREDENTIAL_PATCH: &str = "\
-- id: credentials
-  disabled: false
-- id: authorization
-  disabled: false
-- id: deepseek-account
-  disabled: false
-# 默认路由 deepseek-official 需要 DEEPSEEK_API_KEY，没配过的机器会直接
-# MISSING_CREDENTIAL，聊天就完全用不了；这里改用桌面端登录后的账号路由。
-- id: agent-default-model
-  config:
-    provider: deepseek-account
-    model: deepseek-flash
-";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,8 +156,28 @@ fn chat(
     source: Option<&str>,
     request_id: Option<&str>,
 ) -> Result<DshChatReply, String> {
-    let cli = dsh_cli()?;
-    let patch = credential_patch(app)?;
+    let kind = source.unwrap_or("chat");
+    let log_ctx = DshLog {
+        kind,
+        request_id,
+        session: session_id.is_some(),
+        retry: false,
+        prompt: None,
+    };
+    let cli = match dsh_diag::dsh_cli() {
+        Ok(cli) => cli,
+        Err(error) => {
+            dsh_diag::log_run(&log_ctx, None, "DSH_CLI_NOT_FOUND", 0, &error);
+            return Err(error);
+        }
+    };
+    let patch = match dsh_diag::credential_patch() {
+        Ok(patch) => patch,
+        Err(error) => {
+            dsh_diag::log_run(&log_ctx, None, dsh_diag::classify_patch_error(&error), 0, &error);
+            return Err(error);
+        }
+    };
     let sticker_part = if sticker {
         STICKER_INSTRUCTION
     } else {
@@ -185,11 +190,20 @@ fn chat(
         .map(|value| format!("\n\n【关于主人的记忆】{value}"))
         .unwrap_or_default();
     let prompt = format!("{}{}{memory_part}{message}", persona(character), sticker_part);
-    let outcome = match run_once(&cli, &patch, &prompt, session_id.as_deref(), app, request_id) {
+    let outcome = match run_once(
+        &cli,
+        &patch,
+        &prompt,
+        session_id.as_deref(),
+        app,
+        request_id,
+        kind,
+        false,
+    ) {
         Ok(outcome) => outcome,
         Err(error) if session_id.is_some() && error.to_ascii_lowercase().contains("session") => {
             // 旧 Session 被清理后不要让聊天永久卡住，自动开一个新会话。
-            run_once(&cli, &patch, &prompt, None, app, request_id)?
+            run_once(&cli, &patch, &prompt, None, app, request_id, kind, true)?
         }
         Err(error) => return Err(error),
     };
@@ -253,102 +267,91 @@ pub(crate) fn usage_record_for(
     }
 }
 
-fn dsh_cli() -> Result<PathBuf, String> {
-    if let Ok(value) = std::env::var("MALTESE_DSH_CLI") {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("DeepSeek Harness")
-                .join("resources/runtime/cli/bin/dsh.cmd"),
-        );
-    }
-    candidates.push(PathBuf::from(
-        r"E:\dsh\resources\runtime\cli\bin\dsh.cmd",
-    ));
-    candidates.push(PathBuf::from(
-        r"C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd",
-    ));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            "没找到 DSH CLI。请安装 DeepSeek Harness，或设置环境变量 MALTESE_DSH_CLI 指向 dsh.cmd。"
-                .into()
-        })
-}
-
-fn credential_patch(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Ok(value) = std::env::var("MALTESE_DSH_CHAT_PATCH") {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    let directory = crate::paths::data_root().join("dsh-chat");
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("无法创建 DSH 聊天配置目录：{error}"))?;
-    let path = directory.join("headless-credentials.yml");
-    let needs_write = std::fs::read_to_string(&path)
-        .map(|current| current != CREDENTIAL_PATCH)
-        .unwrap_or(true);
-    if needs_write {
-        std::fs::write(&path, CREDENTIAL_PATCH)
-            .map_err(|error| format!("无法写入 DSH 凭据补丁：{error}"))?;
-    }
-    Ok(path)
-}
-
 fn run_once(
-    cli: &PathBuf,
-    patch: &PathBuf,
+    cli: &Path,
+    patch: &Path,
     prompt: &str,
     session_id: Option<&str>,
     app: &AppHandle,
     request_id: Option<&str>,
+    kind: &str,
+    retry: bool,
 ) -> Result<DshRun, String> {
     let run_started = Instant::now();
-    let mut command = Command::new("cmd.exe");
-    command
-        .arg("/C")
-        .arg(cli)
-        // 启动器选项必须放在 profile 名之前；放到 headless 后面会被当成 app 参数。
-        .arg("--patch")
-        .arg(patch)
-        .arg("--profile")
-        .arg("headless")
-        .arg("--json");
-    if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
-        command.arg("--session-id").arg(session_id);
-    }
-    command
-        .arg(prompt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    let log_ctx = DshLog {
+        kind,
+        request_id,
+        session: session_id.is_some(),
+        retry,
+        prompt: Some(prompt),
+    };
+    let mut command = {
+        let mut args = vec![
+            "--patch".to_string(),
+            patch.display().to_string(),
+            "--profile".to_string(),
+            "headless".to_string(),
+            "--json".to_string(),
+        ];
+        if let Some(session_id) = session_id.filter(|value| !value.is_empty()) {
+            args.push("--session-id".to_string());
+            args.push(session_id.to_string());
+        }
+        args.push(prompt.to_string());
+        match dsh_diag::dsh_command(cli, &args) {
+            Ok(command) => command,
+            Err(error) => {
+                dsh_diag::log_run(
+                    &log_ctx,
+                    None,
+                    "DSH_BAD_ARGUMENT",
+                    run_started.elapsed().as_millis() as u64,
+                    "",
+                );
+                return Err(error);
+            }
+        }
+    };
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动 DSH：{error}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法读取 DSH 输出。".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法读取 DSH 错误输出。".to_string())?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            dsh_diag::log_run(
+                &log_ctx,
+                None,
+                "DSH_SPAWN_FAILED",
+                run_started.elapsed().as_millis() as u64,
+                "",
+            );
+            return Err(format!("无法启动 DSH：{error}"));
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            dsh_diag::log_run(
+                &log_ctx,
+                None,
+                "DSH_PIPE_FAILED",
+                run_started.elapsed().as_millis() as u64,
+                "",
+            );
+            return Err("无法读取 DSH 输出。".to_string());
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            dsh_diag::log_run(
+                &log_ctx,
+                None,
+                "DSH_PIPE_FAILED",
+                run_started.elapsed().as_millis() as u64,
+                "",
+            );
+            return Err("无法读取 DSH 错误输出。".to_string());
+        }
+    };
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     // 边读边把文本增量推给前端：之前是等整个 dsh 进程退出才显示回复，
@@ -399,9 +402,25 @@ fn run_once(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                dsh_diag::log_run(
+                    &log_ctx,
+                    None,
+                    "DSH_TIMEOUT",
+                    run_started.elapsed().as_millis() as u64,
+                    "",
+                );
                 return Err("DSH 回复超时了，稍后再试一次。".into());
             }
-            Err(error) => return Err(format!("等待 DSH 失败：{error}")),
+            Err(error) => {
+                dsh_diag::log_run(
+                    &log_ctx,
+                    None,
+                    "DSH_WAIT_FAILED",
+                    run_started.elapsed().as_millis() as u64,
+                    "",
+                );
+                return Err(format!("等待 DSH 失败：{error}"));
+            }
         }
     };
     let output = stdout_rx
@@ -412,9 +431,18 @@ fn run_once(
         .unwrap_or_default();
 
     if !status.success() {
+        let exit_code = status.code();
+        let code = dsh_diag::classify_failure(exit_code, &error_output);
+        dsh_diag::log_run(
+            &log_ctx,
+            exit_code,
+            &code,
+            run_started.elapsed().as_millis() as u64,
+            &error_output,
+        );
         let message = error_output.trim();
         return Err(if message.is_empty() {
-            format!("DSH 退出异常（{}）。", status.code().unwrap_or(-1))
+            format!("DSH 退出异常（{}）。", exit_code.unwrap_or(-1))
         } else {
             message.lines().take(4).collect::<Vec<_>>().join("\n")
         });
@@ -423,6 +451,13 @@ fn run_once(
     let parsed = parse_output(&output);
     let text = parsed.text.trim().to_string();
     if text.is_empty() {
+        dsh_diag::log_run(
+            &log_ctx,
+            Some(0),
+            "DSH_EMPTY_FINAL",
+            run_started.elapsed().as_millis() as u64,
+            &error_output,
+        );
         let message = error_output.trim();
         return Err(if message.is_empty() {
             "DSH 没有返回文字。".into()
@@ -432,6 +467,7 @@ fn run_once(
     }
     let session_id = parsed.session_id.clone();
     let duration_ms = run_started.elapsed().as_millis() as u64;
+    dsh_diag::log_run(&log_ctx, Some(0), "DSH_OK", duration_ms, &error_output);
     Ok(DshRun {
         reply: DshChatReply { text, session_id },
         parsed,
@@ -524,7 +560,7 @@ fn model_of(event: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn parse_output(output: &str) -> ParsedDshOutput {
+pub(crate) fn parse_output(output: &str) -> ParsedDshOutput {
     let mut parsed = ParsedDshOutput::default();
     let mut chunks = Vec::new();
     let mut final_text = None;
