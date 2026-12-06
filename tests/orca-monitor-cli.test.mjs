@@ -371,6 +371,33 @@ test("new modules stay within the 700/600 line budgets", () => {
   }
 });
 
+test("long card titles, workspaces and provider names wrap to two lines, never single-line ellipsis", () => {
+  const monitorCss = readFileSync(
+    new URL("../src/plugins/orca-monitor/OrcaMonitor.css", import.meta.url),
+    "utf8",
+  );
+  const panelsCss = readFileSync(
+    new URL("../src/plugins/orca-monitor/OrcaPanels.css", import.meta.url),
+    "utf8",
+  );
+  const rules = [
+    [".orca-card__title", monitorCss],
+    [".orca-card__sub span", monitorCss],
+    [".orca-provider-name", panelsCss],
+  ];
+  for (const [selector, css] of rules) {
+    const start = css.indexOf(`${selector} {`);
+    assert.ok(start >= 0, `${selector} rule missing`);
+    const end = css.indexOf("}", start);
+    assert.ok(end > start, `${selector} rule is not closed`);
+    const body = css.slice(start, end);
+    assert.match(body, /-webkit-line-clamp:\s*2/, `${selector} must clamp to two lines`);
+    assert.match(body, /white-space:\s*normal/, `${selector} must allow wrapping`);
+    assert.match(body, /text-overflow:\s*clip/, `${selector} must not use an ellipsis`);
+    assert.doesNotMatch(body, /white-space:\s*nowrap|text-overflow:\s*ellipsis/, `${selector} regressed to single-line truncation`);
+  }
+});
+
 test("plugin manifests declare a read-only host plugin", () => {
   const source = JSON.parse(
     readFileSync(new URL("../src/plugins/orca-monitor/plugin.json", import.meta.url), "utf8"),

@@ -28,18 +28,23 @@
 .orca-usage-list { display: flex; flex-direction: column; gap: 10px; }
 .orca-usage-card { min-height: 154px; }
 .orca-usage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.orca-usage-provider { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.orca-usage-provider { display: flex; align-items: flex-start; gap: 7px; min-width: 0; flex: 1 1 auto; }
 
 .orca-provider-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   color: #223129;
   font-size: 14px;
   line-height: 1.2;
   font-weight: 650;
   letter-spacing: -0.15px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .orca-plan-badge {
@@ -47,6 +52,7 @@
   align-items: center;
   height: 17px;
   padding: 0 5px;
+  flex-shrink: 0;
   border: 1px solid #d8e5db;
   border-radius: 5px;
   background: #f3f8f4;
