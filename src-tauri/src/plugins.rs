@@ -13,7 +13,8 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Mutex, Once},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -21,6 +22,35 @@ const PLUGINS_DIRECTORY: &str = "plugins";
 const MANIFEST_FILE: &str = "plugin.json";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PLUGIN_WINDOW_LABEL: &str = "plugin";
+const QA_HOLD_PLUGIN_ENV: &str = "MALTESE_QA_HOLD_PLUGIN";
+
+/// QA 专用：`MALTESE_QA_HOLD_PLUGIN=1` 时把插件窗口钉在最上层，避免取证时
+/// 被主岛或其他窗口盖住。未设置或值不是明确的 `1` 时不改变正常行为。
+fn qa_hold_plugin_value(value: Option<&str>) -> bool {
+    value.map(|value| value.trim() == "1").unwrap_or(false)
+}
+
+fn qa_hold_plugin_enabled() -> bool {
+    qa_hold_plugin_value(std::env::var(QA_HOLD_PLUGIN_ENV).ok().as_deref())
+}
+
+/// QA 保持：即使插件窗口因为失焦被宿主隐藏，也每秒把它重新显示出来。
+/// 只在 `MALTESE_QA_HOLD_PLUGIN=1` 时启动，正常用户不会进入这条路径。
+fn spawn_qa_hold_guard(window: tauri::WebviewWindow) {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(move || {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            match window.is_visible() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = window.show();
+                }
+                Err(_) => break,
+            }
+        });
+    });
+}
 
 /// 当前插件窗口正在显示哪个插件。窗口只有一个，靠这个状态切换内容。
 static ACTIVE_PLUGIN: Mutex<Option<String>> = Mutex::new(None);
@@ -418,6 +448,13 @@ pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String
 
     let title = format!("Maltese · {}", plugin.name);
     let _ = window.set_title(&title);
+    if qa_hold_plugin_enabled() {
+        // 仅测试环境：插件窗口保持在最上层并恢复任务栏入口，便于 QA 在
+        // 736/520 宽度下反复切换焦点截图，不会被主岛或截图工具盖住。
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_skip_taskbar(false);
+        spawn_qa_hold_guard(window.clone());
+    }
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     let _ = window.emit(

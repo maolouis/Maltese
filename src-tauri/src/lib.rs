@@ -33,6 +33,7 @@ mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
 mod orca_cli;
+mod orca_bubble;
 mod orca_cli_data;
 mod orca_cli_worktree;
 mod douyin_open_cli;
@@ -3451,6 +3452,7 @@ async fn show_pet_bubble(
     bubble_kind: Option<String>,
     todo_title: Option<String>,
     current_page: Option<String>,
+    action: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let main = main_window(&app)?;
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
@@ -3508,6 +3510,7 @@ async fn show_pet_bubble(
         "bubbleKind": bubble_kind,
         "todoTitle": todo_title,
         "currentPage": current_page,
+        "action": action,
         "side": side_before,
         "requestId": request_id,
     });
@@ -8024,6 +8027,8 @@ pub fn run() {
             orca_cli::orca_snapshot,
             orca_cli_worktree::orca_activate_worktree,
             orca_cli_worktree::orca_open_worktree,
+            orca_bubble::orca_notifications,
+            orca_bubble::orca_open_chat,
             orca_cli::orca_switch_terminal,
             orca_cli::orca_open,
             douyin_open_cli_commands::douyin_cli_env,

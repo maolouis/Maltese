@@ -48,6 +48,8 @@ pub struct OrcaApprovalItem {
     pub chat_kind: Option<String>,
     pub wait_text: Option<String>,
     pub wait_at: Option<i64>,
+    pub question_text: Option<String>,
+    pub question_event_id: Option<String>,
     pub updated_at: Option<i64>,
     pub created_at: Option<i64>,
 }
@@ -307,6 +309,7 @@ pub fn parse_needs_you_items(
         };
         let chat = item.get("chat");
         let wait = item.get("wait");
+        let question = item.get("question");
         output.push(OrcaApprovalItem {
             uid: uid.to_string(),
             number: timestamp(item.get("number")),
@@ -321,12 +324,15 @@ pub fn parse_needs_you_items(
             chat_kind: truncated_text(chat.and_then(|value| value.get("kind")), 60),
             wait_text: truncated_text(wait.and_then(|value| value.get("text")), 200),
             wait_at: timestamp(wait.and_then(|value| value.get("at"))),
+            question_text: truncated_text(question.and_then(|value| value.get("text")), 300),
+            question_event_id: truncated_text(question.and_then(|value| value.get("eventId")), 80),
             updated_at: timestamp(item.get("updatedAt")),
             created_at: timestamp(item.get("createdAt")),
         });
     }
     Ok(output)
 }
+
 
 pub struct ApprovalScan {
     pub items: Vec<OrcaApprovalItem>,
