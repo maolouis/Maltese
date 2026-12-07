@@ -259,12 +259,15 @@
 }
 
 /* 卡片双 hover：默认只透明不隐藏，按钮仍在 Tab 顺序里；鼠标悬停、卡片
-   或按钮获得焦点时才浮出。触屏/无 hover 设备常显，不能要求先悬停。 */
+   或按钮获得焦点时才浮出。触屏/无 hover 设备常显，不能要求先悬停。
+   快捷动作必须留在正常文档流里（排在操作按钮之后、卡片右缘），不能再
+   用绝对定位压在「打开」等按钮上；空间不足时由卡片 flex-wrap
+   换行，几何上永远不重叠。 */
 .plugin-card__quick-actions {
-  position: absolute;
-  top: 8px;
-  right: 44px;
-  z-index: 1;
+  order: 3;
+  flex: none;
+  align-self: center;
+  margin-left: auto;
   display: flex;
   gap: 5px;
   padding: 3px;
@@ -305,7 +308,6 @@
 
 @media (hover: none), (pointer: coarse) {
   .plugin-card__quick-actions {
-    position: static;
     order: -1;
     flex-basis: 100%;
     padding: 0;
