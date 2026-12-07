@@ -57,6 +57,7 @@ curl -i --max-time 5 http://119.91.31.134:8787/health
 注意：
 
 - 如果服务器开了 `ufw`，不要直接 `ufw enable`；先把 SSH 22 和 8787 放行，否则会把自己关在门外。
+  `setup-ubuntu.sh install` 只在 `ufw status` 已启用时自动 `ufw allow 8787/tcp`，不会替你 enable。
 - 只放行 8787；不要放行 22 以外的管理端口给全网。
 - 控制台规则保存后通常即时生效；若仍连不上，先看 `ss` 有没有监听，再看安全组/防火墙。
 
@@ -66,9 +67,10 @@ curl -i --max-time 5 http://119.91.31.134:8787/health
 
 ### 3.1 前置
 
-- Ubuntu 22.04/24.04，root 或有 sudo 的账号；
+- Ubuntu 22.04/24.04，root 或有 sudo 的账号；目标机 `119.91.31.134` 已实测 Ubuntu 24.04.4 LTS；
 - 1 核 1G 起，磁盘至少 10GB；
 - 能访问 `deb.nodesource.com`（脚本缺 Node 时会自动装 Node 24）；不能访问就先手动装 Node 24 LTS；
+- 不需要 `sqlite3` CLI：备份默认用 Node `node:sqlite` 的 `VACUUM INTO`，没有 sqlite3 也能跑。
 - 不需要预装 pnpm/npm 依赖，服务端零运行时依赖。
 
 ### 3.2 方式 A：服务器上直接拉仓库
@@ -116,7 +118,8 @@ Windows 没有 bash 时，把 `server/ src/ migrations/ deploy/ package.json REA
 3. 老版本代码保留为 `/opt/maltese-relation.prev`，供 `rollback` 用；不碰数据库。
 4. 安装 `maltese-relation.service` 与 `/etc/cron.d/maltese-relation-backup`，`enable --now`。
 5. 首次安装生成 8 位 `BOOTSTRAP_INVITE_CODE` 并**只打印一次**；已有 env 则保留原值。
-6. 最多等 30 秒，`/health` 与 `/readyz` 都 200 才算成功；失败会打印最近 journal 并提示回滚。
+6. 如果 `ufw` 已经启用，自动执行 `ufw allow <PORT>/tcp`（默认 8787）；**不会自动 `ufw enable`**，避免锁死 SSH。
+7. 最多等 30 秒，`/health` 与 `/readyz` 都 200 才算成功；失败会打印最近 journal 并提示回滚。
 
 成功输出示例（关键行）：
 
@@ -262,7 +265,7 @@ sudo ls -lh /var/backups/maltese-relation/
 
 `backup.sh` 行为：
 
-- 优先 `sqlite3 .backup`；没有 sqlite3 时用 Node `node:sqlite` + `VACUUM INTO`，都是热备份；
+- 优先 Node `node:sqlite` + `VACUUM INTO`；Node 不可用时才回退 `sqlite3 .backup`，两者都是热备份；
 - 备份后做 `PRAGMA integrity_check` + 8 表计数，任一失败即非零退出，不覆盖旧备份；
 - 文件 600，目录 700，默认保留 7 天（`RETENTION_DAYS=7`）；
 - 轮转只删 `relation-*.sqlite`，不碰其它文件。

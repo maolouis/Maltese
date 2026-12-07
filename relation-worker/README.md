@@ -27,6 +27,7 @@ sudo bash deploy/setup-ubuntu.sh install
 - 环境变量模板：`deploy/maltese-relation.env.example`
 - systemd 单元：`deploy/maltese-relation.service`
 - 最小运行包：`bash deploy/make-bundle.sh` → `dist/maltese-relation-*.tar.gz`
+- 目标机缺 Node 时自动用 NodeSource 装 24；`ufw` 已启用时自动放行 `8787/tcp`；备份不依赖 `sqlite3` CLI。
 
 ## 已实现
 

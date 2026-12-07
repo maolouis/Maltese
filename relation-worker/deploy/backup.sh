@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # SQLite 热备份（T-31 / S5）：
-#   - 优先 sqlite3 CLI 的 `.backup`，没有 sqlite3 时回退到 Node 22.18+ 的
-#     `node:sqlite` + `VACUUM INTO`（与服务器同一 Node，无需额外依赖）；
+#   - 首选 Node 22.18+ 的 `node:sqlite` + `VACUUM INTO`（服务器同款 Node，
+#     目标机即使没有 sqlite3 CLI 也能备份）；
+#   - Node 不可用时才回退 sqlite3 CLI 的 `.backup`；
 #   - 备份后做 `PRAGMA integrity_check` 与 8 表计数校验；
 #   - 失败不覆盖旧备份，临时文件自动清理；
 #   - 默认保留 7 天，由 cron 每天 03:00 调用。
@@ -49,10 +50,12 @@ trap cleanup EXIT
 
 rm -f "$TMP"
 
-if command -v sqlite3 >/dev/null 2>&1; then
-  # .backup 是 SQLite 官方在线备份 API；WAL 下也会得到一致快照。
-  sqlite3 "$DB_PATH" ".backup '$TMP'" || fail "sqlite3 .backup failed"
-elif [[ -n "$NODE_BIN" ]]; then
+USE_NODE=0
+if [[ -n "$NODE_BIN" ]] && "$NODE_BIN" -e 'require("node:sqlite")' >/dev/null 2>&1; then
+  USE_NODE=1
+fi
+
+if [[ "$USE_NODE" == "1" ]]; then
   "$NODE_BIN" --input-type=module - "$DB_PATH" "$TMP" <<'NODE' || fail "node:sqlite VACUUM INTO failed"
 import { DatabaseSync } from "node:sqlite";
 const [source, target] = process.argv.slice(2);
@@ -62,8 +65,11 @@ const escaped = target.replaceAll("'", "''");
 db.exec(`VACUUM INTO '${escaped}'`);
 db.close();
 NODE
+elif command -v sqlite3 >/dev/null 2>&1; then
+  # Node 不可用时的兜底：SQLite 官方在线备份 API。
+  sqlite3 "$DB_PATH" ".backup '$TMP'" || fail "sqlite3 .backup failed"
 else
-  fail "neither sqlite3 nor node is available"
+  fail "neither node:sqlite nor sqlite3 is available"
 fi
 
 if [[ ! -s "$TMP" ]]; then
@@ -72,10 +78,7 @@ fi
 
 INTEGRITY="unknown"
 TABLES="0"
-if command -v sqlite3 >/dev/null 2>&1; then
-  INTEGRITY="$(sqlite3 "$TMP" 'PRAGMA integrity_check;' 2>/dev/null || true)"
-  TABLES="$(sqlite3 "$TMP" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';" 2>/dev/null || true)"
-else
+if [[ "$USE_NODE" == "1" ]]; then
   read -r INTEGRITY TABLES < <(
     "$NODE_BIN" --input-type=module - "$TMP" <<'NODE'
 import { DatabaseSync } from "node:sqlite";
@@ -89,6 +92,11 @@ db.close();
 console.log(`${String(integrity?.integrity_check ?? "unknown")}\t${Number(count?.n ?? 0)}`);
 NODE
   )
+elif command -v sqlite3 >/dev/null 2>&1; then
+  INTEGRITY="$(sqlite3 "$TMP" 'PRAGMA integrity_check;' 2>/dev/null || true)"
+  TABLES="$(sqlite3 "$TMP" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';" 2>/dev/null || true)"
+else
+  fail "no sqlite runtime available for integrity check"
 fi
 
 if [[ "$INTEGRITY" != "ok" ]]; then

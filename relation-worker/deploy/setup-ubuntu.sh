@@ -24,6 +24,9 @@
 
 set -Eeuo pipefail
 
+# Ubuntu 24.04 上避免 apt 的 needrestart 等交互提示卡住一键安装。
+export DEBIAN_FRONTEND=noninteractive
+
 SERVICE="${SERVICE:-maltese-relation}"
 APP_DIR="${APP_DIR:-/opt/maltese-relation}"
 DATA_DIR="${DATA_DIR:-/var/lib/maltese-relation}"
@@ -140,6 +143,23 @@ install_cron() {
   chmod 644 "$cron_dst"
 }
 
+configure_firewall() {
+  local port="$1"
+  if ! command -v ufw >/dev/null 2>&1; then
+    log "未安装 ufw，跳过自动放行（如启用防火墙请手动放行 ${port}/tcp）"
+    return 0
+  fi
+  # 只在 ufw 已经启用时追加规则；不自动 enable，避免把 SSH 一起锁死。
+  if ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if ! ufw allow "${port}/tcp" >/dev/null 2>&1; then
+      die "ufw 已启用但放行 ${port}/tcp 失败；请手动执行：ufw allow ${port}/tcp"
+    fi
+    log "ufw 已启用：已放行 ${port}/tcp"
+  else
+    log "ufw 未启用，跳过自动放行（enable 前请先放行 SSH 22 与 ${port}/tcp）"
+  fi
+}
+
 action_install() {
   require_root
   command -v systemctl >/dev/null 2>&1 || die "系统没有 systemd"
@@ -206,14 +226,16 @@ action_install() {
     log "保留现有 $ENV_FILE（如需轮换引导码请手动编辑）"
   fi
 
+  local port
+  port="$(port_from_env)"
+  configure_firewall "$port"
+
   install_unit "$node_bin"
   install_cron
   systemctl daemon-reload
   systemctl enable "$SERVICE" >/dev/null
   systemctl restart "$SERVICE"
 
-  local port
-  port="$(port_from_env)"
   if ! wait_ready "$port"; then
     log "启动后 30 秒内 /health 或 /readyz 未就绪，最近日志："
     journalctl -u "$SERVICE" -n 40 --no-pager || true
