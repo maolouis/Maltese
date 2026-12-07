@@ -35,6 +35,7 @@ mod plugins;
 mod orca_cli;
 mod orca_bubble;
 mod orca_cli_data;
+mod orca_cli_usage;
 mod orca_cli_worktree;
 mod douyin_open_cli;
 mod douyin_open_cli_accounts;

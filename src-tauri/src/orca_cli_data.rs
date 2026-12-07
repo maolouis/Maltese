@@ -107,6 +107,20 @@ pub struct OrcaRateWindow {
     pub reset_description: Option<String>,
 }
 
+/// 一个模型组/窗口的额度桶。Antigravity 会把不同模型组拆进 `buckets[]`，
+/// 顶层 `weekly` 只保留各组的最大值，必须单独展示才不会把 Gemini 误读成已用满。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaRateBucket {
+    pub name: String,
+    pub group: Option<String>,
+    pub window_name: Option<String>,
+    pub used_percent: Option<f64>,
+    pub window_minutes: Option<i64>,
+    pub resets_at: Option<i64>,
+    pub reset_description: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrcaRateLimit {
@@ -118,6 +132,8 @@ pub struct OrcaRateLimit {
     pub session: Option<OrcaRateWindow>,
     pub weekly: Option<OrcaRateWindow>,
     pub monthly: Option<OrcaRateWindow>,
+    #[serde(default)]
+    pub buckets: Vec<OrcaRateBucket>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -510,71 +526,9 @@ pub fn parse_working_agents(result: &Value) -> Vec<OrcaRunningAgent> {
         .collect()
 }
 
-pub fn parse_rate_window(value: Option<&Value>) -> Option<OrcaRateWindow> {
-    let value = value?.as_object()?;
-    Some(OrcaRateWindow {
-        used_percent: value.get("usedPercent").and_then(Value::as_f64),
-        window_minutes: value.get("windowMinutes").and_then(Value::as_i64),
-        resets_at: value.get("resetsAt").and_then(Value::as_i64),
-        reset_description: truncated_text(value.get("resetDescription"), 80),
-    })
-}
-
-pub fn parse_rate_limits(result: &Value) -> OrcaUsage {
-    let Some(limits) = result.get("rateLimits").and_then(Value::as_object) else {
-        return OrcaUsage {
-            providers: Vec::new(),
-            all_unavailable: true,
-            message: Some("未登录/额度不可用".to_string()),
-        };
-    };
-    let mut providers = Vec::new();
-    for (key, value) in limits {
-        let Some(value) = value.as_object() else {
-            continue;
-        };
-        // `rateLimits` 里还混着配置开关、目标机器和账号容器（布尔/数组/无 status 的对象），
-        // 只有真正带 status 或 provider 的条目才是额度。
-        if value.get("status").and_then(Value::as_str).is_none()
-            && value.get("provider").and_then(Value::as_str).is_none()
-        {
-            continue;
-        }
-        let provider = value
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(key)
-            .to_string();
-        // 只取额度字段；账号容器和邮箱不进入快照。
-        providers.push(OrcaRateLimit {
-            provider,
-            status: value
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unavailable")
-                .to_string(),
-            error: truncated_text(value.get("error"), 200),
-            plan_type: truncated_text(value.get("planType"), 60),
-            updated_at: value.get("updatedAt").and_then(Value::as_i64),
-            session: parse_rate_window(value.get("session")),
-            weekly: parse_rate_window(value.get("weekly")),
-            monthly: parse_rate_window(value.get("monthly")),
-        });
-    }
-    providers.sort_by(|left, right| left.provider.cmp(&right.provider));
-    let all_unavailable = providers.iter().all(|provider| provider.status != "ok");
-    OrcaUsage {
-        providers,
-        all_unavailable,
-        message: if all_unavailable {
-            Some("未登录/额度不可用".to_string())
-        } else {
-            None
-        },
-    }
-}
+// 额度解析拆到 `orca_cli_usage.rs`，这里只保留数据结构并转出同一个入口，
+// 既有 `orca_cli` / 单测的 `parse_rate_limits` 引用不用改。
+pub use crate::orca_cli_usage::parse_rate_limits;
 
 pub fn parallel_map<T, R, F>(
     items: &[T],

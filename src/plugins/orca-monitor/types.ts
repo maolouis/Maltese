@@ -80,6 +80,16 @@ export interface OrcaRateWindow {
   resetDescription: string | null;
 }
 
+export interface OrcaRateBucket {
+  name: string;
+  group: string | null;
+  windowName: string | null;
+  usedPercent: number | null;
+  windowMinutes: number | null;
+  resetsAt: number | null;
+  resetDescription: string | null;
+}
+
 export interface OrcaRateLimit {
   provider: string;
   status: string;
@@ -89,6 +99,7 @@ export interface OrcaRateLimit {
   session: OrcaRateWindow | null;
   weekly: OrcaRateWindow | null;
   monthly: OrcaRateWindow | null;
+  buckets: OrcaRateBucket[];
 }
 
 export interface OrcaUsage {

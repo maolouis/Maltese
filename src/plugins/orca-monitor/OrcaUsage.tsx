@@ -1,6 +1,15 @@
 // 额度右栏：只展示 status=ok 的 provider；不可用项收成底部一行，全部不可用只留短空态。
-import type { OrcaRateLimit, OrcaRateWindow, OrcaUsage as OrcaUsageData } from "./types";
-import { availableUsageProviders, formatClock, formatWindow } from "./orcaClient";
+// 带 buckets 的 provider（如 Antigravity）按模型组/窗口分开展示：顶层 weekly 只保留
+// 各组最大值（Claude 用满时会显示 100%），不能拿它代表 Gemini 的用量。
+import type { OrcaRateBucket, OrcaRateLimit, OrcaRateWindow, OrcaUsage as OrcaUsageData } from "./types";
+import {
+  availableUsageProviders,
+  bucketLabel,
+  formatClock,
+  formatRateReset,
+  formatWindow,
+  sortBucketsForDisplay,
+} from "./orcaClient";
 
 interface Props {
   usage: OrcaUsageData;
@@ -13,32 +22,54 @@ const WINDOWS: Array<{ key: "session" | "weekly" | "monthly"; label: string }> =
   { key: "monthly", label: "本月" },
 ];
 
-function meterClass(windowValue: OrcaRateWindow | null): string {
-  const percent = windowValue?.usedPercent;
-  if (percent === null || percent === undefined) return "";
+function meterClass(percent: number | null): string {
+  if (percent === null) return "";
   if (percent >= 100) return " is-full";
   if (percent >= 80) return " is-warn";
   return "";
 }
 
+function MeterTrack({ percent }: { percent: number | null }) {
+  const width = percent === null ? 0 : Math.min(100, Math.max(0, percent));
+  return (
+    <span className={`orca-meter__track${meterClass(percent)}`} aria-hidden="true">
+      <span className="orca-meter__fill" style={{ width: `${width}%` }} />
+    </span>
+  );
+}
+
 function WindowMeter({ label, windowValue }: { label: string; windowValue: OrcaRateWindow | null }) {
-  const percent = windowValue?.usedPercent;
-  const width = percent === null || percent === undefined ? 0 : Math.min(100, Math.max(0, percent));
-  const reset =
-    windowValue?.resetDescription ?? (windowValue?.resetsAt ? `${formatClock(windowValue.resetsAt)} 重置` : "");
   return (
     <div className="orca-meter">
       <span className="orca-meter__label">{label}</span>
-      <span className={`orca-meter__track${meterClass(windowValue)}`} aria-hidden="true">
-        <span className="orca-meter__fill" style={{ width: `${width}%` }} />
-      </span>
+      <MeterTrack percent={windowValue?.usedPercent ?? null} />
       <span className="orca-meter__value">{formatWindow(windowValue)}</span>
-      <span className="orca-meter__reset">{reset || "—"}</span>
+      <span className="orca-meter__reset">
+        {formatRateReset(windowValue?.resetsAt ?? null, windowValue?.resetDescription ?? null)}
+      </span>
+    </div>
+  );
+}
+
+function BucketMeter({ bucket }: { bucket: OrcaRateBucket }) {
+  const label = bucketLabel(bucket);
+  return (
+    <div className="orca-bucket">
+      <div className="orca-bucket__head">
+        <span className="orca-bucket__label" title={label}>{label}</span>
+        <span className="orca-bucket__reset">{formatRateReset(bucket.resetsAt, bucket.resetDescription)}</span>
+      </div>
+      <div className="orca-bucket__row">
+        <MeterTrack percent={bucket.usedPercent} />
+        <span className="orca-meter__value">{formatWindow(bucket)}</span>
+      </div>
     </div>
   );
 }
 
 function ProviderCard({ provider }: { provider: OrcaRateLimit }) {
+  const buckets = sortBucketsForDisplay(provider.buckets);
+  const grouped = buckets.length > 0;
   return (
     <article className="orca-card orca-usage-card">
       <div className="orca-usage-head">
@@ -48,13 +79,21 @@ function ProviderCard({ provider }: { provider: OrcaRateLimit }) {
         </div>
         <span className="orca-status-badge"><i className="orca-live-dot" />可用</span>
       </div>
-      <div className="orca-meters">
-        {WINDOWS.map(({ key, label }) => (
-          <WindowMeter key={key} label={label} windowValue={provider[key]} />
-        ))}
-      </div>
+      {grouped ? (
+        <div className="orca-buckets" aria-label="分组额度">
+          {buckets.map((bucket, index) => (
+            <BucketMeter key={`${bucket.name}-${bucket.windowMinutes ?? "?"}-${index}`} bucket={bucket} />
+          ))}
+        </div>
+      ) : (
+        <div className="orca-meters">
+          {WINDOWS.map(({ key, label }) => (
+            <WindowMeter key={key} label={label} windowValue={provider[key]} />
+          ))}
+        </div>
+      )}
       <div className="orca-usage-foot">
-        <span>套餐额度 · 已用比例</span>
+        <span>{grouped ? "分组额度 · 已用比例" : "套餐额度 · 已用比例"}</span>
         <span>已读取</span>
       </div>
     </article>

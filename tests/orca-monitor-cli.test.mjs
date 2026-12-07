@@ -8,11 +8,14 @@ import {
   approvalHeadline,
   approvalsUnavailable,
   availableUsageProviders,
+  bucketLabel,
   createMissingCliSnapshot,
   describeHealth,
   fetchOrcaSnapshot,
   findTerminalForAgent,
+  formatRateReset,
   formatWindow,
+  formatWindowMinutes,
   isFolderWorkspace,
   normalizeSnapshot,
   orcaActivateWorktree,
@@ -20,6 +23,7 @@ import {
   orcaOpen,
   orcaSwitchTerminal,
   runningHeadline,
+  sortBucketsForDisplay,
   usageHeadline,
 } from "../src/plugins/orca-monitor/orcaClient.ts";
 
@@ -253,6 +257,110 @@ test("usage panel only lists status ok providers", () => {
   );
 });
 
+// 实测 `orca account list` 的 Antigravity：顶层 weekly=100 只是 Claude 用满，
+// Gemini 的周额度其实只用 21%，所以面板必须按 buckets 分组展示。
+const antigravityBuckets = [
+  {
+    name: "Gemini Models · Weekly",
+    group: "Gemini Models",
+    windowName: "Weekly Limit Remaining",
+    usedPercent: 21,
+    windowMinutes: 10080,
+    resetsAt: 1797141148000,
+    resetDescription: null,
+  },
+  {
+    name: "Gemini Models · Five Hour",
+    group: "Gemini Models",
+    windowName: "Five Hour Limit Remaining",
+    usedPercent: 38,
+    windowMinutes: 300,
+    resetsAt: 1796627675000,
+    resetDescription: null,
+  },
+  {
+    name: "Claude and GPT models",
+    group: "Claude and GPT models",
+    windowName: "Weekly Limit Remaining",
+    usedPercent: 100,
+    windowMinutes: 10080,
+    resetsAt: 1796968557000,
+    resetDescription: null,
+  },
+];
+
+test("antigravity buckets keep Gemini and Claude usage separate", () => {
+  const snapshot = normalizeSnapshot({
+    usage: {
+      providers: [
+        {
+          provider: "antigravity",
+          status: "ok",
+          session: { usedPercent: 38, windowMinutes: 300, resetsAt: 1796627675000, resetDescription: null },
+          weekly: { usedPercent: 100, windowMinutes: 10080, resetsAt: 1796968557000, resetDescription: null },
+          buckets: antigravityBuckets,
+        },
+      ],
+      allUnavailable: false,
+      message: null,
+    },
+  });
+  const antigravity = snapshot.usage.providers[0];
+  assert.equal(antigravity.weekly.usedPercent, 100);
+  assert.equal(antigravity.buckets.length, 3);
+  assert.equal(antigravity.buckets[0].group, "Gemini Models");
+  assert.equal(antigravity.buckets[0].usedPercent, 21);
+  assert.equal(antigravity.buckets[0].windowMinutes, 10080);
+  assert.equal(formatWindow(antigravity.buckets[0]), "21%");
+  assert.equal(formatWindow(antigravity.buckets[2]), "100%");
+});
+
+test("bucket labels use model groups and derived window names", () => {
+  const sorted = sortBucketsForDisplay(antigravityBuckets);
+  assert.deepEqual(sorted.map(bucketLabel), [
+    "Gemini Models · 5 小时",
+    "Gemini Models · 本周",
+    "Claude and GPT models · 本周",
+  ]);
+  assert.equal(formatWindowMinutes(300), "5 小时");
+  assert.equal(formatWindowMinutes(10080), "本周");
+  assert.equal(formatWindowMinutes(43200), "本月");
+  assert.equal(formatWindowMinutes(null), "额度");
+  assert.equal(formatRateReset(null, null), "—");
+  assert.equal(formatRateReset(1, "13:06"), "13:06");
+  assert.match(formatRateReset(1, null), /重置$/);
+});
+
+test("missing buckets default to an empty list", () => {
+  const snapshot = normalizeSnapshot({
+    usage: { providers: [{ provider: "codex", status: "ok" }], allUnavailable: false, message: null },
+  });
+  assert.deepEqual(snapshot.usage.providers[0].buckets, []);
+});
+
+test("usage normalization never carries account identity fields", () => {
+  const serialized = JSON.stringify(normalizeSnapshot({
+    usage: {
+      providers: [
+        {
+          provider: "antigravity",
+          status: "ok",
+          email: "miles@example.com",
+          accountId: "7d632b05-dc58-4e72-874b-bdf910b0c8d2",
+          subject: "111302006551064000423",
+          buckets: antigravityBuckets,
+        },
+      ],
+      allUnavailable: false,
+      message: null,
+    },
+  }));
+  assert.doesNotMatch(serialized, /miles@example\.com/);
+  assert.doesNotMatch(serialized, /7d632b05/);
+  assert.doesNotMatch(serialized, /111302006551064000423/);
+  assert.doesNotMatch(serialized, /"accountId"|"email"|"subject"/);
+});
+
 test("terminal selection prefers connected writable handles and handles empty lists", () => {
   const agent = normalizeSnapshot(rawHealthySnapshot).running.agents[0];
   assert.equal(findTerminalForAgent(agent).handle, "term_1");
@@ -382,6 +490,7 @@ test("new modules stay within the 700/600 line budgets", () => {
   const files = [
     ["src-tauri/src/orca_cli.rs", 700],
     ["src-tauri/src/orca_cli_data.rs", 700],
+    ["src-tauri/src/orca_cli_usage.rs", 900],
     ["src/plugins/orca-monitor/OrcaMonitor.tsx", 600],
     ["src/plugins/orca-monitor/OrcaApprovals.tsx", 600],
     ["src/plugins/orca-monitor/OrcaRunning.tsx", 600],

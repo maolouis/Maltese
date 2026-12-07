@@ -115,6 +115,38 @@
   white-space: nowrap;
 }
 
+/* 分组额度（Antigravity buckets）：模型组 + 窗口各占一行，组名不挤进 52px 标签列。 */
+.orca-buckets { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.orca-bucket { display: flex; flex-direction: column; gap: 3px; }
+.orca-bucket__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.orca-bucket__label {
+  min-width: 0;
+  overflow: hidden;
+  color: #435248;
+  font-size: 9px;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orca-bucket__reset {
+  flex-shrink: 0;
+  color: var(--orca-muted-2);
+  font-size: 8px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.orca-bucket__row { display: flex; align-items: center; gap: 7px; }
+.orca-bucket__row .orca-meter__track { flex: 1 1 auto; }
+
 .orca-usage-foot {
   display: flex;
   align-items: center;
@@ -169,6 +201,7 @@
 
 @media (prefers-color-scheme: dark) {
   .orca-provider-name { color: var(--orca-ink); }
+  .orca-bucket__label { color: var(--orca-ink); }
   .orca-meter__track { background: #35443a; }
   .orca-plan-badge { border-color: #405247; background: #2a3a31; color: #a9c2b1; }
   .orca-run-card, .orca-usage-card { border-color: var(--orca-line); }

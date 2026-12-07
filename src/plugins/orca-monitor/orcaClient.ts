@@ -6,6 +6,7 @@ import type {
   OrcaApprovals,
   OrcaHealth,
   OrcaHealthStatus,
+  OrcaRateBucket,
   OrcaRateLimit,
   OrcaRateWindow,
   OrcaRunning,
@@ -144,6 +145,19 @@ function normalizeWindow(value: unknown): OrcaRateWindow | null {
   };
 }
 
+function normalizeBucket(value: unknown): OrcaRateBucket {
+  const raw = recordOf(value);
+  return {
+    name: textOf(raw.name),
+    group: nullableText(raw.group),
+    windowName: nullableText(raw.windowName),
+    usedPercent: nullableNumber(raw.usedPercent),
+    windowMinutes: nullableNumber(raw.windowMinutes),
+    resetsAt: nullableNumber(raw.resetsAt),
+    resetDescription: nullableText(raw.resetDescription),
+  };
+}
+
 function normalizeRateLimit(value: unknown): OrcaRateLimit {
   const raw = recordOf(value);
   return {
@@ -155,6 +169,7 @@ function normalizeRateLimit(value: unknown): OrcaRateLimit {
     session: normalizeWindow(raw.session),
     weekly: normalizeWindow(raw.weekly),
     monthly: normalizeWindow(raw.monthly),
+    buckets: Array.isArray(raw.buckets) ? raw.buckets.map(normalizeBucket) : [],
   };
 }
 
@@ -362,9 +377,62 @@ export function availableUsageProviders(usage: OrcaUsage): OrcaRateLimit[] {
   return usage.providers.filter((provider) => provider.status === "ok");
 }
 
-export function formatWindow(window: OrcaRateWindow | null): string {
+export function formatWindow(window: { usedPercent: number | null } | null): string {
   if (!window || window.usedPercent === null) return "—";
   return `${Math.round(window.usedPercent)}%`;
+}
+
+/** 把 windowMinutes 归一成中文窗口名：300 → 5 小时、10080 → 本周、43200 → 本月。 */
+export function formatWindowMinutes(minutes: number | null): string {
+  if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return "额度";
+  if (minutes >= 43200) return "本月";
+  if (minutes >= 10080) {
+    const weeks = Math.round(minutes / 10080);
+    return weeks === 1 ? "本周" : `${weeks} 周`;
+  }
+  if (minutes >= 1440) {
+    const days = Math.round(minutes / 1440);
+    return days === 1 ? "每日" : `${days} 天`;
+  }
+  if (minutes >= 60) return `${Math.round(minutes / 60)} 小时`;
+  return `${Math.round(minutes)} 分钟`;
+}
+
+/** 分组桶文案：模型组 + 窗口；group 缺失时退回 bucket.name。 */
+export function bucketLabel(bucket: OrcaRateBucket): string {
+  const group = bucket.group?.trim() || bucket.name.trim() || "额度";
+  return `${group} · ${formatWindowMinutes(bucket.windowMinutes)}`;
+}
+
+/** 同组窗口从短到长排，组之间保持首次出现顺序；只影响展示，不改后端数据。 */
+export function sortBucketsForDisplay(buckets: OrcaRateBucket[]): OrcaRateBucket[] {
+  const groupOrder = new Map<string, number>();
+  const groupOf = (bucket: OrcaRateBucket) => bucket.group?.trim() || bucket.name.trim();
+  for (const bucket of buckets) {
+    const group = groupOf(bucket);
+    if (!groupOrder.has(group)) groupOrder.set(group, groupOrder.size);
+  }
+  return buckets
+    .map((bucket, index) => ({ bucket, index }))
+    .sort((left, right) => {
+      const order =
+        (groupOrder.get(groupOf(left.bucket)) ?? 0) - (groupOrder.get(groupOf(right.bucket)) ?? 0);
+      if (order !== 0) return order;
+      const leftWindow = left.bucket.windowMinutes ?? Number.MAX_SAFE_INTEGER;
+      const rightWindow = right.bucket.windowMinutes ?? Number.MAX_SAFE_INTEGER;
+      if (leftWindow !== rightWindow) return leftWindow - rightWindow;
+      return left.index - right.index;
+    })
+    .map(({ bucket }) => bucket);
+}
+
+export function formatRateReset(
+  resetsAt: number | null,
+  resetDescription: string | null,
+): string {
+  const described = resetDescription?.trim();
+  if (described) return described;
+  return resetsAt ? `${formatClock(resetsAt)} 重置` : "—";
 }
 
 // Orca 的 folder 工作区 id 是 `folder:<uuid>`；`orca worktree activate`

@@ -1232,11 +1232,13 @@ pub fn usage_snapshot(
             "Kimi".to_string(),
             "GLM".to_string(),
             "DeepSeek".to_string(),
+            // 这里的「未覆盖」只指本地用量 JSON 不扫描 Antigravity 的 token 消耗；
+            // Antigravity 的额度（rateLimits.buckets）由 `orca_cli_usage` 的模型额度面板展示。
             "Antigravity".to_string(),
             "Doubao".to_string(),
         ],
         uncovered_note:
-            "Orca 用量文件只覆盖 Codex/Claude；其余模型/Agent 由前端显示「未覆盖」，不估算。"
+            "Orca 用量文件只覆盖 Codex/Claude 的 token 消耗；其余模型/Agent 的 token 未覆盖、不估算（Antigravity 的额度见「模型额度」）。"
                 .to_string(),
         scope_note: SCOPE_NOTE.to_string(),
         merged_with_local: false,
