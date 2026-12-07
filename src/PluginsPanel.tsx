@@ -13,6 +13,7 @@ import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
   setPluginDisabled,
+  forgetPluginDisabled,
   notifyPluginsChanged,
   subscribePluginCatalog,
   getPluginCatalogSnapshot,
@@ -210,8 +211,10 @@ export function PluginsPanel() {
     setRemoveArmed("");
     try {
       await invoke("remove_plugin", { id: plugin.id });
-      // 卸载后清掉 Tab 显隐与 lastPage，重装默认仍是隐藏，不会残留可见页签。
+      // 卸载后清掉 Tab 显隐、lastPage 和停用标记：重装默认隐藏且启用，
+      // 不会残留可见页签，也不会继承上一次的“已停用”。
       forgetPluginTabPreference(plugin.id);
+      forgetPluginDisabled(plugin.id);
       setNotice(`${plugin.name} 已卸载`);
       notifyPluginsChanged();
       await refresh();

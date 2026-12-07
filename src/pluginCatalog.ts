@@ -202,6 +202,22 @@ export function setPluginDisabled(id: string, disabled: boolean) {
   notify();
 }
 
+/**
+ * 卸载插件后清掉它的停用标记。
+ *
+ * 停用状态是“用户显式选择”，卸载时应一并作废；否则重装同一插件会继承
+ * 旧的 disabled id，默认变成停用，和“重装即新装”的预期不符。
+ */
+export function forgetPluginDisabled(id: string) {
+  // 合并内存与落盘两份状态，避免另一个窗口刚写入的停用标记被漏掉。
+  const disabledIds = [...new Set([...snapshot.disabledIds, ...loadDisabledPlugins()])];
+  if (!disabledIds.includes(id)) return;
+  const next = disabledIds.filter((item) => item !== id);
+  saveDisabledPlugins(next);
+  snapshot = { ...snapshot, disabledIds: next };
+  notify();
+}
+
 /** 安装/卸载后兜底广播一次；Rust 侧也会 emit 同名事件。 */
 export function notifyPluginsChanged() {
   updateDisabled(loadDisabledPlugins());
