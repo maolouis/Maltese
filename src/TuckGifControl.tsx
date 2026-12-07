@@ -70,7 +70,7 @@ export function TuckGifControl() {
           {tuckPath ? "自定义 GIF" : `跟随当前形象（${PET_CHARACTER_LABELS[character]}）`}
         </span>
         <small className="tuck-gif__hint">
-          多久没动静自动趴下、缩到屏幕边缘、点「让小狗睡觉」都会用这张。
+          自动趴下/缩边/手动睡觉都用这张。
         </small>
       </div>
       <div className="tuck-gif__actions">

@@ -7,7 +7,13 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
+  flex-wrap: wrap;
   padding: 10px 0 4px;
+}
+
+.pet-gif-settings__head > div:first-child {
+  flex: 1 1 220px;
+  min-width: 0;
 }
 
 .pet-gif-settings__subtitle {

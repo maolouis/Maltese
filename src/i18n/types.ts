@@ -463,8 +463,6 @@ export type Translations = {
     libraryTotal: (count: number) => string;
     libraryGroup: (name: string, count: number) => string;
     librarySampled: (visible: number, pool: number) => string;
-    /** 同框素材只在 duo 形象下可选（一行短注）。 */
-    librarySharedOnly: string;
   };
 
   petLink: {

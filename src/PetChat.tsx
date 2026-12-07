@@ -95,14 +95,6 @@ export function PetChat() {
   // 是否展示思考过程：模型设置里的开关，默认展示但折叠。
   const showThinking = chatConfig.showThinking !== false;
   const thinkingOn = chatConfig.thinkingDepth !== "off";
-  const thinkingLabel =
-    chatConfig.thinkingDepth === "shallow"
-      ? "浅"
-      : chatConfig.thinkingDepth === "deep"
-        ? "深"
-        : chatConfig.thinkingDepth === "normal"
-          ? "标准"
-          : "关";
   const [showModelSettings, setShowModelSettings] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [agentEnabled, setAgentEnabled] = useState(() => {
@@ -1078,7 +1070,6 @@ export function PetChat() {
       modelLoading={modelLoading}
       sendQueue={sendQueue}
       queueing={queueing}
-      thinkingLabel={thinkingLabel}
       stopGeneration={stopGeneration}
       stateNotices={stateNotices}
       error={error}

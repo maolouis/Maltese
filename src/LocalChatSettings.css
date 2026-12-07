@@ -154,6 +154,31 @@
   line-height: 1.45;
 }
 
+.local-chat-settings__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  font-size: 10.5px;
+}
+
+.local-chat-settings__row > span:first-child {
+  flex: 0 0 auto;
+  color: #2a2e37;
+}
+
+.local-chat-settings__row .local-chat-settings__hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-chat-settings__row button {
+  flex: 0 0 auto;
+}
+
 .local-chat-settings__fieldset {
   display: flex;
   flex-direction: column;
