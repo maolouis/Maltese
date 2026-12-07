@@ -62,6 +62,7 @@ import { latestMessagePreview, type MessageSource } from "./messagePreview";
 import { dropLegacyWechatReadContent } from "./messagePrivacy";
 import { shouldSkipProactiveForChat } from "./chatGuard";
 import { MINIMIZE_BLUR_SETTLE_MS, shouldCollapseOnBlur } from "./islandMinimizeGuard";
+import { runNativeIslandReset, shouldResetOnLockCornerChange } from "./islandReset";
 import { previewPetLinkage } from "./petLinkPreview";
 import { applyFontVariables } from "./fontSettings";
 import { SystemFontSelect } from "./SystemFontSelect";
@@ -5337,39 +5338,6 @@ function IslandApp({
     });
   }, [isPositionDetached]);
 
-  const resetIslandPosition = useCallback(async () => {
-    try {
-      const nextSettings = { ...settings, marginY: DEFAULT_SETTINGS.marginY };
-      await syncNativeLayout(nextSettings);
-      islandPositionRef.current = null;
-      window.localStorage.removeItem(ISLAND_POSITION_STORAGE_KEY);
-      if (settings.lockCorner) {
-        await invoke("lock_island_corner", { corner: settings.lockCorner });
-        setIsPositionDetached(true);
-      } else {
-        await invoke("reset_island_position");
-        setIsPositionDetached(false);
-      }
-      setSettings(nextSettings);
-    } catch (error) {
-      console.error("Failed to reset island position", error);
-    }
-  }, [settings, syncNativeLayout]);
-
-  const previousLockCorner = useRef<PetLockCorner | null>(null);
-  useEffect(() => {
-    const previous = previousLockCorner.current;
-    previousLockCorner.current = settings.lockCorner;
-    if (previous === settings.lockCorner) {
-      return;
-    }
-    // 首次加载时只有选了四角才需要重新落位；默认底部居中要保留用户拖过的位置。
-    if (previous === null && !settings.lockCorner) {
-      return;
-    }
-    void resetIslandPosition();
-  }, [resetIslandPosition, settings.lockCorner]);
-
   type TuckReason = "sleep" | "fullscreen" | "manual";
   const tuckReasonsRef = useRef<Record<TuckReason, boolean>>({
     sleep: false,
@@ -5382,14 +5350,43 @@ function IslandApp({
   // 手动缩边的响应式镜像：气泡队列要靠它区分「用户主动让狗睡觉」和自动缩边。
   const [manualTucked, setManualTucked] = useState(false);
 
-  const setIslandMode = useCallback((nextMode: IslandMode) => {
+  const clearTuckState = useCallback(() => {
     tuckReasonsRef.current = { sleep: false, fullscreen: false, manual: false };
     manualSleepGraceUntilRef.current = 0;
     directTuckRef.current = false;
     setManualTucked(false);
-    setMode(nextMode);
     setIsTucked(false);
   }, []);
+
+  const resetIslandPosition = useCallback(async () => {
+    try {
+      clearTuckState();
+      await runNativeIslandReset({
+        invoke,
+        lockCorner: settings.lockCorner,
+        marginY: settings.marginY,
+        defaultMarginY: DEFAULT_SETTINGS.marginY,
+        syncNativeLayout: () => syncNativeLayout({ ...settings, marginY: DEFAULT_SETTINGS.marginY }),
+        clearStoredPosition: () => { islandPositionRef.current = null; window.localStorage.removeItem(ISLAND_POSITION_STORAGE_KEY); },
+      });
+      setIsPositionDetached(false);
+      setSettings((current) => current.marginY === DEFAULT_SETTINGS.marginY ? current : { ...current, marginY: DEFAULT_SETTINGS.marginY });
+    } catch (error) {
+      console.error("Failed to reset island position", error);
+    }
+  }, [clearTuckState, settings, syncNativeLayout]);
+
+  const previousLockCorner = useRef<PetLockCorner | null>(null);
+  useEffect(() => {
+    const previous = previousLockCorner.current;
+    previousLockCorner.current = settings.lockCorner;
+    if (shouldResetOnLockCornerChange(previous, settings.lockCorner)) void resetIslandPosition();
+  }, [resetIslandPosition, settings.lockCorner]);
+
+  const setIslandMode = useCallback((nextMode: IslandMode) => {
+    clearTuckState();
+    setMode(nextMode);
+  }, [clearTuckState]);
 
   const tuckIsland = useCallback((reason: TuckReason = "manual") => {
     // 这里不能走 setIslandMode：它会清空原因栈，导致“睡眠中进入全屏”后
@@ -7659,13 +7656,11 @@ function IslandApp({
     let didCancel = false;
     let unlisten: (() => void) | null = null;
 
-    void listen<IslandPosition>("island-position-changed", ({ payload }) => {
-      islandPositionRef.current = payload;
-      setIsPositionDetached(true);
-      window.localStorage.setItem(
-        ISLAND_POSITION_STORAGE_KEY,
-        JSON.stringify(payload),
-      );
+    void listen<IslandPosition & { detached?: boolean }>("island-position-changed", ({ payload }) => {
+      const nextPosition = { x: payload.x, y: payload.y };
+      islandPositionRef.current = nextPosition;
+      setIsPositionDetached(payload.detached !== false);
+      window.localStorage.setItem(ISLAND_POSITION_STORAGE_KEY, JSON.stringify(nextPosition));
     })
       .then((nextUnlisten) => {
         if (didCancel) {

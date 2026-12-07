@@ -752,7 +752,8 @@ fn set_monitor_preferences(
             }
         };
     let result = if island_changed && !startup_already_on_target {
-        // 用户主动切换了小狗所在屏幕：旧坐标属于旧屏，清掉自定义位置让新屏锚点生效。
+        // 用户主动切换了小狗所在屏幕：旧坐标属于旧屏，解除启动窗口保护并清掉自定义位置让新屏锚点生效。
+        STARTUP_RESTORED.store(false, Ordering::SeqCst);
         let state = mutate_window_state(|state| {
             state.custom_position = None;
             state.is_dragging = false;
@@ -1028,27 +1029,17 @@ fn set_island_interaction(
             y: rect.y,
         });
     }
-    let mut anchor_source = "none";
-    if settled_anchor.is_some() {
-        anchor_source = "settled_rect";
-    }
-    let restored_custom_position = settled_anchor.or_else(|| {
-        previous_state.custom_position.or_else(|| {
-            let filtered = custom_position.filter(|position| {
-                monitor_for_island_position(&window, *position, previous_state.collapsed_scale)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            });
-            if filtered.is_some() {
-                anchor_source = "frontend";
-            }
-            filtered
-        })
+    let filtered_frontend = custom_position.filter(|position| {
+        monitor_for_island_position(&window, *position, previous_state.collapsed_scale)
+            .ok()
+            .flatten()
+            .is_some()
     });
-    if anchor_source == "none" && previous_state.custom_position.is_some() {
-        anchor_source = "prev_state";
-    }
+    let (resolved_custom_position, anchor_source) = resolve_interaction_custom_position(
+        previous_state.custom_position,
+        settled_anchor,
+        filtered_frontend,
+    );
     if previous_state.mode != mode {
         // 切模式时丢弃可能残留的浮层快照，避免几何被跳过导致小狗停在错误位置/看不到。
         OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
@@ -1086,9 +1077,7 @@ fn set_island_interaction(
             state.collapsed_width =
                 collapsed_width.clamp(MIN_COLLAPSED_ISLAND_WIDTH, COLLAPSED_ISLAND_WIDTH);
         }
-        if state.custom_position.is_none() {
-            state.custom_position = restored_custom_position;
-        }
+        state.custom_position = resolved_custom_position;
         state.glass_enabled = glass_enabled.unwrap_or(false);
         if let Some(glass_intensity) = glass_intensity {
             state.glass_intensity = glass_intensity.clamp(25.0, 100.0);
@@ -2438,6 +2427,7 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
         };
 
         if did_finish_drag {
+            remember_settled_island_rect(&window);
             // 只有窗口真的被拖动过（松手位置 != 按下位置）才通知前端写 localStorage。
             // 零位移的「按下→松手」不是拖拽，锁角模式下不该用它覆盖角落基线；
             // 这条判据也是「非拖拽路径不写 focusd-island-position」的兜底。
@@ -2457,12 +2447,44 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 显式复位 / 锁角前清理会拦截或回滚几何的状态：启动 3s 窗口、浮层快照、最小化前快照。
+fn prepare_explicit_position_reset(app: &AppHandle) {
+    STARTUP_RESTORED.store(false, Ordering::SeqCst);
+    OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = OVERLAY_SNAPSHOT.lock() {
+        *slot = None;
+    }
+    hide_pet_bubble_silent(app);
+    let _ = take_pre_minimize_island_rect();
+}
+
+/// 合并同步后的 custom_position：已有定位态时优先用刚落定的 settled_anchor；
+/// 原本就是默认底部居中（None）时绝不因为打开展开页而被冻结成固定坐标。
+fn resolve_interaction_custom_position(
+    previous_custom_position: Option<IslandPosition>,
+    settled_anchor: Option<IslandPosition>,
+    frontend_custom_position: Option<IslandPosition>,
+) -> (Option<IslandPosition>, &'static str) {
+    if let Some(prev) = previous_custom_position {
+        if let Some(settled) = settled_anchor {
+            return (Some(settled), "settled_rect");
+        }
+        return (Some(prev), "prev_state");
+    }
+    if let Some(frontend) = frontend_custom_position {
+        return (Some(frontend), "frontend");
+    }
+    (None, "none")
+}
+
 #[tauri::command]
 fn reset_island_position(app: AppHandle) -> Result<(), String> {
     let window = main_window(&app)?;
+    prepare_explicit_position_reset(&app);
     let state = mutate_window_state(|state| {
         state.custom_position = None;
         state.is_dragging = false;
+        state.is_tucked = false;
         *state
     });
 
@@ -3923,18 +3945,16 @@ static TASKBAR_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 /// 主岛当前是否处于展开面板态（watcher 只在展开/浮层时夹取，收起的小狗不跟着动）。
 static ISLAND_EXPANDED: AtomicBool = AtomicBool::new(false);
 
-/// 主岛窗口（展开面板/浮层）按任务栏 safe rect 上移；高度真的不够才缩。
+/// 主岛窗口（展开面板/浮层）按目标显示器的任务栏 safe rect 上移；高度真的不够才缩。
+/// 必须按目标 `monitor` 裁剪，不能在移窗前读 `window.current_monitor()`（跨屏复位会夹回旧屏）。
 fn clamp_island_rect_to_taskbar(
-    window: &tauri::WebviewWindow,
+    monitor: &Monitor,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
 ) -> (i32, i32, i32, i32) {
-    let Ok(Some(monitor)) = window.current_monitor() else {
-        return (x, y, width, height);
-    };
-    let safe = safe_rect_for_monitor(&monitor);
+    let safe = safe_rect_for_monitor(monitor);
     clamp_rect_to_safe(x, y, width, height, safe)
 }
 
@@ -4017,14 +4037,11 @@ fn roam_island_step(app: AppHandle) -> Result<(), String> {
 // 把桌宠固定到屏幕某个角落（tl/tr/bl/br），空字符串表示解除固定。
 #[tauri::command]
 fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
-    let window = main_window(&app)?;
     if corner.is_empty() {
-        let state = mutate_window_state(|state| {
-            state.custom_position = None;
-            *state
-        });
-        return apply_stage_geometry(&window, state, false);
+        return reset_island_position(app);
     }
+    let window = main_window(&app)?;
+    prepare_explicit_position_reset(&app);
     // 锁角要落在「用户指定的屏幕」的对应角上；没指定才用主屏。
     let monitor = preferred_island_monitor(&window)
         .or_else(|| window.primary_monitor().ok().flatten())
@@ -4049,6 +4066,7 @@ fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
     let state = mutate_window_state(|state| {
         state.custom_position = Some(position);
         state.is_dragging = false;
+        state.is_tucked = false;
         *state
     });
     let result = apply_stage_geometry(&window, state, false);
@@ -4063,9 +4081,14 @@ fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
             }),
             "lock_island_corner",
         );
+        remember_settled_island_rect(&window);
         geometry_authority::record("lock_island_corner", None, geometry_authority::window_rect(&window));
-        // 让前端把新位置写进 localStorage，避免下次启动被旧拖拽位置覆盖。
-        let _ = window.emit("island-position-changed", position);
+        // 让前端把新位置写进 localStorage，避免下次启动被旧拖拽位置覆盖；
+        // detached=false 表示已归位到设定角点，不再高亮复位按钮。
+        let _ = window.emit(
+            "island-position-changed",
+            json!({ "x": position.x, "y": position.y, "detached": false }),
+        );
     }
     result
 }
@@ -6560,7 +6583,7 @@ fn apply_stage_geometry(
     let mut target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
     if matches!(state.mode, IslandMode::Expanded) || overlay_snapshot_active() {
         let (clamped_x, clamped_y, clamped_w, clamped_h) = clamp_island_rect_to_taskbar(
-            window,
+            &monitor,
             x,
             y,
             target_phys.width as i32,
@@ -7586,6 +7609,45 @@ mod tests {
         assert_eq!(clamp_to_work_area((-800, 200), (420, 560), work), (-800, 200));
         // 越过左上角也被拉回
         assert_eq!(clamp_to_work_area((-9999, -9999), (420, 560), work), (-1920, 0));
+    }
+
+    #[test]
+    fn reset_interaction_keeps_default_bottom_center_unfrozen() {
+        let settled = IslandPosition { x: 1204, y: 1270 };
+        let dragged = IslandPosition { x: 300, y: 400 };
+        let frontend = IslandPosition { x: 500, y: 600 };
+
+        // 默认底部居中（None）展开后不能被 settled_anchor 冻结成固定坐标。
+        assert_eq!(
+            resolve_interaction_custom_position(None, Some(settled), None),
+            (None, "none")
+        );
+        // 首次挂载仅前端 localStorage 有值时继续采信。
+        assert_eq!(
+            resolve_interaction_custom_position(None, Some(settled), Some(frontend)),
+            (Some(frontend), "frontend")
+        );
+        // 已有自定义定位时优先刷新为刚落定的 settled_anchor。
+        assert_eq!(
+            resolve_interaction_custom_position(Some(dragged), Some(settled), None),
+            (Some(settled), "settled_rect")
+        );
+        assert_eq!(
+            resolve_interaction_custom_position(Some(dragged), None, None),
+            (Some(dragged), "prev_state")
+        );
+    }
+
+    #[test]
+    fn cross_monitor_reset_clamp_targets_destination_safe_area() {
+        // 实机双屏：副屏在左 (-1920,0,1920x1080)，主屏在 (0,0,2560x1440, safe bottom=1384)。
+        // 复位回主屏底部居中展开窗口时，若误按旧副屏裁剪会被夹成 x=-619；按目标主屏应原样保留。
+        let primary_safe = ScreenRect::new(0, 0, 2560, 1384);
+        let secondary_safe = ScreenRect::new(-1920, 0, 0, 1024);
+        let (x, y, w, h) = (1204, 864, 619, 520);
+        assert_eq!(clamp_rect_to_safe(x, y, w, h, primary_safe), (x, y, w, h));
+        let wrong = clamp_rect_to_safe(x, y, w, h, secondary_safe);
+        assert_eq!(wrong.0, -619);
     }
 }
 
