@@ -3474,6 +3474,7 @@ async fn show_pet_bubble(
     bubble_kind: Option<String>,
     todo_title: Option<String>,
     current_page: Option<String>,
+    current_page_label: Option<String>,
     action: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let main = main_window(&app)?;
@@ -3532,6 +3533,7 @@ async fn show_pet_bubble(
         "bubbleKind": bubble_kind,
         "todoTitle": todo_title,
         "currentPage": current_page,
+        "currentPageLabel": current_page_label,
         "action": action,
         "side": side_before,
         "requestId": request_id,

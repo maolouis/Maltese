@@ -4614,6 +4614,72 @@ html.maltese-page-opening .island__collapsed {
   opacity: 1;
 }
 
+/* 动态插件页签：虚线 + 小菱形，和内置页签区分；固定插件中心带一点强调。 */
+.island-tab--plugin {
+  border-style: dashed;
+}
+
+.island-tab--plugin::before {
+  content: "◇";
+  margin-right: 4px;
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.island-tab--plugin.dot-button--active {
+  border-style: solid;
+}
+
+.island-tab--fixed {
+  font-weight: 600;
+}
+
+.island-tab--settings {
+  margin-left: auto;
+}
+
+.island--expanded .island-tab--settings {
+  margin-left: 0;
+}
+
+/* 主面板内嵌插件页：内容自己滚动，页面本身不撑高窗口。 */
+.plugin-tab-page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.plugin-tab-page__empty {
+  margin: 0;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  border-radius: 11px;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 12px;
+}
+
+.plugin-tab-page__notice {
+  margin: 0;
+  border-radius: 9px;
+  background: rgba(255, 216, 170, 0.16);
+  color: #ffe6cb;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 7px 10px;
+}
+
+.island__expanded .plugin-tab-page__empty {
+  border-color: #d5e0d4;
+  color: #466052;
+}
+
+.island__expanded .plugin-tab-page__notice {
+  background: #fff4e3;
+  color: #8a5416;
+}
+
 .island__header {
   grid-template-columns: auto minmax(0, 1fr) auto;
 }

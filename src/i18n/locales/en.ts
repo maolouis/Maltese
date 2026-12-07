@@ -253,6 +253,8 @@ const en: Translations = {
     chat: "Chat",
     video: "Watch video",
     plugins: "Plugins",
+    settings: "Settings",
+    shortcuts: "Shortcuts",
     agentConsole: "Orca",
   },
 
@@ -529,6 +531,13 @@ const en: Translations = {
     openVideo: "Open video automation",
     version: "Version",
     by: "By",
+    showInTabs: "Show in main tab bar",
+    hideFromTabs: "Hide from main tab bar",
+    tabToggleHint: "Only toggles the main tab bar; the plugin stays installed and enabled",
+    tabShown: (name) => `${name} is now shown in the main tab bar`,
+    tabHidden: (name) => `${name} is hidden from the main tab bar (the plugin stays enabled)`,
+    tabEmpty: "This plugin has no in-panel UI. Open it from the plugin center to use its standalone window.",
+    tabLoading: "Loading plugin…",
   },
 
   music: {

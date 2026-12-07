@@ -260,6 +260,8 @@ export type Translations = {
     chat: string;
     video: string;
     plugins: string;
+    settings: string;
+    shortcuts: string;
     agentConsole: string;
   };
 
@@ -606,6 +608,13 @@ export type Translations = {
     openVideo: string;
     version: string;
     by: string;
+    showInTabs: string;
+    hideFromTabs: string;
+    tabToggleHint: string;
+    tabShown: (name: string) => string;
+    tabHidden: (name: string) => string;
+    tabEmpty: string;
+    tabLoading: string;
   };
 
   music: {

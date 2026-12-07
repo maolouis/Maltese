@@ -367,15 +367,20 @@ test("Orca monitor stays a standalone host plugin, not an App page", () => {
     new URL("../src/plugins/PluginWindow.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(pluginWindow, /id === "orca-monitor"/);
-  assert.match(pluginWindow, /<OrcaMonitor onNotice=\{onNotice\} \/>/);
+  // T-41 起插件窗口改用共享 host 注册表，映射收在 pluginHostRegistry。
+  assert.match(pluginWindow, /renderHostPlugin/);
+  const registry = readFileSync(
+    new URL("../src/plugins/pluginHostRegistry.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(registry, /"orca-monitor": \(onNotice\) => <OrcaMonitor onNotice=\{onNotice\} \/>/);
 });
 
 test("disabled plugin blocks its open entry", () => {
   const panel = readFileSync(new URL("../src/PluginsPanel.tsx", import.meta.url), "utf8");
-  assert.match(panel, /if \(!plugin\.builtin && disabled\.includes\(plugin\.id\)\)/);
+  assert.match(panel, /if \(!plugin\.builtin && catalog\.disabledIds\.includes\(plugin\.id\)\)/);
   assert.match(panel, /disabled=\{isDisabled\}/);
-  assert.match(panel, /current\.includes\(plugin\.id\)\s*\? current\.filter/);
+  assert.match(panel, /setPluginDisabled\(plugin\.id, !catalog\.disabledIds\.includes\(plugin\.id\)\)/);
 });
 
 test("new modules stay within the 700/600 line budgets", () => {

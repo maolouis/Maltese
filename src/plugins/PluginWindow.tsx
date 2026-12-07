@@ -6,11 +6,7 @@ import { useCallback, useEffect, useState } from "react";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { VideoAutomationPanel } from "./video/VideoAutomationPlugin";
-import { RelationshipPlugin } from "./relationship/RelationshipPlugin";
-import { OrcaMonitor } from "./orca-monitor/OrcaMonitor";
-import { DouyinOpenCliPanel } from "./douyin/DouyinOpenCliPlugin";
-import { RelationPlugin } from "./relation/RelationPlugin";
+import { renderHostPlugin } from "./pluginHostRegistry";
 import "./PluginWindow.css";
 
 type PluginPayload = {
@@ -26,25 +22,6 @@ type PluginInfo = {
   builtin: boolean;
   ui: string | null;
 };
-
-function renderBuiltin(id: string, onNotice: (notice: string) => void) {
-  if (id === "video-automation") {
-    return <VideoAutomationPanel onNotice={onNotice} />;
-  }
-  if (id === "relationship") {
-    return <RelationshipPlugin />;
-  }
-  if (id === "orca-monitor") {
-    return <OrcaMonitor onNotice={onNotice} />;
-  }
-  if (id === "douyin-open-cli") {
-    return <DouyinOpenCliPanel onNotice={onNotice} />;
-  }
-  if (id === "relation") {
-    return <RelationPlugin />;
-  }
-  return <p className="plugin-window__empty">这个内置插件还没有界面。</p>;
-}
 
 export function PluginWindow() {
   const [plugin, setPlugin] = useState<PluginPayload | null>(null);
@@ -92,6 +69,10 @@ export function PluginWindow() {
     void getCurrentWindow().hide();
   };
 
+  const hostContent = plugin && (plugin.builtin || plugin.ui === "host")
+    ? renderHostPlugin(plugin.id, setNotice)
+    : null;
+
   return (
     <div className="plugin-window">
       <header className="plugin-window__head">
@@ -106,7 +87,7 @@ export function PluginWindow() {
       <main className="plugin-window__body">
         {plugin ? (
           plugin.builtin || plugin.ui === "host" ? (
-            renderBuiltin(plugin.id, setNotice)
+            hostContent ?? <p className="plugin-window__empty">这个内置插件还没有界面。</p>
           ) : plugin.ui ? (
             <iframe
               className="plugin-window__frame"

@@ -258,6 +258,16 @@
   color: #ffffff !important;
 }
 
+/* 只切换主 Tab 栏显隐：和「打开 / 停用 / 卸载」并列，但不能互相替代。 */
+.plugin-card__tab-toggle {
+  border-color: rgba(255, 216, 170, 0.45) !important;
+}
+
+.plugin-card__tab-toggle--active {
+  background: rgba(255, 216, 170, 0.26) !important;
+  color: #ffe7c8 !important;
+}
+
 .plugin-card__danger--armed {
   border-color: rgba(255, 120, 120, 0.8) !important;
   background: rgba(255, 120, 120, 0.24) !important;
@@ -432,11 +442,22 @@
 }
 
 .island__expanded .plugins-panel__head-actions button,
-.island__expanded .plugins-panel__install button,
+.island__expanded .plugins-panel__install button {
+  border-color: #d5e0d4;
+  background: #f2f7f1;
+  color: #24493a;
+}
+
 .island__expanded .plugin-card button {
   border-color: #d5e0d4;
   background: #f2f7f1;
   color: #24493a;
+}
+
+.island__expanded .plugin-card button.plugin-card__tab-toggle--active {
+  border-color: #c98d3c !important;
+  background: #f7e2c4 !important;
+  color: #7a4a11 !important;
 }
 
 .island__expanded .plugin-card button.plugin-card__help-toggle {
