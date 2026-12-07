@@ -261,8 +261,22 @@ fn translation() -> WindowSpec {
     window_spec
 }
 
+/// 桌宠气泡窗的默认逻辑尺寸。
+///
+/// 宽度从 340 放宽到 400：`.pet-bubble-stage` 左右各留 24px 给云朵尾巴，
+/// 互动面板可用 352px；`pet-bubble-panel__links` 三列时每格约 104px，
+/// 插件名（「关系（邀请制）」「抖音运营」「Orca 监控」等）可以整字显示。
+/// Rust 侧 `show_pet_bubble` 的 hover 分支复用这里的常量，避免窗口与 CSS 预算漂移。
+pub(crate) const BUBBLE_DEFAULT_WIDTH: f64 = 400.0;
+pub(crate) const BUBBLE_DEFAULT_HEIGHT: f64 = 520.0;
+
 fn bubble() -> WindowSpec {
-    overlay("bubble", "index.html?window=bubble", 340.0, 520.0)
+    overlay(
+        "bubble",
+        "index.html?window=bubble",
+        BUBBLE_DEFAULT_WIDTH,
+        BUBBLE_DEFAULT_HEIGHT,
+    )
 }
 
 /// 设置窗口的候选 label：第一个坏的（建窗时 WebView2 profile 被占，窗口只剩
