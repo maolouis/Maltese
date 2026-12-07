@@ -100,7 +100,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 ## 正在研发
 
-完整清单、状态与影响统一维护在 [docs/TODO.md](docs/TODO.md)，首页不再逐条罗列。
+当前重点：2.0.9 插件是否显示在主 Tab 栏可由用户选择；2.1.0 Orca 插件打通小狗聊天与指定 bot 会话提醒。完整清单、状态与影响统一维护在 [docs/TODO.md](docs/TODO.md)。
 
 ## 桌宠形象预览
 
