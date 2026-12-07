@@ -1,0 +1,38 @@
+[Unit]
+Description=Maltese relation service (T-31)
+Documentation=https://github.com/maolouis/Maltese
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=maltese
+Group=maltese
+WorkingDirectory=/opt/maltese-relation
+EnvironmentFile=/etc/maltese-relation.env
+
+# setup-ubuntu.sh 会把这一行替换成实际的 node 路径（通常也是 /usr/bin/node）。
+ExecStartPre=/usr/bin/node -e "require('node:sqlite')"
+ExecStart=/usr/bin/node server/main.ts
+
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SendSIGKILL=yes
+
+# 最小权限：代码目录只读、临时目录私有、数据目录可写、db 默认 600。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/maltese-relation
+UMask=0077
+LimitNOFILE=4096
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
