@@ -2266,7 +2266,9 @@ export function IslandShell({
                     {tabs.filter((tab) => tab.id !== "plugins").map((tab) => (
                       <button key={tab.id} type="button" onClick={() => onOpenPage(tab.id)}>{tab.label}</button>
                     ))}
-                    <button type="button" onClick={() => onOpenPage("qq")}>消息</button>
+                    {!tabs.some((tab) => tab.id === "plugin:video-automation") && (
+                      <button type="button" onClick={() => { void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined); onOverlayClose(); }}>看视频</button>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -5397,21 +5399,15 @@ function IslandApp({
   const pageOpenMaskRef = useRef<number | null>(null);
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
-  const pageLabel = tabs.find((tab) => tab.id === page)?.label
-    ?? PAGE_LABELS[page]
-    ?? "当前标签";
+  const pageLabel = tabs.find((tab) => tab.id === page)?.label ?? PAGE_LABELS[page] ?? "当前标签";
   const bubbleMetaRef = useRef({
     bubbleDurationMs: settings.bubbleDurationMs,
     activeTodoTitle,
     page,
     pageLabel,
+    tabs,
   });
-  bubbleMetaRef.current = {
-    bubbleDurationMs: settings.bubbleDurationMs,
-    activeTodoTitle,
-    page,
-    pageLabel,
-  };
+  bubbleMetaRef.current = { ...bubbleMetaRef.current, bubbleDurationMs: settings.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs };
 
   const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
     const current = petOverlayRef.current;
@@ -5435,6 +5431,8 @@ function IslandApp({
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
           currentPageLabel: meta.pageLabel,
+          availablePages: meta.tabs.map((tab) => tab.id),
+          pluginPages: meta.tabs.filter((tab) => tab.kind === "plugin").map((tab) => ({ id: tab.id, label: tab.label })),
           action: next.action ?? null,
         }).catch(() => undefined);
       } else {

@@ -26,6 +26,7 @@ import { PeerStatusCard } from "./PeerStatusCard";
 import { IpDisclosure } from "./IpDisclosure";
 import { RemindersPanel } from "./RemindersPanel";
 import { clearReminderData, pauseReminders } from "./reminderRuntime";
+import { consumePluginSettingsRequest, usePluginSettingsRequest } from "../pluginSettingsRequest";
 import "./RelationPlugin.css";
 
 const RECOVERY_PENDING_KEY = "maltese-relation:pending-recovery";
@@ -148,6 +149,18 @@ export function RelationPlugin() {
   const [ipOpen, setIpOpen] = useState(false);
   const trackerRef = useRef<PresenceTracker | null>(null);
   const rtcRef = useRef<PeerRtcClient | null>(null);
+  const adminEntryRef = useRef<HTMLButtonElement | null>(null);
+  const settingsRequest = usePluginSettingsRequest("relation");
+
+  // 插件卡片/独立窗口的「设置」意图：只展开管理员入口并聚焦安全按钮。
+  // 端点仍只在 AdminSettings 口令解锁后渲染；这里不读取、不展示任何服务端 URL。
+  useEffect(() => {
+    if (!settingsRequest) return;
+    consumePluginSettingsRequest("relation", settingsRequest.nonce);
+    setSettingsOpen(true);
+    adminEntryRef.current?.scrollIntoView({ block: "nearest" });
+    adminEntryRef.current?.focus({ preventScroll: true });
+  }, [settingsRequest]);
 
   const api = new RelationApi(RELATION_BASE, session, (next) => {
     setSession(next);
@@ -531,7 +544,7 @@ export function RelationPlugin() {
             <RefreshCw size={15} strokeWidth={2} aria-hidden="true" />
             {loading ? "刷新中" : "刷新"}
           </button>
-          <button type="button" onClick={() => setSettingsOpen((value) => !value)}>
+          <button ref={adminEntryRef} type="button" onClick={() => setSettingsOpen((value) => !value)}>
             高级设置（管理员）
           </button>
         </div>

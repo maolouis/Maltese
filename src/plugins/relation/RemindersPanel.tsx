@@ -266,7 +266,7 @@ export function RemindersPanel({ api, accountId }: Props) {
   const activeRemaining = active ? Math.max(0, snoozeLimit(active.config) - active.count) : 0;
 
   return (
-    <div className="relation__card reminders">
+    <div className="relation__card reminders" data-plugin-settings-section="reminders">
       <div className="relation__card-head reminders__head">
         <h3>
           <Bell size={16} strokeWidth={2} aria-hidden="true" />

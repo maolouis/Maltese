@@ -5519,6 +5519,17 @@ html.maltese-page-opening .island__collapsed {
   max-height: 100%;
 }
 
+/* #131 QA P2：主窗口回退面板与独立气泡共用同一套极窄窗网格兜底。 */
+.island-overlay .pet-bubble-panel__links {
+  grid-template-columns: repeat(auto-fit, minmax(min(96px, 100%), 1fr));
+}
+
+@media (max-width: 300px) {
+  .island-overlay .pet-bubble-panel__links {
+    grid-template-columns: 1fr;
+  }
+}
+
 .island-overlay .pet-bubble-cloud {
   width: 250px;
   max-width: 250px;

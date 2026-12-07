@@ -20,6 +20,10 @@ type BubblePayload = {
   todoTitle?: string | null;
   currentPage?: string | null;
   currentPageLabel?: string | null;
+  /** 当前主 Tab 栏里可见的 page id；为空/未传时按旧口径全部显示。 */
+  availablePages?: string[] | null;
+  /** 当前已加入主 Tab 栏的插件页签（标签来自 tabs）。 */
+  pluginPages?: { id: string; label: string }[] | null;
   side?: "left" | "right" | null;
   requestId?: number | null;
   action?: BubbleAction | null;
@@ -32,6 +36,18 @@ type MediaSummary = {
 };
 
 const TODOS_KEY = "focusd-island-todos";
+const VIDEO_TAB_ID = "plugin:video-automation";
+
+// P2-2：内置快捷入口的唯一来源是当前可见 tabs；这里只提供文案/顺序，
+// 是否渲染由 payload.availablePages 决定，不能再假设页面一定存在。
+const BUILTIN_LINKS = [
+  { page: "todo", label: "待办" },
+  { page: "music", label: "音乐" },
+  { page: "clipboard", label: "剪贴板" },
+  { page: "chat", label: "聊天" },
+  { page: "qq", label: "消息" },
+  { page: "assistant", label: "快捷" },
+] as const;
 
 // 小狗侧边的气泡窗口：hover 时浮出互动面板，收到消息/动作时浮出云朵文字框。
 export default function PetBubble() {
@@ -207,7 +223,14 @@ export default function PetBubble() {
     void emit("maltese-pet-action", { action });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
+  const availablePages = payload?.availablePages;
+  const visiblePages = Array.isArray(availablePages) ? new Set(availablePages) : null;
+  const isPageVisible = (page: string) => visiblePages === null || visiblePages.has(page);
+  const pluginPages = payload?.pluginPages ?? [];
+  const videoTabVisible = pluginPages.some((link) => link.id === VIDEO_TAB_ID);
   const openPage = (page: string) => {
+    // 过滤为主、守卫兜底：隐藏的内置页/插件页不能再发无效事件（layout 是瞬态页例外）。
+    if (page !== "layout" && !isPageVisible(page)) return;
     void emit("maltese-open-page", { page });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
@@ -250,7 +273,9 @@ export default function PetBubble() {
           >
             配置桌宠
           </button>
-          <button type="button" onClick={() => openPage("assistant")}>快捷入口</button>
+          {isPageVisible("assistant") && (
+            <button type="button" onClick={() => openPage("assistant")}>快捷入口</button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -333,22 +358,28 @@ export default function PetBubble() {
               {nowPlaying && <span>🎵 正在播放：{nowPlaying}</span>}
             </div>
             <div className="pet-bubble-panel__links" aria-label="快捷操作">
-              <button type="button" onClick={() => openPage("todo")}>待办</button>
-              <button type="button" onClick={() => openPage("music")}>音乐</button>
-              <button type="button" onClick={() => openPage("clipboard")}>剪贴板</button>
-              <button type="button" onClick={() => openPage("chat")}>聊天</button>
-              <button
-                type="button"
-                onClick={() => {
-                  // 视频是动态插件页签（默认隐藏），快捷入口仍按插件卡片的「打开」走独立窗口。
-                  void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined);
-                  void invoke("hide_pet_bubble").catch(() => undefined);
-                }}
-              >
-                看视频
-              </button>
-              <button type="button" onClick={() => openPage("qq")}>消息</button>
-              <button type="button" onClick={() => openPage("assistant")}>快捷</button>
+              {BUILTIN_LINKS.filter((link) => isPageVisible(link.page)).map((link) => (
+                <button key={link.page} type="button" onClick={() => openPage(link.page)}>
+                  {link.label}
+                </button>
+              ))}
+              {!videoTabVisible && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    // 视频未加入主 Tab 时，快捷入口仍按插件卡片的「打开」走独立窗口。
+                    void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined);
+                    void invoke("hide_pet_bubble").catch(() => undefined);
+                  }}
+                >
+                  看视频
+                </button>
+              )}
+              {pluginPages.map((link) => (
+                <button key={link.id} type="button" onClick={() => openPage(link.id)}>
+                  {link.label}
+                </button>
+              ))}
             </div>
             <button
               type="button"

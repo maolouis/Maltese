@@ -70,7 +70,11 @@ test("默认窗口与面板宽度按 400 → 352 的预算落位", () => {
 test("快捷入口使用 auto-fit 最小 96px 网格，默认 3 列且长插件名整字放下", () => {
   const links = ruleBlock(css, ".pet-bubble-panel__links", "--pet-bubble-link-min");
   assert.match(links, /--pet-bubble-link-min:\s*96px/, "每格最小宽度 96px");
-  assert.match(links, /repeat\(auto-fit,\s*minmax\(var\(--pet-bubble-link-min\),\s*1fr\)\)/);
+  assert.match(
+    links,
+    /repeat\(auto-fit,\s*minmax\(min\(var\(--pet-bubble-link-min\),\s*100%\),\s*1fr\)\)/,
+    "极窄窗用 min(96px, 100%) 兜底，避免 minmax 算出负宽",
+  );
 
   const labels = [
     "待办",

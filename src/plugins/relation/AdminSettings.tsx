@@ -261,7 +261,7 @@ export function AdminSettings({ onClose }: AdminSettingsProps) {
   };
 
   return (
-    <div className="relation__card relation__settings">
+    <div className="relation__card relation__settings" data-plugin-settings="relation" data-plugin-settings-section="admin">
       <div className="relation__card-head">
         <h3>
           <KeyRound size={16} strokeWidth={2} aria-hidden="true" />

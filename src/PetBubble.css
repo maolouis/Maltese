@@ -291,12 +291,20 @@ body,
 
 /* 快捷入口按“至少 96px 一格”自动排布：宽面板 3 列，窄面板/小屏自动退到
    2 列甚至 1 列。插件名（如「抖音运营」「关系（邀请制）」「Orca 监控」）
-   不用换行或缩成半个字；动态注册的长名称也不会把相邻按钮挤扁。 */
+   不用换行或缩成半个字；动态注册的长名称也不会把相邻按钮挤扁。
+   #131 QA P2：minmax 的 min 用 min(96px, 100%) 兜底，280px 极窄窗不能把格子算到负宽。 */
 .pet-bubble-panel__links {
   --pet-bubble-link-min: 96px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--pet-bubble-link-min), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(var(--pet-bubble-link-min), 100%), 1fr));
   gap: 5px;
+}
+
+/* 280px 级极窄窗直接单列，保证 8 字中文插件名整字放下。 */
+@media (max-width: 300px) {
+  .pet-bubble-panel__links {
+    grid-template-columns: 1fr;
+  }
 }
 
 .pet-bubble-panel__links button {

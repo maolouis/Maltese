@@ -3420,6 +3420,14 @@ const BUBBLE_WINDOW_LABEL: &str = "bubble";
 // 气泡窗口的内容缓存：窗口冷启动/事件早于监听器注册时，前端可以主动补取。
 static BUBBLE_PAYLOAD: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
+// P2-2/#131：气泡快捷入口的可见插件页签，id/label 直接来自前端当前 `tabs`。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BubblePluginPage {
+    id: String,
+    label: String,
+}
+
 // T25-1：云朵气泡上一次实测尺寸（mode/width/height）。下一条消息先用它落位，
 // 不再先按 300×180 显示、等前端量高后再收缩一次。
 static BUBBLE_LAST_SIZE: std::sync::Mutex<Option<(String, f64, f64)>> =
@@ -3480,6 +3488,8 @@ async fn show_pet_bubble(
     todo_title: Option<String>,
     current_page: Option<String>,
     current_page_label: Option<String>,
+    available_pages: Option<Vec<String>>,
+    plugin_pages: Option<Vec<BubblePluginPage>>,
     action: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let main = main_window(&app)?;
@@ -3545,6 +3555,8 @@ async fn show_pet_bubble(
         "todoTitle": todo_title,
         "currentPage": current_page,
         "currentPageLabel": current_page_label,
+        "availablePages": available_pages,
+        "pluginPages": plugin_pages,
         "action": action,
         "side": side_before,
         "requestId": request_id,
