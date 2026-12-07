@@ -1,0 +1,100 @@
+/* Orca 插件内部设置区：放在 OrcaMonitor 顶栏下方，不遮挡监控数据。
+   变量来自 .orca-monitor 作用域；单独成文件是为了不改动原监控样式预算。 */
+.orca-refresh--active {
+  border-color: var(--orca-green) !important;
+  background: var(--orca-green-soft) !important;
+  color: var(--orca-green) !important;
+}
+
+.orca-plugin-settings {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--orca-line);
+  border-radius: var(--orca-radius);
+  background: var(--orca-surface);
+  padding: 12px 14px;
+}
+
+.orca-plugin-settings__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.orca-plugin-settings__head strong { font-size: 13.5px; }
+.orca-plugin-settings__head p {
+  margin: 3px 0 0;
+  color: var(--orca-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.orca-plugin-settings__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--orca-line);
+  padding-top: 8px;
+  cursor: pointer;
+}
+
+.orca-plugin-settings__row span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.orca-plugin-settings__row strong { font-size: 12.5px; font-weight: 600; }
+.orca-plugin-settings__row small { color: var(--orca-muted); font-size: 11px; line-height: 1.4; }
+
+.orca-plugin-settings__foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--orca-line);
+  padding-top: 8px;
+}
+.orca-plugin-settings__foot small { color: var(--orca-muted-2); font-size: 10.5px; }
+
+.orca-switch {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 22px;
+  border: 1px solid var(--orca-line-strong);
+  border-radius: 999px;
+  background: var(--orca-surface-soft);
+  padding: 2px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.orca-switch__knob {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--orca-muted-2);
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.orca-switch--on {
+  border-color: var(--orca-green);
+  background: var(--orca-green-soft);
+}
+
+.orca-switch--on .orca-switch__knob {
+  background: var(--orca-green);
+  transform: translateX(18px);
+}
+
+.orca-switch:focus-visible {
+  outline: 2px solid var(--orca-green);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orca-switch,
+  .orca-switch__knob {
+    transition: none;
+  }
+}

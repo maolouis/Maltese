@@ -1,8 +1,8 @@
 // 第一方 host 插件的宿主界面注册表。
 //
 // 插件窗口和主面板里的 `plugin:<id>` 页签共用这份映射，避免两处各维护
-// 一套 renderBuiltin。只收录主 Tab 白名单里的插件；旧版 relationship
-// 已由邀请制 relation 取代，不再暴露。
+// 一套 renderBuiltin。这里只收录由宿主 React 渲染的四插件；台球由
+// `PluginTabPage` 单独渲染轻量 `BilliardsTabPage`，第三方 HTML 走 iframe。
 import type { ReactNode } from "react";
 import { VideoPage } from "../VideoPage";
 import { OrcaMonitor } from "./orca-monitor/OrcaMonitor";

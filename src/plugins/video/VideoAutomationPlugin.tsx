@@ -17,6 +17,7 @@ import { VideoDigestList } from "./VideoDigestList";
 import { VideoTasteCard } from "./VideoTasteCard";
 import { XhsDraftPanel } from "./XhsDraftPanel";
 import { accountStatusLabel } from "./videoPanelLogic";
+import { consumePluginSettingsRequest, usePluginSettingsRequest } from "../pluginSettingsRequest";
 import {
   addWatchEntries,
   loadMemory,
@@ -96,6 +97,19 @@ export function VideoAutomationPanel({ onNotice }: Props) {
     const selected = video.accounts.find((item) => item.id === selectedAccountId);
     if (selected && selected.platform !== provider) setSelectedAccountId("");
   }, [provider, selectedAccountId, video.accounts]);
+
+  // 卡片 / 独立窗口的「设置」意图：展开「高级设置」、滚动到可见处并聚焦第一个参数。
+  const advancedRef = useRef<HTMLDetailsElement | null>(null);
+  const settingsRequest = usePluginSettingsRequest("video-automation");
+  useEffect(() => {
+    if (!settingsRequest) return;
+    consumePluginSettingsRequest("video-automation", settingsRequest.nonce);
+    const node = advancedRef.current;
+    if (!node) return;
+    node.open = true;
+    node.scrollIntoView({ block: "nearest" });
+    node.querySelector<HTMLElement>("input")?.focus();
+  }, [settingsRequest]);
 
   // U3：错误优先用组件里的即时错误，其次一定回落读取 Rust snapshot 的持久错误，
   // 这样浮层被抢焦点收起、面板重挂载后仍然能看到上次失败原因。
@@ -415,7 +429,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
       {provider === "xiaohongshu" && <XhsDraftPanel />}
 
       {/* 高级设置：参数 / 账号档案 / 自检与诊断 / 清空数据 */}
-      <details className="video-automation__advanced">
+      <details className="video-automation__advanced" ref={advancedRef} data-plugin-settings="video-automation">
         <summary>高级设置</summary>
         <div className="video-automation__advanced-body">
           <p className="video-automation__muted">

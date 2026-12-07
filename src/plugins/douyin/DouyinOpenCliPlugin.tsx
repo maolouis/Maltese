@@ -4,13 +4,19 @@
 // 面板本身不保存 token；登录态由 CLI 保存在 Windows 注册表 + DPAPI。
 // 回复评论必须先在评论区弹层里核对目标与文本、勾选确认，才会调用写命令。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { describeDouyinError, douyinApi } from "./douyinApi";
 import { formatCount, formatDateFromSeconds, formatExpiry } from "./douyinFormat";
 import { DouyinAccountStrip } from "./DouyinAccountStrip";
 import { DouyinCommentsDialog } from "./DouyinCommentsDialog";
 import { ConfirmDialog, type ConfirmRequest } from "./DouyinConfirmDialog";
+import {
+  DOUYIN_OPEN_CLI_PLUGIN_ID,
+  DouyinPluginSettingsCard,
+  useDouyinPluginSettings,
+} from "./DouyinPluginSettings";
+import { consumePluginSettingsRequest, usePluginSettingsRequest } from "../pluginSettingsRequest";
 import "./DouyinOpenCliPlugin.css";
 import type {
   AccountRecord,
@@ -51,8 +57,40 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
   const [loginChecking, setLoginChecking] = useState(false);
   const [commentsVideo, setCommentsVideo] = useState<Video | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusNonce, setSettingsFocusNonce] = useState(0);
+  const refreshInFlight = useRef(false);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
+  const settingsRequest = usePluginSettingsRequest(DOUYIN_OPEN_CLI_PLUGIN_ID);
+  const { settings: pluginSettings } = useDouyinPluginSettings();
+  const videoLimitRef = useRef(pluginSettings.videoLimit);
+  videoLimitRef.current = pluginSettings.videoLimit;
+  const lastVideoLimit = useRef(pluginSettings.videoLimit);
+
+  const toggleSettings = () => {
+    setSettingsOpen((open) => !open);
+    setSettingsFocusNonce((nonce) => nonce + 1);
+  };
+
+  useEffect(() => {
+    if (!settingsRequest) return;
+    setSettingsOpen(true);
+    setSettingsFocusNonce(settingsRequest.nonce);
+    consumePluginSettingsRequest(DOUYIN_OPEN_CLI_PLUGIN_ID, settingsRequest.nonce);
+  }, [settingsRequest]);
+
+  useEffect(() => {
+    if (!settingsOpen || settingsFocusNonce === 0) return;
+    const node = settingsRef.current;
+    if (!node) return;
+    node.scrollIntoView({ block: "nearest" });
+    node.querySelector<HTMLElement>("button[aria-pressed]")?.focus();
+  }, [settingsOpen, settingsFocusNonce]);
 
   const refresh = useCallback(async (quiet = false) => {
+    // 自动刷新可能和手动刷新重叠；上一次未完成时直接跳过，避免并发 CLI 调用。
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
     if (!quiet) setLoading(true);
     setError(null);
     try {
@@ -87,7 +125,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
           setError(describeDouyinError(unknown));
         }
         try {
-          setVideoList(await douyinApi.videos(20));
+          setVideoList(await douyinApi.videos(videoLimitRef.current));
         } catch (unknown) {
           setVideoList(null);
           setError(describeDouyinError(unknown));
@@ -110,6 +148,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
     } catch (unknown) {
       setError(describeDouyinError(unknown));
     } finally {
+      refreshInFlight.current = false;
       setLoading(false);
     }
   }, []);
@@ -117,6 +156,13 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // 条数偏好变化后立即按新 limit 刷新作品列表。
+  useEffect(() => {
+    if (lastVideoLimit.current === pluginSettings.videoLimit) return;
+    lastVideoLimit.current = pluginSettings.videoLimit;
+    void refresh(true);
+  }, [pluginSettings.videoLimit, refresh]);
 
   const runInstall = async (mode: "install" | "update", confirmed: boolean) => {
     setBusy(mode);
@@ -328,6 +374,17 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
 
   const loggedIn = Boolean(auth?.loggedIn);
 
+  // 自动刷新只在已登录且页面可见时跑；隐藏窗口不轮询，避免后台空转 CLI。
+  useEffect(() => {
+    const minutes = pluginSettings.autoRefreshMinutes;
+    if (!loggedIn || minutes <= 0) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refresh(true);
+    }, minutes * 60_000);
+    return () => window.clearInterval(timer);
+  }, [loggedIn, pluginSettings.autoRefreshMinutes, refresh]);
+
   return (
     <div className="douyin">
       <div className="douyin-toolbar">
@@ -345,6 +402,15 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
           )}
         </div>
         <div className="douyin-toolbar__actions">
+          <button
+            type="button"
+            className={`douyin-button douyin-button--ghost${settingsOpen ? " is-active" : ""}`}
+            aria-label="抖音运营设置"
+            aria-expanded={settingsOpen}
+            onClick={toggleSettings}
+          >
+            {settingsOpen ? "收起设置" : "设置"}
+          </button>
           <button
             type="button"
             className="douyin-button douyin-button--ghost"
@@ -365,6 +431,12 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
           )}
         </div>
       </div>
+
+      {settingsOpen && (
+        <div ref={settingsRef}>
+          <DouyinPluginSettingsCard onClose={toggleSettings} />
+        </div>
+      )}
 
       {error && (
         <div className="douyin-banner douyin-banner--error" role="alert">

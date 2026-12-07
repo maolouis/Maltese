@@ -258,14 +258,69 @@
   color: #ffffff !important;
 }
 
-/* 只切换主 Tab 栏显隐：和「打开 / 停用 / 卸载」并列，但不能互相替代。 */
-.plugin-card__tab-toggle {
-  border-color: rgba(255, 216, 170, 0.45) !important;
+/* 卡片双 hover：默认只透明不隐藏，按钮仍在 Tab 顺序里；鼠标悬停、卡片
+   或按钮获得焦点时才浮出。触屏/无 hover 设备常显，不能要求先悬停。 */
+.plugin-card__quick-actions {
+  position: absolute;
+  top: 8px;
+  right: 44px;
+  z-index: 1;
+  display: flex;
+  gap: 5px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(24, 30, 27, 0.92);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-2px);
+  transition: opacity 140ms ease, transform 140ms ease;
 }
 
-.plugin-card__tab-toggle--active {
-  background: rgba(255, 216, 170, 0.26) !important;
-  color: #ffe7c8 !important;
+.plugin-card:hover .plugin-card__quick-actions,
+.plugin-card:focus-within .plugin-card__quick-actions,
+.plugin-card:focus-visible .plugin-card__quick-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
+.plugin-card button.plugin-card__quick-tab,
+.plugin-card button.plugin-card__quick-settings {
+  border-radius: 7px;
+  font-size: 12px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+.plugin-card button.plugin-card__quick-tab--active {
+  background: rgba(255, 216, 170, 0.3);
+  color: #ffe7c8;
+}
+
+.plugin-card button:focus-visible {
+  outline: 2px solid rgba(255, 216, 170, 0.95);
+  outline-offset: 2px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .plugin-card__quick-actions {
+    position: static;
+    order: -1;
+    flex-basis: 100%;
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-card__quick-actions {
+    transition: none;
+  }
 }
 
 .plugin-card__danger--armed {

@@ -34,6 +34,7 @@ import {
   type Pocket,
   type Turn,
 } from "./billiardsPhysics";
+import { BilliardsSettings, useBilliardsSettings } from "./BilliardsSettings";
 import "./Billiards.css";
 
 type DesktopIconCell = { index: number; x: number; y: number; w: number; h: number };
@@ -62,7 +63,9 @@ export default function Billiards() {
   const [tip, setTip] = useState("按住左键往后拉，松手击球");
   const [dogLine, setDogLine] = useState("");
   const [errorText, setErrorText] = useState("");
-  const [showGuides, setShowGuides] = useState(true);
+  const { settings: billiardsSettings, update: updateBilliardsSettings } = useBilliardsSettings();
+  const showGuides = billiardsSettings.showGuides;
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [clearCard, setClearCard] = useState<{
     rank: string;
     elapsedMs: number;
@@ -259,11 +262,19 @@ export default function Billiards() {
     // 自动开局会把用户桌面图标直接搬走。只有「打开台球」事件或点开始才开局。
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenSettings: (() => void) | null = null;
     void listen("maltese-billiards-start", () => {
       void start();
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlisten = cleanup;
+    });
+    // 设置入口只打开设置面板，不触发 start，也不会搬动桌面图标。
+    void listen("maltese-billiards-settings", () => {
+      setSettingsOpen(true);
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlistenSettings = cleanup;
     });
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") void quit();
@@ -278,11 +289,19 @@ export default function Billiards() {
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenSettings?.();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("beforeunload", onUnload);
       void invoke("desktop_icons_restore").catch(() => undefined);
     };
   }, [quit, start]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    document
+      .querySelector<HTMLElement>('.billiards-settings button[role="switch"]')
+      ?.focus();
+  }, [settingsOpen]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -797,7 +816,7 @@ export default function Billiards() {
               type="button"
               className={`billiards__btn${showGuides ? " billiards__btn--active" : ""}`}
               aria-pressed={showGuides}
-              onClick={() => setShowGuides((value) => !value)}
+              onClick={() => updateBilliardsSettings({ showGuides: !showGuides })}
               title="显示或隐藏反弹预估与碰撞圈"
             >
               {showGuides ? "辅助线开" : "辅助线关"}
@@ -823,6 +842,10 @@ export default function Billiards() {
             开始这一局
           </button>
         </div>
+      )}
+
+      {settingsOpen && (
+        <BilliardsSettings overlay onClose={() => setSettingsOpen(false)} />
       )}
 
       {clearCard && phase === "cleared" && (

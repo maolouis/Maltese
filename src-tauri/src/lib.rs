@@ -4278,8 +4278,11 @@ fn shell_execute_program(
 
 // 「和小狗打台球」：开一个覆盖桌面工作区的透明窗口（不移动真实图标）。
 // async：台球窗口是懒创建的（原因见 `open_settings_window` 的注释）。
+//
+// `section === "settings"` 只打开设置面板，不 emit start，避免从「设置」入口
+// 误搬桌面图标；普通打开（不带 section）保持原有开局行为。
 #[tauri::command]
-async fn open_billiards_window(app: AppHandle) -> Result<(), String> {
+async fn open_billiards_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
     let window = window_factory::ensure(&app, "billiards")?;
     // 铺满主显示器的工作区（避开任务栏）。
     if let Ok(Some(monitor)) = window.primary_monitor() {
@@ -4289,7 +4292,12 @@ async fn open_billiards_window(app: AppHandle) -> Result<(), String> {
     }
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
-    let _ = window.emit("maltese-billiards-start", serde_json::json!({}));
+    let section = section.map(|value| value.trim().to_string());
+    if section.as_deref() == Some("settings") {
+        let _ = window.emit("maltese-billiards-settings", serde_json::json!({}));
+    } else {
+        let _ = window.emit("maltese-billiards-start", serde_json::json!({}));
+    }
     Ok(())
 }
 

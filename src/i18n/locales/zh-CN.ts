@@ -567,6 +567,14 @@ const zhCN: Translations = {
     tabHidden: (name) => `${name} 已从主 Tab 栏隐藏（插件仍可用）`,
     tabEmpty: "这个插件没有主面板界面，请从插件中心点「打开」使用独立窗口。",
     tabLoading: "正在读取插件…",
+    addToTabs: "加入标签栏",
+    removeFromTabs: "移出标签栏",
+    openSettings: "设置",
+    settingsOpened: (name) => `已打开 ${name} 的设置`,
+    quickActions: "快捷操作",
+    tabNoUi: "此插件没有界面，不能加入主 Tab 栏",
+    settingsNoUi: "此插件没有界面，设置由插件命令管理",
+    settingsDisabled: "插件已停用，先在插件中心启用",
   },
 
   music: {

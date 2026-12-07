@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
@@ -21,7 +22,6 @@ import {
   type PluginInfo,
 } from "./pluginCatalog";
 import {
-  HOST_TAB_PLUGIN_IDS,
   forgetPluginTabPreference,
   isTabVisible,
   pluginTabId,
@@ -29,6 +29,8 @@ import {
   subscribeTabPreferences,
   getTabPreferencesSnapshot,
 } from "./tabPreferences";
+import { clearPluginUiSettings } from "./plugins/pluginSettingsStore";
+import { requestPluginSettings } from "./plugins/pluginSettingsRequest";
 import "./PluginsPanel.css";
 
 /**
@@ -211,9 +213,10 @@ export function PluginsPanel() {
     setRemoveArmed("");
     try {
       await invoke("remove_plugin", { id: plugin.id });
-      // 卸载后清掉 Tab 显隐、lastPage 和停用标记：重装默认隐藏且启用，
-      // 不会残留可见页签，也不会继承上一次的“已停用”。
+      // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
+      // 不会残留可见页签，也不会继承上一次的“已停用”或旧设置。
       forgetPluginTabPreference(plugin.id);
+      clearPluginUiSettings(plugin.id);
       forgetPluginDisabled(plugin.id);
       setNotice(`${plugin.name} 已卸载`);
       notifyPluginsChanged();
@@ -231,6 +234,44 @@ export function PluginsPanel() {
   const toggleTab = (plugin: PluginInfo, visible: boolean) => {
     setTabVisibility(pluginTabId(plugin.id), visible);
     setNotice(visible ? t.plugins.tabShown(plugin.name) : t.plugins.tabHidden(plugin.name));
+  };
+
+  /**
+   * 卡片「设置」入口：按插件类型和当前 Tab 可见性分派。
+   *
+   * 宿主四插件与第三方 HTML 在 Tab 可见时走设置意图 + 动态 Tab，隐藏时走独立
+   * 插件窗口；台球 Tab 可见时进轻量台球页，隐藏时打开全屏窗口的设置区（不 start）。
+   */
+  const openSettings = (plugin: PluginInfo, tabVisible: boolean, disabled: boolean) => {
+    setNotice("");
+    if (!plugin.ui) {
+      setNotice(t.plugins.settingsNoUi);
+      return;
+    }
+    if (disabled) {
+      setNotice(t.plugins.settingsDisabled);
+      return;
+    }
+    const tabId = pluginTabId(plugin.id);
+    const failed = (error: unknown) => setNotice(`打开设置失败：${String(error)}`);
+    try {
+      if (plugin.id === BILLIARDS_PLUGIN_ID) {
+        if (tabVisible) {
+          requestPluginSettings(plugin.id, "settings");
+          void emit("maltese-open-page", { page: tabId }).catch(failed);
+        } else {
+          void invoke("open_billiards_window", { section: "settings" }).catch(failed);
+        }
+      } else if (tabVisible) {
+        requestPluginSettings(plugin.id, "settings");
+        void emit("maltese-open-page", { page: tabId }).catch(failed);
+      } else {
+        void invoke("open_plugin_window", { id: plugin.id, section: "settings" }).catch(failed);
+      }
+      setNotice(t.plugins.settingsOpened(plugin.name));
+    } catch (error) {
+      failed(error);
+    }
   };
 
   const run = async (plugin: PluginInfo, action: PluginAction) => {
@@ -329,8 +370,11 @@ export function PluginsPanel() {
         {plugins.map((plugin) => {
           const isDisabled = !plugin.builtin && catalog.disabledIds.includes(plugin.id);
           const canManage = !plugin.builtin && !plugin.locked;
-          const canToggleTab = (HOST_TAB_PLUGIN_IDS as readonly string[]).includes(plugin.id)
-            && plugin.ui === "host";
+          // 只要清单声明了界面（host 或第三方 HTML）就能进主 Tab / 打开设置；
+          // 纯 CLI/动作插件两个快捷动作都禁用并给出原因。
+          const hasUi = typeof plugin.ui === "string" && plugin.ui.trim().length > 0;
+          const tabActionDisabled = !hasUi || isDisabled;
+          const settingsDisabled = !hasUi || isDisabled;
           const tabVisible = isTabVisible(tabPreferences, pluginTabId(plugin.id), "plugin");
           const helpOpen = help?.plugin.id === plugin.id;
           return (
@@ -344,6 +388,29 @@ export function PluginsPanel() {
               onClick={(event) => handleCardClick(plugin, event)}
               onKeyDown={(event) => handleCardKeyDown(plugin, event)}
             >
+              <div className="plugin-card__quick-actions" role="group" aria-label={`${plugin.name}：${t.plugins.quickActions}`}>
+                <button
+                  type="button"
+                  className={`plugin-card__quick-tab${tabVisible ? " plugin-card__quick-tab--active" : ""}`}
+                  aria-pressed={tabVisible}
+                  aria-label={`${plugin.name}：${tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}`}
+                  title={!hasUi ? t.plugins.tabNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
+                  disabled={tabActionDisabled}
+                  onClick={() => toggleTab(plugin, !tabVisible)}
+                >
+                  {tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}
+                </button>
+                <button
+                  type="button"
+                  className="plugin-card__quick-settings"
+                  aria-label={`${plugin.name}：${t.plugins.openSettings}`}
+                  title={!hasUi ? t.plugins.settingsNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
+                  disabled={settingsDisabled}
+                  onClick={() => openSettings(plugin, tabVisible, isDisabled)}
+                >
+                  {t.plugins.openSettings}
+                </button>
+              </div>
               <div className="plugin-card__main">
                 <strong className="plugin-card__name">{plugin.name}</strong>
                 <span className="plugin-card__badge">
@@ -378,16 +445,6 @@ export function PluginsPanel() {
                 >
                   {t.plugins.open}
                 </button>
-                {canToggleTab && (
-                  <button
-                    type="button"
-                    className={`plugin-card__tab-toggle${tabVisible ? " plugin-card__tab-toggle--active" : ""}`}
-                    title={t.plugins.tabToggleHint}
-                    onClick={() => toggleTab(plugin, !tabVisible)}
-                  >
-                    {tabVisible ? t.plugins.hideFromTabs : t.plugins.showInTabs}
-                  </button>
-                )}
                 {plugin.actions.map((action) => (
                   <button
                     type="button"

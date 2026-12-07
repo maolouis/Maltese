@@ -28,11 +28,6 @@ import { readPetVitals, type PetVitalsSnapshot } from "./petVitals";
 import { CHAT_BUSY_KEY } from "./chatGuard";
 import PetVitalsCard from "./PetVitalsCard";
 import ScreenPlacementCard from "./ScreenPlacementCard";
-import {
-  DEFAULT_ORCA_BUBBLE_SWITCHES,
-  normalizeOrcaBubbleSwitches,
-  type OrcaBubbleSwitchSettings,
-} from "./orcaBubbleSwitches";
 import "./SettingsWindow.css";
 
 const CHARACTER_ITEMS: ReadonlyArray<readonly [PetCharacterId, string]> = PET_CHARACTERS.map(
@@ -45,7 +40,7 @@ type AnimFrequency = "high" | "medium" | "low";
 type Corner = "" | "tl" | "tr" | "bl" | "br";
 type FullscreenAvoid = "tuck" | "hide" | "off";
 
-type PetSettings = OrcaBubbleSwitchSettings & {
+type PetSettings = {
   petOpacity: number;
   petCount: number;
   bongoEnabled: boolean;
@@ -105,7 +100,6 @@ type PetSettings = OrcaBubbleSwitchSettings & {
 };
 
 const DEFAULTS: PetSettings = {
-  ...DEFAULT_ORCA_BUBBLE_SWITCHES,
   petOpacity: 100,
   petCount: 1,
   bongoEnabled: false,
@@ -166,7 +160,7 @@ function load(): PetSettings {
       return DEFAULTS;
     }
     const parsed = JSON.parse(raw) as Partial<PetSettings>;
-    return { ...DEFAULTS, ...parsed, ...normalizeOrcaBubbleSwitches(parsed) };
+    return { ...DEFAULTS, ...parsed };
   } catch {
     return DEFAULTS;
   }
@@ -550,18 +544,6 @@ export default function SettingsWindow() {
         <h2>气泡与声音</h2>
         <Switch label="显示云朵气泡" checked={settings.bubbleOn} onChange={(value) => update("bubbleOn", value)} />
         <Slider label="气泡停留" value={settings.bubbleDurationMs} min={1500} max={30000} step={500} suffix="ms" onChange={(value) => update("bubbleDurationMs", value)} />
-        <Switch
-          label="Orca「已完成」气泡"
-          hint="任务完成或失败（task_done / task_failed）；关闭后 Orca 页内记录仍保留。"
-          checked={settings.orcaBubbleTaskDone}
-          onChange={(value) => update("orcaBubbleTaskDone", value)}
-        />
-        <Switch
-          label="Orca「Needs you」气泡"
-          hint="待审批、待回复（approval / question，含等待条目）；关闭后不弹，记录仍保留。"
-          checked={settings.orcaBubbleNeedsYou}
-          onChange={(value) => update("orcaBubbleNeedsYou", value)}
-        />
         <div className="sw-row">
           <span className="sw-label">气泡文字颜色</span>
           <input

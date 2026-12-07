@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   TAB_PREFERENCES_KEY,
   TAB_PREFERENCES_EVENT,
-  HOST_TAB_PLUGIN_IDS,
   applyTabVisibility,
   buildTabs,
   forgetPluginTab,
@@ -13,7 +12,7 @@ import {
   normalizeTabPreferences,
   readTabPreferences,
   resolveFallbackTab,
-  selectHostTabPlugins,
+  selectUiTabPlugins,
   setLastPage,
   setTabVisibility,
   shouldResetPage,
@@ -37,7 +36,8 @@ const PLUGINS = [
   { id: "douyin-open-cli", name: "抖音运营", ui: "host" },
   { id: "relationship", name: "关系（旧）", ui: "host" },
   { id: "billiards", name: "桌面图标台球", ui: "host" },
-  { id: "hello-world", name: "Hello World", ui: null },
+  { id: "hello-world", name: "Hello World", ui: "index.html" },
+  { id: "pure-cli", name: "纯命令行插件", ui: null },
 ];
 
 function storageWith(initial = {}) {
@@ -107,7 +107,7 @@ test("fixed plugins tab cannot be hidden; unknown ids are ignored", () => {
   assert.equal(isTabVisible(hidden, "music", "builtin"), true);
 });
 
-test("buildTabs follows fixed order, hides builtin, filters whitelist/ui/disabled and hides plugins by default", () => {
+test("buildTabs follows fixed order, hides builtin, filters legacy/no-ui/disabled and hides plugins by default", () => {
   const defaults = buildTabs({ builtinLabels: LABELS, plugins: PLUGINS, preferences: prefs() });
   assert.deepEqual(defaults.map((tab) => tab.id), [
     "todo", "music", "clipboard", "assistant", "chat", "plugins",
@@ -123,24 +123,47 @@ test("buildTabs follows fixed order, hides builtin, filters whitelist/ui/disable
       plugins: false,
       "plugin:video-automation": true,
       "plugin:orca-monitor": true,
+      "plugin:billiards": true,
+      "plugin:hello-world": true,
     }),
   });
   assert.deepEqual(custom.map((tab) => tab.id), [
-    "music", "clipboard", "assistant", "chat", "plugins", "plugin:video-automation",
+    "music", "clipboard", "assistant", "chat", "plugins",
+    "plugin:video-automation", "plugin:billiards", "plugin:hello-world",
   ]);
-  assert.equal(custom.at(-1).label, "小狗刷视频");
-  assert.equal(custom.at(-1).hostPluginId, "video-automation");
+  assert.equal(custom.at(-3).label, "小狗刷视频");
+  assert.equal(custom.at(-3).hostPluginId, "video-automation");
+  assert.equal(custom.at(-3).pluginUi, "host");
+  assert.equal(custom.at(-1).pluginUi, "index.html");
 
-  const filtered = selectHostTabPlugins(PLUGINS, ["relation"]);
+  const filtered = selectUiTabPlugins(PLUGINS, ["relation"]);
   assert.deepEqual(filtered, [
-    { id: "video-automation", name: "小狗刷视频" },
-    { id: "orca-monitor", name: "Orca 监控" },
-    { id: "douyin-open-cli", name: "抖音运营" },
-  ]);
-  assert.deepEqual(HOST_TAB_PLUGIN_IDS, [
-    "video-automation", "orca-monitor", "relation", "douyin-open-cli",
+    { id: "video-automation", name: "小狗刷视频", ui: "host" },
+    { id: "orca-monitor", name: "Orca 监控", ui: "host" },
+    { id: "douyin-open-cli", name: "抖音运营", ui: "host" },
+    { id: "billiards", name: "桌面图标台球", ui: "host" },
+    { id: "hello-world", name: "Hello World", ui: "index.html" },
   ]);
   assert.equal(filtered.some((plugin) => plugin.id === "relationship"), false);
+  assert.equal(filtered.some((plugin) => plugin.id === "pure-cli"), false);
+});
+
+test("all plugins with a ui path can enter the main tab, including billiards and third-party HTML", () => {
+  const tabs = buildTabs({
+    builtinLabels: LABELS,
+    plugins: PLUGINS,
+    preferences: prefs({
+      "plugin:billiards": true,
+      "plugin:hello-world": true,
+      "plugin:pure-cli": true,
+      "plugin:relationship": true,
+    }),
+  });
+  assert.deepEqual(tabs.map((tab) => tab.id), [
+    "todo", "music", "clipboard", "assistant", "chat", "plugins",
+    "plugin:billiards", "plugin:hello-world",
+  ]);
+  assert.equal(selectUiTabPlugins(PLUGINS).length, 6);
 });
 
 test("plugin tab hides with no disabled/uninstall side effects and disabled keeps preference", () => {

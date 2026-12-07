@@ -768,3 +768,49 @@
     flex-direction: row;
   }
 }
+
+/* 插件内部设置卡：只放界面偏好，和登录/账号流程分开。 */
+.douyin-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.douyin-settings__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-top: 1px solid rgba(31, 42, 36, 0.08);
+  padding-top: 9px;
+}
+
+.douyin-settings__row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.douyin-settings__row strong {
+  font-size: 13px;
+}
+
+.douyin-settings__options {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.douyin-settings__options .douyin-button.is-active {
+  border-color: #2f7d58;
+  background: #e6f2e9;
+  color: #2f7d58;
+  font-weight: 600;
+}
+
+.douyin-settings__hint {
+  margin: 0;
+  font-size: 11px;
+}

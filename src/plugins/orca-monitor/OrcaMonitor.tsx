@@ -1,6 +1,6 @@
 // Orca 监控主页：顶部概览 + 待审批整行 + 运行中 2×2 + 额度右栏。
 // 数据只来自 orca CLI 只读快照；审批仅高亮，跳转只到工作区/终端级。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   describeHealth,
   errorText,
@@ -16,6 +16,9 @@ import { OrcaOverview } from "./OrcaOverview";
 import { OrcaApprovals } from "./OrcaApprovals";
 import { OrcaRunning } from "./OrcaRunning";
 import { OrcaUsage } from "./OrcaUsage";
+import { OrcaMonitorSettings } from "./OrcaMonitorSettings";
+import { ORCA_MONITOR_PLUGIN_ID } from "./orcaBubbleSettings";
+import { consumePluginSettingsRequest, usePluginSettingsRequest } from "../pluginSettingsRequest";
 import type { OrcaRunningAgent, OrcaSnapshot } from "./types";
 import "./OrcaMonitor.css";
 import "./OrcaPanels.css";
@@ -35,14 +38,25 @@ function RefreshIcon() {
   );
 }
 
-function TopBar({ snapshot, version, updatedAt, healthTitle, tone, refreshing, onRefresh }: {
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="8" cy="8" r="2.2" />
+      <path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M12.5 3.5l-1.2 1.2M4.7 11.3l-1.2 1.2" />
+    </svg>
+  );
+}
+
+function TopBar({ snapshot, version, updatedAt, healthTitle, tone, refreshing, settingsOpen, onRefresh, onToggleSettings }: {
   snapshot: boolean;
   version: string;
   updatedAt: number;
   healthTitle: string;
   tone: string;
   refreshing: boolean;
+  settingsOpen: boolean;
   onRefresh: () => void;
+  onToggleSettings: () => void;
 }) {
   return (
     <header className="orca-page-head">
@@ -56,6 +70,16 @@ function TopBar({ snapshot, version, updatedAt, healthTitle, tone, refreshing, o
       <div className="orca-head-right">
         {snapshot && <span className={`orca-health orca-health--${tone}`}><i className="orca-dot" />{healthTitle}</span>}
         {snapshot && <span className="orca-updated">{formatClock(updatedAt)} 更新</span>}
+        <button
+          type="button"
+          className={`orca-refresh${settingsOpen ? " orca-refresh--active" : ""}`}
+          aria-label="Orca 监控设置"
+          aria-expanded={settingsOpen}
+          title="Orca 监控设置"
+          onClick={onToggleSettings}
+        >
+          <GearIcon />{settingsOpen ? "收起设置" : "设置"}
+        </button>
         <button type="button" className="orca-refresh" onClick={onRefresh} disabled={refreshing}>
           <RefreshIcon />{refreshing ? "刷新中…" : "刷新"}
         </button>
@@ -71,6 +95,31 @@ export function OrcaMonitor({ onNotice, snapshotOverride }: Props) {
   const [notice, setNotice] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [openingOrca, setOpeningOrca] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsFocusNonce, setSettingsFocusNonce] = useState(0);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
+  const settingsRequest = usePluginSettingsRequest(ORCA_MONITOR_PLUGIN_ID);
+
+  const toggleSettings = () => {
+    setSettingsOpen((open) => !open);
+    setSettingsFocusNonce((nonce) => nonce + 1);
+  };
+
+  // 卡片 / 独立窗口的「设置」意图：展开设置卡、消费 nonce，避免再次进入时重开。
+  useEffect(() => {
+    if (!settingsRequest) return;
+    setSettingsOpen(true);
+    setSettingsFocusNonce(settingsRequest.nonce);
+    consumePluginSettingsRequest(ORCA_MONITOR_PLUGIN_ID, settingsRequest.nonce);
+  }, [settingsRequest]);
+
+  useEffect(() => {
+    if (!settingsOpen || settingsFocusNonce === 0) return;
+    const node = settingsRef.current;
+    if (!node) return;
+    node.scrollIntoView({ block: "nearest" });
+    node.querySelector<HTMLElement>("button[role='switch']")?.focus();
+  }, [settingsOpen, settingsFocusNonce]);
 
   const showNotice = (message: string) => {
     setNotice(message);
@@ -157,8 +206,15 @@ export function OrcaMonitor({ onNotice, snapshotOverride }: Props) {
           healthTitle={error ? "读取失败" : "正在读取…"}
           tone={error ? "error" : "warn"}
           refreshing={live.refreshing}
+          settingsOpen={settingsOpen}
+          onToggleSettings={toggleSettings}
           onRefresh={live.refresh}
         />
+        {settingsOpen && (
+          <div ref={settingsRef}>
+            <OrcaMonitorSettings onClose={toggleSettings} />
+          </div>
+        )}
         {error ? (
           <div className="orca-banner orca-banner--error" role="status">
             <div><strong>更新失败 {formatClock(live.errorAt)}</strong><span>{error}</span></div>
@@ -186,8 +242,16 @@ export function OrcaMonitor({ onNotice, snapshotOverride }: Props) {
         healthTitle={health.title}
         tone={health.tone}
         refreshing={live.refreshing}
+        settingsOpen={settingsOpen}
+        onToggleSettings={toggleSettings}
         onRefresh={live.refresh}
       />
+
+      {settingsOpen && (
+        <div ref={settingsRef}>
+          <OrcaMonitorSettings onClose={toggleSettings} />
+        </div>
+      )}
 
       {showError && (
         <div className="orca-banner orca-banner--error" role="status">

@@ -27,20 +27,8 @@ export type TabKind = "builtin" | "plugin";
 /** 固定可见、不允许隐藏的内置页签。 */
 export const FIXED_TAB_IDS: readonly BuiltinTabId[] = ["plugins"];
 
-/**
- * 允许进入主 Tab 栏的第一方 `ui: "host"` 插件。
- *
- * 旧版 `relationship` 已有邀请制 `relation` 替代，不在白名单里；
- * 台球和第三方 HTML 插件只能走独立窗口。
- */
-export const HOST_TAB_PLUGIN_IDS = [
-  "video-automation",
-  "orca-monitor",
-  "relation",
-  "douyin-open-cli",
-] as const;
-
-export type HostTabPluginId = (typeof HOST_TAB_PLUGIN_IDS)[number];
+/** 已被邀请制 relation 取代的旧插件，不再生成页签。 */
+const LEGACY_PLUGIN_TAB_IDS = new Set(["relationship"]);
 
 export type TabDescriptor = {
   id: TabId;
@@ -49,7 +37,9 @@ export type TabDescriptor = {
   /** 插件中心固定可见，不显示隐藏入口。 */
   fixed?: boolean;
   /** `plugin:` 页签对应的插件 id。 */
-  hostPluginId?: HostTabPluginId;
+  hostPluginId?: string;
+  /** `ui: "host"` 或第三方 HTML 页面路径；PluginTabPage 据此选择渲染方式。 */
+  pluginUi?: string | null;
 };
 
 export type TabPreferences = {
@@ -66,8 +56,9 @@ export type PluginCatalogEntry = {
 };
 
 export type TabPluginEntry = {
-  id: HostTabPluginId;
+  id: string;
   name: string;
+  ui: string;
 };
 
 export type TabPreferenceStorage = {
@@ -220,27 +211,32 @@ export function isTabVisible(
   return kind === "builtin";
 }
 
-/** 白名单内、`ui: "host"`、未停用的插件才生成主栏页签，顺序固定。 */
-export function selectHostTabPlugins(
+/**
+ * 所有带界面的插件都生成主栏页签：`ui: "host"` 由宿主渲染，第三方 HTML
+ * 由 PluginTabPage 用 iframe 渲染。旧 `relationship` 已被 relation 取代，
+ * 继续过滤；停用插件只过滤页签，不删除偏好。
+ */
+export function selectUiTabPlugins(
   plugins: readonly PluginCatalogEntry[],
   disabledIds: readonly string[] = [],
 ): TabPluginEntry[] {
   const disabled = new Set(disabledIds);
   const seen = new Set<string>();
   const result: TabPluginEntry[] = [];
-  for (const pluginId of HOST_TAB_PLUGIN_IDS) {
-    if (seen.has(pluginId) || disabled.has(pluginId)) continue;
-    const plugin = plugins.find((item) => item.id === pluginId);
-    if (!plugin || plugin.ui !== "host") continue;
-    seen.add(pluginId);
-    result.push({ id: pluginId, name: plugin.name.trim() || plugin.id });
+  for (const plugin of plugins) {
+    const id = plugin.id.trim();
+    if (!id || seen.has(id) || disabled.has(id) || LEGACY_PLUGIN_TAB_IDS.has(id)) continue;
+    const ui = typeof plugin.ui === "string" ? plugin.ui.trim() : "";
+    if (!ui) continue;
+    seen.add(id);
+    result.push({ id, name: plugin.name.trim() || id, ui });
   }
   return result;
 }
 
 export type BuildTabsOptions = {
   builtinLabels: Record<BuiltinTabId, string>;
-  /** 已安装插件（可包含非白名单/第三方，buildTabs 会自行过滤）。 */
+  /** 已安装插件（可包含无界面/停用插件，buildTabs 会自行过滤）。 */
   plugins: readonly PluginCatalogEntry[];
   /** 停用插件：只过滤页签，不删除偏好。 */
   disabledIds?: readonly string[];
@@ -263,7 +259,7 @@ export function buildTabs({
       fixed: (FIXED_TAB_IDS as readonly string[]).includes(id),
     });
   }
-  for (const plugin of selectHostTabPlugins(plugins, disabledIds)) {
+  for (const plugin of selectUiTabPlugins(plugins, disabledIds)) {
     const id = pluginTabId(plugin.id);
     if (!isTabVisible(preferences, id, "plugin")) continue;
     tabs.push({
@@ -271,6 +267,7 @@ export function buildTabs({
       label: plugin.name,
       kind: "plugin",
       hostPluginId: plugin.id,
+      pluginUi: plugin.ui,
     });
   }
   return tabs;

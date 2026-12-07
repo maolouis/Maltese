@@ -564,6 +564,14 @@ const en: Translations = {
     tabHidden: (name) => `${name} is hidden from the main tab bar (the plugin stays enabled)`,
     tabEmpty: "This plugin has no in-panel UI. Open it from the plugin center to use its standalone window.",
     tabLoading: "Loading plugin…",
+    addToTabs: "Add to tabs",
+    removeFromTabs: "Remove from tabs",
+    openSettings: "Settings",
+    settingsOpened: (name) => `Opened settings for ${name}`,
+    quickActions: "Quick actions",
+    tabNoUi: "This plugin has no UI, so it cannot be added to the main tab bar",
+    settingsNoUi: "This plugin has no UI; manage its settings with plugin commands",
+    settingsDisabled: "Plugin is disabled. Enable it in the plugin center first",
   },
 
   music: {

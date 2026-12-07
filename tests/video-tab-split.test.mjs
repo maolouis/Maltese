@@ -47,19 +47,19 @@ test("video-automation is a dynamic plugin tab, hidden by default and toggleable
   assert.deepEqual(tabs({ "plugin:video-automation": true }, []).map((tab) => tab.id).includes("plugin:video-automation"), true);
 });
 
-test("only the first-party host whitelist can become a tab; old relationship/billiards/html stay out", () => {
+test("every UI plugin can become a tab; old relationship stays out", () => {
   const allVisible = {};
   for (const plugin of examplePlugins) allVisible[`plugin:${plugin.id}`] = true;
   const ids = tabs(allVisible).map((tab) => tab.id);
-  assert.deepEqual(ids.slice(-4), [
-    "plugin:video-automation",
+  assert.deepEqual(ids.slice(-6), [
+    "plugin:billiards",
+    "plugin:douyin-open-cli",
+    "plugin:hello-world",
     "plugin:orca-monitor",
     "plugin:relation",
-    "plugin:douyin-open-cli",
+    "plugin:video-automation",
   ]);
-  for (const excluded of ["plugin:relationship", "plugin:billiards", "plugin:hello-world"]) {
-    assert.equal(ids.includes(excluded), false, excluded);
-  }
+  assert.equal(ids.includes("plugin:relationship"), false);
 });
 
 test("video page only renders the automation panel and the plugin center no longer embeds video", () => {
@@ -71,8 +71,8 @@ test("video page only renders the automation panel and the plugin center no long
   const pluginsPanel = src("PluginsPanel.tsx");
   assert.doesNotMatch(pluginsPanel, /VideoAutomationPanel|VideoPage|plugin-video-card/);
   assert.match(pluginsPanel, /plugin\.id !== "relationship"/);
-  assert.match(pluginsPanel, /t\.plugins\.showInTabs/);
-  assert.match(pluginsPanel, /t\.plugins\.hideFromTabs/);
+  assert.match(pluginsPanel, /t\.plugins\.addToTabs/);
+  assert.match(pluginsPanel, /t\.plugins\.removeFromTabs/);
   assert.match(pluginsPanel, /setTabVisibility/);
 });
 

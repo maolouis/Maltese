@@ -54,6 +54,16 @@ fn spawn_qa_hold_guard(window: tauri::WebviewWindow) {
 
 /// 当前插件窗口正在显示哪个插件。窗口只有一个，靠这个状态切换内容。
 static ACTIVE_PLUGIN: Mutex<Option<String>> = Mutex::new(None);
+/// 当前插件窗口请求的分区（例如 `settings`）。窗口晚于 emit 创建时靠它补发。
+static ACTIVE_PLUGIN_SECTION: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePluginState {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -434,7 +444,11 @@ pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
 /// async：插件窗口是懒创建的，Windows 下建窗口必须在非主线程发起
 /// （原因见 `crate::open_settings_window` 的注释）。
 #[tauri::command]
-pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn open_plugin_window(
+    app: AppHandle,
+    id: String,
+    section: Option<String>,
+) -> Result<(), String> {
     if !valid_plugin_id(&id) {
         return Err("插件 id 无效。".to_string());
     }
@@ -443,12 +457,18 @@ pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String
         .into_iter()
         .find(|plugin| plugin.id == id)
         .ok_or_else(|| "插件不存在。".to_string())?;
+    let section = section
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     // 插件窗口改成懒创建：第一次打开插件时才建 WebView。
     let window = crate::window_factory::ensure(&app, PLUGIN_WINDOW_LABEL)?;
 
     if let Ok(mut active) = ACTIVE_PLUGIN.lock() {
         *active = Some(id.clone());
+    }
+    if let Ok(mut active_section) = ACTIVE_PLUGIN_SECTION.lock() {
+        *active_section = section.clone();
     }
 
     let title = format!("Maltese · {}", plugin.name);
@@ -469,15 +489,21 @@ pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String
             "name": plugin.name,
             "builtin": plugin.builtin,
             "ui": plugin.ui,
+            "section": section,
         }),
     );
     Ok(())
 }
 
-/// 插件窗口打开时问一次「我现在该显示哪个插件」，避免错过 emit。
+/// 插件窗口打开时问一次「我现在该显示哪个插件、哪个分区」，避免错过 emit。
 #[tauri::command]
-pub fn get_active_plugin() -> Option<String> {
-    ACTIVE_PLUGIN.lock().ok().and_then(|id| id.clone())
+pub fn get_active_plugin() -> Option<ActivePluginState> {
+    let id = ACTIVE_PLUGIN.lock().ok().and_then(|value| value.clone())?;
+    let section = ACTIVE_PLUGIN_SECTION
+        .lock()
+        .ok()
+        .and_then(|value| value.clone());
+    Some(ActivePluginState { id, section })
 }
 
 fn find_installed_plugin(app: &AppHandle, id: &str) -> Result<(PathBuf, PluginManifest), String> {

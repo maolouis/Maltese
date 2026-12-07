@@ -1,4 +1,4 @@
-/* Orca 监控：顶部三概览、待审批整行、运行中 2×2、额度右栏。 */
+/* Orca 鐩戞帶锛氶《閮ㄤ笁姒傝銆佸緟瀹℃壒鏁磋銆佽繍琛屼腑 2脳2銆侀搴﹀彸鏍忋€?*/
 .orca-monitor,.orca-monitor *,.orca-monitor *::before,.orca-monitor *::after{box-sizing:border-box;}
 .orca-monitor {
   --orca-surface: #ffffff;

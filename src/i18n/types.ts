@@ -642,6 +642,14 @@ export type Translations = {
     tabHidden: (name: string) => string;
     tabEmpty: string;
     tabLoading: string;
+    addToTabs: string;
+    removeFromTabs: string;
+    openSettings: string;
+    settingsOpened: (name: string) => string;
+    quickActions: string;
+    tabNoUi: string;
+    settingsNoUi: string;
+    settingsDisabled: string;
   };
 
   music: {
