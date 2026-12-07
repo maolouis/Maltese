@@ -13,6 +13,7 @@ import { PluginWindow } from "./plugins/PluginWindow";
 import { I18nProvider } from "./i18n";
 import { initPetAssetBase } from "./petAssetBase";
 import { startWebviewHealthBridge } from "./webviewHeartbeat";
+import { startReminderRuntime } from "./plugins/relation/reminderRuntime";
 
 const windowKind = new URLSearchParams(window.location.search).get("window");
 const RootComponent =
@@ -66,6 +67,8 @@ window.addEventListener("dragover", preventFileDropNavigation, false);
 window.addEventListener("drop", preventFileDropNavigation, false);
 
 startWebviewHealthBridge();
+// 调度器只在主窗口跑一份；插件窗口也会加载 main.tsx，不能重复调度。
+if (!windowKind) startReminderRuntime();
 
 // 素材已外置到安装目录：渲染前先拿到资源目录，避免首帧图片 404。
 void initPetAssetBase().finally(() => {

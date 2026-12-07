@@ -1,0 +1,18 @@
+# Maltese T-31 relation service — Cloudflare Workers Free tier.
+# M0 只做本地验证；2026-12-06 已由总经理开通免费 D1（region=WNAM），
+# database_id 已替换为真实值，远端迁移/部署前见 docs/t31-m0-spike.md。
+
+name = "maltese-relation"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# 免费层：单账户 100k req/day；2.0.9 规划 20 账号 / 60s 轮询 ≈ 5.76 万 req/day。
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "maltese-relation"
+database_id = "2e628c4d-d936-4876-bb53-7cad3d2f0153"
+migrations_dir = "migrations"

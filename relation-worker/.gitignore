@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+dist/
+*.tsbuildinfo
+.tmp-*/
+
+# 本地运行产生的临时结果；spike/results/*.json 是提交的实测证据，不忽略
+spike/results/*.tmp.json
+spike/results/*.log

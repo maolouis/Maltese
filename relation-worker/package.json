@@ -1,0 +1,24 @@
+{
+  "name": "maltese-relation-worker",
+  "version": "2.0.9",
+  "private": true,
+  "type": "module",
+  "description": "Maltese T-31 relation service: Cloudflare Workers free tier, M0 contract freeze (no deploy in M0)",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node scripts/run-tests.mjs",
+    "spike": "node spike/run-spike.mjs --browser both",
+    "spike:edge": "node spike/run-spike.mjs --browser edge",
+    "spike:chrome": "node spike/run-spike.mjs --browser chrome",
+    "dev": "wrangler dev --local",
+    "d1:migrate:local": "wrangler d1 migrations apply maltese-relation --local"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "5.9.3",
+    "wrangler": "4.171.0"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}

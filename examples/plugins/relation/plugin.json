@@ -1,0 +1,9 @@
+{
+  "id": "relation",
+  "name": "关系（邀请制）",
+  "version": "0.1.0",
+  "description": "邀请制 1:1 关系：注册、8 位一次性邀请码绑定、解绑；不含聊天与桌面常驻窗口，状态同步属后续版本。界面由宿主渲染。",
+  "author": "Maltese",
+  "homepage": "https://github.com/maolouis/Maltese",
+  "ui": "host"
+}

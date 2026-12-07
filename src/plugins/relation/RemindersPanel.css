@@ -1,0 +1,233 @@
+/* M3 提醒面板：沿用关系插件的浅绿卡片，三行紧凑设置。 */
+.reminders {
+  gap: 14px;
+}
+
+.reminders__head {
+  align-items: baseline;
+}
+
+.reminders__head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.reminders__hint {
+  font-size: 12px;
+  color: #6b8f7d;
+}
+
+.reminders__active {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #f0d7b4;
+  border-radius: 12px;
+  background: #fffaf1;
+  color: #7a5220;
+}
+
+.reminders__active-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.reminders__active-text strong {
+  font-size: 14px;
+}
+
+.reminders__active-text span {
+  font-size: 12px;
+  color: #8a6a3c;
+}
+
+.reminders__snooze {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.reminders__snooze button {
+  padding: 4px 8px;
+  border: 1px solid #e4c79c;
+  border-radius: 8px;
+  background: #fff;
+  color: #7a5220;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.reminders__snooze button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.reminders__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: none;
+  color: #4d7a66;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.reminders__delete {
+  color: #9a5b4a;
+}
+
+.reminders__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.reminders__row {
+  display: grid;
+  gap: 8px 12px;
+  grid-template-columns: minmax(150px, 0.8fr) minmax(0, 2fr);
+  align-items: start;
+  padding: 12px;
+  border: 1px solid #e4eee2;
+  border-radius: 12px;
+  background: #fcfefb;
+}
+
+.reminders__row.is-off {
+  opacity: 0.72;
+}
+
+.reminders__kind {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.reminders__kind-hint {
+  font-size: 12px;
+  color: #7b9589;
+}
+
+.reminders__switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.reminders__switch input {
+  width: 15px;
+  height: 15px;
+  accent-color: #4f9b76;
+}
+
+.reminders__switch--small {
+  font-weight: 500;
+  color: #4d7a66;
+  font-size: 12px;
+}
+
+.reminders__dnd-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: #8b9c93;
+}
+
+.reminders__dnd-flag.is-on {
+  color: #8a5521;
+}
+
+.reminders__grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.reminders__field {
+  gap: 3px;
+}
+
+.reminders__field > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: #527566;
+}
+
+.reminders__field input,
+.reminders__field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 7px;
+  border: 1px solid #d9e7d8;
+  border-radius: 8px;
+  background: #fff;
+  color: #17302a;
+  font-size: 13px;
+}
+
+.reminders__dnd {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #527566;
+}
+
+.reminders__dnd input[type="time"] {
+  padding: 4px 6px;
+  border: 1px solid #d9e7d8;
+  border-radius: 7px;
+  background: #fff;
+  font-size: 12px;
+}
+
+.reminders__actions {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.reminders__actions .relation__primary {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+
+.reminders__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: #7b9589;
+}
+
+@media (max-width: 760px) {
+  .reminders__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reminders__dnd,
+  .reminders__actions {
+    grid-column: 1;
+  }
+
+  .reminders__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
