@@ -6,13 +6,12 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Check, Copy, KeyRound, Link2, LogOut, RefreshCw, ShieldAlert, Unlink, UserPlus } from "lucide-react";
 import {
   RelationApi,
-  RelationApiError,
   clearSession,
+  describeError,
   formatRecoveryCode,
   generateRecoveryCode,
   loadBaseUrl,
   loadSession,
-  saveBaseUrl,
   saveSession,
   sha256Hex,
   type InviteInfo,
@@ -20,6 +19,7 @@ import {
   type RelationSession,
   type RelationSummary,
 } from "./api";
+import { AdminSettings } from "./AdminSettings";
 import { PresenceTracker, readLocalPresence, type LocalPresence } from "./presence";
 import { PeerRtcClient, type PresenceSignal, type TransportState } from "./rtc";
 import { PeerStatusCard } from "./PeerStatusCard";
@@ -32,6 +32,9 @@ const RECOVERY_PENDING_KEY = "maltese-relation:pending-recovery";
 const RECOVERY_ACK_KEY = "maltese-relation:recovery-acked";
 const RELAY_ONLY_KEY = "maltese-relation:relay-only";
 const IP_ACK_KEY = "maltese-relation:ip-disclosure-acked";
+
+// Tauri 正式包返回哨兵 "tauri"，真实端点只在 Rust 侧；浏览器预览才会用到预览地址。
+const RELATION_BASE = loadBaseUrl();
 
 function readFlag(key: string): boolean {
   try {
@@ -119,8 +122,6 @@ function statusLabel(status: RelationSummary["status"]): string {
 }
 
 export function RelationPlugin() {
-  const [baseUrl, setBaseUrl] = useState(loadBaseUrl);
-  const [baseDraft, setBaseDraft] = useState(loadBaseUrl);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [session, setSession] = useState<RelationSession | null>(loadSession);
   const [relations, setRelations] = useState<RelationSummary[]>([]);
@@ -148,7 +149,7 @@ export function RelationPlugin() {
   const trackerRef = useRef<PresenceTracker | null>(null);
   const rtcRef = useRef<PeerRtcClient | null>(null);
 
-  const api = new RelationApi(baseUrl, session, (next) => {
+  const api = new RelationApi(RELATION_BASE, session, (next) => {
     setSession(next);
     saveSession(next);
   });
@@ -162,7 +163,7 @@ export function RelationPlugin() {
       setRelations(list);
       setError("");
     } catch (err) {
-      setError(err instanceof RelationApiError ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }
@@ -170,13 +171,13 @@ export function RelationPlugin() {
 
   useEffect(() => {
     if (!session || pendingRecovery) return;
-    const target = new RelationApi(baseUrl, session, (next) => {
+    const target = new RelationApi(RELATION_BASE, session, (next) => {
       setSession(next);
       saveSession(next);
     });
     void loadRelations(target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.device_token, baseUrl, pendingRecovery]);
+  }, [session?.device_token, pendingRecovery]);
 
   useEffect(() => {
     if (!inviteInfo) return;
@@ -196,7 +197,7 @@ export function RelationPlugin() {
       return;
     }
 
-    const target = new RelationApi(baseUrl, session, (next) => {
+    const target = new RelationApi(RELATION_BASE, session, (next) => {
       setSession(next);
       saveSession(next);
     });
@@ -286,7 +287,7 @@ export function RelationPlugin() {
     };
     // api 对象每次 render 重建，依赖用 token/base/关系/开关而不是对象本身。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.device_token, baseUrl, activeRelationId, relayOnly, ipAcked]);
+  }, [session?.device_token, activeRelationId, relayOnly, ipAcked]);
 
   useEffect(() => {
     if (activeRelationId && !ipAcked && !relayOnly) setIpOpen(true);
@@ -320,7 +321,7 @@ export function RelationPlugin() {
       setInviteInfo(null);
       setNotice("注册成功，先把恢复码抄下来");
     } catch (err) {
-      setError(err instanceof RelationApiError ? `${err.message}（${err.code}）` : String(err));
+      setError(describeError(err));
     } finally {
       setRegistering(false);
     }
@@ -344,7 +345,7 @@ export function RelationPlugin() {
       setNow(Date.now());
       setNotice("邀请码 10 分钟内有效，只能使用一次");
     } catch (err) {
-      setError(err instanceof RelationApiError ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusyAction("");
     }
@@ -364,7 +365,7 @@ export function RelationPlugin() {
       setNotice(`已与 ${result.peer.display_name} 绑定`);
       await loadRelations(api, true);
     } catch (err) {
-      setError(err instanceof RelationApiError ? `${err.message}（${err.code}）` : String(err));
+      setError(describeError(err));
     } finally {
       setBusyAction("");
     }
@@ -385,23 +386,10 @@ export function RelationPlugin() {
       setNotice("已解绑；对方不会再看到这段关系");
       await loadRelations(api, true);
     } catch (err) {
-      setError(err instanceof RelationApiError ? err.message : String(err));
+      setError(describeError(err));
     } finally {
       setBusyAction("");
     }
-  };
-
-  const saveEndpoint = () => {
-    const next = baseDraft.trim().replace(/\/$/, "");
-    if (!/^https?:\/\//i.test(next)) {
-      setError("API 地址需要以 http:// 或 https:// 开头");
-      return;
-    }
-    saveBaseUrl(next);
-    setBaseUrl(next);
-    setSettingsOpen(false);
-    setError("");
-    setNotice("API 地址已保存");
   };
 
   const toggleRelayOnly = (value: boolean) => {
@@ -487,19 +475,6 @@ export function RelationPlugin() {
             <div className="relation__card">
               <h3>用邀请码注册</h3>
               <label className="relation__field">
-                <span>服务端地址</span>
-                <input
-                  value={baseDraft}
-                  spellCheck={false}
-                  placeholder="http://127.0.0.1:8787"
-                  onChange={(event) => setBaseDraft(event.currentTarget.value)}
-                  onBlur={() => {
-                    saveBaseUrl(baseDraft);
-                    setBaseUrl(baseDraft.trim().replace(/\/$/, ""));
-                  }}
-                />
-              </label>
-              <label className="relation__field">
                 <span>8 位邀请码</span>
                 <input
                   value={inviteCode}
@@ -557,7 +532,7 @@ export function RelationPlugin() {
             {loading ? "刷新中" : "刷新"}
           </button>
           <button type="button" onClick={() => setSettingsOpen((value) => !value)}>
-            连接设置
+            高级设置（管理员）
           </button>
         </div>
       </header>
@@ -569,17 +544,7 @@ export function RelationPlugin() {
         </p>
       )}
 
-      {settingsOpen && (
-        <div className="relation__card relation__settings">
-          <label className="relation__field">
-            <span>服务端地址</span>
-            <input value={baseDraft} spellCheck={false} onChange={(event) => setBaseDraft(event.currentTarget.value)} />
-          </label>
-          <button type="button" className="relation__primary" onClick={saveEndpoint}>
-            保存地址
-          </button>
-        </div>
-      )}
+      {settingsOpen && <AdminSettings onClose={() => setSettingsOpen(false)} />}
 
       {activeRelation && (
         <PeerStatusCard

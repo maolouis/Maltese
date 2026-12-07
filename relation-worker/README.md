@@ -1,8 +1,33 @@
-# relation-worker（T-31 M1）
+# relation-worker（T-31 M3）
 
 Maltese 2.0.9 关系插件的独立服务端，**与主应用完全解耦**：不参与根 `package.json`、不碰 `src-tauri/`、不改 `src/App.tsx`。
 
-当前阶段 = **M1（Auth + Relations 6 条端点）**。没有部署任何 Cloudflare 资源，也未执行远端 D1 写入。
+当前阶段 = **M3**（15 条冻结端点 + `/health` 全部落地）。支持 Cloudflare Worker 与 Node 单进程两种运行方式；本次交付以腾讯云 Linux 单机为主。
+
+## Node 单进程服务端（腾讯云 Linux，推荐）
+
+`server/` 是 Node 适配层：用内置 `node:sqlite`（`DatabaseSync`）+ `node:http` 跑同一套 `src/` 业务代码，
+**零运行时 npm 依赖**，要求 Node ≥ 22.18（推荐 24 LTS，需支持 type-stripping）。
+
+```bash
+# 开发机，单命令启动（默认 0.0.0.0:8787，DB=./data/relation.sqlite）
+node server/main.ts
+
+# 全量测试（自动选用支持 type-stripping 的 Node）
+node scripts/run-tests.mjs
+```
+
+```bash
+# Ubuntu 22.04/24.04 生产部署（systemd + 备份 cron + 首账号引导码）
+cd relation-worker
+sudo bash deploy/setup-ubuntu.sh install
+```
+
+- 部署/首账号/备份/回滚：`docs/t31-tencent-server-runbook.md`
+- 环境变量模板：`deploy/maltese-relation.env.example`
+- systemd 单元：`deploy/maltese-relation.service`
+- 最小运行包：`bash deploy/make-bundle.sh` → `dist/maltese-relation-*.tar.gz`
+- 目标机缺 Node 时自动用 NodeSource 装 24；`ufw` 已启用时自动放行 `8787/tcp`；备份不依赖 `sqlite3` CLI。
 
 ## 已实现
 
@@ -15,13 +40,17 @@ Maltese 2.0.9 关系插件的独立服务端，**与主应用完全解耦**：�
 | `POST /v1/relations/accept` | ✅ 接受邀请；重放 409，过期/跨关系/自己 403 |
 | `GET /v1/relations` | ✅ 本人关系列表；peer 只含 `account_id/display_name/character_id` |
 | `DELETE /v1/relations/:id` | ✅ 解绑（revoke，保留审计行）；重复/跨关系 403 |
-| `PUT /v1/presence` | 🟡 白名单校验真实运行，合法后 501（M2 落库） |
-| `POST /v1/rtc/sessions/:id/signals` | 🟡 包体/TTL 校验真实运行，合法后 501（M2 落库） |
-| 其余冻结端点 | 501 + `stage`（M2/M3） |
+| `PUT /v1/presence` | ✅ M2 落库 |
+| `GET /v1/presence/:relation_id` | ✅ M2 落库 |
+| `POST /v1/rtc/sessions` | ✅ M2 建会话（3 组 STUN） |
+| `POST /v1/rtc/sessions/:id/signals` | ✅ M2 投递信令 |
+| `GET /v1/rtc/sessions/:id/signals` | ✅ M2 拉取信令 |
+| `POST /v1/rtc/sessions/:id/close` | ✅ M2 关闭会话 |
+| `GET/PUT/DELETE /v1/reminders` | ✅ M3 只存配置 |
 
 ## 注册口径（M1）
 
-- **首个账号**：`BOOTSTRAP_INVITE_CODE` 环境变量（8 位数字，建议用 `wrangler secret` 注入）。只在库中账号数为 0 时生效；之后自动失效。
+- **首个账号**：`BOOTSTRAP_INVITE_CODE` 环境变量（8 位数字）。Cloudflare 用 `wrangler secret` 注入；Node 部署用 `/etc/maltese-relation.env`（600）。只在库中账号数为 0 时生效；之后自动失效。
 - **后续账号**：任一已注册账号调用 `POST /v1/relations/invite` 生成 8 位码；未注册者用该码调用 `POST /v1/auth/register`，注册成功即与该邀请人建立 `active` 关系。已注册账号之间走 `POST /v1/relations/accept`。
 - **20 账号硬上限**：注册用 `INSERT ... SELECT ... WHERE COUNT < 20` 原子预留账号槽位，第 21 个插入 0 行并返回 `403 account_limit_reached`；不再 count-then-insert。
 - **邀请码限流**：同样用单条 `INSERT ... SELECT ... WHERE COUNT < 5` 原子占用配额，并发只放行 5 个。
@@ -36,7 +65,7 @@ Maltese 2.0.9 关系插件的独立服务端，**与主应用完全解耦**：�
 ```powershell
 npm install                      # 只装 devDeps（typescript / @types/node / wrangler）
 npm run typecheck                # tsc --noEmit
-npm test                         # node:test：M0 单元测试 + M1 SQLite 集成测试
+npm test                         # 全量 node:test（含 15 端点 parity / HTTP 集成）
 npm run spike                    # Edge + Chrome 无头实测（M0 产物，见 spike/README.md）
 npm run d1:migrate:local         # 本地 D1 migration（需先 npm install；本机 workerd 受限）
 npm run dev                      # wrangler dev --local

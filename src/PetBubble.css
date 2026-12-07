@@ -200,11 +200,14 @@ body,
 
 /* ---------- hover 互动面板（云朵形） ---------- */
 
+/* 互动面板默认宽度预算（窗口逻辑宽 400）：400 - 舞台左右 24×2 = 352。
+   面板再留 15×2 内边距，链接区有 322px；3 列、列间距 5px 时每格 104px，
+   去掉按钮左右 6px 内边距后约 92px 文本宽，可完整放下 8 个中文字符的插件名。 */
 .pet-bubble-panel {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 272px;
+  max-width: 352px;
   padding: 13px 15px;
 }
 
@@ -286,16 +289,23 @@ body,
   opacity: 1;
 }
 
+/* 快捷入口按“至少 96px 一格”自动排布：宽面板 3 列，窄面板/小屏自动退到
+   2 列甚至 1 列。插件名（如「抖音运营」「关系（邀请制）」「Orca 监控」）
+   不用换行或缩成半个字；动态注册的长名称也不会把相邻按钮挤扁。 */
 .pet-bubble-panel__links {
+  --pet-bubble-link-min: 96px;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(var(--pet-bubble-link-min), 1fr));
   gap: 5px;
 }
 
 .pet-bubble-panel__links button {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding-inline: 6px;
   font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .pet-bubble-panel__sleep {

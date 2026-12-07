@@ -5511,10 +5511,11 @@ html.maltese-page-opening .island__collapsed {
   max-height: 330px;
 }
 
-/* 浮层面板使用固定宽度，避免窗口尺寸异常时被压成一条白色细条 */
+/* 浮层面板保留 260px 下限，避免窗口尺寸异常时被压成一条白色细条；
+   上限 340px 与独立 bubble 窗的 400px 预算对齐，给插件名/长快捷名留足整字空间。 */
 .island-overlay .pet-bubble-panel {
-  width: 260px;
-  max-width: 260px;
+  width: clamp(260px, 100%, 340px);
+  max-width: 340px;
   max-height: 100%;
 }
 

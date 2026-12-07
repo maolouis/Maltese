@@ -1,12 +1,24 @@
-// 关系插件的 M1 客户端：只做账号与 1:1 关系管理，不做聊天。
-// 服务端契约见 relation-worker/src/contracts.ts（2.0.9 冻结 v1）。
+import { invoke } from "@tauri-apps/api/core";
 import type { ReminderConfig } from "./reminders";
 
-const BASE_KEY = "maltese-relation:base-url";
+// 关系插件的 M1 客户端：只做账号与 1:1 关系管理，不做聊天。
+// 服务端契约见 relation-worker/src/endpoints.ts（2.0.9 冻结 v1）。
+//
+// 隐身口径（T-31）：
+// - Tauri 正式包只通过 Rust `relation_request` 命令转发，JS 不持有服务端端点；
+// - 浏览器预览只在 `VITE_RELATION_PREVIEW_ENDPOINT` 显式配置时用 `fetch`；
+// - 旧 localStorage 端点键在 endpoint.ts 模块加载时清除，永不写回；
+// - 所有网络/超时/连接错误统一显示 `NET-xx` + `request_id`，不携带 IP/URL。
+
+export { loadBaseUrl } from "./endpoint";
+export { clearLegacyBaseUrl, isDesktopRuntime } from "./endpoint";
+import { isDesktopRuntime } from "./endpoint";
+
 const SESSION_KEY = "maltese-relation:session";
-const DEFAULT_BASE_URL = "http://127.0.0.1:8787";
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_CODE_PATTERN = /^[A-Z][A-Z0-9_-]{2,31}$/;
+const SERVER_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
 export interface RelationSession {
   account_id: string;
@@ -114,32 +126,145 @@ export interface RtcSignalAck {
   expires_at: number;
 }
 
+/** Rust `relation_request` 的返回形状（字段为 camelCase）。 */
+interface RelationHttpResponse {
+  status: number;
+  body: string;
+  requestId?: string | null;
+  retryAfterSeconds?: number | null;
+  contractVersion?: string | null;
+}
+
+interface TransportResponse {
+  status: number;
+  body: string;
+  requestId: string | null;
+  retryAfterSeconds: number | null;
+}
+
 export class RelationApiError extends Error {
   status: number;
   code: string;
+  requestId: string | null;
+  retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requestId: string | null = null,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message);
     this.name = "RelationApiError";
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
-export function loadBaseUrl(): string {
+const ADDRESS_LIKE = /(?:https?:\/\/|www\.)|(?:^|[^0-9])(?:\d{1,3}\.){3}\d{1,3}(?:[^0-9]|$)|\[[0-9a-f:.]+\]|localhost/i;
+
+function localRequestId(): string {
   try {
-    return window.localStorage.getItem(BASE_KEY)?.trim() || DEFAULT_BASE_URL;
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   } catch {
-    return DEFAULT_BASE_URL;
+    return Math.random().toString(16).slice(2, 14).padEnd(12, "0");
   }
 }
 
-export function saveBaseUrl(value: string): void {
+function formatDisplay(message: string, code: string, requestId: string | null): string {
+  const detail = requestId ? `${code}，请求 ${requestId}` : code;
+  return `${message}（${detail}）`;
+}
+
+function networkMessage(code: string): string {
+  if (code === "NET-02") return "请求超时，请稍后重试";
+  if (code === "NET-03") return "服务暂时不可用，请稍后重试";
+  if (code === "NET-04") return "服务返回异常，请稍后重试";
+  if (code === "BAD-REQ") return "请求被本机安全策略拦截";
+  if (code === "PAYLOAD-TOO-LARGE") return "请求内容过大";
+  if (code === "AUTH-01") return "登录已失效，请重新登录";
+  if (code === "CONFIG-01") return "本机配置文件不可用";
+  return "网络不可用，请稍后重试";
+}
+
+function safeServerCode(value: unknown): string {
+  if (typeof value === "string" && SERVER_CODE_PATTERN.test(value.trim())) return value.trim();
+  return "http_error";
+}
+
+function safeServerMessage(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 200 || ADDRESS_LIKE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function errorFromUnknown(error: unknown): RelationApiError {
+  const record =
+    typeof error === "object" && error !== null ? (error as Record<string, unknown>) : {};
+  const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+  const code = SAFE_CODE_PATTERN.test(rawCode) ? rawCode : "NET-01";
+  const requestId =
+    typeof record.requestId === "string" && record.requestId.length > 0 && record.requestId.length <= 64
+      ? record.requestId
+      : localRequestId();
+  const retryAfterSeconds =
+    typeof record.retryAfterSeconds === "number" && Number.isFinite(record.retryAfterSeconds)
+      ? record.retryAfterSeconds
+      : null;
+  return new RelationApiError(
+    0,
+    code,
+    formatDisplay(networkMessage(code), code, requestId),
+    requestId,
+    retryAfterSeconds,
+  );
+}
+
+function errorFromResponse(
+  status: number,
+  body: string,
+  requestId: string | null,
+  retryAfterSeconds: number | null,
+): RelationApiError {
+  let code = "http_error";
+  let message = `请求失败（HTTP ${status}）`;
   try {
-    window.localStorage.setItem(BASE_KEY, value.trim());
+    const parsed = JSON.parse(body) as { error?: { code?: unknown; message?: unknown } };
+    code = safeServerCode(parsed.error?.code);
+    message = safeServerMessage(parsed.error?.message) ?? message;
   } catch {
-    // 存不下就只保留当前会话。
+    // 非 JSON 错误体只保留状态码文案。
   }
+  return new RelationApiError(
+    status,
+    code,
+    formatDisplay(message, code, requestId),
+    requestId,
+    retryAfterSeconds,
+  );
+}
+
+function isApiError(error: unknown): error is RelationApiError {
+  return error instanceof RelationApiError;
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!/^\d{1,6}$/.test(trimmed)) return null;
+  return Number(trimmed);
+}
+
+/** UI 层统一错误文案：永远不回显未知异常原文，避免带出 URL/堆栈。 */
+export function describeError(error: unknown): string {
+  if (error instanceof RelationApiError) return error.message;
+  return "操作失败，请稍后重试（APP-01）";
 }
 
 export function loadSession(): RelationSession | null {
@@ -218,19 +343,6 @@ function platformHint(): string {
   return "unknown";
 }
 
-async function readError(response: Response): Promise<never> {
-  let code = "http_error";
-  let message = `请求失败（HTTP ${response.status}）`;
-  try {
-    const body = (await response.json()) as { error?: { code?: string; message?: string } };
-    if (body.error?.code) code = body.error.code;
-    if (body.error?.message) message = body.error.message;
-  } catch {
-    // 非 JSON 错误体就保留默认文案。
-  }
-  throw new RelationApiError(response.status, code, message);
-}
-
 export class RelationApi {
   baseUrl: string;
   session: RelationSession | null;
@@ -246,18 +358,43 @@ export class RelationApi {
     this.onSessionChange = onSessionChange;
   }
 
-  private async send(pathname: string, init: RequestInit, withAuth: boolean): Promise<Response> {
+  private async send(pathname: string, init: RequestInit, withAuth: boolean): Promise<TransportResponse> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-maltese-platform": platformHint(),
       "x-maltese-app-version": "2.0.9",
       ...(init.headers as Record<string, string> | undefined),
     };
-    if (withAuth && this.session) headers["authorization"] = `Bearer ${this.session.device_token}`;
+    if (isDesktopRuntime()) {
+      const result = await invoke<RelationHttpResponse>("relation_request", {
+        method: (init.method ?? "GET").toUpperCase(),
+        path: pathname,
+        body: typeof init.body === "string" ? init.body : null,
+        token: withAuth ? (this.session?.device_token ?? null) : null,
+        platform: headers["x-maltese-platform"],
+        appVersion: headers["x-maltese-app-version"],
+      });
+      return {
+        status: result.status,
+        body: result.body,
+        requestId: result.requestId ?? null,
+        retryAfterSeconds: result.retryAfterSeconds ?? null,
+      };
+    }
+
+    if (!this.baseUrl) {
+      throw errorFromUnknown(null);
+    }
     try {
-      return await fetch(`${this.baseUrl}${pathname}`, { ...init, headers });
+      const response = await fetch(`${this.baseUrl}${pathname}`, { ...init, headers });
+      return {
+        status: response.status,
+        body: await response.text(),
+        requestId: response.headers.get("x-request-id"),
+        retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after")),
+      };
     } catch (error) {
-      throw new RelationApiError(0, "network_error", `连不上 ${this.baseUrl}：${String(error)}`);
+      throw isApiError(error) ? error : errorFromUnknown(error);
     }
   }
 
@@ -267,13 +404,29 @@ export class RelationApi {
     options: { auth?: boolean; retry?: boolean } = {},
   ): Promise<T> {
     const withAuth = options.auth ?? true;
-    const response = await this.send(pathname, init, withAuth);
+    let response: TransportResponse;
+    try {
+      response = await this.send(pathname, init, withAuth);
+    } catch (error) {
+      throw isApiError(error) ? error : errorFromUnknown(error);
+    }
     if (response.status === 401 && withAuth && (options.retry ?? true) && this.session) {
       await this.refresh();
       return this.request<T>(pathname, init, { auth: true, retry: false });
     }
-    if (!response.ok) return readError(response);
-    return (await response.json()) as T;
+    if (response.status < 200 || response.status >= 300) {
+      throw errorFromResponse(
+        response.status,
+        response.body,
+        response.requestId,
+        response.retryAfterSeconds,
+      );
+    }
+    try {
+      return JSON.parse(response.body || "null") as T;
+    } catch {
+      throw errorFromUnknown({ code: "NET-04", requestId: response.requestId ?? localRequestId() });
+    }
   }
 
   async register(input: {
@@ -299,7 +452,7 @@ export class RelationApi {
   }
 
   async refresh(): Promise<void> {
-    if (!this.session) throw new RelationApiError(401, "unauthorized", "本机没有登录信息");
+    if (!this.session) throw errorFromUnknown({ code: "AUTH-01", requestId: localRequestId() });
     const result = await this.request<{ device_token: string }>(
       "/v1/auth/refresh",
       { method: "POST", body: JSON.stringify({ refresh_token: this.session.refresh_token }) },

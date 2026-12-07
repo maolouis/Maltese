@@ -4,6 +4,9 @@ dist/
 *.tsbuildinfo
 .tmp-*/
 
+# Node 单进程本地运行的数据目录（生产数据在 /var/lib/maltese-relation）
+data/
+
 # 本地运行产生的临时结果；spike/results/*.json 是提交的实测证据，不忽略
 spike/results/*.tmp.json
 spike/results/*.log
