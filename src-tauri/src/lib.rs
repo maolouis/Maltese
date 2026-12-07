@@ -2639,7 +2639,9 @@ fn compute_overlay_window_rect(
     safe: ScreenRect,
 ) -> (&'static str, &'static str, i32, i32, i32, i32) {
     let (panel_w, panel_h): (f64, f64) = match mode {
-        "hover" => (320.0, 540.0),
+        // hover 面板的 CSS 宽度上限是 340（见 `.island-overlay .pet-bubble-panel`），
+        // 窗口再多留 20px 右侧余量，插件名不会被主窗边缘裁掉。
+        "hover" => (360.0, 540.0),
         "menu" => (210.0, 260.0),
         _ => (300.0, 400.0),
     };
@@ -3512,11 +3514,17 @@ async fn show_pet_bubble(
     }
 
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
+    // 互动面板宽度与 `window_factory::BUBBLE_DEFAULT_WIDTH` 共用一份常量，保证
+    // CSS 的 352px 面板预算（400 - 舞台 24×2）不会被原生窗口提前裁掉。
     // T25-1：云朵优先用上次实测高度；已可见时不再按 180 重落位（等前端一次 resize 到位）。
     let is_cloud = mode == "cloud";
     let visible_before = bubble.is_visible().unwrap_or(false);
     let (mut width, mut height, skip_place) = match mode.as_str() {
-        "hover" => (300.0, 500.0, false),
+        "hover" => (
+            window_factory::BUBBLE_DEFAULT_WIDTH,
+            window_factory::BUBBLE_DEFAULT_HEIGHT,
+            false,
+        ),
         "menu" => (240.0, 232.0, false),
         _ => match bubble_last_size("cloud") {
             Some((width, height)) if visible_before => (width, height, true),
@@ -3636,6 +3644,14 @@ fn pet_bubble_ready(request_id: u64, height: f64) -> bool {
     }
 }
 
+/// 气泡宽度按当前显示器可用宽度夹取：加宽后的互动面板在窄屏/小屏上不能
+/// 伸出屏幕外。只缩窗口，不改 CSS 预算；前端 `auto-fit` 网格会按实际宽度
+/// 自动退回 2 列/1 列，插件名仍然整字显示。
+fn clamp_bubble_width_to_safe(desired_width: f64, safe_width_logical: f64) -> f64 {
+    let ceiling = safe_width_logical.max(1.0);
+    desired_width.clamp(1.0, ceiling)
+}
+
 /// 设置气泡尺寸并贴到小狗旁边：优先右侧，放不下翻左侧；上下空间不够就翻面。
 /// 返回气泡落在小狗的 `"left"` 或 `"right"` 侧（供前端翻转云朵小尾巴方向）。
 fn place_bubble_near_main(
@@ -3661,7 +3677,9 @@ fn place_bubble_near_main(
         .ok_or_else(|| "没有可用的显示器".to_string())?;
     let safe = safe_rect_for_monitor(&monitor);
     let scale = monitor.scale_factor();
-    let bubble_width = (desired.width * scale).round() as i32;
+    let safe_width_logical = ((safe.right - safe.left) as f64 / scale).max(1.0);
+    let desired_width = clamp_bubble_width_to_safe(desired.width, safe_width_logical);
+    let bubble_width = (desired_width * scale).round() as i32;
     let bubble_height = (desired.height * scale).round() as i32;
 
     // 优先放在小狗右侧，放不下则翻到左侧；上下也自动翻：
@@ -3693,7 +3711,7 @@ fn place_bubble_near_main(
     let y = desired_y.clamp(safe.top, max_y);
 
     // 在 show() 前原子更新位置和尺寸，避免气泡自身出现跳变帧。
-    set_window_rect_atomic(bubble, x, y, desired.width, desired.height, scale)?;
+    set_window_rect_atomic(bubble, x, y, desired_width, desired.height, scale)?;
     // 任务栏（含自动隐藏浮出）可能盖住底部：统一夹进 safe rect。
     let _ = clamp_window_above_taskbar(bubble);
     // T25-5：clamp 可能改变 x；side 必须按 clamp 后的最终矩形重算，
@@ -7576,6 +7594,26 @@ mod tests {
         assert_eq!(y, 1024 - 224);
         assert!(x >= -1920 && x + width <= 0);
         assert_eq!(height, 224);
+    }
+
+    #[test]
+    fn hover_bubble_width_leaves_room_for_plugin_names() {
+        // 400 逻辑宽 - 舞台左右 24×2 = 352 面板；3 列链接每格约 104，
+        // 去掉按钮 6×2 内边距后还能放 8 个 11.5px 中文字符。
+        assert!(
+            window_factory::BUBBLE_DEFAULT_WIDTH >= 380.0,
+            "hover 气泡默认宽度不应退回 300，否则长插件名会再次截断"
+        );
+        assert!(window_factory::BUBBLE_DEFAULT_HEIGHT >= 500.0);
+    }
+
+    #[test]
+    fn bubble_width_is_clamped_to_the_safe_screen_width() {
+        // 宽屏保持设计宽度；窄屏/小屏只缩窗口，不伸出屏幕。
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 2560.0), 400.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 360.0), 360.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 320.0), 320.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 0.0), 1.0);
     }
 
     #[test]

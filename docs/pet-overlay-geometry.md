@@ -24,6 +24,13 @@
 - **纯竖直**（缩边唤醒 / 落定回缩边位）才允许 `apply_stage_geometry(..., animate=false)` 落定到终点；**带横向位移**（闲逛）不落定，直接钉在当前位置。把闲逛动画“落定”会瞬间把小狗拽到终点，正是用户看到的「向左闪」。
 - `roam_island_step` 在浮层打开期间直接返回：窗口已经按气泡尺寸放大，再闲逛会让整块面板一起滑走。
 
+## 宽度预算（2026-12-07 加宽插件名）
+
+- 独立 `bubble` 窗 hover 形态的逻辑宽度从 **300 → 400**（`window_factory::BUBBLE_DEFAULT_WIDTH`，`show_pet_bubble` hover 分支复用同一常量），高度 520。
+- `.pet-bubble-stage` 左右各留 24px 给云朵尾巴，互动面板可用 **352px**（`PetBubble.css` 的 `max-width`）。面板内边距 15×2 后链接区 322px。
+- `.pet-bubble-panel__links` 从固定 4 列改为 `repeat(auto-fit, minmax(96px, 1fr))`：400px 窗口默认 3 列，每格约 104px，去掉按钮 6×2 内边距后文本区约 92px，可整字放下 8 个 11.5px 中文字符的插件名（「关系（邀请制）」「抖音运营」「Orca 监控」等）。
+- 窄屏/小屏由 `place_bubble_near_main` 的 `clamp_bubble_width_to_safe` 先把窗口宽度夹进显示器 safe rect，CSS 网格再按容器宽度自动退到 2 列/1 列；不会伸出屏幕，也不靠压缩按钮换行。
+
 ## 代码位置
 
 - `src-tauri/src/lib.rs`：`POSITION_ANIMATING` / `POSITION_ANIMATION_DELTA_X`（顶部静态量）、`OVERLAY_SNAPSHOT` / `OVERLAY_ACTIVE`、`create_overlay_snapshot`（建快照：取消动画、读真实矩形、写回 `custom_position`）、`plan_island_overlay`（先钉快照再算方向）、`set_island_overlay`（打开分支复用快照 + 关闭分支恢复）、`show_island`（已可见不重算几何）、`start_island_drag`（浮层期间丢弃拖拽收尾）、`apply_stage_geometry`（位移动画线程）、`roam_island_step`。
