@@ -1,0 +1,2 @@
+# Linux 部署脚本/单元必须保持 LF：Windows 检出成 CRLF 会破坏 shebang、systemd 与 cron。
+deploy/** text eol=lf
