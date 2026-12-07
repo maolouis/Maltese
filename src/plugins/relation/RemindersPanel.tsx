@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Bell, BellRing, Clock, Moon, Trash2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { isTauri } from "@tauri-apps/api/core";
-import { RelationApi, RelationApiError } from "./api";
+import { RelationApi, describeError } from "./api";
 import {
   DEFAULT_SNOOZE_MAX,
   DEFAULT_SNOOZE_MINUTES,
@@ -224,7 +224,7 @@ export function RemindersPanel({ api, accountId }: Props) {
       await refreshReminderRuntime();
       setNotice(`${REMINDER_LABELS[kind].title}已保存`);
     } catch (err) {
-      setError(err instanceof RelationApiError ? `${err.message}（${err.code}）` : String(err));
+      setError(describeError(err));
     } finally {
       setBusy("");
     }
@@ -240,7 +240,7 @@ export function RemindersPanel({ api, accountId }: Props) {
       await refreshReminderRuntime();
       setNotice(`${REMINDER_LABELS[kind].title}已删除`);
     } catch (err) {
-      setError(err instanceof RelationApiError ? `${err.message}（${err.code}）` : String(err));
+      setError(describeError(err));
     } finally {
       setBusy("");
     }

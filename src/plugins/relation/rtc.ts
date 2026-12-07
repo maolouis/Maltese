@@ -1,6 +1,7 @@
 // M2 RTC 客户端：3 组公共 STUN + DataChannel，8s 未连上回退 Workers HTTP 中转。
 // 只传 presence/ping/pong/bye 四种小消息，不传聊天正文，不申请摄像头/麦克风。
 
+import { describeError } from "./api";
 import type {
   NetworkAction,
   PresenceVitals,
@@ -152,7 +153,7 @@ export class PeerRtcClient {
       this.setState("signaling", "session_created");
       await this.startPeer(session);
     } catch (error) {
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
       this.enterRelay("session_create_failed");
     } finally {
       this.starting = false;
@@ -337,7 +338,7 @@ export class PeerRtcClient {
       await this.enqueueSignal("offer", offer.sdp ?? "", true);
       this.scheduleSignalPoll();
     } catch (error) {
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
       this.enterRelay("offer_failed");
     }
   }
@@ -357,7 +358,7 @@ export class PeerRtcClient {
         await this.handleSignal(signal);
       }
     } catch (error) {
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
     }
     if (!this.stopped && !this.connected) this.scheduleSignalPoll();
   }
@@ -384,7 +385,7 @@ export class PeerRtcClient {
         this.stop();
       }
     } catch (error) {
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
     }
   }
 
@@ -410,7 +411,7 @@ export class PeerRtcClient {
           this.localSignalSeq += 1;
           this.signalQueue.shift();
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = describeError(error);
           if (/rate_limited|429/i.test(message)) {
             await sleep(SIGNAL_POST_GAP_MS);
             continue;

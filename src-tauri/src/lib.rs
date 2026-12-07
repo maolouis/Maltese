@@ -43,6 +43,7 @@ mod douyin_open_cli_accounts;
 mod douyin_open_cli_commands;
 mod douyin_open_cli_process;
 mod relay;
+mod relation_proxy;
 mod display_surface_watch;
 mod startup_env;
 mod web_search;
@@ -8120,6 +8121,13 @@ pub fn run() {
             douyin_open_cli_commands::douyin_cli_account_forget,
             relay::relay_publish,
             relay::relay_fetch,
+            relation_proxy::relation_request,
+            relation_proxy::relation_admin_status,
+            relation_proxy::relation_admin_unlock,
+            relation_proxy::relation_admin_set_password,
+            relation_proxy::relation_admin_set_endpoint,
+            relation_proxy::relation_admin_reset,
+            relation_proxy::relation_admin_lock,
         web_search::web_search,
             pet_gifs::add_pet_gif,
             custom_sound::add_custom_sound,
