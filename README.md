@@ -100,7 +100,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 ## 正在研发
 
-- **2.0.9**：插件 Tab 显隐与视频插件独立页；默认豆包 CLI（含安装 / 登录引导）；Orca 已完成 / Needs you 气泡可分别开关。
+- **2.0.9**：插件 Tab 显隐与视频插件独立页；默认豆包 CLI（含安装 / 登录引导）；Orca 已完成 / Needs you 气泡可分别开关；右键小狗闪动 / 复位修复。
 - **2.1.0**：Orca 插件打通小狗聊天与指定 bot 会话提醒。
 
 完整清单、状态与影响统一维护在 [docs/TODO.md](docs/TODO.md)。
