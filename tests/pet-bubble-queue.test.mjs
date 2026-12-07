@@ -303,3 +303,115 @@ test("原生气泡 TTL 使用队列 item.ttlMs，9s 不被 6s 默认覆盖", () 
   assert.match(app, /applyPetOverlay\(\{[^;]*?\}, item\.remainingMs \?\? item\.ttlMs\)/);
   assert.doesNotMatch(app, /ttlMs: next\.mode === "cloud" \? meta\.bubbleDurationMs : null/);
 });
+
+// ⑥ T-34 P1 返工：视频评论展开态/收起态连续 5 条都必须按到达顺序完整展示。
+test("展开态连续 5 条视频评论全部入队，收起后按到达顺序完整弹出", () => {
+  const { clock, shown, hidden, queue } = createHarness();
+  const wanted = ["评论一", "评论二", "评论三", "评论四", "评论五"];
+  queue.setContext({ mode: "expanded" });
+  const ids = wanted.map((body) =>
+    queue.enqueue({
+      body,
+      priority: "high",
+      force: true,
+      ttlMs: 9_000,
+      source: "video-comment",
+      trigger: "showCloudBubble",
+    }),
+  );
+  assert.equal(new Set(ids).size, 5, "5 条评论必须各自入队，不能共用/覆盖同一个槽位");
+  assert.deepEqual(bodies(shown), [], "展开态不抢面板，只排队");
+  assert.equal(queue.snapshot().currentId, null);
+  assert.equal(queue.snapshot().pending.length, 5);
+  assert.deepEqual(
+    queue.snapshot().pending.map((item) => item.body),
+    wanted,
+    "展开态队列必须保持到达顺序",
+  );
+  assert.equal(queue.snapshot().waitReason, "mode-expanded");
+
+  queue.setContext({ mode: "collapsed" });
+  assert.deepEqual(bodies(shown), ["评论一"], "收起后先弹第一条");
+  for (let index = 1; index < wanted.length; index += 1) {
+    clock.advance(9_000);
+    assert.equal(shown.length, index, `第 ${index} 条 TTL 结束时不能提前弹下一条`);
+    clock.advance(60);
+    assert.deepEqual(bodies(shown), wanted.slice(0, index + 1), `第 ${index + 1} 条必须按序出现`);
+  }
+  clock.advance(9_000);
+  assert.equal(hidden.length, 5, "5 条都必须完整展示并收起");
+  assert.equal(queue.snapshot().currentId, null);
+  assert.equal(queue.snapshot().pending.length, 0, "5 条播完后队列必须清空");
+});
+
+test("收起态连续 5 条视频评论也按序展示，同文本重复触发不丢条", () => {
+  const { clock, shown, queue } = createHarness();
+  const wanted = ["同一句", "同一句", "同一句", "同一句", "同一句"];
+  const ids = wanted.map((body) =>
+    queue.enqueue({
+      body,
+      priority: "high",
+      force: true,
+      ttlMs: 9_000,
+      source: "video-comment",
+      trigger: "showCloudBubble",
+    }),
+  );
+  assert.equal(new Set(ids).size, 5, "重复文本也必须当作 5 条新评论，不能去重");
+  assert.deepEqual(bodies(shown), ["同一句"]);
+  for (let index = 1; index < wanted.length; index += 1) {
+    clock.advance(9_000 + 60);
+    assert.equal(shown.length, index + 1);
+  }
+  clock.advance(9_000);
+  assert.equal(queue.snapshot().currentId, null);
+  assert.equal(queue.snapshot().pending.length, 0);
+  clock.advance(60); // 走完 hide→show 过渡间隔
+
+  // 队列清空后再次触发：必须重新完整播放，不能残留旧项或卡住。
+  queue.enqueue({
+    body: "清空后再来",
+    priority: "high",
+    force: true,
+    ttlMs: 9_000,
+    source: "video-comment",
+    trigger: "showCloudBubble",
+  });
+  assert.deepEqual(bodies(shown).slice(-1), ["清空后再来"]);
+  clock.advance(9_000);
+  assert.equal(queue.snapshot().currentId, null);
+  assert.equal(queue.snapshot().pending.length, 0);
+});
+
+test("视频评论 9s TTL 原样透传，不被默认 TTL 提前收掉", () => {
+  const { clock, shown, queue } = createHarness({ defaultTtlMs: () => 1_000 });
+  queue.enqueue({
+    body: "9 秒评论",
+    priority: "high",
+    force: true,
+    ttlMs: 9_000,
+    source: "video-comment",
+    trigger: "showCloudBubble",
+  });
+  assert.equal(shown[0].ttlMs, 9_000);
+  clock.advance(8_999);
+  assert.equal(queue.snapshot().currentId, shown[0].id, "8.999s 时仍在展示");
+  clock.advance(1);
+  assert.equal(queue.snapshot().currentId, null, "9s 到点才收起");
+});
+
+test("视频评论入口直接复用 petBubbleQueue，不再保留单槽覆盖逻辑", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(app, /pendingCommentBubbleRef/, "旧单槽必须删除，否则下一条会覆盖上一条");
+  assert.match(
+    app,
+    /showCloudBubble\(title, text, undefined, "pet", true, "video-comment"\)/,
+    "评论事件必须统一进入串行队列",
+  );
+  assert.doesNotMatch(
+    app,
+    /if \(mode === "expanded"\) \{\s*pendingCommentBubbleRef/,
+    "展开态不能走单槽暂存分支",
+  );
+});
+
