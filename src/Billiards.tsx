@@ -274,7 +274,16 @@ export default function Billiards() {
       setSettingsOpen(true);
     }).then((cleanup) => {
       if (disposed) cleanup();
-      else unlistenSettings = cleanup;
+      else {
+        unlistenSettings = cleanup;
+        // P2-1：冷启动时窗口刚建好，上面的 emit 可能早于 listen 挂载而丢失；
+        // 监听注册完成后补取一次性设置意图。只开面板，绝不 start/搬桌面图标。
+        void invoke<string | null>("get_active_billiards_section")
+          .then((section) => {
+            if (!disposed && section === "settings") setSettingsOpen(true);
+          })
+          .catch(() => undefined);
+      }
     });
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") void quit();

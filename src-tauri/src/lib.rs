@@ -4312,9 +4312,40 @@ fn shell_execute_program(
 //
 // `section === "settings"` 只打开设置面板，不 emit start，避免从「设置」入口
 // 误搬桌面图标；普通打开（不带 section）保持原有开局行为。
+//
+// P2-1：冷启动第一次点「设置」时窗口 JS 还没挂载 listen，emit 会丢。这里把
+// 最后一次 section 留成一次性状态，前端挂载监听后调用
+// `get_active_billiards_section` 补取；普通开局先清空，绝不自动开局。
+static ACTIVE_BILLIARDS_SECTION: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn store_active_billiards_section(section: Option<&str>) {
+    let next = (section == Some("settings")).then(|| "settings".to_string());
+    if let Ok(mut active) = ACTIVE_BILLIARDS_SECTION.lock() {
+        *active = next;
+    }
+}
+
+fn take_active_billiards_section() -> Option<String> {
+    ACTIVE_BILLIARDS_SECTION
+        .lock()
+        .ok()
+        .and_then(|mut value| value.take())
+}
+
 #[tauri::command]
 async fn open_billiards_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
-    let window = window_factory::ensure(&app, "billiards")?;
+    let section = section.map(|value| value.trim().to_string());
+    // 先写状态再建窗，避免 WebView2 一挂载就来补取时还读不到。
+    store_active_billiards_section(section.as_deref());
+    let window = match window_factory::ensure(&app, "billiards") {
+        Ok(window) => window,
+        Err(error) => {
+            // 建窗失败不能留下一个待补取的设置意图。
+            store_active_billiards_section(None);
+            return Err(error);
+        }
+    };
     // 铺满主显示器的工作区（避开任务栏）。
     if let Ok(Some(monitor)) = window.primary_monitor() {
         let area = monitor.work_area();
@@ -4323,13 +4354,18 @@ async fn open_billiards_window(app: AppHandle, section: Option<String>) -> Resul
     }
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
-    let section = section.map(|value| value.trim().to_string());
     if section.as_deref() == Some("settings") {
         let _ = window.emit("maltese-billiards-settings", serde_json::json!({}));
     } else {
         let _ = window.emit("maltese-billiards-start", serde_json::json!({}));
     }
     Ok(())
+}
+
+/// 冷启动兜底：窗口 JS 挂载监听后调用；`take()` 保证只消费一次。
+#[tauri::command]
+fn get_active_billiards_section() -> Option<String> {
+    take_active_billiards_section()
 }
 
 // 「固定标签页在桌面」：把当前标签页放到一个独立的置顶窗口里。
@@ -6991,6 +7027,24 @@ mod tests {
     }
 
     #[test]
+    fn billiards_settings_section_is_one_shot_and_clears_on_normal_open() {
+        // 设置意图写入后只被 consume 一次，避免冷启动重复补发。
+        store_active_billiards_section(Some("settings"));
+        assert_eq!(
+            take_active_billiards_section(),
+            Some("settings".to_string())
+        );
+        assert_eq!(take_active_billiards_section(), None);
+
+        // 普通打开/开局/未知 section 都必须清空，不能误开设置面板。
+        store_active_billiards_section(Some("settings"));
+        store_active_billiards_section(None);
+        assert_eq!(take_active_billiards_section(), None);
+        store_active_billiards_section(Some("start"));
+        assert_eq!(take_active_billiards_section(), None);
+    }
+
+    #[test]
     fn shell_execute_path_drops_extended_prefixes() {
         assert_eq!(
             normalize_shell_execute_path(Path::new(r"\\?\C:\tools\start.cmd")),
@@ -8080,6 +8134,7 @@ pub fn run() {
             desktop_icons::desktop_icons_restore,
             desktop_icons::desktop_icons_available,
             open_billiards_window,
+            get_active_billiards_section,
             desktop_extras::get_pressed_keys,
             show_pet_bubble,
             resize_pet_bubble,
