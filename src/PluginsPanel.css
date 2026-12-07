@@ -175,7 +175,8 @@
 .plugin-card__main {
   display: flex;
   min-width: 0;
-  flex: 1;
+  /* 名称/徽章/? 独占首行，禁止被右侧操作区压缩；空间再窄也只换行，不挤压标题。 */
+  flex: 1 0 100%;
   align-items: center;
   gap: 8px;
 }
@@ -241,7 +242,8 @@
 
 .plugin-card__actions {
   display: flex;
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
   flex-wrap: wrap;
   gap: 7px;
 }
