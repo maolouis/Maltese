@@ -253,6 +253,8 @@ const zhCN: Translations = {
     chat: "聊天",
     video: "看视频",
     plugins: "插件",
+    settings: "设置",
+    shortcuts: "快捷入口",
     agentConsole: "Orca",
   },
 
@@ -532,6 +534,13 @@ const zhCN: Translations = {
     openVideo: "使用自动刷视频",
     version: "版本",
     by: "作者",
+    showInTabs: "显示在主 Tab 栏",
+    hideFromTabs: "从主 Tab 栏隐藏",
+    tabToggleHint: "只切换主 Tab 栏显隐，不停用也不卸载插件",
+    tabShown: (name) => `${name} 已显示在主 Tab 栏`,
+    tabHidden: (name) => `${name} 已从主 Tab 栏隐藏（插件仍可用）`,
+    tabEmpty: "这个插件没有主面板界面，请从插件中心点「打开」使用独立窗口。",
+    tabLoading: "正在读取插件…",
   },
 
   music: {

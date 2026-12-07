@@ -19,6 +19,7 @@ type BubblePayload = {
   bubbleKind?: "pet" | "system" | null;
   todoTitle?: string | null;
   currentPage?: string | null;
+  currentPageLabel?: string | null;
   side?: "left" | "right" | null;
   requestId?: number | null;
   action?: BubbleAction | null;
@@ -228,7 +229,9 @@ export default function PetBubble() {
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
   const sideClass = (side ?? payload?.side) === "left" ? " pet-cloud--side-left" : "";
-  const activePageLabel = (payload?.currentPage && PAGE_LABELS[payload.currentPage]) || "当前标签";
+  const activePageLabel = payload?.currentPageLabel
+    ?? (payload?.currentPage && PAGE_LABELS[payload.currentPage])
+    ?? "当前标签";
 
   return (
     <div
@@ -334,7 +337,16 @@ export default function PetBubble() {
               <button type="button" onClick={() => openPage("music")}>音乐</button>
               <button type="button" onClick={() => openPage("clipboard")}>剪贴板</button>
               <button type="button" onClick={() => openPage("chat")}>聊天</button>
-              <button type="button" onClick={() => openPage("video")}>看视频</button>
+              <button
+                type="button"
+                onClick={() => {
+                  // 视频是动态插件页签（默认隐藏），快捷入口仍按插件卡片的「打开」走独立窗口。
+                  void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined);
+                  void invoke("hide_pet_bubble").catch(() => undefined);
+                }}
+              >
+                看视频
+              </button>
               <button type="button" onClick={() => openPage("qq")}>消息</button>
               <button type="button" onClick={() => openPage("assistant")}>快捷</button>
             </div>

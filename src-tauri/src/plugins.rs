@@ -389,6 +389,9 @@ pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, Stri
     if let Some(stage) = staging {
         let _ = fs::remove_dir_all(stage);
     }
+    if result.is_ok() {
+        let _ = app.emit("maltese-plugins-changed", ());
+    }
     result
 }
 
@@ -410,7 +413,9 @@ pub fn remove_plugin(app: AppHandle, id: String) -> Result<(), String> {
     if canonical.parent() != Some(root.as_path()) {
         return Err("拒绝删除插件目录之外的路径。".to_string());
     }
-    fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))
+    fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))?;
+    let _ = app.emit("maltese-plugins-changed", ());
+    Ok(())
 }
 
 #[tauri::command]

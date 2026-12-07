@@ -183,7 +183,20 @@ import { getCollapsedTextUnits, getTodoTitleLineCount } from "./utils/text";
 import { formatTodoElapsed, getTodoElapsedMs } from "./todoTimer";
 import { DiaryTimeline, type DiaryEvent } from "./DiaryTimeline";
 import { ClipboardHistoryPanel } from "./ClipboardHistoryPanel";
-import { VideoPage } from "./VideoPage";
+import { IslandTabBar } from "./IslandTabBar";
+import { PluginTabPage } from "./PluginTabPage";
+import { PluginsPanel } from "./PluginsPanel";
+import { usePluginCatalog, refreshPluginCatalog } from "./pluginCatalog";
+import {
+  buildTabs,
+  initialPageFromPreferences,
+  resolveFallbackTab,
+  setLastPage,
+  shouldResetPage,
+  useTabPreferences,
+  PLUGIN_TAB_PREFIX,
+  type TabDescriptor,
+} from "./tabPreferences";
 import { AssistantPanel } from "./AssistantPanel";
 import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
@@ -234,8 +247,9 @@ type IslandPage =
   | "qq"
   | "assistant"
   | "chat"
-  | "video"
-  | "onboarding";
+  | "plugins"
+  | "onboarding"
+  | `plugin:${string}`;
 type PetAction = Exclude<PetState, "idle" | "listening" | "working" | "attention">;
 type TodoPageMode = "today" | "daily" | "archive" | "review";
 type ArchiveLayout = "cards" | "timeline";
@@ -479,6 +493,7 @@ type IslandShellProps = {
   onOpenMessages: (source: MessageSource) => void;
   mode: IslandMode;
   page: IslandPage;
+  tabs: TabDescriptor[];
   appearanceMode: AppearanceMode;
   nativeGlassState: NativeGlassState;
   isTucked: boolean;
@@ -1463,6 +1478,7 @@ export function IslandShell({
   onOpenMessages,
   mode,
   page,
+  tabs,
   appearanceMode,
   nativeGlassState,
   isTucked,
@@ -1508,6 +1524,10 @@ export function IslandShell({
   children,
 }: IslandShellProps) {
   const t = useTranslation();
+  // 插件页签的标题来自动态插件名，不再只认 PAGE_LABELS 里的内置页。
+  const pageLabel = tabs.find((tab) => tab.id === page)?.label
+    ?? PAGE_LABELS[page]
+    ?? "当前标签";
   const glassFrameRef = useRef<number | null>(null);
   // 设置窗口打不开时的中文提示：只在顶部「设置」入口失败时出现，几秒后自动消失。
   const [settingsWindowError, setSettingsWindowError] = useState("");
@@ -1578,34 +1598,15 @@ export function IslandShell({
   } | null>(null);
   const isExpanded = mode === "expanded";
 
-  // 方向键切换顶部标签：上下左右都按顺序前后翻一页（输入框里不拦截）。
-  useEffect(() => {
-    if (!isExpanded) {
-      return;
-    }
-    const order: IslandPage[] = ["todo", "music", "clipboard", "assistant", "chat", "video"];
-    const handler = (event: KeyboardEvent) => {
-      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
-        return;
-      }
-      if (event.ctrlKey || event.altKey || event.metaKey) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target?.closest("input, textarea, select, [contenteditable='true']")
-      ) {
-        return;
-      }
-      event.preventDefault();
-      const index = order.indexOf(page);
-      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
-      const from = index === -1 ? 0 : index;
-      onPageChange(order[(from + step + order.length) % order.length]);
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [isExpanded, onPageChange, page]);
+  const openSettingsFromHeader = () => {
+    setSettingsWindowError("");
+    void invoke("open_settings_window", { source: "island-header" }).catch((error) => {
+      console.error("open_settings_window failed", error);
+      setSettingsWindowError(`设置窗口打不开：${getErrorMessage(error)}`);
+      onPageChange("layout");
+    });
+  };
+
   const [isPreparing, setIsPreparing] = useState(isTauri);
   const qqPreview = qqNotifications.preview;
   const qqNotificationCount = qqNotifications.snapshot.items.length;
@@ -2260,13 +2261,10 @@ export function IslandShell({
                     )}
                   </div>
                   <div className="pet-bubble-panel__links" aria-label="快捷操作">
-                    <button type="button" onClick={() => onOpenPage("todo")}>待办</button>
-                    <button type="button" onClick={() => onOpenPage("music")}>音乐</button>
-                    <button type="button" onClick={() => onOpenPage("clipboard")}>剪贴板</button>
-                    <button type="button" onClick={() => onOpenPage("chat")}>聊天</button>
-                    <button type="button" onClick={() => onOpenPage("video")}>看视频</button>
+                    {tabs.filter((tab) => tab.id !== "plugins").map((tab) => (
+                      <button key={tab.id} type="button" onClick={() => onOpenPage(tab.id)}>{tab.label}</button>
+                    ))}
                     <button type="button" onClick={() => onOpenPage("qq")}>消息</button>
-                    <button type="button" onClick={() => onOpenPage("assistant")}>快捷</button>
                   </div>
                   <button
                     type="button"
@@ -2277,7 +2275,7 @@ export function IslandShell({
                       onOverlayClose();
                     }}
                   >
-                    📌 固定「{PAGE_LABELS[page] ?? "当前标签"}」到桌面
+                    📌 固定「{pageLabel}」到桌面
                   </button>
                   <button
                     type="button"
@@ -2312,92 +2310,13 @@ export function IslandShell({
               {showTitle && <span>Maltese</span>}
             </div>
 
-            <nav className="island__tabs" aria-label="Maltese 功能切换">
-              <button
-                className={`island-tab ${
-                  page === "todo" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.todoList}
-                aria-label={t.island.todoList}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("todo");
-                }}
-              >待办</button>
-              <button
-                className={`island-tab ${
-                  page === "music" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.music}
-                aria-label={t.island.music}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("music");
-                }}
-              >音乐</button>
-              <button
-                className={`island-tab ${
-                  page === "clipboard" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.clipboardHistory}
-                aria-label={t.island.clipboardHistory}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("clipboard");
-                }}
-              >剪贴板</button>
-              <button
-                className={`island-tab ${page === "assistant" ? "dot-button--active" : ""}`}
-                type="button"
-                title="Maltese 快捷面板"
-                aria-label="Maltese 快捷面板"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("assistant");
-                }}
-              >快捷入口</button>
-              <button
-                className={`island-tab ${page === "chat" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.chat.title}
-                aria-label={t.island.chat}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("chat");
-                }}
-              >{t.island.chat}</button>
-              <button
-                className={`island-tab ${page === "video" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.island.plugins}
-                aria-label={t.island.plugins}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("video");
-                }}
-              >{t.island.plugins}</button>
-              <button
-                className="island-tab"
-                type="button"
-                title={t.island.layoutEditor}
-                aria-label={t.island.layoutEditor}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  // 恢复旧版行为：顶部「设置」直接打开浅色的独立设置窗口，
-                  // 不再切到岛内深色设置页；只有窗口打不开时才退回岛内页面。
-                  setSettingsWindowError("");
-                  void invoke("open_settings_window", { source: "island-header" })
-                    .catch((error) => {
-                      console.error("open_settings_window failed", error);
-                      setSettingsWindowError(`设置窗口打不开：${getErrorMessage(error)}`);
-                      onPageChange("layout");
-                    });
-                }}
-              >设置</button>
-            </nav>
+            <IslandTabBar
+              tabs={tabs}
+              page={page}
+              expanded={isExpanded}
+              onPageChange={onPageChange}
+              onOpenSettings={openSettingsFromHeader}
+            />
 
             <button
               className="island__collapse-target"
@@ -2418,7 +2337,7 @@ export function IslandShell({
               <button
                 className="icon-button island-pin-button"
                 type="button"
-                title={`把「${PAGE_LABELS[page] ?? "当前标签"}」固定到桌面`}
+                title={`把「${pageLabel}」固定到桌面`}
                 aria-label="固定当前标签到桌面"
                 onClick={(event) => {
                   event.stopPropagation();
@@ -4605,6 +4524,21 @@ function IslandApp({
   onLocaleChange: (locale: LocaleCode) => void;
 }) {
   const t = useTranslation();
+  const pluginCatalog = usePluginCatalog();
+  const tabPreferences = useTabPreferences();
+  const tabs = useMemo(() => buildTabs({
+    builtinLabels: {
+      todo: t.island.todoList,
+      music: t.island.music,
+      clipboard: t.island.clipboardHistory,
+      assistant: t.island.shortcuts,
+      chat: t.island.chat,
+      plugins: t.island.plugins,
+    },
+    plugins: pluginCatalog.plugins,
+    disabledIds: pluginCatalog.disabledIds,
+    preferences: tabPreferences,
+  }), [t, pluginCatalog.plugins, pluginCatalog.disabledIds, tabPreferences]);
   useVideoDelivery();
   const proactiveCharacter = usePetCharacter();
   const petCharacter = usePetCharacter();
@@ -4623,9 +4557,20 @@ function IslandApp({
   const [reducedMotion, setReducedMotion] = useState(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
-  const [page, setPage] = useState<IslandPage>(() =>
-    isTauri() && !isOnboardingDone() ? "onboarding" : "todo",
-  );
+  const [page, setPage] = useState<IslandPage>(() => {
+    if (isTauri() && !isOnboardingDone()) return "onboarding";
+    return (initialPageFromPreferences(tabPreferences) as IslandPage | null) ?? "todo";
+  });
+  useEffect(() => {
+    void refreshPluginCatalog();
+  }, []);
+  useEffect(() => {
+    if (!shouldResetPage(page, tabs, { catalogLoaded: pluginCatalog.loaded })) return;
+    setPage(resolveFallbackTab(tabs) as IslandPage);
+  }, [page, tabs, pluginCatalog.loaded]);
+  useEffect(() => {
+    if (tabs.some((tab) => tab.id === page)) setLastPage(page);
+  }, [page, tabs]);
   const openOnboardingGuide = useCallback(() => {
     onboardingOpenRef.current = true;
     setOnboardingOpen(true);
@@ -5456,15 +5401,20 @@ function IslandApp({
   const pageOpenMaskRef = useRef<number | null>(null);
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
+  const pageLabel = tabs.find((tab) => tab.id === page)?.label
+    ?? PAGE_LABELS[page]
+    ?? "当前标签";
   const bubbleMetaRef = useRef({
     bubbleDurationMs: settings.bubbleDurationMs,
     activeTodoTitle,
     page,
+    pageLabel,
   });
   bubbleMetaRef.current = {
     bubbleDurationMs: settings.bubbleDurationMs,
     activeTodoTitle,
     page,
+    pageLabel,
   };
 
   const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
@@ -5488,6 +5438,7 @@ function IslandApp({
           bubbleKind: next.bubbleKind ?? null,
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
+          currentPageLabel: meta.pageLabel,
           action: next.action ?? null,
         }).catch(() => undefined);
       } else {
@@ -8011,15 +7962,11 @@ function IslandApp({
         else cleanups.push(cleanup);
       });
     };
+    // 气泡能打开的页面跟着当前可见页签走，插件页签和隐藏联动。
     const allowedPages: IslandPage[] = [
-      "todo",
-      "music",
-      "clipboard",
+      ...tabs.map((tab) => tab.id),
       "layout",
       "qq",
-      "assistant",
-      "video",
-      "chat",
       "onboarding",
     ];
     register<{ hovered?: boolean }>("maltese-bubble-hover", (payload) => {
@@ -8054,7 +8001,7 @@ function IslandApp({
       cancelled = true;
       for (const cleanup of cleanups) cleanup();
     };
-  }, [hidePetOverlay, markOverlayEnter, markOverlayLeave, minimizeIsland, openIslandPage]);
+  }, [hidePetOverlay, markOverlayEnter, markOverlayLeave, minimizeIsland, openIslandPage, tabs]);
   // 视频自动评论气泡（N11/N12）：预演与真实发布共用同一气泡组件显示文本。
   useEffect(() => {
     if (!isTauri()) return;
@@ -8245,6 +8192,7 @@ function IslandApp({
         onOpenMessages={openMessages}
         mode={mode}
         page={page}
+        tabs={tabs}
         appearanceMode={settings.appearanceMode}
         nativeGlassState={nativeGlassState}
         isTucked={isTucked}
@@ -8361,7 +8309,14 @@ function IslandApp({
           />
         )}
         {page === "assistant" && <AssistantPanel onOpenSettingsWindow={openStandaloneSettings} />}
-        {page === "video" && <VideoPage />}
+        {page === "plugins" && <PluginsPanel />}
+        {page.startsWith(PLUGIN_TAB_PREFIX) && (
+          <PluginTabPage
+            pluginId={page.slice(PLUGIN_TAB_PREFIX.length)}
+            pluginName={tabs.find((tab) => tab.id === page)?.label}
+            loading={!pluginCatalog.loaded}
+          />
+        )}
         {page === "chat" && <PetChat />}
         {page === "onboarding" && (
           <OnboardingPanel
