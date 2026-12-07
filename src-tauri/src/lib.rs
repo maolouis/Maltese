@@ -7970,6 +7970,7 @@ pub fn run() {
             doubao_chat::doubao_chat,
             doubao_chat::doubao_chat_cancel,
             doubao_chat::doubao_cli_probe,
+            doubao_chat::doubao_cli_login,
             doubao_chat::doubao_models,
             doubao_chat::doubao_model_catalog,
             local_chat::local_chat,

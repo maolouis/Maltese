@@ -233,6 +233,75 @@
   overflow-wrap: anywhere;
 }
 
+/* 登录成功后的「已登录，可以重试」用成功色，不冒充报错。 */
+.pet-chat__error.is-ok {
+  background: #f1faf4;
+  color: #2f6b4f;
+}
+
+/* T-43（D7）：错误区的安装 / 登录 / 重查动作与切后端入口。 */
+
+.pet-chat__error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.pet-chat__error-detail {
+  flex: 1 1 100%;
+  color: #8a4a3c;
+  font-size: 10px;
+}
+
+.pet-chat__error-ok {
+  flex: 1 1 100%;
+  color: #3f8059;
+  font-size: 10px;
+}
+
+.pet-chat__error-hint {
+  flex: 1 1 100%;
+  color: #8a919d;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.pet-chat__error-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #a65f1d;
+  font: inherit;
+  font-size: 10px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.pet-chat__error-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #8a919d;
+  font-size: 9.5px;
+}
+
+.pet-chat__error-switch button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #a65f1d;
+  font: inherit;
+  font-size: 9.5px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .pet-chat__attachment {
   position: relative;
   align-self: flex-start;

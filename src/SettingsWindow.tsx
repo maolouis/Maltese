@@ -8,6 +8,8 @@ import { describeProactivePlan, proactivePlan, saveProactiveLevel } from "./proa
 import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale } from "./i18n";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
+import { resetLocalChatConfig } from "./localChat";
+import { ResetSettingsConfirm } from "./ResetSettingsConfirm";
 import {
   loadShortcutAutoDetect,
   loadShortcutScanDir,
@@ -271,6 +273,7 @@ function Segments<T extends string>({
 export default function SettingsWindow() {
   const t = useTranslation();
   const [settings, setSettings] = useState<PetSettings>(load);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [launchAtStartup, setLaunchAtStartup] = useState(false);
   const [shortcut, setShortcut] = useState(loadWakeShortcut);
   const [shortcutError, setShortcutError] = useState("");
@@ -810,22 +813,31 @@ export default function SettingsWindow() {
         <button
           type="button"
           className="sw-secondary"
-          onClick={() => {
-            setSettings(DEFAULTS);
-            try {
-              const raw = window.localStorage.getItem(STORAGE_KEY);
-              const base = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-              window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...base, ...DEFAULTS }));
-              void emit("maltese-settings-updated", DEFAULTS);
-              setSavedAt(Date.now());
-            } catch {
-              // 忽略
-            }
-          }}
+          onClick={() => setResetConfirmOpen(true)}
         >
           恢复默认
         </button>
       </footer>
+
+      <ResetSettingsConfirm
+        open={resetConfirmOpen}
+        onCancel={() => setResetConfirmOpen(false)}
+        onConfirm={() => {
+          setResetConfirmOpen(false);
+          setSettings(DEFAULTS);
+          try {
+            const raw = window.localStorage.getItem(STORAGE_KEY);
+            const base = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...base, ...DEFAULTS }));
+            void emit("maltese-settings-updated", DEFAULTS);
+            setSavedAt(Date.now());
+          } catch {
+            // 忽略
+          }
+          // T-43（D2）：全局恢复默认同时重置聊天配置（豆包 CLI 默认 + 清空聊天 API Key，历史保留）。
+          resetLocalChatConfig();
+        }}
+      />
     </div>
   );
 }

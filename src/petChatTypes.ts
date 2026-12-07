@@ -39,6 +39,12 @@ export type DoubaoCliInfo = {
   message: string;
 };
 
+/** `doubao_cli_login`：真实启动返回 started；已弹出登录窗口时 started=false + message。 */
+export type DoubaoLoginStart = {
+  started: boolean;
+  message: string;
+};
+
 export type LocalChatStreamEvent = {
   requestId: string;
   kind: "delta" | "done" | "error" | "reasoning";

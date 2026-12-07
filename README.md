@@ -66,7 +66,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **聊天**
 
-- 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；支持多轮、图片、公式渲染与表情包。
+- 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
 
 **消息提醒**
