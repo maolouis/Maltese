@@ -251,6 +251,8 @@ export class OrcaBubbleTracker {
 export interface OrcaBubbleWatcherOptions {
   fetch: () => Promise<OrcaNotificationsFeed>;
   enqueue: (notice: OrcaBubbleNotice) => void;
+  /** 投递前的开关过滤；被过滤的通知仍由 tracker 记为 seen，不补播。 */
+  filter?: (notice: OrcaBubbleNotice) => boolean;
   storage?: KeyValueStorage | null;
   intervalMs?: number;
   /** 测试/诊断用：上一次轮询是否仍在进行。 */
@@ -266,6 +268,7 @@ const DEFAULT_INTERVAL_MS = 30_000;
 export class OrcaBubbleWatcher {
   private readonly fetchFeed: () => Promise<OrcaNotificationsFeed>;
   private readonly enqueue: (notice: OrcaBubbleNotice) => void;
+  private readonly filter?: (notice: OrcaBubbleNotice) => boolean;
   private readonly tracker: OrcaBubbleTracker;
   private readonly intervalMs: number;
   private readonly onTick?: OrcaBubbleWatcherOptions["onTick"];
@@ -276,6 +279,7 @@ export class OrcaBubbleWatcher {
   constructor(options: OrcaBubbleWatcherOptions) {
     this.fetchFeed = options.fetch;
     this.enqueue = options.enqueue;
+    this.filter = options.filter;
     this.tracker = new OrcaBubbleTracker(options.storage ?? null);
     this.intervalMs = Math.max(5_000, options.intervalMs ?? DEFAULT_INTERVAL_MS);
     this.onTick = options.onTick;
@@ -316,7 +320,10 @@ export class OrcaBubbleWatcher {
       const fresh = this.tracker.takeNew(feed.notices, {
         taskDataLoaded: feed.agentLoaded,
       });
-      for (const notice of fresh) this.enqueue(notice);
+      for (const notice of fresh) {
+        if (this.filter && !this.filter(notice)) continue;
+        this.enqueue(notice);
+      }
       this.onTick?.({ ok: true, fresh: fresh.length, skipped: false });
     } catch {
       // Orca 未运行 / CLI 不可用 / 读取失败：静默降级，不弹错误、不刷日志。

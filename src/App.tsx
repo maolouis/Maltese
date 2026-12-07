@@ -136,6 +136,7 @@ import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, Slid
 import { loadLocalChatConfig } from "./localChat";
 import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
 import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
+import { DEFAULT_ORCA_BUBBLE_SWITCHES, normalizeOrcaBubbleSwitches, type OrcaBubbleSwitchSettings } from "./orcaBubbleSwitches";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
@@ -358,7 +359,7 @@ function mainSaysLabel(character: string): string {
   if (character === "xiaojimao") return PET_CHARACTER_LABELS.xiaojimao;
   return PET_CHARACTER_LABELS.duo;
 }
-type IslandSettings = {
+type IslandSettings = OrcaBubbleSwitchSettings & {
   topEdgeLayoutVersion: 1;
   appearanceMode: AppearanceMode;
   fontFamily: IslandFont;
@@ -693,6 +694,7 @@ const DEFAULT_CLIPBOARD_HISTORY: ClipboardHistorySnapshot = {
   items: [],
 };
 const DEFAULT_SETTINGS: IslandSettings = {
+  ...DEFAULT_ORCA_BUBBLE_SWITCHES,
   topEdgeLayoutVersion: 1,
   appearanceMode: "classic",
   fontFamily: "system",
@@ -912,6 +914,7 @@ function normalizeSettings(
     settings?.topEdgeLayoutVersion !== 1 && (marginY === 31 || marginY === 12);
 
   return {
+    ...normalizeOrcaBubbleSwitches(settings),
     topEdgeLayoutVersion: 1,
     fontFamily: settings?.fontFamily === "pixel" ? "pixel" : "system",
     // 云朵窗口主题：彻底停用灵动岛玻璃外观，避免残留亚克力模糊底。
@@ -6388,7 +6391,7 @@ function IslandApp({
   // 纯插件形态没有 Agent 页，缺少会话定位时回退到打开 orca-monitor 插件窗口。
   useOrcaBubbleNotifications(bubbleQueue, () => {
     void invoke("open_plugin_window", { id: "orca-monitor" }).catch(() => undefined);
-  });
+  }, settings);
 
   // 快捷面板只有一个系统级热键：打开整个快捷方式面板，而不是逐个启动应用。
   useEffect(() => {

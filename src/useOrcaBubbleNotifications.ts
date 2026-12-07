@@ -11,6 +11,10 @@ import {
   type OrcaBubbleTracker,
   type OrcaBubbleWatcher,
 } from "./orcaBubbleNotifications";
+import {
+  shouldShowOrcaBubble,
+  type OrcaBubbleSwitchSettings,
+} from "./orcaBubbleSwitches";
 
 /**
  * T-15：把 Orca 需要用户关注的消息接入 T-34 气泡队列。
@@ -21,11 +25,14 @@ import {
 export function useOrcaBubbleNotifications(
   bubbleQueue: PetBubbleQueue,
   openMonitorPage: () => void,
+  switches: OrcaBubbleSwitchSettings,
 ): void {
   const watcherRef = useRef<OrcaBubbleWatcher | null>(null);
   const trackerRef = useRef<OrcaBubbleTracker | null>(null);
   const openMonitorRef = useRef(openMonitorPage);
   openMonitorRef.current = openMonitorPage;
+  const switchesRef = useRef(switches);
+  switchesRef.current = switches;
 
   useEffect(() => {
     // 只有主窗口负责轮询和入队：设置/插件等子窗口也会加载同一份 App，
@@ -56,6 +63,7 @@ export function useOrcaBubbleNotifications(
           },
         });
       },
+      filter: (notice: OrcaBubbleNotice) => shouldShowOrcaBubble(notice.kind, switchesRef.current),
       storage: window.localStorage,
       intervalMs: 30_000,
     });
