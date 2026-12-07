@@ -286,3 +286,86 @@
 .local-chat-settings__done:hover {
   background: #e08f3b;
 }
+
+/* T-43：豆包 CLI 默认提示。 */
+
+.local-chat-settings__default-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  color: #3f8059;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+/* T-43（D2）：恢复默认聊天设置（组件内二次确认）。 */
+
+.local-chat-settings__reset {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(20, 24, 35, 0.12);
+}
+
+.local-chat-settings__reset-button {
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid rgba(20, 24, 35, 0.12);
+  border-radius: 7px;
+  background: #ffffff;
+  color: #8a5a2b;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.local-chat-settings__reset-button:hover {
+  border-color: #e5b184;
+  background: #fff8ef;
+}
+
+.local-chat-settings__reset-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #f0c6bb;
+  border-radius: 9px;
+  background: #fff6f4;
+}
+
+.local-chat-settings__reset-confirm p {
+  margin: 0;
+  color: #a33a2a;
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.local-chat-settings__reset-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.local-chat-settings__reset-actions button {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid rgba(20, 24, 35, 0.14);
+  border-radius: 7px;
+  background: #ffffff;
+  color: #4a505b;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.local-chat-settings__reset-actions button.is-danger {
+  border-color: #d98a79;
+  background: #f7ded7;
+  color: #8f2f1e;
+  font-weight: 600;
+}
+
+.local-chat-settings__reset-actions button.is-danger:hover {
+  background: #f2cec5;
+}

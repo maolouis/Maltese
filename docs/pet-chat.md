@@ -116,8 +116,10 @@
 
 ## 豆包 CLI 工作方式
 
+- T-43 起：**新装默认后端是豆包 CLI**（`DEFAULT_LOCAL_CHAT.backend = "doubao"`），但老用户不静默切换——首次读取聊天配置时写一次性标记 `maltese-chat-default-decision-v1`：已有 `maltese-local-chat-settings` 或任意旧应用数据（`focusd-island-settings` / `-todos` / `-position` / `-locale` / 聊天记录等）判为 `legacy`，保留原 backend；全干净的 profile 才是 `new`，默认豆包。判定在 `App.tsx` 的 `loadSettings()` 里、任何保存设置 effect 之前完成。
 - 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
-- 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`；设置里点「检查 CLI」可以看到版本与登录状态（实测 `doubao 2.38.4`）。
+- 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`。设置页/聊天错误区现在提供完整引导：「安装豆包 CLI」只打开[官方 npm 包页](https://www.npmjs.com/package/@bytedance/doubao-cli)并支持复制固定安装命令，**不自动执行任何 npm/shell**；「登录豆包 CLI」调用 Rust `doubao_cli_login()`，在 Windows 新控制台（`CREATE_NEW_CONSOLE`）跑固定 `doubao login`，前端每 2 秒串行轮询 `doubao_cli_probe(true)`、最长 180 秒，成功后无需重启即更新状态。状态显示版本/路径/登录态（实测 `doubao 2.38.4`），不展示 `auth status` 原文。
+- `doubao_cli_probe` 带两层 60 秒缓存（前端内存 + Rust `Mutex<TimedProbeCache>`）；`force=true` 绕过缓存并复用已缓存的 path/version，只重跑 `auth status`，把登录轮询从两命令降到一命令。成功后 `emit("maltese-doubao-cli-status")`，主聊天窗与独立设置窗共享同一份状态。发送前只拦截「明确未安装 / 明确未登录」，登录状态未知或探测失败一律允许尝试；错误区按 `CHAT_DOUBAO_MISSING/AUTH/EXIT/PROTOCOL/ERROR/TIMEOUT` 给「安装 / 登录 / 重新检查」动作，并始终保留「改用 DSH / 本地模型」入口。
 - 启动命令是 `doubao acp serve --permission-mode default`，然后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
 - 参数被拒时的错误文案必须含「当前值 + 可用值（列表或无声明说明）+ 下一步」，由 `src-tauri/src/doubao_acp.rs` 的 `model_error` / effort 提示和 `src/chatGuard.ts` 的 `doubaoArgumentMessage` 共同保证，不再用一句通用指引盖掉细节。
 - 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
@@ -139,6 +141,7 @@
 | --- | --- |
 | `MALTESE_DSH_CLI` | 指定 `dsh.cmd` 绝对路径，优先于自动探测 |
 | `MALTESE_DSH_CHAT_PATCH` | 指定凭据 patch 文件，跳过自动生成 |
+| `MALTESE_DOUBAO_CLI` | 指定 `doubao.exe` 绝对路径，优先于自动探测（状态页会显示实际路径供核对） |
 
 自动探测顺序：`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`、`E:\dsh\resources\runtime\cli\bin\dsh.cmd`、`C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`。
 

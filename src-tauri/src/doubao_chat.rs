@@ -19,10 +19,9 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +31,7 @@ use crate::doubao_acp::{
     handle_notification, parse_acp_error, parse_session_info, AcpClient, AcpTimeouts, AcpTurn,
     PromptWatch, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
 };
+use crate::doubao_cli_status::run_capture;
 
 /// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -43,8 +43,6 @@ const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const ACP_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 拒绝工具调用后，等 CLI 处理 `session/cancel` 的宽限时间。
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(1200);
-/// `--version` / `model list` 这类探测命令的上限。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 与 DSH 后端一致的输入上限。
 const MAX_MESSAGE_CHARS: usize = 4_000;
 
@@ -110,15 +108,6 @@ pub struct DoubaoChatReply {
     notice: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DoubaoCliInfo {
-    installed: bool,
-    path: Option<String>,
-    version: Option<String>,
-    logged_in: Option<bool>,
-    message: String,
-}
 
 /// 「停止生成」：只置标记，主循环每 80ms 检查一次并发送 `session/cancel`、杀进程树。
 #[tauri::command]
@@ -190,13 +179,6 @@ pub(crate) async fn generate_video_comment(
     .map_err(|error| format!("评论模型线程失败：{error}"))?
 }
 
-/// 设置页「检查 CLI」：跑 `--version` 与 `auth status`，不触发任何任务。
-#[tauri::command]
-pub async fn doubao_cli_probe() -> Result<DoubaoCliInfo, String> {
-    tauri::async_runtime::spawn_blocking(probe_cli)
-        .await
-        .map_err(|error| format!("豆包探测线程失败：{error}"))?
-}
 
 /// 设置页的模型建议：`doubao model list --json` 只读，用模型名而不是 ID，方便直接填。
 #[tauri::command]
@@ -279,7 +261,7 @@ fn chat(
 ///
 /// 不直接调用 `doubao.cmd`：npm 包装脚本在启动前会检查更新，发现新版本时**读终端输入**等待 Y/N，
 /// 无人值守场景会一直卡住；原生 exe 没有这一步（实测 `doubao.cmd` 由它透传）。
-fn doubao_cli() -> Result<PathBuf, String> {
+pub(crate) fn doubao_cli() -> Result<PathBuf, String> {
     if let Ok(value) = std::env::var("MALTESE_DOUBAO_CLI") {
         let path = PathBuf::from(&value);
         if path.is_file() {
@@ -983,7 +965,7 @@ fn cli_detail(stderr: &str) -> Option<String> {
 }
 
 /// `taskkill /T /F` 才能把 CLI 拉起的子进程（沙箱/工具宿主）一起收掉。
-fn kill_child_tree(child: &mut Child, pid: u32) {
+pub(crate) fn kill_child_tree(child: &mut Child, pid: u32) {
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -1012,48 +994,6 @@ fn kill_child_tree(child: &mut Child, pid: u32) {
     let _ = child.wait();
 }
 
-fn probe_cli() -> Result<DoubaoCliInfo, String> {
-    let cli =
-        match doubao_cli() {
-            Ok(cli) => cli,
-            Err(_) => return Ok(DoubaoCliInfo {
-                installed: false,
-                path: None,
-                version: None,
-                logged_in: None,
-                message:
-                    "没找到豆包 CLI。先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`。"
-                        .into(),
-            }),
-        };
-    let version_output = run_capture(&cli, &["--version"]).unwrap_or_default();
-    let version = version_output
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().trim_start_matches("doubao").trim().to_string())
-        .filter(|value| !value.is_empty());
-    let auth_output = run_capture(&cli, &["auth", "status"]).unwrap_or_default();
-    let logged_in = if auth_output.trim().is_empty() {
-        None
-    } else {
-        Some(auth_output.contains("登录成功") || auth_output.contains("已通过验证"))
-    };
-    let message = match (&version, logged_in) {
-        (Some(version), Some(true)) => format!("豆包 CLI {version}，已登录。"),
-        (Some(version), Some(false)) => {
-            format!("豆包 CLI {version}，但还没登录：先跑 `doubao login`。")
-        }
-        (Some(version), None) => format!("豆包 CLI {version}，登录状态未知。"),
-        _ => "找到了豆包 CLI，但读不到版本号。".to_string(),
-    };
-    Ok(DoubaoCliInfo {
-        installed: true,
-        path: Some(cli.display().to_string()),
-        version,
-        logged_in,
-        message,
-    })
-}
 
 fn list_models() -> Result<Vec<String>, String> {
     let cli = doubao_cli()?;
@@ -1084,59 +1024,6 @@ fn list_models() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// 跑一条只读命令：stdin 置空、带超时、stdout+stderr 合并返回。
-fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(cli);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动豆包 CLI：{error}"))?;
-    let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<(String, String)>();
-    thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_string(&mut out);
-        }
-        let mut err = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut err);
-        }
-        let _ = tx.send((out, err));
-    });
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
-                thread::sleep(Duration::from_millis(40));
-            }
-            Ok(None) => {
-                kill_child_tree(&mut child, pid);
-                return Err("豆包 CLI 探测超时。".into());
-            }
-            Err(error) => return Err(format!("等待豆包 CLI 失败：{error}")),
-        }
-    }
-    let _ = child.wait();
-    let (out, err) = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    if out.trim().is_empty() {
-        Ok(err)
-    } else {
-        Ok(out)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1202,4 +1089,5 @@ mod tests {
         assert_eq!(cli_detail(stderr).as_deref(), Some("真正的错误：磁盘满了"));
         assert_eq!(cli_detail("[cli-chat] {\"level\":\"info\"}\n"), None);
     }
+
 }

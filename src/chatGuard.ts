@@ -122,6 +122,35 @@ export type ChatErrorInfo = {
 /** 调用方已知的聊天后端；只用于错误提示归因，不影响任何后端选择。 */
 export type ChatErrorBackend = "dsh" | "local" | "doubao";
 
+/**
+ * T-43（D7）：错误区的可点击下一步（最多一个主动作 + 切后端）。
+ * - install-doubao：没装 CLI → 打开官方 npm 页 / 复制安装命令；
+ * - login-doubao：已装未登录 → `doubao_cli_login` 新控制台扫码；
+ * - check-doubao：进程/协议/超时类错误 → `doubao_cli_probe(force)` 重查；
+ * - switch-dsh / switch-local：始终保留旧后端入口。
+ */
+export type ChatErrorAction =
+  | "install-doubao"
+  | "login-doubao"
+  | "check-doubao"
+  | "switch-dsh"
+  | "switch-local";
+
+/** 只按豆包专属错误码给动作；未知码不加动作，保留原来的「重试」。 */
+export function chatErrorAction(code: string): ChatErrorAction | null {
+  if (code === "CHAT_DOUBAO_MISSING") return "install-doubao";
+  if (code === "CHAT_DOUBAO_AUTH") return "login-doubao";
+  if (
+    code === "CHAT_DOUBAO_EXIT" ||
+    code === "CHAT_DOUBAO_PROTOCOL" ||
+    code === "CHAT_DOUBAO_ERROR" ||
+    code === "CHAT_DOUBAO_TIMEOUT"
+  ) {
+    return "check-doubao";
+  }
+  return null;
+}
+
 export type DescribeChatErrorOptions = {
   /**
    * 调用方确认的后端：仅用于区分「多后端共用同一句文案、单看字符串无法判断来源」的报错

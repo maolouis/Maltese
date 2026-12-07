@@ -133,7 +133,9 @@ import { useFullscreenAvoid, useTodoRotation } from "./useIslandAutomation";
 import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
-import { loadLocalChatConfig } from "./localChat";
+import { loadLocalChatConfig, markChatDefaultDecision, resetLocalChatConfig } from "./localChat";
+import { useWarmDoubaoCliStatus } from "./doubaoCliStatus";
+import { ResetSettingsButton } from "./ResetSettingsConfirm";
 import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
 import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import { DEFAULT_ORCA_BUBBLE_SWITCHES, normalizeOrcaBubbleSwitches, type OrcaBubbleSwitchSettings } from "./orcaBubbleSwitches";
@@ -1147,6 +1149,8 @@ function getTodoVisualRows(todoList: TodoItem[]) {
 }
 
 function loadSettings(): IslandSettings {
+  // T-43：必须在保存外观设置之前判定「新装/老用户」，新装默认豆包 CLI。
+  markChatDefaultDecision();
   const stored = window.localStorage.getItem(STORAGE_KEY);
 
   if (!stored) {
@@ -2554,15 +2558,7 @@ function LayoutEditor({
           >
             独立设置窗口
           </button>
-          <button
-            className="reset-button"
-            type="button"
-            title={t.settings.reset}
-            aria-label={t.settings.reset}
-            onClick={onReset}
-          >
-            <RefreshCcw size={15} strokeWidth={2.2} />
-          </button>
+          <ResetSettingsButton title={t.settings.reset} onReset={onReset} />
         </div>
       </div>
       {openSettingsError && (
@@ -4696,6 +4692,7 @@ function IslandApp({
     expiresAt: number;
   } | null>(null);
   const [settings, setSettings] = useState<IslandSettings>(loadSettings);
+  useWarmDoubaoCliStatus();
 
   // 字体：settings 变化时写入 CSS 变量（界面 / 桌宠两套）。
   useEffect(() => {
@@ -7125,6 +7122,8 @@ function IslandApp({
   const resetSettings = useCallback(() => {
     setSettings(DEFAULT_SETTINGS);
     scheduleNativeLayout(DEFAULT_SETTINGS);
+    // T-43（D2）：同时重置聊天配置（豆包 CLI + 清空 API Key，历史保留），二次确认由弹窗负责。
+    resetLocalChatConfig();
   }, [scheduleNativeLayout]);
 
   const saveSettingsPreset = useCallback(() => {

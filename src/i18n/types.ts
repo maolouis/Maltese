@@ -71,6 +71,33 @@ export type Translations = {
     modelDoubaoTiming: string;
     modelDoubaoPermission: string;
     modelBadgeDoubao: (model: string) => string;
+    /** T-43：豆包 CLI 安装 / 登录 / 状态引导。 */
+    doubaoCliInstall: string;
+    doubaoCliInstallHint: string;
+    doubaoCliCopyCommand: string;
+    doubaoCliCopied: string;
+    doubaoCliLogin: string;
+    doubaoCliLoginWaiting: (seconds: number) => string;
+    doubaoCliLoginDone: string;
+    doubaoCliLoginAfterInstall: string;
+    doubaoCliReady: string;
+    doubaoCliLoginTimeout: string;
+    doubaoCliRecheck: string;
+    doubaoCliChecking: string;
+    doubaoCliLoggedIn: string;
+    doubaoCliNeverLoggedIn: string;
+    doubaoCliUnknown: string;
+    doubaoCliNotInstalled: string;
+    doubaoCliSwitchHint: string;
+    doubaoCliSwitchDsh: string;
+    doubaoCliSwitchLocal: string;
+    doubaoCliOpenFailed: string;
+    doubaoCliCopyFailed: string;
+    resetChatDefaults: string;
+    resetChatConfirm: string;
+    resetChatCancel: string;
+    resetChatConfirmAction: string;
+    doubaoCliDefaultNote: string;
     imageAttach: string;
     imageRemove: string;
     imageAttached: (count: number) => string;
@@ -736,6 +763,14 @@ export type Translations = {
     messageReception: string;
     title: string;
     reset: string;
+
+    /** T-43：全局「恢复默认设置」的二次确认（会同时重置聊天配置并清空 API Key）。 */
+    resetConfirm: {
+      title: string;
+      body: string;
+      confirm: string;
+      cancel: string;
+    };
 
     project: {
       title: string;

@@ -1,10 +1,15 @@
-import type { Dispatch, RefObject, SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  ClipboardCopy,
   Copy,
+  Download,
   Hand,
   ImagePlus,
   LoaderCircle,
+  LogIn,
+  RefreshCw,
   RotateCcw,
   Send,
   Settings2,
@@ -22,6 +27,15 @@ import { PetPersonaControl } from "./petChatPersonaControl";
 import { PetStateBar } from "./PetStateBar";
 import type { Translations } from "./i18n";
 import type { LocalChatConfig } from "./localChat";
+import type { ChatErrorAction } from "./chatGuard";
+import {
+  DOUBAO_INSTALL_COMMAND,
+  DOUBAO_NPM_URL,
+  cancelDoubaoLogin,
+  refreshDoubaoCliStatus,
+  startDoubaoLogin,
+  useDoubaoCliStatus,
+} from "./doubaoCliStatus";
 import { stickerDisplayWidth, stickerOfMessage, type StickerId } from "./chatSticker";
 import type { ChatMessage } from "./petChatTypes";
 
@@ -57,6 +71,9 @@ type PetChatViewProps = {
   stopGeneration: () => void;
   stateNotices: string[];
   error: string | null;
+  /** T-43（D7）：错误区可点击的下一步；null 时只显示文字与重试。 */
+  errorAction: ChatErrorAction | null;
+  onSwitchBackend: (backend: "dsh" | "local") => void;
   failedPrompt: string | null;
   retryFailed: () => void;
   attachments: Attachment[];
@@ -99,6 +116,8 @@ export function PetChatView({
   stopGeneration,
   stateNotices,
   error,
+  errorAction,
+  onSwitchBackend,
   failedPrompt,
   retryFailed,
   attachments,
@@ -110,6 +129,91 @@ export function PetChatView({
   send,
   stickerPreview,
 }: PetChatViewProps) {
+  // T-43（D7）：错误区的安装 / 登录 / 重查动作；登录轮询状态来自共享 store。
+  const cliStatus = useDoubaoCliStatus();
+  const [copied, setCopied] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [loginWaitSeconds, setLoginWaitSeconds] = useState(0);
+  const loginTokenRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (cliStatus.login.phase !== "waiting" || cliStatus.login.startedAt === null) {
+      setLoginWaitSeconds(0);
+      return;
+    }
+    const tick = () => {
+      const startedAt = cliStatus.login.startedAt ?? Date.now();
+      setLoginWaitSeconds(Math.max(0, Math.round((Date.now() - startedAt) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1_000);
+    return () => window.clearInterval(timer);
+  }, [cliStatus.login.phase, cliStatus.login.startedAt]);
+
+  // 只取消本组件发起的那一次轮询；别处仍在等待时不受影响。
+  useEffect(
+    () => () => {
+      if (loginTokenRef.current !== null) cancelDoubaoLogin(loginTokenRef.current);
+    },
+    [],
+  );
+
+  const startCliLogin = async () => {
+    setActionError("");
+    try {
+      const result = await startDoubaoLogin();
+      loginTokenRef.current = result.token;
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
+
+  const reopenCliLogin = async () => {
+    if (loginTokenRef.current !== null) cancelDoubaoLogin(loginTokenRef.current);
+    loginTokenRef.current = null;
+    await startCliLogin();
+  };
+
+  const copyInstallCommand = async () => {
+    setActionError("");
+    try {
+      await navigator.clipboard.writeText(DOUBAO_INSTALL_COMMAND);
+    } catch {
+      try {
+        await invoke("set_clipboard_text", { text: DOUBAO_INSTALL_COMMAND });
+      } catch {
+        setActionError("复制失败：请手动复制安装命令。");
+        return;
+      }
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2_000);
+  };
+
+  const runErrorAction = () => {
+    if (errorAction === "install-doubao") {
+      setActionError("");
+      void openUrl(DOUBAO_NPM_URL).catch(() =>
+        setActionError("打不开 npm 页面：请检查默认浏览器。"),
+      );
+    } else if (errorAction === "login-doubao") {
+      void startCliLogin();
+    } else if (errorAction === "check-doubao") {
+      setActionError("");
+      void refreshDoubaoCliStatus(true);
+    }
+  };
+
+  const waitingLogin = cliStatus.login.phase === "waiting";
+  const errorActionLabel =
+    errorAction === "install-doubao"
+      ? t.chat.doubaoCliInstall
+      : errorAction === "login-doubao"
+        ? waitingLogin
+          ? t.chat.doubaoCliLoginWaiting(loginWaitSeconds)
+          : t.chat.doubaoCliLogin
+        : t.chat.doubaoCliRecheck;
+
   return (
 
     <section className="pet-chat" aria-label={t.chat.title}>
@@ -376,15 +480,96 @@ export function PetChatView({
       </div>
 
       {error && (
-        <p className="pet-chat__error" role="alert">
+        <div
+          className={`pet-chat__error${
+            cliStatus.login.phase === "success" && error.startsWith("已登录") ? " is-ok" : ""
+          }`}
+          role="alert"
+        >
           <span>{error}</span>
-          {failedPrompt && !busy && (
-            <button type="button" className="pet-chat__retry" onClick={retryFailed}>
-              <RotateCcw size={12} strokeWidth={2.2} />
-              重试
-            </button>
+          {actionError && <span className="pet-chat__error-detail">{actionError}</span>}
+          {errorAction === "login-doubao" && waitingLogin && (
+            <span className="pet-chat__error-detail">
+              {t.chat.doubaoCliLoginWaiting(loginWaitSeconds)}
+            </span>
           )}
-        </p>
+          {errorAction === "login-doubao" && cliStatus.login.phase === "success" && (
+            <span className="pet-chat__error-ok">{t.chat.doubaoCliLoginDone}</span>
+          )}
+          <div className="pet-chat__error-actions">
+            {errorAction && (
+              <button
+                type="button"
+                className="pet-chat__retry"
+                onClick={runErrorAction}
+                disabled={errorAction === "login-doubao" && waitingLogin}
+              >
+                {errorAction === "install-doubao" ? (
+                  <Download size={12} strokeWidth={2.2} />
+                ) : errorAction === "login-doubao" ? (
+                  <LogIn size={12} strokeWidth={2.2} />
+                ) : (
+                  <RefreshCw size={12} strokeWidth={2.2} />
+                )}
+                {errorActionLabel}
+              </button>
+            )}
+            {failedPrompt && !busy && (
+              <button type="button" className="pet-chat__retry" onClick={retryFailed}>
+                <RotateCcw size={12} strokeWidth={2.2} />
+                {t.common.retry}
+              </button>
+            )}
+            {errorAction === "install-doubao" && (
+              <button
+                type="button"
+                className="pet-chat__retry"
+                onClick={() => {
+                  setActionError("");
+                  void refreshDoubaoCliStatus(true);
+                }}
+              >
+                <RefreshCw size={12} strokeWidth={2.2} />
+                {t.chat.doubaoCliRecheck}
+              </button>
+            )}
+          </div>
+          {errorAction === "install-doubao" && (
+            <p className="pet-chat__error-hint">
+              {t.chat.doubaoCliInstallHint}{" "}
+              <button
+                type="button"
+                className="pet-chat__error-link"
+                onClick={() => void copyInstallCommand()}
+              >
+                <ClipboardCopy size={12} strokeWidth={2.2} />
+                {copied ? t.chat.doubaoCliCopied : t.chat.doubaoCliCopyCommand}
+              </button>
+            </p>
+          )}
+          {errorAction === "login-doubao" && waitingLogin && (
+            <p className="pet-chat__error-hint">
+              <button
+                type="button"
+                className="pet-chat__error-link"
+                onClick={() => void reopenCliLogin()}
+              >
+                {t.chat.doubaoCliLogin}
+              </button>
+            </p>
+          )}
+          {errorAction && (
+            <p className="pet-chat__error-switch">
+              {t.chat.doubaoCliSwitchHint}
+              <button type="button" onClick={() => onSwitchBackend("dsh")}>
+                {t.chat.doubaoCliSwitchDsh}
+              </button>
+              <button type="button" onClick={() => onSwitchBackend("local")}>
+                {t.chat.doubaoCliSwitchLocal}
+              </button>
+            </p>
+          )}
+        </div>
       )}
 
       {attachments.length > 0 && (

@@ -5,12 +5,12 @@ import { useTranslation } from "./i18n";
 import {
   DOUBAO_EFFORTS,
   loadLocalChatConfig,
+  resetLocalChatConfig,
   saveLocalChatConfig,
   LOCAL_CHAT_UPDATED_EVENT,
   type LocalChatConfig,
   THINKING_DEPTHS,
 } from "./localChat";
-import type { DoubaoCliInfo } from "./petChatTypes";
 import {
   catalogStatusText,
   doubaoModelEfforts,
@@ -19,6 +19,7 @@ import {
   useDoubaoModelCatalog,
 } from "./petChatDoubaoModels";
 import { DoubaoModelPicker } from "./DoubaoModelPicker";
+import { DoubaoCliSetup } from "./DoubaoCliSetup";
 import {
   MEMORY_UPDATED_EVENT,
   clearMemory,
@@ -44,10 +45,10 @@ export function LocalChatSettings({
   const [models, setModels] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
   const [testStatus, setTestStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  /** 豆包 CLI：模型清单（来自 `doubao_model_catalog`，只读 + 缓存）与探测状态。 */
+  /** 豆包 CLI：模型清单（来自 `doubao_model_catalog`，只读 + 缓存）。 */
   const doubaoCatalog = useDoubaoModelCatalog(config.backend === "doubao");
-  const [checkingCli, setCheckingCli] = useState(false);
-  const [cliInfo, setCliInfo] = useState<DoubaoCliInfo | null>(null);
+  /** T-43：设置页「恢复默认聊天设置」的二次确认（会清空聊天 API Key，历史保留）。 */
+  const [confirmingChatReset, setConfirmingChatReset] = useState(false);
   const [memoryDepth, setMemoryDepth] = useState<MemoryDepth>(loadMemoryDepth);
   const [memoryCleared, setMemoryCleared] = useState(false);
   const [watchMemory, setWatchMemory] = useState(() => watchMemoryEnabled());
@@ -94,21 +95,6 @@ export function LocalChatSettings({
     setConfig(next);
     saveLocalChatConfig(next);
     setTestStatus(null);
-  };
-
-  const checkDoubaoCli = async () => {
-    setCheckingCli(true);
-    setTestStatus(null);
-    try {
-      const info = await invoke<DoubaoCliInfo>("doubao_cli_probe");
-      setCliInfo(info);
-      setTestStatus({ ok: info.installed && info.loggedIn !== false, text: info.message });
-    } catch (error) {
-      setCliInfo(null);
-      setTestStatus({ ok: false, text: String(error) });
-    } finally {
-      setCheckingCli(false);
-    }
   };
 
   const test = async () => {
@@ -398,34 +384,12 @@ export function LocalChatSettings({
       ) : config.backend === "doubao" ? (
         <>
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoHint}</p>
-          <div className="local-chat-settings__actions">
-            <button
-              type="button"
-              className="local-chat-settings__test"
-              disabled={checkingCli}
-              onClick={() => void checkDoubaoCli()}
-            >
-              {checkingCli
-                ? <LoaderCircle size={13} className="local-chat-settings__spin" />
-                : <Server size={13} />}
-              {checkingCli ? t.chat.modelDoubaoChecking : t.chat.modelDoubaoCheck}
-            </button>
-            {testStatus && (
-              <span
-                className={`local-chat-settings__status${testStatus.ok ? " is-ok" : " is-error"}`}
-                role={testStatus.ok ? "status" : "alert"}
-              >
-                {testStatus.ok && <Check size={12} aria-hidden="true" />}
-                {testStatus.text}
-              </span>
-            )}
-          </div>
-          {cliInfo?.path && (
-            <p className="local-chat-settings__hint" title={cliInfo.path}>
-              {t.chat.modelDoubaoPath}：{cliInfo.path}
-              {cliInfo.version ? `（${cliInfo.version}）` : ""}
-            </p>
-          )}
+          <p className="local-chat-settings__default-note">
+            <Check size={11} aria-hidden="true" />
+            {t.chat.doubaoCliDefaultNote}
+          </p>
+          {/* T-43：安装 / 登录 / 状态统一由共享组件负责（D4/D5）。 */}
+          <DoubaoCliSetup onSwitchBackend={(backend) => update({ backend })} />
           <DoubaoModelPicker
             value={config.doubaoModel}
             onChange={(doubaoModel) => update({ doubaoModel })}
@@ -467,6 +431,40 @@ export function LocalChatSettings({
       ) : (
         <p className="local-chat-settings__hint">{t.chat.modelDshHint}</p>
       )}
+
+      {/* T-43（D2）：聊天设置自己的恢复入口；二次确认明确提示会清空 API Key、保留历史。 */}
+      <div className="local-chat-settings__reset">
+        {confirmingChatReset ? (
+          <div className="local-chat-settings__reset-confirm" role="alertdialog">
+            <p>{t.chat.resetChatConfirm}</p>
+            <div className="local-chat-settings__reset-actions">
+              <button type="button" onClick={() => setConfirmingChatReset(false)}>
+                {t.chat.resetChatCancel}
+              </button>
+              <button
+                type="button"
+                className="is-danger"
+                onClick={() => {
+                  resetLocalChatConfig();
+                  setConfig(loadLocalChatConfig());
+                  setConfirmingChatReset(false);
+                  setTestStatus(null);
+                }}
+              >
+                {t.chat.resetChatConfirmAction}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="local-chat-settings__reset-button"
+            onClick={() => setConfirmingChatReset(true)}
+          >
+            {t.chat.resetChatDefaults}
+          </button>
+        )}
+      </div>
 
       {onClose && (
         <div className="local-chat-settings__footer">

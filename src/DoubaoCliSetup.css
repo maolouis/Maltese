@@ -1,0 +1,145 @@
+/* T-43：豆包 CLI 安装 / 登录 / 状态引导。 */
+
+.doubaoCliSetup {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.doubaoCliSetup__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.doubaoCliSetup__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f0f1f5;
+  color: #5f6673;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.doubaoCliSetup__badge.is-ok {
+  background: #e9f5ee;
+  color: #3f8059;
+}
+
+.doubaoCliSetup__badge.is-warn {
+  background: #fff3e6;
+  color: #a65f1d;
+}
+
+.doubaoCliSetup__version {
+  color: #8a919d;
+  font-size: 10px;
+}
+
+.doubaoCliSetup__path {
+  margin: 0;
+  color: #8a919d;
+  font-size: 9.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.doubaoCliSetup__error {
+  margin: 0;
+  color: #a33a2a;
+  font-size: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.doubaoCliSetup__ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  color: #3f8059;
+  font-size: 10px;
+}
+
+.doubaoCliSetup__hint {
+  margin: 0;
+  color: #8a919d;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.doubaoCliSetup__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.doubaoCliSetup__actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid rgba(20, 24, 35, 0.12);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #5f6673;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.doubaoCliSetup__actions button:hover:not(:disabled) {
+  border-color: #e5b184;
+  color: #a65f1d;
+}
+
+.doubaoCliSetup__actions button.is-primary {
+  border-color: #e6c49f;
+  background: #fff8ef;
+  color: #a65f1d;
+}
+
+.doubaoCliSetup__actions button.is-primary:hover:not(:disabled) {
+  background: #fff0dc;
+}
+
+.doubaoCliSetup__actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.doubaoCliSetup__switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: #8a919d;
+  font-size: 9.5px;
+}
+
+.doubaoCliSetup__switch button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #a65f1d;
+  font: inherit;
+  font-size: 9.5px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.doubaoCliSetup__spin {
+  animation: doubaoCliSetup-spin 900ms linear infinite;
+}
+
+@keyframes doubaoCliSetup-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
