@@ -16,6 +16,7 @@ mod dsh_launcher;
 mod dsh_redact;
 mod doubao_acp;
 mod doubao_chat;
+mod doubao_cli_status;
 mod doubao_model_catalog;
 mod doubao_stream;
 mod instance_lock;
@@ -7969,8 +7970,8 @@ pub fn run() {
             dsh_diag::dsh_set_log_mode,
             doubao_chat::doubao_chat,
             doubao_chat::doubao_chat_cancel,
-            doubao_chat::doubao_cli_probe,
-            doubao_chat::doubao_cli_login,
+            doubao_cli_status::doubao_cli_probe,
+            doubao_cli_status::doubao_cli_login,
             doubao_chat::doubao_models,
             doubao_chat::doubao_model_catalog,
             local_chat::local_chat,

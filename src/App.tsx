@@ -134,8 +134,8 @@ import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
 import { loadLocalChatConfig, markChatDefaultDecision, resetLocalChatConfig } from "./localChat";
-import { warmDoubaoCliStatus } from "./doubaoCliStatus";
-import { ResetSettingsConfirm } from "./ResetSettingsConfirm";
+import { useWarmDoubaoCliStatus } from "./doubaoCliStatus";
+import { ResetSettingsButton } from "./ResetSettingsConfirm";
 import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
 import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import { DEFAULT_ORCA_BUBBLE_SWITCHES, normalizeOrcaBubbleSwitches, type OrcaBubbleSwitchSettings } from "./orcaBubbleSwitches";
@@ -2554,8 +2554,6 @@ function LayoutEditor({
   const [presetNameDraft, setPresetNameDraft] = useState("");
   const [projectLinkFailed, setProjectLinkFailed] = useState(false);
   const [openSettingsError, setOpenSettingsError] = useState("");
-  // T-43（D2）：全局「恢复默认设置」先弹二次确认，确认后才真正重置外观/布局与聊天配置。
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const openProjectLink = async (event: ReactMouseEvent<HTMLAnchorElement>) => {
     if (!isTauri()) {
@@ -2641,15 +2639,7 @@ function LayoutEditor({
           >
             独立设置窗口
           </button>
-          <button
-            className="reset-button"
-            type="button"
-            title={t.settings.reset}
-            aria-label={t.settings.reset}
-            onClick={() => setResetConfirmOpen(true)}
-          >
-            <RefreshCcw size={15} strokeWidth={2.2} />
-          </button>
+          <ResetSettingsButton title={t.settings.reset} onReset={onReset} />
         </div>
       </div>
       {openSettingsError && (
@@ -3609,8 +3599,6 @@ function LayoutEditor({
           <p className="project-link-error" role="alert">{t.settings.project.openFailed}</p>
         )}
       </section>
-
-      <ResetSettingsConfirm open={resetConfirmOpen} onCancel={() => setResetConfirmOpen(false)} onConfirm={() => { setResetConfirmOpen(false); onReset(); }} />
     </div>
   );
 }
@@ -4759,9 +4747,7 @@ function IslandApp({
     expiresAt: number;
   } | null>(null);
   const [settings, setSettings] = useState<IslandSettings>(loadSettings);
-
-  // T-43：启动后空闲静默探测豆包 CLI，供聊天页 / 设置页共享（不阻塞首屏）。
-  useEffect(() => { warmDoubaoCliStatus(); }, []);
+  useWarmDoubaoCliStatus();
 
   // 字体：settings 变化时写入 CSS 变量（界面 / 桌宠两套）。
   useEffect(() => {

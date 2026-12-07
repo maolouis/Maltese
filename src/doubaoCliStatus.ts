@@ -9,7 +9,7 @@
 //
 // 纯逻辑放在可注入的 controller 里，node 单测可以直接跑；React hook 只做订阅。
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { DoubaoCliInfo, DoubaoLoginStart } from "./petChatTypes";
@@ -256,6 +256,13 @@ export function warmDoubaoCliStatus() {
   }).requestIdleCallback;
   if (typeof idle === "function") idle(run, { timeout: 3_000 });
   else window.setTimeout(run, 2_000);
+}
+
+/** 组件挂载时触发一次静默探测；App 只调用这个 hook，不直接写 useEffect。 */
+export function useWarmDoubaoCliStatus() {
+  useEffect(() => {
+    warmDoubaoCliStatus();
+  }, []);
 }
 
 /** D5：启动外部控制台登录并进入 2 秒串行轮询（最长 180 秒）。 */

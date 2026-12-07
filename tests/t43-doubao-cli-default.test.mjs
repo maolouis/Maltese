@@ -278,7 +278,7 @@ test("D4 安装引导只打开官方 npm 页 / 复制固定命令，不自动跑
 });
 
 test("D5 Rust 登录只跑固定 login，Windows 新控制台，且带防重复", () => {
-  const rust = source("src-tauri/src/doubao_chat.rs");
+  const rust = source("src-tauri/src/doubao_cli_status.rs");
   assert.match(rust, /command\.arg\("login"\)/);
   assert.match(rust, /CREATE_NEW_CONSOLE/);
   assert.match(rust, /pub fn doubao_cli_login\(\)/);
@@ -289,14 +289,21 @@ test("D5 Rust 登录只跑固定 login，Windows 新控制台，且带防重复"
 test("D2 全局恢复默认（App 与 SettingsWindow）都走二次确认 + resetLocalChatConfig", () => {
   const app = source("src/App.tsx");
   const settings = source("src/SettingsWindow.tsx");
+  assert.match(app, /<ResetSettingsButton/);
+  assert.match(settings, /<ResetSettingsConfirm/);
   for (const text of [app, settings]) {
-    assert.match(text, /<ResetSettingsConfirm/);
     assert.match(text, /resetLocalChatConfig\(\)/);
   }
   const dialog = source("src/ResetSettingsConfirm.tsx");
   assert.match(dialog, /t\.settings\.resetConfirm\.body/);
   const zh = source("src/i18n/locales/zh-CN.ts");
   assert.match(zh, /清空聊天 API Key（聊天历史记录保留）/);
+});
+
+test("T-43 Rust 拆分：doubao_cli_status ≤ 900 行，doubao_chat 回到基线以内", () => {
+  const lineCount = (path) => source(path).trimEnd().split(/\r?\n/).length;
+  assert.ok(lineCount("src-tauri/src/doubao_cli_status.rs") <= 900);
+  assert.ok(lineCount("src-tauri/src/doubao_chat.rs") <= 1129);
 });
 
 test("安全：豆包状态类型不携带 token / 用户 ID / 设备 ID / auth 原文", () => {

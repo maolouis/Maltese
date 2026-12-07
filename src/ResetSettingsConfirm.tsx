@@ -4,9 +4,43 @@
 // 确认后的动作由调用方负责：除了恢复外观/布局，还必须调用 resetLocalChatConfig()
 // 把聊天配置写回豆包 CLI 默认并清空聊天 API Key（聊天历史保留）。
 
+import { useState } from "react";
 import { createPortal } from "react-dom";
+import { RefreshCcw } from "lucide-react";
 import { useTranslation } from "./i18n";
 import "./ResetSettingsConfirm.css";
+
+/** 全局「恢复默认设置」按钮：按钮 + 二次确认弹窗一体，避免各页面重复接线。 */
+export function ResetSettingsButton({
+  title,
+  onReset,
+}: {
+  title: string;
+  onReset: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        className="reset-button"
+        type="button"
+        title={title}
+        aria-label={title}
+        onClick={() => setOpen(true)}
+      >
+        <RefreshCcw size={15} strokeWidth={2.2} />
+      </button>
+      <ResetSettingsConfirm
+        open={open}
+        onCancel={() => setOpen(false)}
+        onConfirm={() => {
+          setOpen(false);
+          onReset();
+        }}
+      />
+    </>
+  );
+}
 
 export function ResetSettingsConfirm({
   open,
