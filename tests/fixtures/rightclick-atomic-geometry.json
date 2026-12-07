@@ -1,0 +1,50 @@
+{
+  "screen": {
+    "width": 2560,
+    "height": 1440,
+    "dpr": 1
+  },
+  "note": "2026-12-06 Windows 10, 2560x1440@100%. Rects are physical GetWindowRect {left,top,right,bottom}. baselineOpen keeps the old set_size->set_position intermediate frame observed at 6ms; fixedOpen/fixedClose are from the atomic build.",
+  "cases": [
+    {
+      "name": "panel-right",
+      "petEdge": "left",
+      "r0": { "left": 1204, "top": 1254, "right": 1355, "bottom": 1384 },
+      "r1": { "left": 1204, "top": 864, "right": 1823, "bottom": 1384 },
+      "r2": { "left": 1204, "top": 1254, "right": 1355, "bottom": 1384 },
+      "baselineOpen": [
+        { "t": 0, "rect": { "left": 1204, "top": 1254, "right": 1355, "bottom": 1384 } },
+        { "t": 6, "rect": { "left": 1204, "top": 1254, "right": 1823, "bottom": 1774 } },
+        { "t": 12, "rect": { "left": 1204, "top": 864, "right": 1823, "bottom": 1384 } }
+      ],
+      "fixedOpen": [
+        { "t": 0, "rect": { "left": 1204, "top": 1254, "right": 1355, "bottom": 1384 } },
+        { "t": 17, "rect": { "left": 1204, "top": 864, "right": 1823, "bottom": 1384 } }
+      ],
+      "fixedClose": [
+        { "t": 0, "rect": { "left": 1204, "top": 864, "right": 1823, "bottom": 1384 } },
+        { "t": 4, "rect": { "left": 1204, "top": 1254, "right": 1355, "bottom": 1384 } }
+      ]
+    },
+    {
+      "name": "panel-left",
+      "petEdge": "right",
+      "r0": { "left": 2304, "top": 1254, "right": 2455, "bottom": 1384 },
+      "r1": { "left": 1836, "top": 864, "right": 2455, "bottom": 1384 },
+      "r2": { "left": 2304, "top": 1254, "right": 2455, "bottom": 1384 },
+      "baselineOpen": [
+        { "t": 0, "rect": { "left": 2304, "top": 1254, "right": 2455, "bottom": 1384 } },
+        { "t": 6, "rect": { "left": 2304, "top": 1254, "right": 2923, "bottom": 1774 } },
+        { "t": 12, "rect": { "left": 1836, "top": 864, "right": 2455, "bottom": 1384 } }
+      ],
+      "fixedOpen": [
+        { "t": 2, "rect": { "left": 2304, "top": 1254, "right": 2455, "bottom": 1384 } },
+        { "t": 11, "rect": { "left": 1836, "top": 864, "right": 2455, "bottom": 1384 } }
+      ],
+      "fixedClose": [
+        { "t": 0, "rect": { "left": 1836, "top": 864, "right": 2455, "bottom": 1384 } },
+        { "t": 7, "rect": { "left": 2304, "top": 1254, "right": 2455, "bottom": 1384 } }
+      ]
+    }
+  ]
+}

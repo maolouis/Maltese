@@ -1,0 +1,23 @@
+case,phase,t_ms,left,top,right,bottom,note
+panel-left,R0,0,2304,1254,2455,1384,collapsed dog at right edge
+panel-left,baseline-open,0,2304,1254,2455,1384,before click
+panel-left,baseline-open,6,2304,1254,2923,1774,old set_size applied before set_position: dog anchor +468x/+390y
+panel-left,baseline-open,12,1836,864,2455,1384,final expanded: dog anchor back to 2455/1384
+panel-left,fixed-open,1,2304,1254,2455,1384,before click
+panel-left,fixed-open,10,1836,864,2455,1384,atomic SetWindowPos; no intermediate frame
+panel-left,R1,700,1836,864,2455,1384,stable expanded
+panel-left,fixed-close,0,1836,864,2455,1384,before Escape
+panel-left,fixed-close,10,2304,1254,2455,1384,atomic collapse; no intermediate frame
+panel-left,R2,1200,2304,1254,2455,1384,stable 500ms after close
+panel-right,R0,0,1204,1254,1355,1384,collapsed dog at left side
+panel-right,baseline-open,6,1204,1254,1823,1774,old split transition: dog bottom +390
+panel-right,baseline-open,12,1204,864,1823,1384,final expanded
+panel-right,fixed-open,17,1204,864,1823,1384,atomic open
+panel-right,fixed-close,4,1204,1254,1355,1384,atomic close
+panel-right,R2,500,1204,1254,1355,1384,stable
+final-20261206,R0,0,2304,1254,2455,1384,collapsed before right-click
+final-20261206,fixed-open,12,1836,864,2455,1384,only one rect change; no intermediate size frame
+final-20261206,R1,700,1836,864,2455,1384,stable expanded
+final-20261206,fixed-close-esc,0,2304,1254,2455,1384,atomic collapse; no intermediate frame
+final-20261206,R2,500,2304,1254,2455,1384,stable after 500ms; equals R0 on all edges
+final-20261206,stress10,R2,2304,1254,2455,1384,10/10 cycles exact R0; no cumulative drift

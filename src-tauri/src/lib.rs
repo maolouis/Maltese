@@ -3924,28 +3924,18 @@ static TASKBAR_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 static ISLAND_EXPANDED: AtomicBool = AtomicBool::new(false);
 
 /// 主岛窗口（展开面板/浮层）按任务栏 safe rect 上移；高度真的不够才缩。
-fn clamp_island_window_to_taskbar(window: &tauri::WebviewWindow, x: i32, y: i32) -> (i32, i32) {
+fn clamp_island_rect_to_taskbar(
+    window: &tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
     let Ok(Some(monitor)) = window.current_monitor() else {
-        return (x, y);
+        return (x, y, width, height);
     };
     let safe = safe_rect_for_monitor(&monitor);
-    let Ok(size) = window.inner_size() else {
-        return (x, y);
-    };
-    let (clamped_x, clamped_y, clamped_w, clamped_h) = clamp_rect_to_safe(
-        x,
-        y,
-        size.width as i32,
-        size.height as i32,
-        safe,
-    );
-    if clamped_w != size.width as i32 || clamped_h != size.height as i32 {
-        let _ = window.set_size(tauri::Size::Physical(PhysicalSize::new(
-            clamped_w as u32,
-            clamped_h as u32,
-        )));
-    }
-    (clamped_x, clamped_y)
+    clamp_rect_to_safe(x, y, width, height, safe)
 }
 
 /// 任务栏会因「自动隐藏浮出 / 换位置」变化：每 500ms 检查气泡与固定页，
@@ -6333,15 +6323,10 @@ fn apply_stage_geometry(
         }
     }
     let generation = POSITION_ANIMATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    // 展开态要按“小狗右侧/上方可用空间”压缩面板尺寸，尺寸留到算完锚点再设。
-    if !matches!(state.mode, IslandMode::Expanded)
-        && window.inner_size().map_err(|error| error.to_string())?
-            != stage_size.to_physical::<u32>(scale_factor)
-    {
-        window
-            .set_size(Size::Logical(stage_size))
-            .map_err(|error| error.to_string())?;
-    }
+    // 尺寸和位置必须在下面算完锚点后一次 SetWindowPos 应用。以前这里先 set_size：
+    // 右键从收起态展开时窗口会先在旧左上角变大（小狗随底边往下掉），下一帧才
+    // set_position 把窗口挪上去，用户看到的就是「先缩回/往下闪再弹开」；关闭时同理。
+    // 展开态还要按“小狗右侧/上方可用空间”压缩面板尺寸，也必须等锚点算完再定。
 
     let current_monitor = window
         .current_monitor()
@@ -6499,7 +6484,7 @@ fn apply_stage_geometry(
         dog_normal_y,
         dog_tucked_y,
     );
-    let (x, y) = match state.mode {
+    let (mut x, mut y, mut target_w, mut target_h) = match state.mode {
         IslandMode::Expanded => {
             let gap_css = EXPANDED_PANEL_GAP;
             let slot_w_css = slot_width_css(state.collapsed_scale);
@@ -6545,13 +6530,6 @@ fn apply_stage_geometry(
                 .max(slot_h_css);
             let phys_w = (width_css * scale).round() as i32;
             let phys_h = (height_css * scale).round() as i32;
-            if window.inner_size().map_err(|error| error.to_string())?
-                != LogicalSize::new(width_css, height_css).to_physical::<u32>(scale)
-            {
-                window
-                    .set_size(Size::Logical(LogicalSize::new(width_css, height_css)))
-                    .map_err(|error| error.to_string())?;
-            }
             let _ = window.emit("maltese-panel-side", panel_side);
             let _ = window.emit("maltese-panel-vertical", panel_vertical);
             if let Ok(mut slot) = LAST_PANEL_SIDE.lock() {
@@ -6570,34 +6548,62 @@ fn apply_stage_geometry(
             } else {
                 dog_y
             };
-            (x, y)
+            (x, y, width_css, height_css)
         }
-        _ => (dog_x, dog_y),
+        _ => (dog_x, dog_y, stage_width, stage_height),
     };
     let _ = (centered_x, normal_y, tucked_y);
     ISLAND_EXPANDED.store(matches!(state.mode, IslandMode::Expanded), Ordering::SeqCst);
     // 展开态 / 浮层打开时，任务栏浮出会把窗口底部盖住：整体上移（高度不够才缩）。
-    let (x, y) = if matches!(state.mode, IslandMode::Expanded) || overlay_snapshot_active() {
-        clamp_island_window_to_taskbar(window, x, y)
-    } else {
-        (x, y)
-    };
+    // 这里必须按「目标尺寸」夹取，不能读 window.inner_size()：此时窗口还是收起尺寸，
+    // 按旧尺寸算会把展开面板算到任务栏下面。
+    let mut target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
+    if matches!(state.mode, IslandMode::Expanded) || overlay_snapshot_active() {
+        let (clamped_x, clamped_y, clamped_w, clamped_h) = clamp_island_rect_to_taskbar(
+            window,
+            x,
+            y,
+            target_phys.width as i32,
+            target_phys.height as i32,
+        );
+        x = clamped_x;
+        y = clamped_y;
+        if clamped_w != target_phys.width as i32 || clamped_h != target_phys.height as i32 {
+            target_w = clamped_w as f64 / scale;
+            target_h = clamped_h as f64 / scale;
+            target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
+        }
+    }
 
     let target = PhysicalPosition::new(x, y);
     if reject_zero_position(window, target.x, target.y, "stage_geometry") {
         return Ok(());
     }
     let start = window.outer_position().map_err(|error| error.to_string())?;
-    if start == target {
+    let current_phys = window.inner_size().map_err(|error| error.to_string())?;
+    if start == target
+        && current_phys.width.abs_diff(target_phys.width) <= 2
+        && current_phys.height.abs_diff(target_phys.height) <= 2
+    {
         remember_settled_island_rect(window);
         return Ok(());
     }
     if !animate_position {
-        let result = window
-            .set_position(Position::Physical(target))
-            .map_err(|error| error.to_string());
+        // 关键：展开/收起必须一次 SetWindowPos 同时改位置和尺寸（且 SWP_NOCOPYBITS）。
+        // 分两步会让窗口在旧原点先变大/变小一帧：小狗按底边锚定，于是先跳下去再被
+        // 挪回来（右键打开聊天、关闭回落都表现为「闪一下/先缩回再弹开」），旧位图
+        // 还会被贴到新窗口左上角形成残影。
+        let result = set_window_rect_atomic(window, x, y, target_w, target_h, scale);
         remember_settled_island_rect(window);
         return result;
+    }
+
+    // 只有缩边/唤醒这类位移动画才保留「先定尺寸、再动画位置」的旧路径；
+    // 动画本身逐帧改位置，无法和尺寸合成一次 SetWindowPos。
+    if current_phys != target_phys {
+        window
+            .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
+            .map_err(|error| error.to_string())?;
     }
 
     let window = window.clone();

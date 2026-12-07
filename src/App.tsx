@@ -5377,7 +5377,7 @@ function IslandApp({
     manual: false,
   });
   // 手动点「让小狗睡觉」时立即无动画直接缩边，并留 1.5s 鼠标移入宽限防止刚点完就误唤醒。
-  const directTuckRef = useRef(false);
+  const directTuckRef = useRef(false); const directExpandRef = useRef(false);
   const manualSleepGraceUntilRef = useRef(0);
   // 手动缩边的响应式镜像：气泡队列要靠它区分「用户主动让狗睡觉」和自动缩边。
   const [manualTucked, setManualTucked] = useState(false);
@@ -6374,6 +6374,7 @@ function IslandApp({
         pageOpenMaskRef.current = null;
         document.documentElement.classList.remove("maltese-page-opening");
       }, 320);
+      directExpandRef.current = true;
     }
     setPage(nextPage);
     setMode("expanded");
@@ -7713,10 +7714,11 @@ function IslandApp({
   }, []);
 
   useEffect(() => {
-    const animateOverride = directTuckRef.current ? false : undefined;
+    const animateOverride = directTuckRef.current || directExpandRef.current ? false : undefined;
     if (isTucked) {
       directTuckRef.current = false;
     }
+    directExpandRef.current = false;
     void syncNativeInteraction(
       mode,
       settings,
