@@ -4,7 +4,9 @@
 import type { PetState } from "../../petTypes";
 import { readPetVitals, type PetSleepMode } from "../../petVitals";
 import { loadPetCharacter, type PetCharacterId } from "../../petCharacters";
-import type { NetworkAction, PeerPresence, PresencePutRequest, PresenceVitals } from "./api";
+import { describeError } from "./api";
+import type { NetworkAction, PeerPresence, PresencePutRequest,
+  PresenceVitals } from "./api";
 
 export const NETWORK_ACTIONS = [
   "idle",
@@ -247,7 +249,7 @@ export class PresenceTracker {
       }
     } catch (error) {
       this.lastPutAt = 0;
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
     }
   }
 
@@ -257,7 +259,7 @@ export class PresenceTracker {
       const result = await this.options.api.getPresence(this.options.relationId);
       this.options.onPeer(result.peer);
     } catch (error) {
-      this.options.onError?.(error instanceof Error ? error.message : String(error));
+      this.options.onError?.(describeError(error));
     }
   }
 }
