@@ -7892,6 +7892,26 @@ fn init_logging() {
     log::set_max_level(level);
 }
 
+/// P1-3：资产协议在运行时精确放行插件页面与桌宠/提示音素材目录。
+///
+/// `tauri.conf.json` 里的静态 scope 只覆盖 `$RESOURCE/assets`、`$RESOURCE/resources`
+/// 与旧 `%APPDATA%` 目录；数据根可能被挪到便携目录、`%LOCALAPPDATA%` 或
+/// `MALTESE_DATA_DIR`。这里按真实 `data_root()` 只放行 plugins / pet-gifs / sounds，
+/// 不放开 `data_root` 下的剪贴板历史、视频 profile/cookie、聊天记录与 WebView2 目录。
+fn allow_runtime_asset_scope(app: &App) {
+    let scope = app.asset_protocol_scope();
+    for name in ["plugins", "pet-gifs", "sounds"] {
+        let dir = paths::data_root().join(name);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            eprintln!("failed to create asset directory {}: {error}", dir.display());
+            continue;
+        }
+        if let Err(error) = scope.allow_directory(&dir, true) {
+            eprintln!("failed to allow asset directory {}: {error}", dir.display());
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     window_factory::mark_main_thread();
@@ -8005,6 +8025,8 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // 插件窗口与主岛都在这里之后才加载资产，先按真实数据根放行协议范围。
+            allow_runtime_asset_scope(app);
             build_tray(app)?;
             // 升级 / 换目录后把自启项指回当前 exe，避免开机拉起旧路径。
             sync_startup_path();

@@ -308,7 +308,15 @@ fn cli_message(version: Option<&str>, logged_in: Option<bool>) -> String {
     }
 }
 
-/// 跑一条只读命令：stdin 置空、带超时、stdout+stderr 合并返回。
+/// 单路输出上限：异常 CLI 可能刷大量日志，截断到 256 KB 足够诊断。
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+/// 跑一条只读命令：stdin 置空、带超时、stdout 与 stderr 分别由独立线程读取。
+///
+/// 必须双线程：Windows 匿名管道缓冲只有约 4 KB，单线程先读 stdout 至 EOF 时，
+/// 子进程写满 stderr 会阻塞，读取线程又等 stdout 关闭，形成死锁直到 20 秒超时
+/// 被杀。两路都按字节读取后统一 `from_utf8_lossy` 解码，中文 Windows 的 GBK
+/// 报错也不会让整次探测以 `InvalidData` 失败并丢掉内容。
 pub(crate) fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(cli);
     command
@@ -327,18 +335,27 @@ pub(crate) fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<(String, String)>();
-    thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_string(&mut out);
-        }
-        let mut err = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut err);
-        }
-        let _ = tx.send((out, err));
-    });
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    if let Some(mut pipe) = stdout {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            truncate_bytes(&mut bytes, MAX_CAPTURE_BYTES);
+            let _ = tx.send((true, bytes));
+        });
+    }
+    if let Some(mut pipe) = stderr {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            truncate_bytes(&mut bytes, MAX_CAPTURE_BYTES);
+            let _ = tx.send((false, bytes));
+        });
+    }
+    drop(tx);
+
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -354,12 +371,40 @@ pub(crate) fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
         }
     }
     let _ = child.wait();
-    let (out, err) = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+
+    // 两条线程各自在读到 EOF 后送出结果；进程退出后再等两路，最多 2 秒。
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    for _ in 0..2 {
+        let remaining = collect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((true, bytes)) => out = bytes,
+            Ok((false, bytes)) => err = bytes,
+            Err(_) => break,
+        }
+    }
+    let out = decode_capture(&out);
+    let err = decode_capture(&err);
     if out.trim().is_empty() {
         Ok(err)
     } else {
         Ok(out)
     }
+}
+
+fn truncate_bytes(bytes: &mut Vec<u8>, limit: usize) {
+    if bytes.len() > limit {
+        bytes.truncate(limit);
+    }
+}
+
+/// 非 UTF-8（例如 GBK）字节按替换字符解码，不丢整段输出。
+fn decode_capture(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
 }
 
 #[cfg(test)]
@@ -457,5 +502,44 @@ mod tests {
             assert!(!object.contains_key(forbidden), "payload leaked {forbidden}");
         }
         assert!(!json.to_string().contains("auth status"));
+    }
+
+    #[test]
+    fn capture_decodes_non_utf8_bytes_instead_of_failing() {
+        // GBK/ANSI 报错字节在旧实现里会让 read_to_string 直接 InvalidData。
+        let bytes = [0xFF, 0xFE, b'o', b'k', 0x80];
+        let text = decode_capture(&bytes);
+        assert!(text.contains('\u{FFFD}'));
+        assert!(text.contains("ok"));
+    }
+
+    #[test]
+    fn capture_output_is_capped_per_stream() {
+        let mut bytes = vec![b'x'; MAX_CAPTURE_BYTES + 4096];
+        truncate_bytes(&mut bytes, MAX_CAPTURE_BYTES);
+        assert_eq!(bytes.len(), MAX_CAPTURE_BYTES);
+        let mut small = vec![b'x'; 10];
+        truncate_bytes(&mut small, MAX_CAPTURE_BYTES);
+        assert_eq!(small.len(), 10);
+    }
+
+    #[test]
+    fn run_capture_drains_stdout_and_stderr_concurrently() {
+        // 子进程先把约 90 KB 写进 stderr，再写 stdout：单线程「先读 stdout 至
+        // EOF」的旧实现会卡在 Windows 约 4 KB 的匿名管道缓冲上，20 秒超时被杀；
+        // 双线程实现应当很快返回，且 stdout 内容完整。
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        if !cmd.is_file() {
+            return;
+        }
+        let script = "for /L %i in (1,1,5000) do @echo XXXXXXXXXXXXXXXX 1>&2 & echo DONE";
+        let started = Instant::now();
+        let output = run_capture(cmd, &["/C", script]).expect("capture");
+        assert!(output.contains("DONE"), "output={output:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "capture took {:?}",
+            started.elapsed()
+        );
     }
 }

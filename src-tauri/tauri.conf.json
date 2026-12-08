@@ -33,7 +33,9 @@
         "scope": [
           "$APPDATA/pet-gifs/**",
           "$APPDATA/plugins/**",
-          "$RESOURCE/**"
+          "$APPDATA/sounds/**",
+          "$RESOURCE/assets/**",
+          "$RESOURCE/resources/**"
         ]
       }
     }

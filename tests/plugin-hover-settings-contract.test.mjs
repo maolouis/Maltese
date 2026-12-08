@@ -8,6 +8,8 @@ const lineCount = (path) => read(path).split("\n").length;
 const panel = read("src/PluginsPanel.tsx");
 const panelCss = read("src/PluginsPanel.css");
 const tabPage = read("src/PluginTabPage.tsx");
+const pluginWindow = read("src/plugins/PluginWindow.tsx");
+const tauriConf = read("src-tauri/tauri.conf.json");
 const billiardsTabPage = read("src/BilliardsTabPage.tsx");
 const billiards = read("src/Billiards.tsx");
 const billiardsSettings = read("src/BilliardsSettings.tsx");
@@ -54,7 +56,9 @@ test("PluginTabPage renders host, billiards and third-party HTML branches with s
   assert.match(tabPage, /<iframe/);
   assert.match(tabPage, /convertFileSrc\(pluginUi\)/);
   assert.match(tabPage, /#maltese-settings=1/);
-  assert.match(tabPage, /sandbox="allow-scripts allow-forms allow-same-origin allow-popups"/);
+  assert.match(tabPage, /sandbox="allow-scripts allow-forms allow-popups"/);
+  const tabSandbox = tabPage.match(/sandbox="([^"]*)"/)?.[1] ?? "";
+  assert.equal(tabSandbox.split(" ").includes("allow-same-origin"), false);
   assert.equal(tabPage.includes("allow-top-navigation"), false);
   assert.match(tabPage, /usePluginSettingsRequest\(pluginId\)/);
 });
@@ -105,7 +109,10 @@ test("video, douyin and billiards settings intents are wired inside their panels
 
 test("plugin window and Rust commands carry the optional settings section without starting games", () => {
   assert.match(pluginsRs, /section: Option<String>/);
-  assert.match(pluginsRs, /ACTIVE_PLUGIN_SECTION/);
+  // 活动插件状态已合并成单把锁，分区在读取时被消费。
+  assert.match(pluginsRs, /static ACTIVE_PLUGIN: Mutex<Option<ActivePluginState>>/);
+  assert.equal(pluginsRs.includes("ACTIVE_PLUGIN_SECTION"), false);
+  assert.match(pluginsRs, /section: state\.section\.take\(\)/);
   assert.match(pluginsRs, /"section": section/);
   assert.match(libRs, /section: Option<String>/);
   assert.match(libRs, /section\.as_deref\(\) == Some\("settings"\)/);
@@ -116,4 +123,42 @@ test("plugin window and Rust commands carry the optional settings section withou
   );
   assert.match(settingsBranch, /maltese-billiards-settings/);
   assert.equal(settingsBranch.includes("maltese-billiards-start"), false);
+});
+
+test("third-party html iframes cannot read other asset-protocol files", () => {
+  // 两个 iframe 都不再携带 allow-same-origin，第三方页面落在 opaque origin。
+  for (const page of [tabPage, pluginWindow]) {
+    const sandboxes = [...page.matchAll(/sandbox="([^"]*)"/g)].map((match) => match[1]);
+    assert.ok(sandboxes.length > 0, "iframe sandbox must be declared");
+    assert.ok(
+      sandboxes.every((value) => !value.split(" ").includes("allow-same-origin")),
+      `allow-same-origin must be removed: ${sandboxes.join(" | ")}`,
+    );
+  }
+  assert.equal(tabPage.includes("allow-top-navigation"), false);
+
+  // 资产协议不再整盘放行 $RESOURCE，只保留静态资源子目录。
+  assert.equal(tauriConf.includes('"$RESOURCE/**"'), false);
+  assert.match(tauriConf, /"\$RESOURCE\/assets\/\*\*"/);
+  assert.match(tauriConf, /"\$RESOURCE\/resources\/\*\*"/);
+  // 运行时按 data_root 精确放行 plugins / pet-gifs / sounds。
+  assert.match(libRs, /allow_runtime_asset_scope/);
+  assert.match(libRs, /asset_protocol_scope\(\)/);
+  assert.match(libRs, /\["plugins", "pet-gifs", "sounds"\]/);
+});
+
+test("resolve_ui_file rejects absolute, UNC and escaped plugin ui paths", () => {
+  assert.match(pluginsRs, /relative\.is_absolute\(\)/);
+  assert.ok(
+    pluginsRs.includes("matches!(name.chars().next(), Some('/') | Some('\\\\'))"),
+    "leading separator must be rejected",
+  );
+  assert.match(pluginsRs, /candidate_canonical\.starts_with\(&directory_canonical\)/);
+});
+
+test("plugin window refuses disabled third-party plugins and late snapshots", () => {
+  assert.match(pluginWindow, /loadDisabledPlugins/);
+  assert.match(pluginWindow, /插件已停用，请在插件中心启用。/);
+  assert.match(pluginWindow, /if \(openedByEventRef\.current !== null\) return;/);
+  assert.match(pluginWindow, /maltese-disabled-plugins|DISABLED_PLUGINS_KEY/);
 });
