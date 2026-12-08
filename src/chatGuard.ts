@@ -125,13 +125,17 @@ export type ChatErrorBackend = "dsh" | "local" | "doubao";
 /**
  * T-43（D7）：错误区的可点击下一步（最多一个主动作 + 切后端）。
  * - install-doubao：没装 CLI → 打开官方 npm 页 / 复制安装命令；
- * - login-doubao：已装未登录 → `doubao_cli_login` 新控制台扫码；
- * - check-doubao：进程/协议/超时类错误 → `doubao_cli_probe(force)` 重查；
+ * - login-doubao：已装且明确未登录 → `doubao_cli_login` 新控制台扫码；
+ * - enterprise-doubao：需企业/团队账号 → 换账号手册 / 切 DSH·本地；
+ * - storage-doubao：登录数据目录不可用 → 复制修复命令 / 切 DSH·本地；
+ * - check-doubao：进程/协议/超时/未知类错误 → `doubao_cli_probe(force)` 重查；
  * - switch-dsh / switch-local：始终保留旧后端入口。
  */
 export type ChatErrorAction =
   | "install-doubao"
   | "login-doubao"
+  | "enterprise-doubao"
+  | "storage-doubao"
   | "check-doubao"
   | "switch-dsh"
   | "switch-local";
@@ -140,6 +144,8 @@ export type ChatErrorAction =
 export function chatErrorAction(code: string): ChatErrorAction | null {
   if (code === "CHAT_DOUBAO_MISSING") return "install-doubao";
   if (code === "CHAT_DOUBAO_AUTH") return "login-doubao";
+  if (code === "CHAT_DOUBAO_ENTERPRISE") return "enterprise-doubao";
+  if (code === "CHAT_DOUBAO_STORAGE") return "storage-doubao";
   if (
     code === "CHAT_DOUBAO_EXIT" ||
     code === "CHAT_DOUBAO_PROTOCOL" ||
@@ -410,8 +416,12 @@ const DSH_ERROR_RULES: ChatErrorRule[] = [
 ];
 
 const ERROR_MAP: ChatErrorRule[] = [
-  // 豆包 CLI 后端（T-16）：错误文案由 Rust 侧生成，这里再补一句「下一步怎么做」。
-  { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
+  // 豆包 CLI 后端（T-16 / 2.0.9.1）：错误文案由 Rust 侧生成，这里再补一句「下一步怎么做」。
+  // 企业/存储规则必须排在“未登录”之前：文案里可能同时带 `login_required` 或 `doubao login`。
+  { test: /enterprise_required|企业账号|团队账号/i, code: "CHAT_DOUBAO_ENTERPRISE", message: "豆包 CLI 需要企业/团队账号：当前账号不是企业订阅。换企业账号登录（终端 doubao logout → doubao login），或改用 DSH / 本地模型。" },
+  { test: /auth_unavailable|安全存储|无法访问登录数据/i, code: "CHAT_DOUBAO_STORAGE", message: "豆包 CLI 登录数据不可用：登录数据目录权限异常。复制修复命令处理权限（不会自动执行），或改用 DSH / 本地模型。" },
+  // 只认明确“没登录”的文案；裸 `doubao login` 不再劫持企业/存储错误。
+  { test: /豆包 CLI (?:还没|没有|尚未)登录|豆包 CLI 未登录|login_required|请先登录/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
   { test: /豆包想调用工具|安全策略.*拒绝|拒绝并取消|permission_denials|工具被权限策略拒绝/i, code: "CHAT_DOUBAO_TOOL_DENIED", message: "豆包想读写文件或执行命令，桌宠已按安全策略拒绝并取消这一轮（只保留已经生成的正文）。需要动手请切到 DSH / 本地模型；只是闲聊的话换个说法，不要让它看文件。" },
   { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", rawFirst: true, message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里从模型列表重选（留空 = 跟随 CLI 默认），强度选可用档位或「跟随 CLI」。" },

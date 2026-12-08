@@ -38,7 +38,12 @@ import {
   shouldPersistReply,
   type ChatErrorAction,
 } from "./chatGuard";
-import { doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
+import {
+  doubaoAuthState,
+  doubaoCliSnapshot,
+  refreshDoubaoCliStatus,
+  useDoubaoCliStatus,
+} from "./doubaoCliStatus";
 import { buildChatVitalsContext, loadVitalsSummary } from "./petContext";
 import { RECENT_TURNS, buildMemoryContext, loadMemory, loadMemoryDepth } from "./petMemory";
 import {
@@ -230,7 +235,14 @@ export function PetChat() {
     const info = cliStatus.info;
     if (!action || !info) return;
     if (action === "install-doubao" && info.installed === true) {
-      if (info.loggedIn === false) {
+      const auth = doubaoAuthState(info);
+      if (auth === "enterpriseRequired") {
+        setError(t.chat.doubaoCliEnterpriseChat);
+        setErrorAction("enterprise-doubao");
+      } else if (auth === "authUnavailable") {
+        setError(t.chat.doubaoCliStorageChat);
+        setErrorAction("storage-doubao");
+      } else if (auth === "loginRequired") {
         setError(t.chat.doubaoCliLoginAfterInstall);
         setErrorAction("login-doubao");
       } else {
@@ -244,6 +256,9 @@ export function PetChat() {
   }, [
     cliStatus.info?.installed,
     cliStatus.info?.loggedIn,
+    cliStatus.info?.authState,
+    t.chat.doubaoCliEnterpriseChat,
+    t.chat.doubaoCliStorageChat,
     t.chat.doubaoCliLoginAfterInstall,
     t.chat.doubaoCliLoginDone,
     t.chat.doubaoCliReady,
@@ -638,18 +653,32 @@ export function PetChat() {
     if (chatConfig.backend === "doubao") {
       const cli = doubaoCliSnapshot();
       if (cli.info && cli.info.installed === false) {
-        setError(
-          "这台电脑还没装豆包 CLI：先安装（应用只打开官方 npm 页 / 复制安装命令），装好后点「重新检查」。",
-        );
+        setError(t.chat.doubaoCliChatMissing);
         setErrorAction("install-doubao");
         void refreshDoubaoCliStatus(false);
         return;
       }
-      if (cli.info && cli.info.installed === true && cli.info.loggedIn === false) {
-        setError("豆包 CLI 还没登录：点「登录豆包 CLI」扫码，完成后即可重试。");
-        setErrorAction("login-doubao");
-        void refreshDoubaoCliStatus(false);
-        return;
+      if (cli.info && cli.info.installed === true) {
+        const auth = doubaoAuthState(cli.info);
+        // 企业账号/存储故障不再空跑 ACP，也不再弹“登录”造成死循环。
+        if (auth === "enterpriseRequired") {
+          setError(t.chat.doubaoCliEnterpriseChat);
+          setErrorAction("enterprise-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
+        if (auth === "authUnavailable") {
+          setError(t.chat.doubaoCliStorageChat);
+          setErrorAction("storage-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
+        if (auth === "loginRequired") {
+          setError(t.chat.doubaoCliChatLogin);
+          setErrorAction("login-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
       }
       // 未知态不阻塞发送；顺手刷新一次（60 秒缓存内不会重复跑 CLI）。
       void refreshDoubaoCliStatus(false);

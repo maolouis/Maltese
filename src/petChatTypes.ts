@@ -30,12 +30,23 @@ export type DoubaoStreamEvent = {
   text: string;
 };
 
+/** 豆包 CLI 的登录态（2.0.9.1：区分企业账号 / 存储故障 / 未知，避免一律显示未登录）。 */
+export type DoubaoAuthState =
+  | "loggedIn"
+  | "loginRequired"
+  | "enterpriseRequired"
+  | "authUnavailable"
+  | "unknown";
+
 /** `doubao_cli_probe`：设置页「检查 CLI」的结果。 */
 export type DoubaoCliInfo = {
   installed: boolean;
   path: string | null;
   version: string | null;
   loggedIn: boolean | null;
+  authState: DoubaoAuthState;
+  /** 仅 authUnavailable 时给出：可复制的 icacls 修复命令（应用不会自动执行）。 */
+  fixCommand?: string | null;
   message: string;
 };
 

@@ -41,10 +41,14 @@ const {
 } = await import("../src/localChat.ts");
 const { chatErrorAction } = await import("../src/chatGuard.ts");
 const {
+  DOUBAO_CLI_LOGIN_EXIT_EVENT,
+  DOUBAO_FIX_COMMAND,
   DOUBAO_INSTALL_COMMAND,
   DOUBAO_LOGIN_TIMEOUT_MS,
   DOUBAO_LOGIN_POLL_MS,
+  DOUBAO_MANUAL_URL,
   createDoubaoCliStatusController,
+  doubaoAuthState,
 } = await import("../src/doubaoCliStatus.ts");
 
 function resetStorage(initial = {}) {
@@ -70,6 +74,8 @@ const readyInfo = (patch = {}) => ({
   path: "C:\\doubao.exe",
   version: "2.38.4",
   loggedIn: true,
+  authState: "loggedIn",
+  fixCommand: null,
   message: "豆包 CLI 2.38.4，已登录。",
   ...patch,
 });
@@ -152,6 +158,8 @@ test("T-43 恢复默认聊天设置：豆包 + 清空 API Key + 事件 + 判定 
 test("T-43 错误码 → 错误区动作：只给豆包专属码", () => {
   assert.equal(chatErrorAction("CHAT_DOUBAO_MISSING"), "install-doubao");
   assert.equal(chatErrorAction("CHAT_DOUBAO_AUTH"), "login-doubao");
+  assert.equal(chatErrorAction("CHAT_DOUBAO_ENTERPRISE"), "enterprise-doubao");
+  assert.equal(chatErrorAction("CHAT_DOUBAO_STORAGE"), "storage-doubao");
   for (const code of [
     "CHAT_DOUBAO_EXIT",
     "CHAT_DOUBAO_PROTOCOL",
@@ -264,6 +272,43 @@ test("T-43 登录轮询：取消（卸载）后回到 idle，不再探测", asyn
 
 test("T-43 安装命令固定为官方包，不允许自动执行其它脚本", () => {
   assert.equal(DOUBAO_INSTALL_COMMAND, "npm install -g @bytedance/doubao-cli");
+  assert.equal(DOUBAO_CLI_LOGIN_EXIT_EVENT, "maltese-doubao-cli-login-exit");
+  assert.match(DOUBAO_FIX_COMMAND, /icacls/);
+  assert.match(DOUBAO_MANUAL_URL, /user-manual\.md/);
+});
+
+test("2.0.9.1 登录 5 秒早退：转 error、停止轮询、提示升级或 --qr=png", async () => {
+  let calls = 0;
+  const controller = createDoubaoCliStatusController({
+    pollMs: 5,
+    timeoutMs: 2_000,
+    probe: async () => {
+      calls += 1;
+      return readyInfo({ loggedIn: false, authState: "loginRequired" });
+    },
+    login: async () => ({ started: true, message: "已打开登录控制台" }),
+  });
+  await controller.startLogin();
+  assert.equal(controller.getState().login.phase, "waiting");
+  assert.equal(controller.handleLoginExit({ code: 4, elapsedMs: 1_200 }), true);
+  assert.equal(controller.getState().login.phase, "error");
+  assert.match(controller.getState().login.message ?? "", /code 4/);
+  assert.match(controller.getState().login.message ?? "", /--qr=png/);
+  const before = calls;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(calls, before, "早退后不应继续轮询");
+  // 0 退出 / 非 waiting 的迟到事件都不应误报。
+  assert.equal(controller.handleLoginExit({ code: 0, elapsedMs: 100 }), false);
+});
+
+test("2.0.9.1 authState 五态与老 payload 回退", () => {
+  assert.equal(doubaoAuthState({ installed: true, loggedIn: true }), "loggedIn");
+  assert.equal(doubaoAuthState({ installed: true, loggedIn: false }), "loginRequired");
+  assert.equal(doubaoAuthState({ installed: true, loggedIn: null }), "unknown");
+  assert.equal(doubaoAuthState(null), "unknown");
+  for (const state of ["loggedIn", "loginRequired", "enterpriseRequired", "authUnavailable", "unknown"]) {
+    assert.equal(doubaoAuthState({ installed: true, loggedIn: null, authState: state }), state);
+  }
 });
 
 // 安全边界（D4/D5/D2）：源码层面锁定关键实现，避免后续改动把「引导」变成「自动执行」。
@@ -281,9 +326,22 @@ test("D5 Rust 登录只跑固定 login，Windows 新控制台，且带防重复"
   const rust = source("src-tauri/src/doubao_cli_status.rs");
   assert.match(rust, /command\.arg\("login"\)/);
   assert.match(rust, /CREATE_NEW_CONSOLE/);
-  assert.match(rust, /pub fn doubao_cli_login\(\)/);
+  assert.match(rust, /pub fn doubao_cli_login\(app: AppHandle\)/);
   assert.match(rust, /LoginLaunchGuard/);
   assert.match(rust, /guard\.begin\(Instant::now\(\), token\)/);
+  // 2.0.9.1：真控制台用 cmd start；/WAIT 才能拿到早退码。
+  assert.match(rust, /"\/C", "start", "", "\/WAIT", cli_text, "login"/);
+  assert.match(rust, /DOUBAO_CLI_LOGIN_EXIT_EVENT/);
+  assert.match(rust, /early_login_exit_code/);
+});
+
+test("2.0.9.1 安全存储只检测 + 给出可复制命令，不自动改 ACL / 不自动 logout", () => {
+  const status = source("src-tauri/src/doubao_cli_status.rs");
+  const diag = source("src-tauri/src/doubao_auth_diag.rs");
+  assert.match(diag, /icacls/);
+  assert.match(diag, /\/reset \/T \/C/);
+  assert.doesNotMatch(status + diag, /Command::new\(["']icacls/i);
+  assert.doesNotMatch(status + diag, /arg\(["']logout["']\)|doubao_cli_logout/i);
 });
 
 test("D2 全局恢复默认（App 与 SettingsWindow）都走二次确认 + resetLocalChatConfig", () => {
@@ -300,9 +358,10 @@ test("D2 全局恢复默认（App 与 SettingsWindow）都走二次确认 + rese
   assert.match(zh, /清空聊天 API Key（聊天历史记录保留）/);
 });
 
-test("T-43 Rust 拆分：doubao_cli_status ≤ 900 行，doubao_chat 回到基线以内", () => {
+test("T-43 Rust 拆分：doubao_cli_status ≤ 960 行（2.0.9.1 迁出诊断后仍受控），doubao_chat 回到基线以内", () => {
   const lineCount = (path) => source(path).trimEnd().split(/\r?\n/).length;
-  assert.ok(lineCount("src-tauri/src/doubao_cli_status.rs") <= 900);
+  assert.ok(lineCount("src-tauri/src/doubao_cli_status.rs") <= 960);
+  assert.ok(lineCount("src-tauri/src/doubao_auth_diag.rs") <= 400);
   assert.ok(lineCount("src-tauri/src/doubao_chat.rs") <= 1129);
 });
 

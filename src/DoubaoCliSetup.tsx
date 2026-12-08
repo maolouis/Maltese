@@ -8,12 +8,15 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Check, ClipboardCopy, Download, LoaderCircle, LogIn, RefreshCw } from "lucide-react";
+import { Check, ClipboardCopy, Download, ExternalLink, LoaderCircle, LogIn, RefreshCw } from "lucide-react";
 import { useTranslation } from "./i18n";
 import {
+  DOUBAO_FIX_COMMAND,
   DOUBAO_INSTALL_COMMAND,
+  DOUBAO_MANUAL_URL,
   DOUBAO_NPM_URL,
   cancelDoubaoLogin,
+  doubaoAuthState,
   refreshDoubaoCliStatus,
   startDoubaoLogin,
   useDoubaoCliStatus,
@@ -28,10 +31,12 @@ export function DoubaoCliSetup({
   const t = useTranslation();
   const status = useDoubaoCliStatus();
   const [copied, setCopied] = useState(false);
+  const [fixCopied, setFixCopied] = useState(false);
   const [actionError, setActionError] = useState("");
   const [waitSeconds, setWaitSeconds] = useState(0);
   const loginTokenRef = useRef<number | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const fixCopiedTimerRef = useRef<number | null>(null);
   const autoCheckedRef = useRef(false);
 
   // 挂载时若还没有任何探测结果，补一次（60 秒缓存，不会重复跑 CLI）。
@@ -68,6 +73,7 @@ export function DoubaoCliSetup({
   useEffect(
     () => () => {
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      if (fixCopiedTimerRef.current !== null) window.clearTimeout(fixCopiedTimerRef.current);
     },
     [],
   );
@@ -101,6 +107,36 @@ export function DoubaoCliSetup({
     }, 2_000);
   };
 
+  const copyFixCommand = async () => {
+    setActionError("");
+    const command = info?.fixCommand || DOUBAO_FIX_COMMAND;
+    try {
+      await navigator.clipboard.writeText(command);
+    } catch {
+      try {
+        await invoke("set_clipboard_text", { text: command });
+      } catch {
+        setActionError(t.chat.doubaoCliCopyFailed);
+        return;
+      }
+    }
+    setFixCopied(true);
+    if (fixCopiedTimerRef.current !== null) window.clearTimeout(fixCopiedTimerRef.current);
+    fixCopiedTimerRef.current = window.setTimeout(() => {
+      fixCopiedTimerRef.current = null;
+      setFixCopied(false);
+    }, 2_000);
+  };
+
+  const openManual = async () => {
+    setActionError("");
+    try {
+      await openUrl(DOUBAO_MANUAL_URL);
+    } catch {
+      setActionError(t.chat.doubaoCliManualOpenFailed);
+    }
+  };
+
   const login = async () => {
     setActionError("");
     try {
@@ -126,17 +162,26 @@ export function DoubaoCliSetup({
   const waiting = status.login.phase === "waiting";
   const succeeded = status.login.phase === "success";
   const timedOut = status.login.phase === "timeout";
+  const authState = doubaoAuthState(info);
   const badgeText = !info
     ? status.loading
       ? t.chat.doubaoCliChecking
       : ""
     : info.installed === false
       ? t.chat.doubaoCliNotInstalled
-      : info.loggedIn === true
+      : authState === "loggedIn"
         ? t.chat.doubaoCliLoggedIn
-        : info.loggedIn === false
+        : authState === "loginRequired"
           ? t.chat.doubaoCliNeverLoggedIn
-          : t.chat.doubaoCliUnknown;
+          : authState === "enterpriseRequired"
+            ? t.chat.doubaoCliEnterpriseBadge
+            : authState === "authUnavailable"
+              ? t.chat.doubaoCliStorageBadge
+              : t.chat.doubaoCliUnknownShort;
+  // 路径默认只留在 title；只有出错/未知/存储故障时才展开，减少常驻小字。
+  const showPath =
+    Boolean(info?.path) &&
+    (authState === "unknown" || authState === "authUnavailable" || Boolean(status.error));
 
   return (
     <section className="doubaoCliSetup">
@@ -144,14 +189,14 @@ export function DoubaoCliSetup({
         {badgeText && (
           <span
             className={`doubaoCliSetup__badge${
-              info?.installed && info.loggedIn === true
+              info?.installed && authState === "loggedIn"
                 ? " is-ok"
-                : info?.installed && info.loggedIn === false
+                : info?.installed && authState !== "unknown"
                   ? " is-warn"
                   : ""
             }`}
           >
-            {info?.installed && info.loggedIn === true && <Check size={11} aria-hidden="true" />}
+            {info?.installed && authState === "loggedIn" && <Check size={11} aria-hidden="true" />}
             {status.loading && <LoaderCircle size={11} className="doubaoCliSetup__spin" aria-hidden="true" />}
             {badgeText}
           </span>
@@ -161,9 +206,9 @@ export function DoubaoCliSetup({
         )}
       </div>
 
-      {info?.path && (
-        <p className="doubaoCliSetup__path" title={info.path}>
-          {t.chat.modelDoubaoPath}：{info.path}
+      {showPath && (
+        <p className="doubaoCliSetup__path" title={info?.path ?? ""}>
+          {t.chat.modelDoubaoPath}：{info?.path}
         </p>
       )}
       {status.error && (
@@ -190,10 +235,22 @@ export function DoubaoCliSetup({
             </button>
           </>
         )}
-        {info?.installed && info.loggedIn === false && !waiting && (
+        {info?.installed && authState === "loginRequired" && !waiting && (
           <button type="button" className="is-primary" onClick={() => void login()}>
             <LogIn size={12} strokeWidth={2} aria-hidden="true" />
             {t.chat.doubaoCliLogin}
+          </button>
+        )}
+        {info?.installed && authState === "enterpriseRequired" && (
+          <button type="button" onClick={() => void openManual()}>
+            <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+            {t.chat.doubaoCliEnterpriseSwitchAccount}
+          </button>
+        )}
+        {info?.installed && authState === "authUnavailable" && (
+          <button type="button" className="is-primary" onClick={() => void copyFixCommand()}>
+            <ClipboardCopy size={12} strokeWidth={2} aria-hidden="true" />
+            {fixCopied ? t.chat.doubaoCliFixCopied : t.chat.doubaoCliCopyFix}
           </button>
         )}
         {waiting && (
@@ -221,6 +278,12 @@ export function DoubaoCliSetup({
       {info?.installed === false && (
         <p className="doubaoCliSetup__hint">{t.chat.doubaoCliInstallHint}</p>
       )}
+      {info?.installed && authState === "enterpriseRequired" && (
+        <p className="doubaoCliSetup__hint">{t.chat.doubaoCliEnterpriseHint}</p>
+      )}
+      {info?.installed && authState === "authUnavailable" && (
+        <p className="doubaoCliSetup__hint">{t.chat.doubaoCliStorageHint}</p>
+      )}
       {succeeded && (
         <p className="doubaoCliSetup__ok">
           <Check size={12} aria-hidden="true" />
@@ -234,7 +297,7 @@ export function DoubaoCliSetup({
 
       {onSwitchBackend && (
         <p className="doubaoCliSetup__switch">
-          <span>{t.chat.doubaoCliSwitchHint}</span>
+          <span>{authState === "enterpriseRequired" ? t.chat.doubaoCliSwitchMain : t.chat.doubaoCliSwitchHint}</span>
           <button type="button" onClick={() => onSwitchBackend("dsh")}>
             {t.chat.doubaoCliSwitchDsh}
           </button>

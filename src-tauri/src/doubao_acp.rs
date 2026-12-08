@@ -99,7 +99,20 @@ pub fn parse_acp_error(error: &Value) -> AcpErrorInfo {
     };
     let message = match kind {
         AcpErrorKind::Auth => {
-            format!("豆包 CLI 还没登录：{raw}。先在终端跑一次 `doubao login`，再回来聊天。")
+            // 2.0.9.1：先区分企业/团队账号与存储故障，否则前端会把所有 Auth 错误
+            // 都归成“未登录”，继续弹登录按钮形成死循环。
+            let raw_lower = raw.to_ascii_lowercase();
+            if raw.contains("企业账号") || raw.contains("团队账号") || raw_lower.contains("enterprise_required") {
+                format!(
+                    "豆包 CLI 需要企业/团队账号：{raw}。当前账号不是企业订阅；换企业账号（终端 doubao logout → doubao login），或改用 DSH / 本地模型。"
+                )
+            } else if raw.contains("安全存储") || raw.contains("无法访问登录数据") || raw_lower.contains("auth_unavailable") {
+                format!(
+                    "豆包 CLI 登录数据不可用：{raw}。检查登录数据目录权限，或改用 DSH / 本地模型。"
+                )
+            } else {
+                format!("豆包 CLI 还没登录：{raw}。先在终端跑一次 `doubao login`，再回来聊天。")
+            }
         }
         AcpErrorKind::NotFound => format!("豆包会话不存在或已被清理：{raw}"),
         AcpErrorKind::InvalidArguments => format!("豆包 CLI 不接受这次的参数：{raw}"),
@@ -1373,6 +1386,26 @@ mod tests {
         let error = parse_acp_error(&json!({ "code": -32000, "message": "login required" }));
         assert_eq!(error.kind, AcpErrorKind::Auth);
         assert!(error.message.contains("doubao login"));
+        assert!(error.message.contains("还没登录"));
+    }
+
+    #[test]
+    fn acp_auth_error_distinguishes_enterprise_and_storage() {
+        let enterprise = parse_acp_error(&json!({
+            "code": -32000,
+            "message": "enterprise_required: 豆包 CLI 需要企业账号，请使用企业账号登录后重试。"
+        }));
+        assert_eq!(enterprise.kind, AcpErrorKind::Auth);
+        assert!(enterprise.message.contains("企业/团队账号"));
+        assert!(!enterprise.message.contains("还没登录"));
+
+        let storage = parse_acp_error(&json!({
+            "code": -32000,
+            "message": "auth_unavailable: 安全存储无法访问登录数据"
+        }));
+        assert_eq!(storage.kind, AcpErrorKind::Auth);
+        assert!(storage.message.contains("登录数据不可用"));
+        assert!(!storage.message.contains("还没登录"));
     }
 
     fn chunk(text: &str) -> AcpUpdate {

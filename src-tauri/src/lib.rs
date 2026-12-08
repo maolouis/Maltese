@@ -15,6 +15,7 @@ mod dsh_diag;
 mod dsh_launcher;
 mod dsh_redact;
 mod doubao_acp;
+mod doubao_auth_diag;
 mod doubao_chat;
 mod doubao_cli_status;
 mod doubao_model_catalog;
