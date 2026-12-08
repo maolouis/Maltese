@@ -3,6 +3,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { applyFontVariables } from "./fontSettings";
 import { PAGE_LABELS } from "./assistantSupport";
+import { bubbleShowsVideoLink } from "./petBubblePages.ts";
 import "./PetBubble.css";
 
 type BubbleAction = {
@@ -36,7 +37,6 @@ type MediaSummary = {
 };
 
 const TODOS_KEY = "focusd-island-todos";
-const VIDEO_TAB_ID = "plugin:video-automation";
 
 // P2-2：内置快捷入口的唯一来源是当前可见 tabs；这里只提供文案/顺序，
 // 是否渲染由 payload.availablePages 决定，不能再假设页面一定存在。
@@ -227,7 +227,9 @@ export default function PetBubble() {
   const visiblePages = Array.isArray(availablePages) ? new Set(availablePages) : null;
   const isPageVisible = (page: string) => visiblePages === null || visiblePages.has(page);
   const pluginPages = payload?.pluginPages ?? [];
-  const videoTabVisible = pluginPages.some((link) => link.id === VIDEO_TAB_ID);
+  // P1-8：视频插件被停用/卸载时主窗口不再下发独立窗口标记，气泡彻底不渲染死按钮；
+  // availablePages 未传（旧 payload）时沿用默认显示，保持向后兼容。
+  const showVideoLink = bubbleShowsVideoLink(payload?.availablePages, pluginPages);
   const openPage = (page: string) => {
     // 过滤为主、守卫兜底：隐藏的内置页/插件页不能再发无效事件（layout 是瞬态页例外）。
     if (page !== "layout" && !isPageVisible(page)) return;
@@ -363,7 +365,7 @@ export default function PetBubble() {
                   {link.label}
                 </button>
               ))}
-              {!videoTabVisible && (
+              {showVideoLink && (
                 <button
                   type="button"
                   onClick={() => {

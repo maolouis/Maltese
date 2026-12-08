@@ -29,8 +29,9 @@ const remindersPanel = read("src/plugins/relation/RemindersPanel.tsx");
 test("App 把当前可见 tabs 与插件页签透传给 Rust show_pet_bubble", () => {
   assert.match(app, /const bubbleMetaRef = useRef\(\{/);
   assert.match(app, /bubbleDurationMs: settings\.bubbleDurationMs,\s*activeTodoTitle,\s*page,\s*pageLabel,\s*tabs,/);
-  assert.match(app, /bubbleMetaRef\.current = \{ \.\.\.bubbleMetaRef\.current, bubbleDurationMs: settings\.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs \};/);
-  assert.match(app, /availablePages: meta\.tabs\.map\(\(tab\) => tab\.id\)/);
+  assert.match(app, /bubbleMetaRef\.current = \{ \.\.\.bubbleMetaRef\.current, bubbleDurationMs: settings\.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs, pages: bubblePages \};/);
+  assert.match(app, /const bubblePages = bubbleAvailablePages\(tabs, pluginCatalog\.plugins, pluginCatalog\.disabledIds\);/);
+  assert.match(app, /availablePages: meta\.pages/);
   assert.match(app, /pluginPages: meta\.tabs\.filter\(\(tab\) => tab\.kind === "plugin"\)\.map\(\(tab\) => \(\{ id: tab\.id, label: tab\.label \}\)\)/);
 });
 
@@ -66,10 +67,10 @@ test("PetBubble 按 availablePages 过滤内置页，未传字段时保持旧口
   assert.ok(assistantMenu > 0 && assistantOpen > assistantMenu, "assistant 菜单必须带可见性守卫");
 });
 
-test("PetBubble 动态渲染可见插件按钮，视频页签去重且保留未入 Tab 的独立窗口入口", () => {
-  assert.match(petBubble, /const VIDEO_TAB_ID = "plugin:video-automation"/);
-  assert.match(petBubble, /const videoTabVisible = pluginPages\.some\(\(link\) => link\.id === VIDEO_TAB_ID\)/);
-  assert.match(petBubble, /\{!videoTabVisible && \(/);
+test("PetBubble 动态渲染可见插件按钮，视频兜底入口遵守 P1-8 安装/停用态", () => {
+  assert.match(petBubble, /import \{ bubbleShowsVideoLink \} from "\.\/petBubblePages\.ts"/);
+  assert.match(petBubble, /const showVideoLink = bubbleShowsVideoLink\(payload\?\.availablePages, pluginPages\)/);
+  assert.match(petBubble, /\{showVideoLink && \(/);
   assert.match(petBubble, /void invoke\("open_plugin_window", \{ id: "video-automation" \}\)/);
   assert.match(petBubble, /\{pluginPages\.map\(\(link\) => \(/);
   assert.match(petBubble, /onClick=\{\(\) => openPage\(link\.id\)\}/);
@@ -79,7 +80,8 @@ test("PetBubble 动态渲染可见插件按钮，视频页签去重且保留未�
 test("主窗口 fallback 快捷入口同样只消费当前 tabs，不额外硬编码隐藏页", () => {
   assert.match(app, /tabs\.filter\(\(tab\) => tab\.id !== "plugins"\)\.map\(\(tab\) =>/);
   assert.equal(app.includes('onOpenPage("qq")'), false, "fallback 不应再硬编码消息页");
-  assert.match(app, /!tabs\.some\(\(tab\) => tab\.id === "plugin:video-automation"\)/);
+  // P1-8：视频兜底入口改为「已安装且未停用」才渲染，不再假定插件永远可打开。
+  assert.match(app, /showVideoWindowLink\(tabs, pluginCatalog\.plugins, pluginCatalog\.disabledIds\)/);
   assert.match(app, /open_plugin_window", \{ id: "video-automation" \}/);
 });
 
