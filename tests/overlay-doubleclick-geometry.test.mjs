@@ -114,8 +114,11 @@ test("点击让小狗睡觉直接缩边：Rust 跳过缩边不变量拉回与越
   assert.match(ensureBody, /if read_window_state\(\)\.is_tucked \{\s*return;\s*\}/);
 
   // 前端: sleeping 直接缩边、禁止普通气泡强醒、切掉非闲置态限制
+  // T-34 起「手动缩边不弹普通气泡」的门控迁到 petBubbleQueue：App 只同步 manualTucked。
+  const queue = read("src/petBubbleQueue.ts");
   assert.match(app, /directTuckRef\.current = true;[\s\S]{0,160}tuckIsland\("manual"\)/);
   assert.match(app, /manualSleepGraceUntilRef\.current/);
-  assert.match(app, /if \(isTucked && tuckReasonsRef\.current\.manual && !force\)/);
+  assert.match(app, /bubbleQueue\.setContext\(\{ mode, tucked: isTucked, manualTucked, bubbleOn: settings\.bubbleOn, tauri: isTauri\(\) \}\)/);
+  assert.match(queue, /this\.ctx\.tucked && this\.ctx\.manualTucked && !item\.force/);
   assert.match(app, /const showingTuckedGif = restingAsleep \|\| isTucked;/);
 });

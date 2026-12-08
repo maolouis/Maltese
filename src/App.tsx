@@ -62,6 +62,7 @@ import { latestMessagePreview, type MessageSource } from "./messagePreview";
 import { dropLegacyWechatReadContent } from "./messagePrivacy";
 import { shouldSkipProactiveForChat } from "./chatGuard";
 import { MINIMIZE_BLUR_SETTLE_MS, shouldCollapseOnBlur } from "./islandMinimizeGuard";
+import { runNativeIslandReset, shouldResetOnLockCornerChange } from "./islandReset";
 import { previewPetLinkage } from "./petLinkPreview";
 import { applyFontVariables } from "./fontSettings";
 import { SystemFontSelect } from "./SystemFontSelect";
@@ -132,7 +133,12 @@ import { useFullscreenAvoid, useTodoRotation } from "./useIslandAutomation";
 import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, SliderControl, ToggleControl } from "./uiControls";
-import { loadLocalChatConfig } from "./localChat";
+import { loadLocalChatConfig, markChatDefaultDecision, resetLocalChatConfig } from "./localChat";
+import { useWarmDoubaoCliStatus } from "./doubaoCliStatus";
+import { ResetSettingsButton } from "./ResetSettingsConfirm";
+import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
+import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
+import { useOrcaPluginBubbleSettings } from "./orcaPluginBubbleSettings";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
@@ -179,8 +185,21 @@ import { getCollapsedTextUnits, getTodoTitleLineCount } from "./utils/text";
 import { formatTodoElapsed, getTodoElapsedMs } from "./todoTimer";
 import { DiaryTimeline, type DiaryEvent } from "./DiaryTimeline";
 import { ClipboardHistoryPanel } from "./ClipboardHistoryPanel";
-import { VideoPage } from "./VideoPage";
-import { AgentConsole } from "./AgentConsole";
+import { IslandTabBar } from "./IslandTabBar";
+import { PluginTabPage } from "./PluginTabPage";
+import { PluginsPanel } from "./PluginsPanel";
+import { usePluginCatalog, refreshPluginCatalog } from "./pluginCatalog";
+import { bubbleAvailablePages, showVideoWindowLink } from "./petBubblePages.ts";
+import {
+  buildTabs,
+  initialPageFromPreferences,
+  resolveFallbackTab,
+  setLastPage,
+  shouldResetPage,
+  useTabPreferences,
+  PLUGIN_TAB_PREFIX,
+  type TabDescriptor,
+} from "./tabPreferences";
 import { AssistantPanel } from "./AssistantPanel";
 import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
@@ -217,6 +236,10 @@ type PetOverlay = {
   image?: string;
   todoTitle?: string;
   bubbleKind?: "pet" | "system";
+  action?: {
+    kind: string;
+    payload?: Record<string, unknown>;
+  };
 };
 
 type IslandPage =
@@ -227,9 +250,9 @@ type IslandPage =
   | "qq"
   | "assistant"
   | "chat"
-  | "video"
-  | "agent"
-  | "onboarding";
+  | "plugins"
+  | "onboarding"
+  | `plugin:${string}`;
 type PetAction = Exclude<PetState, "idle" | "listening" | "working" | "attention">;
 type TodoPageMode = "today" | "daily" | "archive" | "review";
 type ArchiveLayout = "cards" | "timeline";
@@ -473,6 +496,7 @@ type IslandShellProps = {
   onOpenMessages: (source: MessageSource) => void;
   mode: IslandMode;
   page: IslandPage;
+  tabs: TabDescriptor[];
   appearanceMode: AppearanceMode;
   nativeGlassState: NativeGlassState;
   isTucked: boolean;
@@ -1124,6 +1148,8 @@ function getTodoVisualRows(todoList: TodoItem[]) {
 }
 
 function loadSettings(): IslandSettings {
+  // T-43：必须在保存外观设置之前判定「新装/老用户」，新装默认豆包 CLI。
+  markChatDefaultDecision();
   const stored = window.localStorage.getItem(STORAGE_KEY);
 
   if (!stored) {
@@ -1455,6 +1481,7 @@ export function IslandShell({
   onOpenMessages,
   mode,
   page,
+  tabs,
   appearanceMode,
   nativeGlassState,
   isTucked,
@@ -1500,6 +1527,11 @@ export function IslandShell({
   children,
 }: IslandShellProps) {
   const t = useTranslation();
+  const pluginCatalog = usePluginCatalog();
+  // 插件页签的标题来自动态插件名，不再只认 PAGE_LABELS 里的内置页。
+  const pageLabel = tabs.find((tab) => tab.id === page)?.label
+    ?? PAGE_LABELS[page]
+    ?? "当前标签";
   const glassFrameRef = useRef<number | null>(null);
   // 设置窗口打不开时的中文提示：只在顶部「设置」入口失败时出现，几秒后自动消失。
   const [settingsWindowError, setSettingsWindowError] = useState("");
@@ -1570,34 +1602,15 @@ export function IslandShell({
   } | null>(null);
   const isExpanded = mode === "expanded";
 
-  // 方向键切换顶部标签：上下左右都按顺序前后翻一页（输入框里不拦截）。
-  useEffect(() => {
-    if (!isExpanded) {
-      return;
-    }
-    const order: IslandPage[] = ["todo", "music", "clipboard", "assistant", "chat", "video", "agent"];
-    const handler = (event: KeyboardEvent) => {
-      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
-        return;
-      }
-      if (event.ctrlKey || event.altKey || event.metaKey) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target?.closest("input, textarea, select, [contenteditable='true']")
-      ) {
-        return;
-      }
-      event.preventDefault();
-      const index = order.indexOf(page);
-      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
-      const from = index === -1 ? 0 : index;
-      onPageChange(order[(from + step + order.length) % order.length]);
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [isExpanded, onPageChange, page]);
+  const openSettingsFromHeader = () => {
+    setSettingsWindowError("");
+    void invoke("open_settings_window", { source: "island-header" }).catch((error) => {
+      console.error("open_settings_window failed", error);
+      setSettingsWindowError(`设置窗口打不开：${getErrorMessage(error)}`);
+      onPageChange("layout");
+    });
+  };
+
   const [isPreparing, setIsPreparing] = useState(isTauri);
   const qqPreview = qqNotifications.preview;
   const qqNotificationCount = qqNotifications.snapshot.items.length;
@@ -2086,7 +2099,6 @@ export function IslandShell({
             role="button"
             tabIndex={0}
             aria-label={collapsedLabel}
-            title="单击切换下一张表情，双击打开互动面板，按住左键拖动换位置"
             data-pet-hit-box={`${petHitBox.x},${petHitBox.y},${petHitBox.w},${petHitBox.h}`}
           >
             <span className="maltese-pet__stage">
@@ -2253,13 +2265,12 @@ export function IslandShell({
                     )}
                   </div>
                   <div className="pet-bubble-panel__links" aria-label="快捷操作">
-                    <button type="button" onClick={() => onOpenPage("todo")}>待办</button>
-                    <button type="button" onClick={() => onOpenPage("music")}>音乐</button>
-                    <button type="button" onClick={() => onOpenPage("clipboard")}>剪贴板</button>
-                    <button type="button" onClick={() => onOpenPage("chat")}>聊天</button>
-                    <button type="button" onClick={() => onOpenPage("video")}>看视频</button>
-                    <button type="button" onClick={() => onOpenPage("qq")}>消息</button>
-                    <button type="button" onClick={() => onOpenPage("assistant")}>快捷</button>
+                    {tabs.filter((tab) => tab.id !== "plugins").map((tab) => (
+                      <button key={tab.id} type="button" onClick={() => onOpenPage(tab.id)}>{tab.label}</button>
+                    ))}
+                    {showVideoWindowLink(tabs, pluginCatalog.plugins, pluginCatalog.disabledIds) && (
+                      <button type="button" onClick={() => { void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined); onOverlayClose(); }}>看视频</button>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2270,7 +2281,7 @@ export function IslandShell({
                       onOverlayClose();
                     }}
                   >
-                    📌 固定「{PAGE_LABELS[page] ?? "当前标签"}」到桌面
+                    📌 固定「{pageLabel}」到桌面
                   </button>
                   <button
                     type="button"
@@ -2305,102 +2316,13 @@ export function IslandShell({
               {showTitle && <span>Maltese</span>}
             </div>
 
-            <nav className="island__tabs" aria-label="Maltese 功能切换">
-              <button
-                className={`island-tab ${
-                  page === "todo" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.todoList}
-                aria-label={t.island.todoList}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("todo");
-                }}
-              >待办</button>
-              <button
-                className={`island-tab ${
-                  page === "music" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.music}
-                aria-label={t.island.music}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("music");
-                }}
-              >音乐</button>
-              <button
-                className={`island-tab ${
-                  page === "clipboard" ? "dot-button--active" : ""
-                }`}
-                type="button"
-                title={t.island.clipboardHistory}
-                aria-label={t.island.clipboardHistory}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("clipboard");
-                }}
-              >剪贴板</button>
-              <button
-                className={`island-tab ${page === "assistant" ? "dot-button--active" : ""}`}
-                type="button"
-                title="Maltese 快捷面板"
-                aria-label="Maltese 快捷面板"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("assistant");
-                }}
-              >快捷入口</button>
-              <button
-                className={`island-tab ${page === "chat" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.chat.title}
-                aria-label={t.island.chat}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("chat");
-                }}
-              >{t.island.chat}</button>
-              <button
-                className={`island-tab ${page === "video" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.island.plugins}
-                aria-label={t.island.plugins}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("video");
-                }}
-              >{t.island.plugins}</button>
-              <button
-                className={`island-tab ${page === "agent" ? "dot-button--active" : ""}`}
-                type="button"
-                title={t.agentHub.title}
-                aria-label={t.island.agentConsole}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onPageChange("agent");
-                }}
-              >{t.island.agentConsole}</button>
-              <button
-                className="island-tab"
-                type="button"
-                title={t.island.layoutEditor}
-                aria-label={t.island.layoutEditor}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  // 恢复旧版行为：顶部「设置」直接打开浅色的独立设置窗口，
-                  // 不再切到岛内深色设置页；只有窗口打不开时才退回岛内页面。
-                  setSettingsWindowError("");
-                  void invoke("open_settings_window", { source: "island-header" })
-                    .catch((error) => {
-                      console.error("open_settings_window failed", error);
-                      setSettingsWindowError(`设置窗口打不开：${getErrorMessage(error)}`);
-                      onPageChange("layout");
-                    });
-                }}
-              >设置</button>
-            </nav>
+            <IslandTabBar
+              tabs={tabs}
+              page={page}
+              expanded={isExpanded}
+              onPageChange={onPageChange}
+              onOpenSettings={openSettingsFromHeader}
+            />
 
             <button
               className="island__collapse-target"
@@ -2421,7 +2343,7 @@ export function IslandShell({
               <button
                 className="icon-button island-pin-button"
                 type="button"
-                title={`把「${PAGE_LABELS[page] ?? "当前标签"}」固定到桌面`}
+                title={`把「${pageLabel}」固定到桌面`}
                 aria-label="固定当前标签到桌面"
                 onClick={(event) => {
                   event.stopPropagation();
@@ -2638,15 +2560,7 @@ function LayoutEditor({
           >
             独立设置窗口
           </button>
-          <button
-            className="reset-button"
-            type="button"
-            title={t.settings.reset}
-            aria-label={t.settings.reset}
-            onClick={onReset}
-          >
-            <RefreshCcw size={15} strokeWidth={2.2} />
-          </button>
+          <ResetSettingsButton title={t.settings.reset} onReset={onReset} />
         </div>
       </div>
       {openSettingsError && (
@@ -4596,10 +4510,6 @@ function formatMediaTime(ms: number) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-
-
-
-
 function IslandApp({
   locale,
   onLocaleChange,
@@ -4608,6 +4518,22 @@ function IslandApp({
   onLocaleChange: (locale: LocaleCode) => void;
 }) {
   const t = useTranslation();
+  const orcaBubbleSettings = useOrcaPluginBubbleSettings();
+  const pluginCatalog = usePluginCatalog();
+  const tabPreferences = useTabPreferences();
+  const tabs = useMemo(() => buildTabs({
+    builtinLabels: {
+      todo: t.island.todoList,
+      music: t.island.music,
+      clipboard: t.island.clipboardHistory,
+      assistant: t.island.shortcuts,
+      chat: t.island.chat,
+      plugins: t.island.plugins,
+    },
+    plugins: pluginCatalog.plugins,
+    disabledIds: pluginCatalog.disabledIds,
+    preferences: tabPreferences,
+  }), [t, pluginCatalog.plugins, pluginCatalog.disabledIds, tabPreferences]);
   useVideoDelivery();
   const proactiveCharacter = usePetCharacter();
   const petCharacter = usePetCharacter();
@@ -4626,9 +4552,20 @@ function IslandApp({
   const [reducedMotion, setReducedMotion] = useState(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
-  const [page, setPage] = useState<IslandPage>(() =>
-    isTauri() && !isOnboardingDone() ? "onboarding" : "todo",
-  );
+  const [page, setPage] = useState<IslandPage>(() => {
+    if (isTauri() && !isOnboardingDone()) return "onboarding";
+    return (initialPageFromPreferences(tabPreferences) as IslandPage | null) ?? "todo";
+  });
+  useEffect(() => {
+    void refreshPluginCatalog();
+  }, []);
+  useEffect(() => {
+    if (!shouldResetPage(page, tabs, { catalogLoaded: pluginCatalog.loaded })) return;
+    setPage(resolveFallbackTab(tabs) as IslandPage);
+  }, [page, tabs, pluginCatalog.loaded]);
+  useEffect(() => {
+    if (tabs.some((tab) => tab.id === page)) setLastPage(page);
+  }, [page, tabs]);
   const openOnboardingGuide = useCallback(() => {
     onboardingOpenRef.current = true;
     setOnboardingOpen(true);
@@ -4754,6 +4691,7 @@ function IslandApp({
     expiresAt: number;
   } | null>(null);
   const [settings, setSettings] = useState<IslandSettings>(loadSettings);
+  useWarmDoubaoCliStatus();
 
   // 字体：settings 变化时写入 CSS 变量（界面 / 桌宠两套）。
   useEffect(() => {
@@ -5344,39 +5282,6 @@ function IslandApp({
     });
   }, [isPositionDetached]);
 
-  const resetIslandPosition = useCallback(async () => {
-    try {
-      const nextSettings = { ...settings, marginY: DEFAULT_SETTINGS.marginY };
-      await syncNativeLayout(nextSettings);
-      islandPositionRef.current = null;
-      window.localStorage.removeItem(ISLAND_POSITION_STORAGE_KEY);
-      if (settings.lockCorner) {
-        await invoke("lock_island_corner", { corner: settings.lockCorner });
-        setIsPositionDetached(true);
-      } else {
-        await invoke("reset_island_position");
-        setIsPositionDetached(false);
-      }
-      setSettings(nextSettings);
-    } catch (error) {
-      console.error("Failed to reset island position", error);
-    }
-  }, [settings, syncNativeLayout]);
-
-  const previousLockCorner = useRef<PetLockCorner | null>(null);
-  useEffect(() => {
-    const previous = previousLockCorner.current;
-    previousLockCorner.current = settings.lockCorner;
-    if (previous === settings.lockCorner) {
-      return;
-    }
-    // 首次加载时只有选了四角才需要重新落位；默认底部居中要保留用户拖过的位置。
-    if (previous === null && !settings.lockCorner) {
-      return;
-    }
-    void resetIslandPosition();
-  }, [resetIslandPosition, settings.lockCorner]);
-
   type TuckReason = "sleep" | "fullscreen" | "manual";
   const tuckReasonsRef = useRef<Record<TuckReason, boolean>>({
     sleep: false,
@@ -5384,22 +5289,55 @@ function IslandApp({
     manual: false,
   });
   // 手动点「让小狗睡觉」时立即无动画直接缩边，并留 1.5s 鼠标移入宽限防止刚点完就误唤醒。
-  const directTuckRef = useRef(false);
+  const directTuckRef = useRef(false); const directExpandRef = useRef(false);
   const manualSleepGraceUntilRef = useRef(0);
+  // 手动缩边的响应式镜像：气泡队列要靠它区分「用户主动让狗睡觉」和自动缩边。
+  const [manualTucked, setManualTucked] = useState(false);
 
-  const setIslandMode = useCallback((nextMode: IslandMode) => {
+  const clearTuckState = useCallback(() => {
     tuckReasonsRef.current = { sleep: false, fullscreen: false, manual: false };
     manualSleepGraceUntilRef.current = 0;
     directTuckRef.current = false;
-    setMode(nextMode);
+    setManualTucked(false);
     setIsTucked(false);
   }, []);
+
+  const resetIslandPosition = useCallback(async () => {
+    try {
+      clearTuckState();
+      await runNativeIslandReset({
+        invoke,
+        lockCorner: settings.lockCorner,
+        marginY: settings.marginY,
+        defaultMarginY: DEFAULT_SETTINGS.marginY,
+        syncNativeLayout: () => syncNativeLayout({ ...settings, marginY: DEFAULT_SETTINGS.marginY }),
+        clearStoredPosition: () => { islandPositionRef.current = null; window.localStorage.removeItem(ISLAND_POSITION_STORAGE_KEY); },
+      });
+      setIsPositionDetached(false);
+      setSettings((current) => current.marginY === DEFAULT_SETTINGS.marginY ? current : { ...current, marginY: DEFAULT_SETTINGS.marginY });
+    } catch (error) {
+      console.error("Failed to reset island position", error);
+    }
+  }, [clearTuckState, settings, syncNativeLayout]);
+
+  const previousLockCorner = useRef<PetLockCorner | null>(null);
+  useEffect(() => {
+    const previous = previousLockCorner.current;
+    previousLockCorner.current = settings.lockCorner;
+    if (shouldResetOnLockCornerChange(previous, settings.lockCorner)) void resetIslandPosition();
+  }, [resetIslandPosition, settings.lockCorner]);
+
+  const setIslandMode = useCallback((nextMode: IslandMode) => {
+    clearTuckState();
+    setMode(nextMode);
+  }, [clearTuckState]);
 
   const tuckIsland = useCallback((reason: TuckReason = "manual") => {
     // 这里不能走 setIslandMode：它会清空原因栈，导致“睡眠中进入全屏”后
     // 睡眠原因丢失，醒来时无法恢复。
     setMode("collapsed");
     tuckReasonsRef.current[reason] = true;
+    setManualTucked(tuckReasonsRef.current.manual);
     setIsTucked(true);
   }, []);
 
@@ -5410,6 +5348,7 @@ function IslandApp({
       tuckReasonsRef.current.fullscreen = false;
     }
     const reasons = tuckReasonsRef.current;
+    setManualTucked(reasons.manual);
     if (!reasons.sleep && !reasons.fullscreen && !reasons.manual) {
       manualSleepGraceUntilRef.current = 0;
       setIsTucked(false);
@@ -5458,18 +5397,19 @@ function IslandApp({
   const pageOpenMaskRef = useRef<number | null>(null);
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
+  const pageLabel = tabs.find((tab) => tab.id === page)?.label ?? PAGE_LABELS[page] ?? "当前标签";
+  const bubblePages = bubbleAvailablePages(tabs, pluginCatalog.plugins, pluginCatalog.disabledIds);
   const bubbleMetaRef = useRef({
     bubbleDurationMs: settings.bubbleDurationMs,
     activeTodoTitle,
     page,
+    pageLabel,
+    tabs,
+    pages: bubblePages,
   });
-  bubbleMetaRef.current = {
-    bubbleDurationMs: settings.bubbleDurationMs,
-    activeTodoTitle,
-    page,
-  };
+  bubbleMetaRef.current = { ...bubbleMetaRef.current, bubbleDurationMs: settings.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs, pages: bubblePages };
 
-  const applyPetOverlay = useCallback((next: PetOverlay | null) => {
+  const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
     const current = petOverlayRef.current;
     overlayGenerationRef.current = Math.max(Date.now(), overlayGenerationRef.current + 1);
     const generation = overlayGenerationRef.current;
@@ -5485,11 +5425,15 @@ function IslandApp({
           mode: next.mode,
           title: next.title ?? null,
           body: next.body ?? null,
-          ttlMs: next.mode === "cloud" ? meta.bubbleDurationMs : null,
+          ttlMs: nativeBubbleTtl(next.mode, ttlMs, meta.bubbleDurationMs),
           image: next.image ?? null,
           bubbleKind: next.bubbleKind ?? null,
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
+          currentPageLabel: meta.pageLabel,
+          availablePages: meta.pages,
+          pluginPages: meta.tabs.filter((tab) => tab.kind === "plugin").map((tab) => ({ id: tab.id, label: tab.label })),
+          action: next.action ?? null,
         }).catch(() => undefined);
       } else {
         void invoke("hide_pet_bubble").catch(() => undefined);
@@ -5524,8 +5468,27 @@ function IslandApp({
     setOverlayPlacement(null);
   }, []);
 
+  // T-34：云朵气泡统一走串行队列；TTL / 排队 / 门控 / 诊断日志都收口在 petBubbleQueue。
+  const bubbleQueueRef = useRef<ReturnType<typeof createPetBubbleQueue> | null>(null);
+  if (!bubbleQueueRef.current) {
+    bubbleQueueRef.current = createPetBubbleQueue({
+      show: (item) => {
+        if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action }, item.remainingMs ?? item.ttlMs);
+      },
+      hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
+      reveal: revealIsland,
+      wake: () => { void invoke("show_island_no_focus").catch(() => undefined); },
+      log: (entry) => { console.debug("[cloud-bubble]", entry); try { window.localStorage.setItem("maltese-cloud-bubble-debug", JSON.stringify(entry)); } catch { /* 忽略 */ } },
+      defaultTtlMs: () => bubbleMetaRef.current.bubbleDurationMs,
+    });
+  }
+  const bubbleQueue = bubbleQueueRef.current;
+
   // 从气泡/快捷入口切到展开页时，收起独立气泡窗，让主窗口平滑展开。
   const clearPetOverlayForPage = useCallback(() => {
+    // 面板打开：云朵气泡交给队列判定回队/消费，绝不静默丢掉还没看完的内容。
+    if (petOverlayRef.current?.mode === "cloud") bubbleQueue.suspend("page-open");
     if (overlayHideTimerRef.current !== null) {
       window.clearTimeout(overlayHideTimerRef.current);
       overlayHideTimerRef.current = null;
@@ -5538,7 +5501,7 @@ function IslandApp({
     if (isTauri()) {
       void invoke("hide_pet_bubble").catch(() => undefined);
     }
-  }, []);
+  }, [bubbleQueue]);
 
   const hidePetOverlay = useCallback(() => {
     if (overlayHideTimerRef.current !== null) {
@@ -5550,11 +5513,16 @@ function IslandApp({
     if (!petOverlayRef.current) {
       return;
     }
+    if (petOverlayRef.current.mode === "cloud") return void bubbleQueue.dismiss("overlay-hide");
     applyPetOverlay(null);
-  }, [applyPetOverlay]);
+  }, [applyPetOverlay, bubbleQueue]);
 
   const showPetHoverBubble = useCallback(() => {
     if (!isTauri() || mode !== "collapsed") {
+      return;
+    }
+    // 云朵气泡正在展示时不抢占：悬停面板等它播完再来，避免聊天回复被覆盖。
+    if (bubbleQueue.snapshot().currentId !== null) {
       return;
     }
     if (isTucked) {
@@ -5565,7 +5533,7 @@ function IslandApp({
       overlayHideTimerRef.current = null;
     }
     applyPetOverlay({ mode: "hover", todoTitle: activeTodoTitle ?? undefined });
-  }, [activeTodoTitle, applyPetOverlay, isTucked, mode, revealIsland]);
+  }, [activeTodoTitle, applyPetOverlay, bubbleQueue, isTucked, mode, revealIsland]);
 
   // 气泡已经打开时切换“开始”的待办，文字同步更新，不重新放大窗口。
   useEffect(() => {
@@ -5597,18 +5565,16 @@ function IslandApp({
     }, 420);
   }, [hidePetOverlay]);
 
-  // 展开面板或缩边时收起浮层，避免主窗口维持放大的尺寸。
+  // 气泡门控与队列同步；面板打开/缩边时由队列把没看完的气泡回队，而不是直接丢掉。
   useEffect(() => {
-    if (mode !== "collapsed" && petOverlayRef.current) {
-      hidePetOverlay();
-    }
-  }, [hidePetOverlay, mode]);
+    bubbleQueue.setContext({ mode, tucked: isTucked, manualTucked, bubbleOn: settings.bubbleOn, tauri: isTauri() });
+  }, [bubbleQueue, isTucked, manualTucked, mode, settings.bubbleOn]);
 
   useEffect(() => {
-    if (isTucked && petOverlayRef.current) {
-      hidePetOverlay();
-    }
-  }, [hidePetOverlay, isTucked]);
+    if ((mode !== "collapsed" || isTucked) && petOverlayRef.current?.mode === "hover") hidePetOverlay();
+  }, [hidePetOverlay, isTucked, mode]);
+
+  useEffect(() => () => bubbleQueue.dispose(), [bubbleQueue]);
 
   const markOverlayEnter = useCallback(() => {
     overlayHoveredRef.current = true;
@@ -5623,49 +5589,13 @@ function IslandApp({
     scheduleBubbleHide();
   }, [scheduleBubbleHide]);
 
-  // 统一的云朵气泡出口：收起态才浮出；被自动缩边（tucked）时先悄悄把小狗露出来。
-  const showCloudBubble = useCallback((title: string, body: string, image?: string, bubbleKind: "pet" | "system" = "system", force = false) => {
-    console.debug("[cloud-bubble]", { title, mode, bubbleOn: settings.bubbleOn, force });
-    // 取证：记录 showCloudBubble 被调用/被拦截时五个关键值。
-    try {
-      window.localStorage.setItem(
-        "maltese-cloud-bubble-debug",
-        JSON.stringify({
-          at: Date.now(),
-          title,
-          mode,
-          isTucked,
-          bubbleOn: settings.bubbleOn,
-          force,
-          blocked: !isTauri() || mode !== "collapsed" || (!force && !settings.bubbleOn),
-        }),
-      );
-    } catch {
-      // 忽略
-    }
-    if (!isTauri() || mode !== "collapsed" || (!force && !settings.bubbleOn)) {
-      console.debug("[cloud-bubble] skip", { mode, bubbleOn: settings.bubbleOn, force });
-      return;
-    }
-    // 用户手动让小狗睡觉缩边时，普通气泡不吵醒小狗；仅强制提示（如评论结果）例外。
-    if (isTucked && tuckReasonsRef.current.manual && !force) {
-      return;
-    }
-    if (isTucked) {
-      revealIsland();
-    }
-    void invoke("show_island_no_focus").catch(() => undefined);
-    applyPetOverlay({ mode: "cloud", title, body, image, bubbleKind });
-    if (overlayHideTimerRef.current !== null) {
-      window.clearTimeout(overlayHideTimerRef.current);
-    }
-    overlayHideTimerRef.current = window.setTimeout(() => {
-      hidePetOverlay();
-    }, settings.bubbleDurationMs);
-  }, [applyPetOverlay, hidePetOverlay, isTucked, mode, revealIsland, settings.bubbleDurationMs, settings.bubbleOn]);
+  // 统一的云朵气泡出口：串行队列负责排队、门控与 TTL；这里只传业务字段。
+  const showCloudBubble = useCallback((title: string, body: string, image?: string, bubbleKind: "pet" | "system" = "system", force = false, source = "cloud") => {
+    bubbleQueue.enqueue({ title, body, image, bubbleKind, force, source, trigger: "showCloudBubble", priority: force ? "high" : "normal" });
+  }, [bubbleQueue]);
 
   const showPetSpeech = useCallback(
-    (body: string, image?: string) => showCloudBubble("", body, image, "pet"),
+    (body: string, image?: string) => showCloudBubble("", body, image, "pet", false, "pet-speech"),
     [showCloudBubble],
   );
 
@@ -5697,8 +5627,6 @@ function IslandApp({
   const lastProactiveChatAt = useRef(0);
   const modeRef = useRef(mode);
   modeRef.current = mode;
-  /** 展开态收到的评论气泡先暂存，等岛收起后再显示（点自检时面板必然是展开的）。 */
-  const pendingCommentBubbleRef = useRef<{ title: string; text: string } | null>(null);
   const mediaRef = useRef(mediaState);
   mediaRef.current = mediaState;
   // 状态模式用：上一次的情境、情境开始时间、上次说过的情境。
@@ -5854,6 +5782,8 @@ function IslandApp({
       // 流式生成：一有开头就把气泡弹出来，边生成边更新正文。
       // 之前是等整句生成完才弹，本机大模型要好几秒，看起来就是「回话后很久才冒出气泡」。
       const onFirstTextRef = { fired: false };
+      // T-34：整轮回复共用一个 streamId；重试也复用它，最终文本才能落回首次弹出的那条气泡。
+      const proactiveStreamRef = { id: `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}` };
       const askOnce = async (extra: string, silent = false) => {
         const prompt = buildProactivePrompt(observe, avoid, angle) + extra;
         const config = loadLocalChatConfig();
@@ -5861,7 +5791,7 @@ function IslandApp({
           if (!config.model) {
             throw new Error("本地模型还没配置：到聊天设置里填模型名，或切回 DSH / 豆包；主动聊天不会静默换后端。");
           }
-          const requestId = `proactive-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          const requestId = proactiveStreamRef.id;
           let streamed = "";
           // 先把监听装好，保证第一个字就能拿到。
           const unlisten = await listen<{ requestId: string; kind: string; text: string }>(
@@ -5873,15 +5803,15 @@ function IslandApp({
               if (silent) return;
               // 够 6 个字就先把气泡弹出来（标题按场景），后面继续补全。
               if (!onFirstTextRef.fired && streamed.trim().length >= 6) {
-                onFirstTextRef.fired = true;
-                const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
-                showPetSpeech(partial);
-              } else if (onFirstTextRef.fired) {
                 const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
                 if (partial) {
-                  // 同一个 mode 只更新 DOM，不会反复调整窗口。
-                  applyPetOverlay({ mode: "cloud", title: "", body: partial, bubbleKind: "pet" });
+                  onFirstTextRef.fired = true;
+                  bubbleQueue.streamDelta(requestId, partial, { trigger: "chat-stream-first", source: "proactive-chat", bubbleKind: "pet" });
                 }
+              } else if (onFirstTextRef.fired) {
+                const partial = parsePetReply(streamed.trim().replace(/^["「『]/, "")).text;
+                // 同一 streamId 原地更新一条气泡，delta 不单独入队。
+                if (partial) bubbleQueue.streamDelta(requestId, partial, { trigger: "chat-stream-delta", source: "proactive-chat", bubbleKind: "pet" });
               }
             },
           );
@@ -5940,7 +5870,7 @@ function IslandApp({
       let replyEmotion: PetEmotion | undefined;
       let replyInteraction: PetInteractionKind | undefined;
       try {
-        // 本地模型没启动时先拉起 Strata，否则会一路退化成模板台词。
+        // 本地模型没就绪时先确认一次，否则会一路退化成模板台词。
         const config = loadLocalChatConfig();
         if (config.backend === "local" && config.model) {
           const readyAt = Number(window.localStorage.getItem("maltese-local-model-ready") || 0);
@@ -5993,22 +5923,11 @@ function IslandApp({
       replyInteraction ??= interactionFromEmotion(replyEmotion);
       startPetInteraction(replyInteraction, replyEmotion);
       rememberProactiveLine(line, { kind: observe.kind, angle });
+      // 最终文本落回同一条流式气泡；即使首个 delta 没弹过或面板打开，也先入队等门控放行。
+      bubbleQueue.streamEnd(proactiveStreamRef.id || `proactive-${Date.now()}`, line, { trigger: "chat-stream-final", source: "proactive-chat", bubbleKind: "pet" });
       // 模型调用可能花几秒，弹之前再确认一次仍在挂机；没弹出去就不该占用额度。
       if (modeRef.current !== "collapsed") return;
       recordSpeakTime(Date.now());
-      if (onFirstTextRef.fired) {
-        // 气泡已经在流式阶段弹出来了，这里只把正文补成最终版本（不重复弹窗）。
-        applyPetOverlay({ mode: "cloud", title: "", body: line, bubbleKind: "pet" });
-        appendChat(line);
-        try {
-          window.localStorage.setItem("maltese-proactive-last", String(Date.now()));
-          window.dispatchEvent(new Event("maltese-proactive-chat-done"));
-        } catch {
-          // 忽略
-        }
-        return;
-      }
-      showPetSpeech(line);
       appendChat(line);
       try {
         window.localStorage.setItem("maltese-proactive-last", String(Date.now()));
@@ -6115,20 +6034,20 @@ function IslandApp({
     }
     const candidate =
       (qqMail.preview
-        ? { title: qqMail.preview.sender, body: qqMail.preview.subject, at: qqMail.previewReceivedAt ?? 0 }
+        ? { title: qqMail.preview.sender, body: qqMail.preview.subject, at: qqMail.previewReceivedAt ?? 0, source: "qq-mail" }
         : null) ??
       (qqNotifications.preview
-        ? { title: t.messages.qqNotifications, body: t.messages.newNotification, at: qqNotifications.previewReceivedAt ?? 0 }
+        ? { title: t.messages.qqNotifications, body: t.messages.newNotification, at: qqNotifications.previewReceivedAt ?? 0, source: "qq-notification" }
         : null) ??
       (wechatReminders.previewReceivedAt
-        ? { title: t.messages.wechat, body: t.messages.newReminder, at: wechatReminders.previewReceivedAt }
+        ? { title: t.messages.wechat, body: t.messages.newReminder, at: wechatReminders.previewReceivedAt, source: "wechat-reminder" }
         : null);
     if (!candidate || candidate.at <= lastCloudAtRef.current) {
       return;
     }
     lastCloudAtRef.current = candidate.at;
     startPetInteraction("duo-wave", "curious");
-    showCloudBubble(candidate.title, candidate.body);
+    showCloudBubble(candidate.title, candidate.body, undefined, "system", false, candidate.source);
   }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startPetInteraction, wechatReminders.previewReceivedAt]);
 
   // 正在播放的曲目切换 → 云朵气泡（带一点情感互动）
@@ -6181,6 +6100,9 @@ function IslandApp({
           ? "已复制一张图片"
           : "已复制新内容",
       image,
+      "system",
+      false,
+      "clipboard",
     );
   }, [clipboardHistory.items, settings.clipboardBubble, settings.proactiveBubbles, showCloudBubble]);
 
@@ -6397,6 +6319,7 @@ function IslandApp({
         pageOpenMaskRef.current = null;
         document.documentElement.classList.remove("maltese-page-opening");
       }, 320);
+      directExpandRef.current = true;
     }
     setPage(nextPage);
     setMode("expanded");
@@ -6408,6 +6331,12 @@ function IslandApp({
       }, 60);
     }
   }, [clearPetOverlayForPage, mode]);
+
+  // T-15：Orca 关注消息接入气泡队列（实现收在 useOrcaBubbleNotifications）。
+  // 纯插件形态没有 Agent 页，缺少会话定位时回退到打开 orca-monitor 插件窗口。
+  useOrcaBubbleNotifications(bubbleQueue, () => {
+    void invoke("open_plugin_window", { id: "orca-monitor" }).catch(() => undefined);
+  }, orcaBubbleSettings);
 
   // 快捷面板只有一个系统级热键：打开整个快捷方式面板，而不是逐个启动应用。
   useEffect(() => {
@@ -7190,6 +7119,8 @@ function IslandApp({
   const resetSettings = useCallback(() => {
     setSettings(DEFAULT_SETTINGS);
     scheduleNativeLayout(DEFAULT_SETTINGS);
+    // T-43（D2）：同时重置聊天配置（豆包 CLI + 清空 API Key，历史保留），二次确认由弹窗负责。
+    resetLocalChatConfig();
   }, [scheduleNativeLayout]);
 
   const saveSettingsPreset = useCallback(() => {
@@ -7675,13 +7606,11 @@ function IslandApp({
     let didCancel = false;
     let unlisten: (() => void) | null = null;
 
-    void listen<IslandPosition>("island-position-changed", ({ payload }) => {
-      islandPositionRef.current = payload;
-      setIsPositionDetached(true);
-      window.localStorage.setItem(
-        ISLAND_POSITION_STORAGE_KEY,
-        JSON.stringify(payload),
-      );
+    void listen<IslandPosition & { detached?: boolean }>("island-position-changed", ({ payload }) => {
+      const nextPosition = { x: payload.x, y: payload.y };
+      islandPositionRef.current = nextPosition;
+      setIsPositionDetached(payload.detached !== false);
+      window.localStorage.setItem(ISLAND_POSITION_STORAGE_KEY, JSON.stringify(nextPosition));
     })
       .then((nextUnlisten) => {
         if (didCancel) {
@@ -7730,10 +7659,11 @@ function IslandApp({
   }, []);
 
   useEffect(() => {
-    const animateOverride = directTuckRef.current ? false : undefined;
+    const animateOverride = directTuckRef.current || directExpandRef.current ? false : undefined;
     if (isTucked) {
       directTuckRef.current = false;
     }
+    directExpandRef.current = false;
     void syncNativeInteraction(
       mode,
       settings,
@@ -7926,14 +7856,14 @@ function IslandApp({
     );
     if (plan.mainLine && !options?.silent) {
       window.setTimeout(() => {
-        showCloudBubble(mainSaysLabel(proactiveCharacter), plan.mainLine ?? "");
+        showCloudBubble(mainSaysLabel(proactiveCharacter), plan.mainLine ?? "", undefined, "system", false, "pet-link");
       }, plan.mainDelayMs);
     }
     // 没有随从：主狗再补一句自我回应（气泡错峰 1.2s）。
     if (labels.length === 0 && !options?.silent) {
       const second = bank?.pairs[plan.pairIndex]?.main;
       if (second) {
-        window.setTimeout(() => showCloudBubble(mainSaysLabel(proactiveCharacter), second), PET_LINK_SOLO_SECOND_MS);
+        window.setTimeout(() => showCloudBubble(mainSaysLabel(proactiveCharacter), second, undefined, "system", false, "pet-link"), PET_LINK_SOLO_SECOND_MS);
       }
     }
   }, [petCharacter, proactiveCharacter, showCloudBubble, t]);
@@ -8028,16 +7958,11 @@ function IslandApp({
         else cleanups.push(cleanup);
       });
     };
+    // 气泡能打开的页面跟着当前可见页签走，插件页签和隐藏联动。
     const allowedPages: IslandPage[] = [
-      "todo",
-      "music",
-      "clipboard",
+      ...tabs.map((tab) => tab.id),
       "layout",
       "qq",
-      "assistant",
-      "video",
-      "chat",
-      "agent",
       "onboarding",
     ];
     register<{ hovered?: boolean }>("maltese-bubble-hover", (payload) => {
@@ -8061,6 +7986,8 @@ function IslandApp({
       void minimizeIsland();
     });
     register("maltese-bubble-closed", () => {
+      // 原生窗口自行收起（PetBubble TTL 兜底 / 用户点关闭）也要让队列推进，否则下一条会卡住。
+      bubbleQueue.notifyClosed("native-close");
       petOverlayRef.current = null;
       setPetOverlay(null);
       setOverlayOpen(false);
@@ -8070,7 +7997,7 @@ function IslandApp({
       cancelled = true;
       for (const cleanup of cleanups) cleanup();
     };
-  }, [hidePetOverlay, markOverlayEnter, markOverlayLeave, minimizeIsland, openIslandPage]);
+  }, [hidePetOverlay, markOverlayEnter, markOverlayLeave, minimizeIsland, openIslandPage, tabs]);
   // 视频自动评论气泡（N11/N12）：预演与真实发布共用同一气泡组件显示文本。
   useEffect(() => {
     if (!isTauri()) return;
@@ -8099,13 +8026,9 @@ function IslandApp({
       const title = event.payload?.kind === "dry-run" || event.payload?.kind === "selftest"
         ? "小狗评论（预演）"
         : "小狗评论";
-      // 点自检时面板必然是展开态：先暂存，等岛收起后再弹气泡（否则展态永远不显示）。
-      if (mode === "expanded") {
-        pendingCommentBubbleRef.current = { title, text };
-        return;
-      }
-      // 评论是功能反馈，不受 bubbleOn 限制；展开态由面板行显示。
-      showCloudBubble(title, text, undefined, "pet", true);
+      // 评论直接进 petBubbleQueue 的有序待播队列：展开态由队列暂停并保留全部 5 条，
+      // 岛收起后按到达顺序逐条弹出；不再用单槽 pendingCommentBubble 覆盖前一条。
+      showCloudBubble(title, text, undefined, "pet", true, "video-comment");
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;
@@ -8115,14 +8038,6 @@ function IslandApp({
       unlisten?.();
     };
   }, [showCloudBubble, mode, isTucked, settings.bubbleOn]);
-  // 岛收起后补弹「暂存的评论气泡」。
-  useEffect(() => {
-    if (mode !== "collapsed") return;
-    const pending = pendingCommentBubbleRef.current;
-    if (!pending) return;
-    pendingCommentBubbleRef.current = null;
-    showCloudBubble(pending.title, pending.text, undefined, "pet", true);
-  }, [mode, showCloudBubble]);
   // 设置窗口里的「试一下联动」把主狗那句转给主窗口显示（预览可能从设置窗口点）。
   useEffect(() => {
     if (!isTauri()) return;
@@ -8133,7 +8048,7 @@ function IslandApp({
       if (!line) return;
       const title = event.payload?.title?.trim() || "";
       const delayMs = Math.max(0, Number(event.payload?.delayMs) || 0);
-      window.setTimeout(() => showCloudBubble(title, line), delayMs);
+      window.setTimeout(() => showCloudBubble(title, line, undefined, "system", false, "pet-link-say"), delayMs);
     }).then((cleanup) => {
       if (cancelled) cleanup();
       else unlisten = cleanup;
@@ -8273,6 +8188,7 @@ function IslandApp({
         onOpenMessages={openMessages}
         mode={mode}
         page={page}
+        tabs={tabs}
         appearanceMode={settings.appearanceMode}
         nativeGlassState={nativeGlassState}
         isTucked={isTucked}
@@ -8389,9 +8305,16 @@ function IslandApp({
           />
         )}
         {page === "assistant" && <AssistantPanel onOpenSettingsWindow={openStandaloneSettings} />}
-        {page === "video" && <VideoPage />}
+        {page === "plugins" && <PluginsPanel />}
+        {page.startsWith(PLUGIN_TAB_PREFIX) && (
+          <PluginTabPage
+            pluginId={page.slice(PLUGIN_TAB_PREFIX.length)}
+            pluginName={tabs.find((tab) => tab.id === page)?.label}
+            pluginUi={tabs.find((tab) => tab.id === page)?.pluginUi}
+            loading={!pluginCatalog.loaded}
+          />
+        )}
         {page === "chat" && <PetChat />}
-        {page === "agent" && <AgentConsole />}
         {page === "onboarding" && (
           <OnboardingPanel
             onFinish={finishOnboarding}

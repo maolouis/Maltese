@@ -8,6 +8,8 @@ import { describeProactivePlan, proactivePlan, saveProactiveLevel } from "./proa
 import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale } from "./i18n";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
+import { resetLocalChatConfig } from "./localChat";
+import { ResetSettingsConfirm } from "./ResetSettingsConfirm";
 import {
   loadShortcutAutoDetect,
   loadShortcutScanDir,
@@ -265,6 +267,7 @@ function Segments<T extends string>({
 export default function SettingsWindow() {
   const t = useTranslation();
   const [settings, setSettings] = useState<PetSettings>(load);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [launchAtStartup, setLaunchAtStartup] = useState(false);
   const [shortcut, setShortcut] = useState(loadWakeShortcut);
   const [shortcutError, setShortcutError] = useState("");
@@ -415,7 +418,7 @@ export default function SettingsWindow() {
       <header className="settings-window__head">
         <div>
           <h1>桌宠设置</h1>
-          <p>调整小狗的显示、互动和陪伴方式，改完自动保存。</p>
+          <p>调整显示、互动和陪伴；改完自动保存。</p>
         </div>
         <span className="settings-window__saved">{savedAt ? "已保存" : ""}</span>
       </header>
@@ -444,7 +447,7 @@ export default function SettingsWindow() {
             onChange={(nextFont) => update(key, nextFont)}
           />
         ))}
-        <p className="sw-hint">自动检测本机系统现用与已安装字体；聊天、气泡、状态条使用桌宠字体。</p>
+        <p className="sw-hint">自动检测系统字体；聊天用桌宠字体。</p>
         <Switch label="点击时 Q 弹" checked={settings.clickSquash} onChange={(value) => update("clickSquash", value)} />
       </section>
 
@@ -458,7 +461,7 @@ export default function SettingsWindow() {
         />
         {PET_LINK_ENABLED && (
         <p className="sw-hint sw-hint--block">
-          小白和小鸡毛各自有一套动作素材；选「小白和小鸡毛」时只播两只同框的动画。
+          双狗形象只播两只同框动画。
         </p>
         )}
         <Slider label="小狗数量（含主狗）" value={settings.petCount} min={1} max={5} step={1} suffix="只" onChange={(value) => update("petCount", value)} />
@@ -466,15 +469,16 @@ export default function SettingsWindow() {
         {PET_LINK_ENABLED && (settings.petCount > 1 || settings.bongoEnabled) && (
           <Switch
             label="实例联动"
-            hint="主狗被摸头/喂食/开心时，陪玩狗会跟着动一下；Bongo 会敲鼓呼应"
+            hint="主狗互动时，陪玩狗/Bongo 跟着动"
             checked={settings.petLinkage}
             onChange={(value) => update("petLinkage", value)}
           />
         )}
+        {PET_LINK_ENABLED && (
         <p className="sw-hint sw-hint--block">
-          还没看到效果？「试一下联动」会临时拉一只随从、让两只狗各说一句台词（动作 + 位移 + 气泡），
-          3 秒后自动复原；不会改动你的小狗数量 / Bongo 设置（只在本地记一条台词去重历史）。
+          3 秒演示，不改你的设置，仅记一条去重历史。
         </p>
+        )}
         {PET_LINK_ENABLED && (
         <button
           type="button"
@@ -560,7 +564,7 @@ export default function SettingsWindow() {
         <div className="sw-row">
           <span className="sw-copy">
             <span className="sw-label">界面语言</span>
-            <span className="sw-hint">切换后主窗口立即生效，设置窗口下次打开时跟随</span>
+            <span className="sw-hint">主窗口立即生效；本窗口下次打开生效。</span>
           </span>
           <select
             className="sw-input"
@@ -628,14 +632,14 @@ export default function SettingsWindow() {
         />
         <Switch
           label="全屏时 Bongo 也收起来"
-          hint="关闭后，全屏玩游戏 / 看视频时 Bongo 仍然留在桌面上；与上面“全屏时小狗”互不影响"
+          hint="与上面「全屏时小狗」互不影响"
           checked={settings.fullscreenHideBongo}
           onChange={(value) => update("fullscreenHideBongo", value)}
         />
         {settings.fullscreenAvoid !== "off" && (
           <Switch
             label="全屏时连陪伴狗 / 跟随小狗一起隐藏"
-            hint="陪伴狗 / 跟随鼠标的小狗随主狗一起收起来（不含 Bongo）"
+            hint="陪伴狗/跟随狗一起收起（不含 Bongo）"
             checked={settings.fullscreenHideExtras}
             onChange={(value) => update("fullscreenHideExtras", value)}
           />
@@ -650,7 +654,7 @@ export default function SettingsWindow() {
         <Switch label="听歌互动" hint="切歌时说一句正在听的歌" checked={settings.musicChat} onChange={(value) => update("musicChat", value)} />
         <Switch label="自动切换表情" hint="关闭后小狗保持在当前那一张 GIF" checked={settings.autoRotateExpressions} onChange={(value) => update("autoRotateExpressions", value)} />
         <Switch label="根据行为弹出气泡" hint="前台程序 / 时间 / 音乐 / 剪贴板 / 整点问候" checked={settings.proactiveBubbles} onChange={(value) => update("proactiveBubbles", value)} />
-        <Switch label="让模型主动找你聊天" hint="按间隔读取本机状态，主动说一句话并写进聊天记录" checked={settings.proactiveChat} onChange={(value) => update("proactiveChat", value)} />
+        <Switch label="让模型主动找你聊天" hint="按间隔读取本机状态，主动说一句并写入聊天" checked={settings.proactiveChat} onChange={(value) => update("proactiveChat", value)} />
         {settings.proactiveChat && (
           <>
             <Segments
@@ -688,7 +692,7 @@ export default function SettingsWindow() {
         <div className="sw-row">
           <span className="sw-copy">
             <span className="sw-label">QQ 消息提醒</span>
-            <span className="sw-hint">需要 Windows「通知访问」权限，并且 QQ 本身要开启系统通知；只提醒有新通知，不读取消息内容</span>
+            <span className="sw-hint">需 Windows 通知权限 + QQ 系统通知；不读内容。</span>
           </span>
           <button
             type="button"
@@ -703,7 +707,7 @@ export default function SettingsWindow() {
         <div className="sw-row">
           <span className="sw-copy">
             <span className="sw-label">微信提醒</span>
-            <span className="sw-hint">通过任务栏闪烁判断新消息；只提醒有新消息，不读取会话内容</span>
+            <span className="sw-hint">按任务栏闪烁判断；不读会话内容。</span>
           </span>
           <button
             type="button"
@@ -717,7 +721,7 @@ export default function SettingsWindow() {
         </div>
         <Switch
           label="显示消息预览"
-          hint="默认关闭。本版本不读取聊天内容（OCR 已移除），打开后也只显示「来源 + 有新消息」这类通用提示"
+          hint="默认关闭；不读聊天内容，只提示「有新消息」"
           checked={settings.messagePreview}
           onChange={(value) => update("messagePreview", value)}
         />
@@ -734,7 +738,7 @@ export default function SettingsWindow() {
         <Switch label="随机闲逛" hint="空闲时小狗在桌面慢慢挪一小步" checked={settings.roam} onChange={(value) => update("roam", value)} />
         <Switch
           label="自动识别快捷方式"
-          hint="关闭后不再扫描桌面或指定目录，只保留自定义入口"
+          hint="关闭后只保留自定义入口"
           checked={shortcutAutoDetect}
           onChange={(value) => {
             setShortcutAutoDetect(value);
@@ -744,7 +748,7 @@ export default function SettingsWindow() {
         <div className="sw-row sw-row--stack">
           <span className="sw-copy">
             <span className="sw-label">快捷方式扫描目录</span>
-            <span className="sw-hint">留空只扫描桌面；填目录后只识别该目录，不再扫描开始菜单/Program Files</span>
+            <span className="sw-hint">留空只扫桌面；填写后只识别该目录。</span>
           </span>
           <input
             className="sw-input sw-input--wide"
@@ -791,22 +795,31 @@ export default function SettingsWindow() {
         <button
           type="button"
           className="sw-secondary"
-          onClick={() => {
-            setSettings(DEFAULTS);
-            try {
-              const raw = window.localStorage.getItem(STORAGE_KEY);
-              const base = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-              window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...base, ...DEFAULTS }));
-              void emit("maltese-settings-updated", DEFAULTS);
-              setSavedAt(Date.now());
-            } catch {
-              // 忽略
-            }
-          }}
+          onClick={() => setResetConfirmOpen(true)}
         >
           恢复默认
         </button>
       </footer>
+
+      <ResetSettingsConfirm
+        open={resetConfirmOpen}
+        onCancel={() => setResetConfirmOpen(false)}
+        onConfirm={() => {
+          setResetConfirmOpen(false);
+          setSettings(DEFAULTS);
+          try {
+            const raw = window.localStorage.getItem(STORAGE_KEY);
+            const base = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...base, ...DEFAULTS }));
+            void emit("maltese-settings-updated", DEFAULTS);
+            setSavedAt(Date.now());
+          } catch {
+            // 忽略
+          }
+          // T-43（D2）：全局恢复默认同时重置聊天配置（豆包 CLI 默认 + 清空聊天 API Key，历史保留）。
+          resetLocalChatConfig();
+        }}
+      />
     </div>
   );
 }

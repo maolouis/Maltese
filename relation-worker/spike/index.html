@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>T-31 M0 WebRTC spike</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 20px 24px;
+        line-height: 1.5;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 8px;
+      }
+      #progress {
+        margin: 0 0 12px;
+        font-weight: 600;
+        color: #0a7a4a;
+      }
+      pre {
+        margin: 0;
+        padding: 12px;
+        background: rgba(127, 127, 127, 0.12);
+        border-radius: 8px;
+        font-size: 12px;
+        overflow: auto;
+        max-height: 80vh;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>T-31 M0 WebRTC spike（loopback / STUN / 回退）</h1>
+    <p id="progress">启动中…</p>
+    <pre id="out"></pre>
+    <script type="module">
+      import { runAll } from "./spike.js";
+
+      const out = document.getElementById("out");
+      runAll()
+        .then((results) => {
+          out.textContent = JSON.stringify(results, null, 2);
+          document.title = results.summary.failed === 0 ? "SPIKE-PASS" : "SPIKE-FAIL";
+        })
+        .catch((error) => {
+          out.textContent = `spike 运行失败：${error instanceof Error ? error.stack : String(error)}`;
+          document.title = "SPIKE-ERROR";
+          fetch("/__error", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ error: String(error) }),
+          }).catch(() => {});
+        });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,211 @@
+/* 台球设置卡：主 Tab 轻量卡片与全屏窗口共用。 */
+.billiards-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  background: rgba(20, 27, 24, 0.88);
+  color: #eef7f1;
+  padding: 14px 16px;
+  font-size: 13px;
+}
+
+.billiards-settings__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.billiards-settings__head strong { font-size: 15px; }
+.billiards-settings__head p {
+  margin: 4px 0 0;
+  color: rgba(238, 247, 241, 0.68);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.billiards-settings__close,
+.billiards-settings__danger {
+  flex: 0 0 auto;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #eef7f1;
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+
+.billiards-settings__close:hover,
+.billiards-settings__danger:hover:not(:disabled) {
+  border-color: rgba(255, 216, 170, 0.7);
+  background: rgba(255, 216, 170, 0.2);
+}
+
+.billiards-settings__danger:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.billiards-settings__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding-top: 9px;
+}
+
+.billiards-settings__row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.billiards-settings__row small {
+  color: rgba(238, 247, 241, 0.65);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.billiards-switch {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 23px;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 2px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.billiards-switch__knob {
+  display: block;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.55);
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.billiards-switch--on {
+  border-color: rgba(74, 222, 128, 0.8);
+  background: rgba(74, 222, 128, 0.2);
+}
+
+.billiards-switch--on .billiards-switch__knob {
+  background: #4ade80;
+  transform: translateX(19px);
+}
+
+.billiards-switch:focus-visible,
+.billiards-settings__close:focus-visible,
+.billiards-settings__danger:focus-visible {
+  outline: 2px solid rgba(74, 222, 128, 0.9);
+  outline-offset: 2px;
+}
+
+/* 全屏台球窗口：浮在游戏画面上方，不遮住整块桌面。 */
+.billiards-settings--overlay {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 20;
+  width: min(420px, 92vw);
+  transform: translate(-50%, -50%);
+  background: rgba(17, 24, 21, 0.96);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+
+/* 主 Tab 内的台球轻量卡片。 */
+.billiards-tab-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  color: #eef7f1;
+}
+
+.billiards-tab-page__head strong {
+  font-size: 16px;
+}
+
+.billiards-tab-page__head p {
+  margin: 4px 0 0;
+  color: rgba(238, 247, 241, 0.7);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.billiards-tab-page__start {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.billiards-tab-page__start button {
+  align-self: flex-start;
+  border: 1px solid rgba(74, 222, 128, 0.75);
+  border-radius: 9px;
+  background: rgba(74, 222, 128, 0.18);
+  color: #d8ffe7;
+  font: inherit;
+  font-weight: 700;
+  padding: 7px 13px;
+  cursor: pointer;
+}
+
+.billiards-tab-page__start button:hover {
+  background: rgba(74, 222, 128, 0.3);
+}
+
+.billiards-tab-page__start p {
+  margin: 0;
+  color: rgba(238, 247, 241, 0.62);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.billiards-tab-page__notice {
+  margin: 0;
+  border-radius: 9px;
+  background: rgba(255, 216, 170, 0.14);
+  color: #ffe6cb;
+  font-size: 12.5px;
+  padding: 7px 10px;
+}
+
+.island__expanded .billiards-settings,
+.island__expanded .billiards-tab-page {
+  color: #1f2a24;
+}
+.island__expanded .billiards-settings {
+  border-color: rgba(31, 42, 36, 0.14);
+  background: #f4faf4;
+}
+.island__expanded .billiards-settings__head p,
+.island__expanded .billiards-settings__row small,
+.island__expanded .billiards-tab-page__head p,
+.island__expanded .billiards-tab-page__start p {
+  color: #5c6f63;
+}
+.island__expanded .billiards-settings__row {
+  border-color: rgba(31, 42, 36, 0.1);
+}
+.island__expanded .billiards-settings__close,
+.island__expanded .billiards-settings__danger {
+  border-color: rgba(31, 42, 36, 0.2);
+  background: rgba(31, 42, 36, 0.06);
+  color: #1f2a24;
+}
+.island__expanded .billiards-tab-page__start {
+  border-color: rgba(31, 42, 36, 0.18);
+}

@@ -15,6 +15,7 @@
 //! 正文、`tool_call`、`tool_call_update` 一律丢弃；进入本轮后也只把状态为
 //! `pending` / `in_progress` 的 `tool_call` 当成本轮调用。
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -131,6 +132,77 @@ pub struct SessionInfo {
     pub config: Vec<ConfigOption>,
 }
 
+/// `doubao model list --json` 给出的单个模型能力（由 `doubao_model_catalog` 解析）。
+/// 放在协议模块里是为了让「会话声明 + CLI 清单」的判定能在独立测试二进制里纯函数验证。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapability {
+    pub id: String,
+    pub name: String,
+    /// 该模型实际支持的推理强度（如 GLM 5.4 只有 low/high/max）。
+    pub efforts: Vec<String>,
+    pub default_effort: String,
+    pub is_default: bool,
+}
+
+impl ModelCapability {
+    pub fn supports_effort(&self, requested: &str) -> bool {
+        let requested = requested.trim();
+        self.efforts
+            .iter()
+            .any(|value| value.trim().eq_ignore_ascii_case(requested))
+    }
+
+    pub fn display(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            self.id.clone()
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+/// 一次参数下发的最终决定：`value=None` = 不下发、跟随 CLI；`notice` 是非阻断提示。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigChoice {
+    pub value: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl ConfigChoice {
+    pub fn applied(value: String) -> Self {
+        Self {
+            value: Some(value),
+            notice: None,
+        }
+    }
+
+    pub fn skipped(notice: impl Into<String>) -> Self {
+        Self {
+            value: None,
+            notice: Some(notice.into()),
+        }
+    }
+}
+
+fn option_matches(value: &str, name: &str, requested: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(requested) || name.trim().eq_ignore_ascii_case(requested)
+}
+
+fn model_error(requested: &str, available: &str, source: &str) -> String {
+    let available = if available.trim().is_empty() {
+        "（CLI 没有列出可用模型）"
+    } else {
+        available
+    };
+    format!(
+        "豆包 CLI 没有模型「{requested}」（按{source}校验）。\
+当前值：{requested}。可用模型：{available}。\
+下一步：到聊天设置里从列表重选，或把模型留空跟随 CLI 默认（最稳）。"
+    )
+}
+
 impl SessionInfo {
     pub fn option(&self, id: &str) -> Option<&ConfigOption> {
         self.config.iter().find(|item| item.id == id)
@@ -145,73 +217,151 @@ impl SessionInfo {
         }
     }
 
-    /// 把用户填的模型名 / 模型 ID 解析成 ACP `set_config_option` 需要的值。
-    /// 找不到时返回 `Err`，绝不把错误名字静默吞掉。
-    pub fn resolve_model(&self, requested: &str) -> Result<Option<String>, String> {
+    /// 模型解析（返回可行动错误或「跟随 CLI」的非阻断降级）：
+    /// 1. 会话带 model 选项 → 按会话声明映射（id 或显示名都接受）；
+    /// 2. 旧版 CLI / `session/load` 不带 configOptions → 用 `model list` 清单校验；
+    /// 3. 清单也拿不到 → 不下发未经校验的模型，跟随 CLI 默认并给出降级说明。
+    pub fn resolve_model_with(
+        &self,
+        requested: &str,
+        models: &[ModelCapability],
+    ) -> Result<ConfigChoice, String> {
         let requested = requested.trim();
         if requested.is_empty() {
-            return Ok(None);
+            return Ok(ConfigChoice::default());
         }
-        let option = self.option("model");
-        let Some(option) = option else {
-            // 会话响应没带 configOptions 时，让 CLI 自己校验；错误会原样带回来。
-            return Ok(Some(requested.to_string()));
-        };
-        for item in &option.options {
-            if item.value.eq_ignore_ascii_case(requested) || item.name.trim() == requested {
-                return Ok(Some(item.value.clone()));
+        if let Some(option) = self
+            .option("model")
+            .filter(|option| !option.options.is_empty())
+        {
+            if let Some(item) = option
+                .options
+                .iter()
+                .find(|item| option_matches(&item.value, &item.name, requested))
+            {
+                return Ok(ConfigChoice::applied(item.value.clone()));
             }
+            let names = option
+                .options
+                .iter()
+                .map(|item| item.name.trim())
+                .filter(|name| !name.is_empty())
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" / ");
+            return Err(model_error(requested, &names, "当前会话"));
         }
-        let names = option
-            .options
+        if models.is_empty() {
+            return Ok(ConfigChoice::skipped(
+                "豆包 CLI 这次没有返回模型清单（旧版 CLI 或 `model list` 读取失败），\
+已不下发模型参数、跟随 CLI 默认，聊天继续。\
+下一步：到聊天设置点「刷新模型列表」后重选，或保持「CLI 默认模型」。",
+            ));
+        }
+        if let Some(model) = models
             .iter()
-            .map(|item| item.name.trim())
-            .filter(|name| !name.is_empty())
-            .take(8)
+            .find(|model| option_matches(&model.id, &model.name, requested))
+        {
+            return Ok(ConfigChoice::applied(model.id.clone()));
+        }
+        let names = models
+            .iter()
+            .map(ModelCapability::display)
+            .take(12)
             .collect::<Vec<_>>()
             .join(" / ");
-        Err(format!(
-            "豆包 CLI 没有模型「{requested}」。可用模型：{names}。到聊天设置里留空（用 CLI 默认）或按 `doubao model list` 的名字填。"
-        ))
+        Err(model_error(requested, &names, "`doubao model list`"))
     }
 
-    /// ACP 的推理强度以会话声明的 `effort` configOptions 为准（2.38.4 实测是
-    /// low / medium / high / xhigh / max 五档）；只接受 CLI 真给出的值，
-    /// 旧版本的 low/high/max 三分法已经和 CLI 脱节，不能再用硬编码拒绝 medium/xhigh。
-    pub fn resolve_effort(&self, requested: &str) -> Result<Option<String>, String> {
+    /// 推理强度解析（**永不返回错误**）：只有 CLI 明确声明支持的值才下发；
+    /// 未声明 / 列表为空 / 不支持所选档位一律回退为「跟随 CLI」并给非阻断提示。
+    ///
+    /// `model` 是这次真正生效的模型在 `model list` 里的清单项（拿不到就传 None）：
+    /// `session/new` 的 effort 五档是全局的，必须再用每模型 `efforts` 收窄。
+    pub fn resolve_effort_with(
+        &self,
+        requested: &str,
+        model: Option<&ModelCapability>,
+    ) -> ConfigChoice {
         let requested = requested.trim();
         if requested.is_empty() {
-            return Ok(None);
+            return ConfigChoice::default();
         }
-        let Some(option) = self.option("effort") else {
-            return Err(
-                "当前豆包 CLI 会话没有提供推理强度选项（effort）。把聊天设置里的运行强度改为「跟随 CLI」再试。"
-                    .to_string(),
-            );
+        let declared: Option<Vec<(String, String)>> = match self.option("effort") {
+            Some(option) if !option.options.is_empty() => Some(
+                option
+                    .options
+                    .iter()
+                    .map(|item| (item.value.clone(), item.name.clone()))
+                    .collect(),
+            ),
+            // 声明了 effort 选项但列表为空：没有可校验的档位，视为不支持。
+            Some(_) => Some(Vec::new()),
+            // 旧版 CLI / session/load 完全没有 effort 选项。
+            None => None,
         };
-        // 没有列出可选值时交给 CLI 自己校验（错误会原样带回来）。
-        if option.options.is_empty() {
-            return Ok(Some(requested.to_string()));
+        let supported: Vec<(String, String)> = match (declared, model) {
+            (Some(mut list), Some(model)) if !model.efforts.is_empty() => {
+                // 会话声明（可能是全局五档）与模型清单取交集，CLI 明确不支持的绝不下发。
+                list.retain(|(value, _)| model.supports_effort(value));
+                list
+            }
+            // 模型清单明确声明了「没有任何档位」→ 视为不支持。
+            (Some(_), Some(_)) => Vec::new(),
+            (Some(list), None) => list,
+            (None, Some(model)) => model
+                .efforts
+                .iter()
+                .map(|value| (value.clone(), value.clone()))
+                .collect(),
+            (None, None) => Vec::new(),
+        };
+
+        if supported.is_empty() {
+            let reason = if self.option("effort").is_none() {
+                "豆包 CLI 这次没有声明推理强度选项".to_string()
+            } else if self
+                .option("effort")
+                .map(|option| option.options.is_empty())
+                .unwrap_or(false)
+            {
+                "豆包 CLI 声明了推理强度选项但没有给出可用档位".to_string()
+            } else if let Some(model) = model {
+                format!("所选模型 {} 没有声明可用的推理强度", model.display())
+            } else {
+                "无法校验当前模型的推理强度".to_string()
+            };
+            return ConfigChoice::skipped(format!(
+                "当前值：{requested}。{reason}（可用档位：无声明）。\
+本轮已自动回退为「跟随 CLI」、聊天继续。\
+下一步：到聊天设置或聊天栏选一个档位，或保持「跟随 CLI」。"
+            ));
         }
-        if let Some(item) = option.options.iter().find(|item| {
-            item.value.eq_ignore_ascii_case(requested) || item.name.trim().eq_ignore_ascii_case(requested)
-        }) {
-            return Ok(Some(item.value.clone()));
-        }
-        let values = option
-            .options
+
+        if let Some((value, _)) = supported
             .iter()
-            .map(|item| {
-                if item.name.trim().is_empty() {
-                    item.value.clone()
+            .find(|(value, name)| option_matches(value, name, requested))
+        {
+            return ConfigChoice::applied(value.clone());
+        }
+        let values = supported
+            .iter()
+            .map(|(value, name)| {
+                if name.trim().is_empty() {
+                    value.clone()
                 } else {
-                    format!("{}（{}）", item.name.trim(), item.value)
+                    format!("{}（{}）", name.trim(), value)
                 }
             })
             .collect::<Vec<_>>()
             .join("、");
-        Err(format!(
-            "当前豆包模型不支持「{requested}」推理强度。可用档位：{values}。到聊天设置或聊天栏改一档，或选「跟随 CLI」。"
+        let model_label = model
+            .map(ModelCapability::display)
+            .unwrap_or_else(|| "当前模型".to_string());
+        ConfigChoice::skipped(format!(
+            "当前值：{requested}。所选模型 {model_label} 不支持这个推理强度，\
+可用档位：{values}。本轮已自动回退为「跟随 CLI」、聊天继续。\
+下一步：到聊天设置或聊天栏选一个可用档位，或保持「跟随 CLI」。"
         ))
     }
 }
@@ -894,36 +1044,53 @@ mod tests {
         assert!(watch.prompt_started >= old_prompt);
     }
 
-    #[test]
-    fn resolves_ui_model_name_to_acp_value_and_rejects_unknown() {
-        let info = parse_session_info(
+    fn glm() -> ModelCapability {
+        ModelCapability {
+            id: "person-glm-5-4".into(),
+            name: "GLM 5.4".into(),
+            efforts: vec!["low".into(), "high".into(), "max".into()],
+            default_effort: "high".into(),
+            is_default: false,
+        }
+    }
+
+    fn deepseek() -> ModelCapability {
+        ModelCapability {
+            id: "person-deepseek-v4-1-flash-261017".into(),
+            name: "DeepSeek V4.1 Flash".into(),
+            efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+            ],
+            default_effort: "max".into(),
+            is_default: true,
+        }
+    }
+
+    fn session_with_model_options() -> SessionInfo {
+        parse_session_info(
             &json!({
                 "sessionId": "s1",
                 "configOptions": [{
                     "id": "model",
-                    "currentValue": "person-glm-5-4",
+                    "currentValue": "person-deepseek-v4-1-flash-261017",
                     "options": [
                         { "value": "person-glm-5-4", "name": "GLM 5.4" },
-                        { "value": "5", "name": "Auto" }
+                        { "value": "person-deepseek-v4-1-flash-261017", "name": "DeepSeek V4.1 Flash" },
+                        { "value": "5", "name": "Doubao 2.1 Pro" }
                     ]
                 }]
             }),
             None,
         )
-        .unwrap();
-        assert_eq!(
-            info.resolve_model("GLM 5.4").unwrap(),
-            Some("person-glm-5-4".into())
-        );
-        let error = info.resolve_model("不存在的模型").unwrap_err();
-        assert!(error.contains("没有模型"));
-        assert!(error.contains("GLM 5.4"));
+        .unwrap()
     }
 
-    #[test]
-    fn effort_accepts_all_values_declared_by_cli() {
-        // 2.38.4 实测契约：low / medium / high / xhigh / max，默认 max。
-        let info = parse_session_info(
+    fn session_with_global_efforts() -> SessionInfo {
+        parse_session_info(
             &json!({
                 "sessionId": "s1",
                 "configOptions": [{
@@ -941,34 +1108,171 @@ mod tests {
             }),
             None,
         )
-        .unwrap();
-        for value in ["low", "medium", "high", "xhigh", "max"] {
-            assert_eq!(
-                info.resolve_effort(value).unwrap(),
-                Some(value.to_string()),
-                "CLI 声明的档位不能被前端硬编码拒绝"
-            );
-        }
+        .unwrap()
+    }
+
+    // 场景一：换模型（有效列表模型 / 无效或过期模型）。
+
+    #[test]
+    fn model_name_resolves_to_acp_id_from_session_declaration() {
+        let info = session_with_model_options();
+        let choice = info.resolve_model_with("GLM 5.4", &[]).unwrap();
+        assert_eq!(choice.value.as_deref(), Some("person-glm-5-4"));
+        assert_eq!(choice.notice, None, "有效模型不应带降级提示");
+        // 直接填 ID 也接受。
         assert_eq!(
-            info.resolve_effort("HIGH").unwrap(),
-            Some("high".to_string()),
-            "大小写不应该决定可用性"
+            info.resolve_model_with("person-deepseek-v4-1-flash-261017", &[])
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("person-deepseek-v4-1-flash-261017")
         );
-        assert_eq!(
-            info.resolve_effort("Medium").unwrap(),
-            Some("medium".to_string()),
-            "按显示名也要能选"
-        );
-        let error = info.resolve_effort("ultra").unwrap_err();
-        assert!(error.contains("不支持"), "错误要说清楚哪一档不支持");
-        assert!(error.contains("xhigh"), "错误里要列出 CLI 真实可用档位");
     }
 
     #[test]
-    fn effort_without_cli_option_is_an_actionable_error() {
+    fn model_name_resolves_from_cli_catalog_when_session_has_no_config() {
+        // 旧版 CLI / session/load：会话不带 configOptions，必须用 model list 校验。
         let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
-        let error = info.resolve_effort("high").unwrap_err();
-        assert!(error.contains("没有提供推理强度"));
+        let catalog = [glm(), deepseek()];
+        let choice = info.resolve_model_with("GLM 5.4", &catalog).unwrap();
+        assert_eq!(choice.value.as_deref(), Some("person-glm-5-4"));
+        assert_eq!(choice.notice, None);
+        // 大小写 / ID / 显示名都能命中。
+        assert_eq!(
+            info.resolve_model_with("glm 5.4", &catalog).unwrap().value.as_deref(),
+            Some("person-glm-5-4")
+        );
+        assert_eq!(
+            info.resolve_model_with("person-deepseek-v4-1-flash-261017", &catalog)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("person-deepseek-v4-1-flash-261017")
+        );
+    }
+
+    #[test]
+    fn unknown_or_expired_model_is_an_actionable_error() {
+        let info = session_with_model_options();
+        let error = info.resolve_model_with("不存在的模型", &[]).unwrap_err();
+        assert!(error.contains("没有模型"), "要说明哪个模型不存在");
+        assert!(error.contains("当前值：不存在的模型"), "必须带当前值");
+        assert!(error.contains("可用模型：GLM 5.4"), "必须列出可用模型");
+        assert!(error.contains("留空跟随 CLI 默认"), "必须给下一步");
+
+        // 清单里有列表但所选模型已被下线：同样给可行动错误，而不是静默吞掉。
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        let error = info.resolve_model_with("下线的模型", &[glm(), deepseek()]).unwrap_err();
+        assert!(error.contains("当前值：下线的模型"));
+        assert!(error.contains("GLM 5.4"));
+        assert!(error.contains("留空跟随 CLI 默认"));
+    }
+
+    #[test]
+    fn model_without_any_list_is_skipped_instead_of_sent_unchecked() {
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        let choice = info.resolve_model_with("GLM 5.4", &[]).unwrap();
+        assert_eq!(choice.value, None, "没有清单时绝不下发未经校验的模型");
+        let notice = choice.notice.unwrap_or_default();
+        assert!(notice.contains("没有返回模型清单"));
+        assert!(notice.contains("跟随 CLI 默认"));
+        assert!(notice.contains("下一步"));
+    }
+
+    // 场景二：换强度（支持档位 / 不支持档位自动回退跟随 CLI + 提示且不硬失败）。
+
+    #[test]
+    fn effort_accepts_all_values_declared_by_cli() {
+        let info = session_with_global_efforts();
+        for value in ["low", "medium", "high", "xhigh", "max"] {
+            let choice = info.resolve_effort_with(value, None);
+            assert_eq!(
+                choice.value.as_deref(),
+                Some(value),
+                "CLI 声明的档位不能被硬编码拒绝"
+            );
+            assert_eq!(choice.notice, None);
+        }
+        assert_eq!(
+            info.resolve_effort_with("HIGH", None).value.as_deref(),
+            Some("high"),
+            "大小写不应该决定可用性"
+        );
+        assert_eq!(
+            info.resolve_effort_with("Medium", None).value.as_deref(),
+            Some("medium"),
+            "按显示名也要能选"
+        );
+    }
+
+    #[test]
+    fn effort_unsupported_by_model_falls_back_without_failing() {
+        // session/new 的全局五档会「骗人」：GLM 5.4 实际只有 low/high/max。
+        let info = session_with_global_efforts();
+        let choice = info.resolve_effort_with("xhigh", Some(&glm()));
+        assert_eq!(choice.value, None, "不支持的档位必须回退为跟随 CLI");
+        let notice = choice.notice.unwrap_or_default();
+        assert!(notice.contains("当前值：xhigh"), "提示必须带当前值");
+        assert!(notice.contains("GLM 5.4"));
+        assert!(notice.contains("可用档位："));
+        assert!(notice.contains("low"), "提示要列出真实可用档位");
+        assert!(notice.contains("max"));
+        assert!(!notice.contains("medium"), "GLM 5.4 不支持 medium");
+        assert!(notice.contains("跟随 CLI"));
+        assert!(notice.contains("下一步"));
+
+        // 随便填的档位同样软回退。
+        let choice = info.resolve_effort_with("ultra", None);
+        assert_eq!(choice.value, None);
+        assert!(choice.notice.unwrap_or_default().contains("可用档位"));
+    }
+
+    #[test]
+    fn empty_effort_option_list_never_sends_a_value() {
+        let info = parse_session_info(
+            &json!({
+                "sessionId": "s1",
+                "configOptions": [{ "id": "effort", "currentValue": "", "options": [] }]
+            }),
+            None,
+        )
+        .unwrap();
+        let choice = info.resolve_effort_with("high", Some(&glm()));
+        assert_eq!(choice.value, None, "列表为空时不下发，交给 CLI 默认");
+        let notice = choice.notice.unwrap_or_default();
+        assert!(notice.contains("没有给出可用档位") || notice.contains("可用档位：无声明"));
+        assert!(notice.contains("跟随 CLI"));
+    }
+
+    #[test]
+    fn effort_without_cli_option_and_without_catalog_is_a_non_blocking_notice() {
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        let choice = info.resolve_effort_with("high", None);
+        assert_eq!(choice.value, None);
+        let notice = choice.notice.unwrap_or_default();
+        assert!(notice.contains("没有声明推理强度选项"));
+        assert!(notice.contains("无声明"));
+        assert!(notice.contains("跟随 CLI"));
+    }
+
+    #[test]
+    fn old_cli_without_config_options_validates_effort_against_catalog() {
+        let info = parse_session_info(&json!({ "sessionId": "s1" }), None).unwrap();
+        assert_eq!(
+            info.resolve_effort_with("low", Some(&glm())).value.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            info.resolve_effort_with("xhigh", Some(&glm())).value,
+            None
+        );
+        // 默认模型支持全部五档。
+        assert_eq!(
+            info.resolve_effort_with("xhigh", Some(&deepseek()))
+                .value
+                .as_deref(),
+            Some("xhigh")
+        );
     }
 
     #[test]
@@ -985,7 +1289,11 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(info.resolve_effort("medium").is_err());
+        assert_eq!(
+            info.resolve_effort_with("medium", None).value,
+            None,
+            "刷新前 CLI 没声明的档位不能下发"
+        );
         info.update_config(&json!({
             "configOptions": [{
                 "id": "effort",
@@ -998,13 +1306,28 @@ mod tests {
             }]
         }));
         assert_eq!(
-            info.resolve_effort("medium").unwrap(),
-            Some("medium".to_string())
+            info.resolve_effort_with("medium", None).value.as_deref(),
+            Some("medium")
         );
         assert_eq!(
-            info.resolve_effort("xhigh").unwrap(),
-            Some("xhigh".to_string())
+            info.resolve_effort_with("xhigh", None).value.as_deref(),
+            Some("xhigh")
         );
+    }
+
+    // 场景四：空值（model / effort 留空走 CLI 默认）。
+
+    #[test]
+    fn blank_model_and_effort_follow_cli_defaults_without_notice() {
+        let info = session_with_global_efforts();
+        for value in ["", "   "] {
+            let model = info.resolve_model_with(value, &[glm()]).unwrap();
+            assert_eq!(model.value, None);
+            assert_eq!(model.notice, None, "留空是用户明确选择，不该反复提示");
+            let effort = info.resolve_effort_with(value, Some(&glm()));
+            assert_eq!(effort.value, None);
+            assert_eq!(effort.notice, None);
+        }
     }
 
     #[test]
@@ -1033,7 +1356,7 @@ mod tests {
             "title": "Read",
             "kind": "read",
             "status": "pending",
-            "locations": [{ "path": "C:\\Users\\Administrator\\Documents\\secret.txt" }]
+            "locations": [{ "path": "C:\\Users\\Someone\\Documents\\secret.txt" }]
         });
         match parse_update(&update) {
             AcpUpdate::ToolCall(info) => {

@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { applyFontVariables } from "./fontSettings";
 import { PAGE_LABELS } from "./assistantSupport";
+import { bubbleShowsVideoLink } from "./petBubblePages.ts";
 import "./PetBubble.css";
+
+type BubbleAction = {
+  kind: string;
+  payload?: Record<string, unknown>;
+};
 
 type BubblePayload = {
   mode: "hover" | "cloud" | "menu";
@@ -14,8 +20,14 @@ type BubblePayload = {
   bubbleKind?: "pet" | "system" | null;
   todoTitle?: string | null;
   currentPage?: string | null;
+  currentPageLabel?: string | null;
+  /** 当前主 Tab 栏里可见的 page id；为空/未传时按旧口径全部显示。 */
+  availablePages?: string[] | null;
+  /** 当前已加入主 Tab 栏的插件页签（标签来自 tabs）。 */
+  pluginPages?: { id: string; label: string }[] | null;
   side?: "left" | "right" | null;
   requestId?: number | null;
+  action?: BubbleAction | null;
 };
 
 type MediaSummary = {
@@ -25,6 +37,17 @@ type MediaSummary = {
 };
 
 const TODOS_KEY = "focusd-island-todos";
+
+// P2-2：内置快捷入口的唯一来源是当前可见 tabs；这里只提供文案/顺序，
+// 是否渲染由 payload.availablePages 决定，不能再假设页面一定存在。
+const BUILTIN_LINKS = [
+  { page: "todo", label: "待办" },
+  { page: "music", label: "音乐" },
+  { page: "clipboard", label: "剪贴板" },
+  { page: "chat", label: "聊天" },
+  { page: "qq", label: "消息" },
+  { page: "assistant", label: "快捷" },
+] as const;
 
 // 小狗侧边的气泡窗口：hover 时浮出互动面板，收到消息/动作时浮出云朵文字框。
 export default function PetBubble() {
@@ -200,12 +223,40 @@ export default function PetBubble() {
     void emit("maltese-pet-action", { action });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
+  const availablePages = payload?.availablePages;
+  const visiblePages = Array.isArray(availablePages) ? new Set(availablePages) : null;
+  const isPageVisible = (page: string) => visiblePages === null || visiblePages.has(page);
+  const pluginPages = payload?.pluginPages ?? [];
+  // P1-8：视频插件被停用/卸载时主窗口不再下发独立窗口标记，气泡彻底不渲染死按钮；
+  // availablePages 未传（旧 payload）时沿用默认显示，保持向后兼容。
+  const showVideoLink = bubbleShowsVideoLink(payload?.availablePages, pluginPages);
   const openPage = (page: string) => {
+    // 过滤为主、守卫兜底：隐藏的内置页/插件页不能再发无效事件（layout 是瞬态页例外）。
+    if (page !== "layout" && !isPageVisible(page)) return;
     void emit("maltese-open-page", { page });
     void invoke("hide_pet_bubble").catch(() => undefined);
   };
+  const orcaAction = payload?.mode === "cloud" && payload.action?.kind === "orca" ? payload.action : null;
+  const openOrcaMessage = () => {
+    if (!orcaAction) return;
+    const payload = orcaAction.payload ?? {};
+    const botName = typeof payload.botName === "string" ? payload.botName : "";
+    const chatId = typeof payload.chatId === "string" ? payload.chatId : "";
+    // 气泡窗口直接执行打开动作，避免只依赖跨窗口事件；事件只负责主窗口记已读。
+    if (botName && chatId) {
+      void invoke("orca_open_chat", { botName, chatId }).catch(() => {
+        void invoke("orca_open").catch(() => undefined);
+      });
+    } else {
+      void invoke("orca_open").catch(() => undefined);
+    }
+    void emitTo("main", "maltese-orca-bubble-click", payload);
+    void invoke("hide_pet_bubble").catch(() => undefined);
+  };
   const sideClass = (side ?? payload?.side) === "left" ? " pet-cloud--side-left" : "";
-  const activePageLabel = (payload?.currentPage && PAGE_LABELS[payload.currentPage]) || "当前标签";
+  const activePageLabel = payload?.currentPageLabel
+    ?? (payload?.currentPage && PAGE_LABELS[payload.currentPage])
+    ?? "当前标签";
 
   return (
     <div
@@ -224,7 +275,9 @@ export default function PetBubble() {
           >
             配置桌宠
           </button>
-          <button type="button" onClick={() => openPage("assistant")}>快捷入口</button>
+          {isPageVisible("assistant") && (
+            <button type="button" onClick={() => openPage("assistant")}>快捷入口</button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -247,14 +300,29 @@ export default function PetBubble() {
         </div>
       ) : payload?.mode === "cloud" ? (
         <div
-          className={`pet-cloud pet-bubble-cloud${payload.bubbleKind === "pet" ? " pet-bubble-cloud--pet" : " pet-bubble-cloud--system"}${sideClass}`}
+          className={`pet-cloud pet-bubble-cloud${payload.bubbleKind === "pet" ? " pet-bubble-cloud--pet" : " pet-bubble-cloud--system"}${orcaAction ? " pet-bubble-cloud--clickable" : ""}${sideClass}`}
           data-bubble-kind={payload.bubbleKind ?? "system"}
-          role="status"
+          role={orcaAction ? "button" : "status"}
+          tabIndex={orcaAction ? 0 : undefined}
+          title={orcaAction ? "点击打开 Orca 消息" : undefined}
+          aria-label={orcaAction ? "打开 Orca 消息" : undefined}
+          onClick={orcaAction ? openOrcaMessage : undefined}
+          onKeyDown={
+            orcaAction
+              ? (event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openOrcaMessage();
+                  }
+                }
+              : undefined
+          }
           ref={cloudRef}
         >
           {payload.title && <strong className="pet-bubble-cloud__title">{payload.title}</strong>}
           {payload.image && <img className="pet-bubble-cloud__image" src={payload.image} alt="" draggable={false} />}
           {payload.body && <p className="pet-bubble-cloud__body">{payload.body}</p>}
+          {orcaAction && <span className="pet-bubble-cloud__hint">点击打开</span>}
           <span className="pet-cloud__tail pet-cloud__tail--1" aria-hidden="true" />
           <span className="pet-cloud__tail pet-cloud__tail--2" aria-hidden="true" />
         </div>
@@ -292,13 +360,28 @@ export default function PetBubble() {
               {nowPlaying && <span>🎵 正在播放：{nowPlaying}</span>}
             </div>
             <div className="pet-bubble-panel__links" aria-label="快捷操作">
-              <button type="button" onClick={() => openPage("todo")}>待办</button>
-              <button type="button" onClick={() => openPage("music")}>音乐</button>
-              <button type="button" onClick={() => openPage("clipboard")}>剪贴板</button>
-              <button type="button" onClick={() => openPage("chat")}>聊天</button>
-              <button type="button" onClick={() => openPage("video")}>看视频</button>
-              <button type="button" onClick={() => openPage("qq")}>消息</button>
-              <button type="button" onClick={() => openPage("assistant")}>快捷</button>
+              {BUILTIN_LINKS.filter((link) => isPageVisible(link.page)).map((link) => (
+                <button key={link.page} type="button" onClick={() => openPage(link.page)}>
+                  {link.label}
+                </button>
+              ))}
+              {showVideoLink && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    // 视频未加入主 Tab 时，快捷入口仍按插件卡片的「打开」走独立窗口。
+                    void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined);
+                    void invoke("hide_pet_bubble").catch(() => undefined);
+                  }}
+                >
+                  看视频
+                </button>
+              )}
+              {pluginPages.map((link) => (
+                <button key={link.id} type="button" onClick={() => openPage(link.id)}>
+                  {link.label}
+                </button>
+              ))}
             </div>
             <button
               type="button"

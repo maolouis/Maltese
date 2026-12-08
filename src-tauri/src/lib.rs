@@ -11,14 +11,20 @@ mod web_protocol;
 mod chat_persona;
 mod dsh_api;
 mod dsh_chat;
+mod dsh_diag;
+mod dsh_launcher;
+mod dsh_redact;
 mod doubao_acp;
 mod doubao_chat;
+mod doubao_cli_status;
+mod doubao_model_catalog;
 mod doubao_stream;
 mod instance_lock;
 mod paths;
 mod system_fonts;
 mod webview_profile_guard;
 mod usage;
+mod orca_monitor;
 mod local_chat;
 mod icons;
 mod lyrics;
@@ -27,7 +33,17 @@ mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
+mod orca_cli;
+mod orca_bubble;
+mod orca_cli_data;
+mod orca_cli_usage;
+mod orca_cli_worktree;
+mod douyin_open_cli;
+mod douyin_open_cli_accounts;
+mod douyin_open_cli_commands;
+mod douyin_open_cli_process;
 mod relay;
+mod relation_proxy;
 mod display_surface_watch;
 mod startup_env;
 mod web_search;
@@ -78,7 +94,8 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
     UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-        IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE,
+        IsWindowVisible, MessageBoxW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
         SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
         WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
@@ -738,7 +755,8 @@ fn set_monitor_preferences(
             }
         };
     let result = if island_changed && !startup_already_on_target {
-        // 用户主动切换了小狗所在屏幕：旧坐标属于旧屏，清掉自定义位置让新屏锚点生效。
+        // 用户主动切换了小狗所在屏幕：旧坐标属于旧屏，解除启动窗口保护并清掉自定义位置让新屏锚点生效。
+        STARTUP_RESTORED.store(false, Ordering::SeqCst);
         let state = mutate_window_state(|state| {
             state.custom_position = None;
             state.is_dragging = false;
@@ -1014,27 +1032,17 @@ fn set_island_interaction(
             y: rect.y,
         });
     }
-    let mut anchor_source = "none";
-    if settled_anchor.is_some() {
-        anchor_source = "settled_rect";
-    }
-    let restored_custom_position = settled_anchor.or_else(|| {
-        previous_state.custom_position.or_else(|| {
-            let filtered = custom_position.filter(|position| {
-                monitor_for_island_position(&window, *position, previous_state.collapsed_scale)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            });
-            if filtered.is_some() {
-                anchor_source = "frontend";
-            }
-            filtered
-        })
+    let filtered_frontend = custom_position.filter(|position| {
+        monitor_for_island_position(&window, *position, previous_state.collapsed_scale)
+            .ok()
+            .flatten()
+            .is_some()
     });
-    if anchor_source == "none" && previous_state.custom_position.is_some() {
-        anchor_source = "prev_state";
-    }
+    let (resolved_custom_position, anchor_source) = resolve_interaction_custom_position(
+        previous_state.custom_position,
+        settled_anchor,
+        filtered_frontend,
+    );
     if previous_state.mode != mode {
         // 切模式时丢弃可能残留的浮层快照，避免几何被跳过导致小狗停在错误位置/看不到。
         OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
@@ -1072,9 +1080,7 @@ fn set_island_interaction(
             state.collapsed_width =
                 collapsed_width.clamp(MIN_COLLAPSED_ISLAND_WIDTH, COLLAPSED_ISLAND_WIDTH);
         }
-        if state.custom_position.is_none() {
-            state.custom_position = restored_custom_position;
-        }
+        state.custom_position = resolved_custom_position;
         state.glass_enabled = glass_enabled.unwrap_or(false);
         if let Some(glass_intensity) = glass_intensity {
             state.glass_intensity = glass_intensity.clamp(25.0, 100.0);
@@ -2424,6 +2430,7 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
         };
 
         if did_finish_drag {
+            remember_settled_island_rect(&window);
             // 只有窗口真的被拖动过（松手位置 != 按下位置）才通知前端写 localStorage。
             // 零位移的「按下→松手」不是拖拽，锁角模式下不该用它覆盖角落基线；
             // 这条判据也是「非拖拽路径不写 focusd-island-position」的兜底。
@@ -2443,12 +2450,44 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 显式复位 / 锁角前清理会拦截或回滚几何的状态：启动 3s 窗口、浮层快照、最小化前快照。
+fn prepare_explicit_position_reset(app: &AppHandle) {
+    STARTUP_RESTORED.store(false, Ordering::SeqCst);
+    OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = OVERLAY_SNAPSHOT.lock() {
+        *slot = None;
+    }
+    hide_pet_bubble_silent(app);
+    let _ = take_pre_minimize_island_rect();
+}
+
+/// 合并同步后的 custom_position：已有定位态时优先用刚落定的 settled_anchor；
+/// 原本就是默认底部居中（None）时绝不因为打开展开页而被冻结成固定坐标。
+fn resolve_interaction_custom_position(
+    previous_custom_position: Option<IslandPosition>,
+    settled_anchor: Option<IslandPosition>,
+    frontend_custom_position: Option<IslandPosition>,
+) -> (Option<IslandPosition>, &'static str) {
+    if let Some(prev) = previous_custom_position {
+        if let Some(settled) = settled_anchor {
+            return (Some(settled), "settled_rect");
+        }
+        return (Some(prev), "prev_state");
+    }
+    if let Some(frontend) = frontend_custom_position {
+        return (Some(frontend), "frontend");
+    }
+    (None, "none")
+}
+
 #[tauri::command]
 fn reset_island_position(app: AppHandle) -> Result<(), String> {
     let window = main_window(&app)?;
+    prepare_explicit_position_reset(&app);
     let state = mutate_window_state(|state| {
         state.custom_position = None;
         state.is_dragging = false;
+        state.is_tucked = false;
         *state
     });
 
@@ -2600,7 +2639,9 @@ fn compute_overlay_window_rect(
     safe: ScreenRect,
 ) -> (&'static str, &'static str, i32, i32, i32, i32) {
     let (panel_w, panel_h): (f64, f64) = match mode {
-        "hover" => (320.0, 540.0),
+        // hover 面板的 CSS 宽度上限是 340（见 `.island-overlay .pet-bubble-panel`），
+        // 窗口再多留 20px 右侧余量，插件名不会被主窗边缘裁掉。
+        "hover" => (360.0, 540.0),
         "menu" => (210.0, 260.0),
         _ => (300.0, 400.0),
     };
@@ -3379,6 +3420,14 @@ const BUBBLE_WINDOW_LABEL: &str = "bubble";
 // 气泡窗口的内容缓存：窗口冷启动/事件早于监听器注册时，前端可以主动补取。
 static BUBBLE_PAYLOAD: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
+// P2-2/#131：气泡快捷入口的可见插件页签，id/label 直接来自前端当前 `tabs`。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BubblePluginPage {
+    id: String,
+    label: String,
+}
+
 // T25-1：云朵气泡上一次实测尺寸（mode/width/height）。下一条消息先用它落位，
 // 不再先按 300×180 显示、等前端量高后再收缩一次。
 static BUBBLE_LAST_SIZE: std::sync::Mutex<Option<(String, f64, f64)>> =
@@ -3438,6 +3487,10 @@ async fn show_pet_bubble(
     bubble_kind: Option<String>,
     todo_title: Option<String>,
     current_page: Option<String>,
+    current_page_label: Option<String>,
+    available_pages: Option<Vec<String>>,
+    plugin_pages: Option<Vec<BubblePluginPage>>,
+    action: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let main = main_window(&app)?;
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
@@ -3471,11 +3524,17 @@ async fn show_pet_bubble(
     }
 
     // 不同形态用不同窗口尺寸：互动面板是竖排按钮 + 快捷入口，云朵/菜单保持轻量小窗。
+    // 互动面板宽度与 `window_factory::BUBBLE_DEFAULT_WIDTH` 共用一份常量，保证
+    // CSS 的 352px 面板预算（400 - 舞台 24×2）不会被原生窗口提前裁掉。
     // T25-1：云朵优先用上次实测高度；已可见时不再按 180 重落位（等前端一次 resize 到位）。
     let is_cloud = mode == "cloud";
     let visible_before = bubble.is_visible().unwrap_or(false);
     let (mut width, mut height, skip_place) = match mode.as_str() {
-        "hover" => (300.0, 500.0, false),
+        "hover" => (
+            window_factory::BUBBLE_DEFAULT_WIDTH,
+            window_factory::BUBBLE_DEFAULT_HEIGHT,
+            false,
+        ),
         "menu" => (240.0, 232.0, false),
         _ => match bubble_last_size("cloud") {
             Some((width, height)) if visible_before => (width, height, true),
@@ -3495,6 +3554,10 @@ async fn show_pet_bubble(
         "bubbleKind": bubble_kind,
         "todoTitle": todo_title,
         "currentPage": current_page,
+        "currentPageLabel": current_page_label,
+        "availablePages": available_pages,
+        "pluginPages": plugin_pages,
+        "action": action,
         "side": side_before,
         "requestId": request_id,
     });
@@ -3593,6 +3656,14 @@ fn pet_bubble_ready(request_id: u64, height: f64) -> bool {
     }
 }
 
+/// 气泡宽度按当前显示器可用宽度夹取：加宽后的互动面板在窄屏/小屏上不能
+/// 伸出屏幕外。只缩窗口，不改 CSS 预算；前端 `auto-fit` 网格会按实际宽度
+/// 自动退回 2 列/1 列，插件名仍然整字显示。
+fn clamp_bubble_width_to_safe(desired_width: f64, safe_width_logical: f64) -> f64 {
+    let ceiling = safe_width_logical.max(1.0);
+    desired_width.clamp(1.0, ceiling)
+}
+
 /// 设置气泡尺寸并贴到小狗旁边：优先右侧，放不下翻左侧；上下空间不够就翻面。
 /// 返回气泡落在小狗的 `"left"` 或 `"right"` 侧（供前端翻转云朵小尾巴方向）。
 fn place_bubble_near_main(
@@ -3618,7 +3689,9 @@ fn place_bubble_near_main(
         .ok_or_else(|| "没有可用的显示器".to_string())?;
     let safe = safe_rect_for_monitor(&monitor);
     let scale = monitor.scale_factor();
-    let bubble_width = (desired.width * scale).round() as i32;
+    let safe_width_logical = ((safe.right - safe.left) as f64 / scale).max(1.0);
+    let desired_width = clamp_bubble_width_to_safe(desired.width, safe_width_logical);
+    let bubble_width = (desired_width * scale).round() as i32;
     let bubble_height = (desired.height * scale).round() as i32;
 
     // 优先放在小狗右侧，放不下则翻到左侧；上下也自动翻：
@@ -3650,7 +3723,7 @@ fn place_bubble_near_main(
     let y = desired_y.clamp(safe.top, max_y);
 
     // 在 show() 前原子更新位置和尺寸，避免气泡自身出现跳变帧。
-    set_window_rect_atomic(bubble, x, y, desired.width, desired.height, scale)?;
+    set_window_rect_atomic(bubble, x, y, desired_width, desired.height, scale)?;
     // 任务栏（含自动隐藏浮出）可能盖住底部：统一夹进 safe rect。
     let _ = clamp_window_above_taskbar(bubble);
     // T25-5：clamp 可能改变 x；side 必须按 clamp 后的最终矩形重算，
@@ -3907,29 +3980,17 @@ static TASKBAR_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 /// 主岛当前是否处于展开面板态（watcher 只在展开/浮层时夹取，收起的小狗不跟着动）。
 static ISLAND_EXPANDED: AtomicBool = AtomicBool::new(false);
 
-/// 主岛窗口（展开面板/浮层）按任务栏 safe rect 上移；高度真的不够才缩。
-fn clamp_island_window_to_taskbar(window: &tauri::WebviewWindow, x: i32, y: i32) -> (i32, i32) {
-    let Ok(Some(monitor)) = window.current_monitor() else {
-        return (x, y);
-    };
-    let safe = safe_rect_for_monitor(&monitor);
-    let Ok(size) = window.inner_size() else {
-        return (x, y);
-    };
-    let (clamped_x, clamped_y, clamped_w, clamped_h) = clamp_rect_to_safe(
-        x,
-        y,
-        size.width as i32,
-        size.height as i32,
-        safe,
-    );
-    if clamped_w != size.width as i32 || clamped_h != size.height as i32 {
-        let _ = window.set_size(tauri::Size::Physical(PhysicalSize::new(
-            clamped_w as u32,
-            clamped_h as u32,
-        )));
-    }
-    (clamped_x, clamped_y)
+/// 主岛窗口（展开面板/浮层）按目标显示器的任务栏 safe rect 上移；高度真的不够才缩。
+/// 必须按目标 `monitor` 裁剪，不能在移窗前读 `window.current_monitor()`（跨屏复位会夹回旧屏）。
+fn clamp_island_rect_to_taskbar(
+    monitor: &Monitor,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let safe = safe_rect_for_monitor(monitor);
+    clamp_rect_to_safe(x, y, width, height, safe)
 }
 
 /// 任务栏会因「自动隐藏浮出 / 换位置」变化：每 500ms 检查气泡与固定页，
@@ -4011,14 +4072,11 @@ fn roam_island_step(app: AppHandle) -> Result<(), String> {
 // 把桌宠固定到屏幕某个角落（tl/tr/bl/br），空字符串表示解除固定。
 #[tauri::command]
 fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
-    let window = main_window(&app)?;
     if corner.is_empty() {
-        let state = mutate_window_state(|state| {
-            state.custom_position = None;
-            *state
-        });
-        return apply_stage_geometry(&window, state, false);
+        return reset_island_position(app);
     }
+    let window = main_window(&app)?;
+    prepare_explicit_position_reset(&app);
     // 锁角要落在「用户指定的屏幕」的对应角上；没指定才用主屏。
     let monitor = preferred_island_monitor(&window)
         .or_else(|| window.primary_monitor().ok().flatten())
@@ -4043,6 +4101,7 @@ fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
     let state = mutate_window_state(|state| {
         state.custom_position = Some(position);
         state.is_dragging = false;
+        state.is_tucked = false;
         *state
     });
     let result = apply_stage_geometry(&window, state, false);
@@ -4057,9 +4116,14 @@ fn lock_island_corner(app: AppHandle, corner: String) -> Result<(), String> {
             }),
             "lock_island_corner",
         );
+        remember_settled_island_rect(&window);
         geometry_authority::record("lock_island_corner", None, geometry_authority::window_rect(&window));
-        // 让前端把新位置写进 localStorage，避免下次启动被旧拖拽位置覆盖。
-        let _ = window.emit("island-position-changed", position);
+        // 让前端把新位置写进 localStorage，避免下次启动被旧拖拽位置覆盖；
+        // detached=false 表示已归位到设定角点，不再高亮复位按钮。
+        let _ = window.emit(
+            "island-position-changed",
+            json!({ "x": position.x, "y": position.y, "detached": false }),
+        );
     }
     result
 }
@@ -4245,9 +4309,43 @@ fn shell_execute_program(
 
 // 「和小狗打台球」：开一个覆盖桌面工作区的透明窗口（不移动真实图标）。
 // async：台球窗口是懒创建的（原因见 `open_settings_window` 的注释）。
+//
+// `section === "settings"` 只打开设置面板，不 emit start，避免从「设置」入口
+// 误搬桌面图标；普通打开（不带 section）保持原有开局行为。
+//
+// P2-1：冷启动第一次点「设置」时窗口 JS 还没挂载 listen，emit 会丢。这里把
+// 最后一次 section 留成一次性状态，前端挂载监听后调用
+// `get_active_billiards_section` 补取；普通开局先清空，绝不自动开局。
+static ACTIVE_BILLIARDS_SECTION: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn store_active_billiards_section(section: Option<&str>) {
+    let next = (section == Some("settings")).then(|| "settings".to_string());
+    if let Ok(mut active) = ACTIVE_BILLIARDS_SECTION.lock() {
+        *active = next;
+    }
+}
+
+fn take_active_billiards_section() -> Option<String> {
+    ACTIVE_BILLIARDS_SECTION
+        .lock()
+        .ok()
+        .and_then(|mut value| value.take())
+}
+
 #[tauri::command]
-async fn open_billiards_window(app: AppHandle) -> Result<(), String> {
-    let window = window_factory::ensure(&app, "billiards")?;
+async fn open_billiards_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    let section = section.map(|value| value.trim().to_string());
+    // 先写状态再建窗，避免 WebView2 一挂载就来补取时还读不到。
+    store_active_billiards_section(section.as_deref());
+    let window = match window_factory::ensure(&app, "billiards") {
+        Ok(window) => window,
+        Err(error) => {
+            // 建窗失败不能留下一个待补取的设置意图。
+            store_active_billiards_section(None);
+            return Err(error);
+        }
+    };
     // 铺满主显示器的工作区（避开任务栏）。
     if let Ok(Some(monitor)) = window.primary_monitor() {
         let area = monitor.work_area();
@@ -4256,8 +4354,18 @@ async fn open_billiards_window(app: AppHandle) -> Result<(), String> {
     }
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
-    let _ = window.emit("maltese-billiards-start", serde_json::json!({}));
+    if section.as_deref() == Some("settings") {
+        let _ = window.emit("maltese-billiards-settings", serde_json::json!({}));
+    } else {
+        let _ = window.emit("maltese-billiards-start", serde_json::json!({}));
+    }
     Ok(())
+}
+
+/// 冷启动兜底：窗口 JS 挂载监听后调用；`take()` 保证只消费一次。
+#[tauri::command]
+fn get_active_billiards_section() -> Option<String> {
+    take_active_billiards_section()
 }
 
 // 「固定标签页在桌面」：把当前标签页放到一个独立的置顶窗口里。
@@ -4583,21 +4691,47 @@ struct DiscoveredShortcut {
     category: String,
 }
 
+/// 读取目录类环境变量：空值等同缺失。绝不猜测盘符或用户名，
+/// 缺失时交给调用方安全降级（返回 `None` / 空列表），避免把开发者本机的
+/// 私有路径带进发布产物。
+fn env_dir_from(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    name: &str,
+) -> Option<PathBuf> {
+    lookup(name)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    env_dir_from(|key| env::var_os(key), name)
+}
+
+/// 当前用户主目录：只认标准环境变量 `USERPROFILE`。
+fn user_profile_dir() -> Option<PathBuf> {
+    env_dir("USERPROFILE")
+}
+
+fn app_roots_from(
+    user_profile: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    program_data: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(user_profile) = user_profile {
+        roots.push(user_profile.join("Desktop"));
+    }
+    if let Some(app_data) = app_data {
+        roots.push(app_data.join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Some(program_data) = program_data {
+        roots.push(program_data.join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    roots
+}
+
 fn system_app_roots() -> Vec<PathBuf> {
-    let user_profile = env::var("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"));
-    let app_data = env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| user_profile.join("AppData\\Roaming"));
-    let program_data = env::var("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData"));
-    vec![
-        user_profile.join("Desktop"),
-        app_data.join("Microsoft\\Windows\\Start Menu\\Programs"),
-        program_data.join("Microsoft\\Windows\\Start Menu\\Programs"),
-    ]
+    app_roots_from(user_profile_dir(), env_dir("APPDATA"), env_dir("PROGRAMDATA"))
 }
 
 fn shortcut_scan_roots(scan_dir: Option<&str>) -> Vec<PathBuf> {
@@ -5064,17 +5198,19 @@ async fn launch_custom_shortcut(path: String) -> Result<(), String> {
     launch_shortcut_path(PathBuf::from(path.trim()))
 }
 
-fn common_scripts_directory() -> PathBuf {
-    env::var("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"))
-        .join("Desktop")
-        .join("常用脚本")
+fn common_scripts_dir_from(user_profile: Option<PathBuf>) -> Option<PathBuf> {
+    user_profile.map(|profile| profile.join("Desktop").join("常用脚本"))
+}
+
+fn common_scripts_directory() -> Option<PathBuf> {
+    common_scripts_dir_from(user_profile_dir())
 }
 
 #[tauri::command]
 fn list_common_scripts() -> Result<Vec<CommonScript>, String> {
-    let directory = common_scripts_directory();
+    let Some(directory) = common_scripts_directory() else {
+        return Ok(Vec::new());
+    };
     if !directory.exists() {
         return Ok(Vec::new());
     }
@@ -5110,7 +5246,9 @@ fn list_common_scripts() -> Result<Vec<CommonScript>, String> {
 #[tauri::command]
 fn run_common_script(path: String) -> Result<(), String> {
     let requested = PathBuf::from(path.trim());
-    let directory = common_scripts_directory();
+    let Some(directory) = common_scripts_directory() else {
+        return Err("找不到用户目录，无法定位常用脚本目录。".to_string());
+    };
     let canonical_directory = directory
         .canonicalize()
         .map_err(|error| format!("无法读取脚本目录：{error}"))?;
@@ -5132,6 +5270,12 @@ fn run_common_script(path: String) -> Result<(), String> {
     }
 }
 
+fn push_candidate(candidates: &mut Vec<PathBuf>, root: &Option<PathBuf>, relative: &str) {
+    if let Some(root) = root {
+        candidates.push(root.join(relative));
+    }
+}
+
 #[tauri::command]
 async fn launch_tool(tool: String) -> Result<(), String> {
     let normalized = tool.trim().to_ascii_lowercase();
@@ -5139,61 +5283,58 @@ async fn launch_tool(tool: String) -> Result<(), String> {
         return spawn_detached(Command::new("calc.exe"));
     }
     if normalized == "scripts" {
-        let desktop = env::var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator"));
-        return open_local_path(desktop.join("Desktop").join("常用脚本").to_string_lossy().to_string());
+        let Some(desktop) = user_profile_dir() else {
+            return Err("找不到用户目录，无法打开常用脚本目录。".to_string());
+        };
+        return open_local_path(
+            desktop.join("Desktop").join("常用脚本").to_string_lossy().to_string(),
+        );
     }
 
-    let program_files = env::var("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Program Files"));
-    let local_app_data = env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Users\\Administrator\\AppData\\Local"));
-    let program_files_x86 = env::var("ProgramFiles(x86)")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("C:\\Program Files (x86)"));
-    let candidates: Vec<PathBuf> = match normalized.as_str() {
-        "youdaodict" => vec![
-            program_files_x86.join("Youdao\\Dict\\YoudaoDict.exe"),
-            program_files.join("Youdao\\Dict\\YoudaoDict.exe"),
-            local_app_data.join("Youdao\\Dict\\Application\\YoudaoDict.exe"),
-            program_files_x86.join("Youdao\\DesktopDict\\YoudaoDict.exe"),
-        ],
-        "clash" => vec![
-            program_files.join("Clash Verge\\Clash Verge.exe"),
-            program_files.join("Clash for Windows\\Clash for Windows.exe"),
-            local_app_data.join("Programs\\Clash Verge\\Clash Verge.exe"),
-        ],
-        "watt" => vec![
-            program_files.join("Watt Toolkit\\Watt Toolkit.exe"),
-            local_app_data.join("Watt Toolkit\\Watt Toolkit.exe"),
-        ],
-        "geek" => vec![
-            program_files.join("Geek Uninstaller\\geek.exe"),
-            program_files.join("Geek Uninstaller\\geek.exe"),
-        ],
-        "powertoys" => vec![
-            program_files.join("PowerToys\\PowerToys.exe"),
-            local_app_data.join("Microsoft\\WindowsApps\\PowerToys.exe"),
-        ],
-        "netease" => vec![
-            program_files_x86.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            program_files.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            program_files_x86.join("NetEase\\CloudMusic\\cloudmusic.exe"),
-            program_files.join("NetEase\\CloudMusic\\cloudmusic.exe"),
-            local_app_data.join("Netease\\CloudMusic\\cloudmusic.exe"),
-            local_app_data.join("Programs\\Netease\\CloudMusic\\cloudmusic.exe"),
-        ],
-        "doubao" => vec![
-            local_app_data.join("Programs\\Doubao\\Doubao.exe"),
-            local_app_data.join("Doubao\\Doubao.exe"),
-            program_files.join("Doubao\\Doubao.exe"),
-            program_files_x86.join("Doubao\\Doubao.exe"),
-        ],
+    // 各安装根目录只从环境变量读取；缺失时跳过对应候选，不用写死的盘符兜底。
+    let program_files = env_dir("ProgramFiles");
+    let local_app_data = env_dir("LOCALAPPDATA");
+    let program_files_x86 = env_dir("ProgramFiles(x86)");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match normalized.as_str() {
+        "youdaodict" => {
+            push_candidate(&mut candidates, &program_files_x86, "Youdao\\Dict\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &program_files, "Youdao\\Dict\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &local_app_data, "Youdao\\Dict\\Application\\YoudaoDict.exe");
+            push_candidate(&mut candidates, &program_files_x86, "Youdao\\DesktopDict\\YoudaoDict.exe");
+        }
+        "clash" => {
+            push_candidate(&mut candidates, &program_files, "Clash Verge\\Clash Verge.exe");
+            push_candidate(&mut candidates, &program_files, "Clash for Windows\\Clash for Windows.exe");
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Clash Verge\\Clash Verge.exe");
+        }
+        "watt" => {
+            push_candidate(&mut candidates, &program_files, "Watt Toolkit\\Watt Toolkit.exe");
+            push_candidate(&mut candidates, &local_app_data, "Watt Toolkit\\Watt Toolkit.exe");
+        }
+        "geek" => {
+            push_candidate(&mut candidates, &program_files, "Geek Uninstaller\\geek.exe");
+        }
+        "powertoys" => {
+            push_candidate(&mut candidates, &program_files, "PowerToys\\PowerToys.exe");
+            push_candidate(&mut candidates, &local_app_data, "Microsoft\\WindowsApps\\PowerToys.exe");
+        }
+        "netease" => {
+            push_candidate(&mut candidates, &program_files_x86, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files_x86, "NetEase\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &program_files, "NetEase\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &local_app_data, "Netease\\CloudMusic\\cloudmusic.exe");
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Netease\\CloudMusic\\cloudmusic.exe");
+        }
+        "doubao" => {
+            push_candidate(&mut candidates, &local_app_data, "Programs\\Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &local_app_data, "Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &program_files, "Doubao\\Doubao.exe");
+            push_candidate(&mut candidates, &program_files_x86, "Doubao\\Doubao.exe");
+        }
         _ => return Err(format!("未知工具：{tool}")),
-    };
+    }
 
     let path = candidates
         .into_iter()
@@ -6284,15 +6425,10 @@ fn apply_stage_geometry(
         }
     }
     let generation = POSITION_ANIMATION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    // 展开态要按“小狗右侧/上方可用空间”压缩面板尺寸，尺寸留到算完锚点再设。
-    if !matches!(state.mode, IslandMode::Expanded)
-        && window.inner_size().map_err(|error| error.to_string())?
-            != stage_size.to_physical::<u32>(scale_factor)
-    {
-        window
-            .set_size(Size::Logical(stage_size))
-            .map_err(|error| error.to_string())?;
-    }
+    // 尺寸和位置必须在下面算完锚点后一次 SetWindowPos 应用。以前这里先 set_size：
+    // 右键从收起态展开时窗口会先在旧左上角变大（小狗随底边往下掉），下一帧才
+    // set_position 把窗口挪上去，用户看到的就是「先缩回/往下闪再弹开」；关闭时同理。
+    // 展开态还要按“小狗右侧/上方可用空间”压缩面板尺寸，也必须等锚点算完再定。
 
     let current_monitor = window
         .current_monitor()
@@ -6450,7 +6586,7 @@ fn apply_stage_geometry(
         dog_normal_y,
         dog_tucked_y,
     );
-    let (x, y) = match state.mode {
+    let (mut x, mut y, mut target_w, mut target_h) = match state.mode {
         IslandMode::Expanded => {
             let gap_css = EXPANDED_PANEL_GAP;
             let slot_w_css = slot_width_css(state.collapsed_scale);
@@ -6496,13 +6632,6 @@ fn apply_stage_geometry(
                 .max(slot_h_css);
             let phys_w = (width_css * scale).round() as i32;
             let phys_h = (height_css * scale).round() as i32;
-            if window.inner_size().map_err(|error| error.to_string())?
-                != LogicalSize::new(width_css, height_css).to_physical::<u32>(scale)
-            {
-                window
-                    .set_size(Size::Logical(LogicalSize::new(width_css, height_css)))
-                    .map_err(|error| error.to_string())?;
-            }
             let _ = window.emit("maltese-panel-side", panel_side);
             let _ = window.emit("maltese-panel-vertical", panel_vertical);
             if let Ok(mut slot) = LAST_PANEL_SIDE.lock() {
@@ -6521,34 +6650,62 @@ fn apply_stage_geometry(
             } else {
                 dog_y
             };
-            (x, y)
+            (x, y, width_css, height_css)
         }
-        _ => (dog_x, dog_y),
+        _ => (dog_x, dog_y, stage_width, stage_height),
     };
     let _ = (centered_x, normal_y, tucked_y);
     ISLAND_EXPANDED.store(matches!(state.mode, IslandMode::Expanded), Ordering::SeqCst);
     // 展开态 / 浮层打开时，任务栏浮出会把窗口底部盖住：整体上移（高度不够才缩）。
-    let (x, y) = if matches!(state.mode, IslandMode::Expanded) || overlay_snapshot_active() {
-        clamp_island_window_to_taskbar(window, x, y)
-    } else {
-        (x, y)
-    };
+    // 这里必须按「目标尺寸」夹取，不能读 window.inner_size()：此时窗口还是收起尺寸，
+    // 按旧尺寸算会把展开面板算到任务栏下面。
+    let mut target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
+    if matches!(state.mode, IslandMode::Expanded) || overlay_snapshot_active() {
+        let (clamped_x, clamped_y, clamped_w, clamped_h) = clamp_island_rect_to_taskbar(
+            &monitor,
+            x,
+            y,
+            target_phys.width as i32,
+            target_phys.height as i32,
+        );
+        x = clamped_x;
+        y = clamped_y;
+        if clamped_w != target_phys.width as i32 || clamped_h != target_phys.height as i32 {
+            target_w = clamped_w as f64 / scale;
+            target_h = clamped_h as f64 / scale;
+            target_phys = LogicalSize::new(target_w, target_h).to_physical::<u32>(scale);
+        }
+    }
 
     let target = PhysicalPosition::new(x, y);
     if reject_zero_position(window, target.x, target.y, "stage_geometry") {
         return Ok(());
     }
     let start = window.outer_position().map_err(|error| error.to_string())?;
-    if start == target {
+    let current_phys = window.inner_size().map_err(|error| error.to_string())?;
+    if start == target
+        && current_phys.width.abs_diff(target_phys.width) <= 2
+        && current_phys.height.abs_diff(target_phys.height) <= 2
+    {
         remember_settled_island_rect(window);
         return Ok(());
     }
     if !animate_position {
-        let result = window
-            .set_position(Position::Physical(target))
-            .map_err(|error| error.to_string());
+        // 关键：展开/收起必须一次 SetWindowPos 同时改位置和尺寸（且 SWP_NOCOPYBITS）。
+        // 分两步会让窗口在旧原点先变大/变小一帧：小狗按底边锚定，于是先跳下去再被
+        // 挪回来（右键打开聊天、关闭回落都表现为「闪一下/先缩回再弹开」），旧位图
+        // 还会被贴到新窗口左上角形成残影。
+        let result = set_window_rect_atomic(window, x, y, target_w, target_h, scale);
         remember_settled_island_rect(window);
         return result;
+    }
+
+    // 只有缩边/唤醒这类位移动画才保留「先定尺寸、再动画位置」的旧路径；
+    // 动画本身逐帧改位置，无法和尺寸合成一次 SetWindowPos。
+    if current_phys != target_phys {
+        window
+            .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
+            .map_err(|error| error.to_string())?;
     }
 
     let window = window.clone();
@@ -6862,6 +7019,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_settings_error_message_has_recovery_guidance() {
+        let message = tray_settings_error_message("materialize_timeout");
+        assert!(message.contains("设置窗口打不开"));
+        assert!(message.contains("配置桌宠"));
+        assert!(message.contains("重启 Maltese"));
+    }
+
+    #[test]
+    fn billiards_settings_section_is_one_shot_and_clears_on_normal_open() {
+        // 设置意图写入后只被 consume 一次，避免冷启动重复补发。
+        store_active_billiards_section(Some("settings"));
+        assert_eq!(
+            take_active_billiards_section(),
+            Some("settings".to_string())
+        );
+        assert_eq!(take_active_billiards_section(), None);
+
+        // 普通打开/开局/未知 section 都必须清空，不能误开设置面板。
+        store_active_billiards_section(Some("settings"));
+        store_active_billiards_section(None);
+        assert_eq!(take_active_billiards_section(), None);
+        store_active_billiards_section(Some("start"));
+        assert_eq!(take_active_billiards_section(), None);
+    }
+
+    #[test]
     fn shell_execute_path_drops_extended_prefixes() {
         assert_eq!(
             normalize_shell_execute_path(Path::new(r"\\?\C:\tools\start.cmd")),
@@ -6874,6 +7057,41 @@ mod tests {
         assert_eq!(
             normalize_shell_execute_path(Path::new(r"C:\tools\start.cmd")),
             PathBuf::from(r"C:\tools\start.cmd")
+        );
+    }
+
+    #[test]
+    fn missing_user_env_never_falls_back_to_a_hardcoded_profile() {
+        // USERPROFILE / LOCALAPPDATA 缺失时必须是 None，不能回退到
+        // 开发者本机的用户目录（写死用户名或盘符）。
+        assert_eq!(env_dir_from(|_| None, "USERPROFILE"), None);
+        assert_eq!(env_dir_from(|_| None, "LOCALAPPDATA"), None);
+        assert_eq!(env_dir_from(|_| None, "ProgramFiles"), None);
+        assert_eq!(
+            env_dir_from(|_| Some(std::ffi::OsString::new()), "USERPROFILE"),
+            None
+        );
+        assert_eq!(
+            env_dir_from(
+                |name| (name == "USERPROFILE")
+                    .then(|| std::ffi::OsString::from(r"D:\Users\alice")),
+                "USERPROFILE",
+            ),
+            Some(PathBuf::from(r"D:\Users\alice"))
+        );
+    }
+
+    #[test]
+    fn app_roots_and_scripts_dir_degrade_safely_without_user_profile() {
+        assert!(app_roots_from(None, None, None).is_empty());
+        assert_eq!(common_scripts_dir_from(None), None);
+        assert_eq!(
+            common_scripts_dir_from(Some(PathBuf::from(r"E:\Users\alice"))),
+            Some(
+                PathBuf::from(r"E:\Users\alice")
+                    .join("Desktop")
+                    .join("常用脚本")
+            )
         );
     }
 
@@ -7453,6 +7671,26 @@ mod tests {
     }
 
     #[test]
+    fn hover_bubble_width_leaves_room_for_plugin_names() {
+        // 400 逻辑宽 - 舞台左右 24×2 = 352 面板；3 列链接每格约 104，
+        // 去掉按钮 6×2 内边距后还能放 8 个 11.5px 中文字符。
+        assert!(
+            window_factory::BUBBLE_DEFAULT_WIDTH >= 380.0,
+            "hover 气泡默认宽度不应退回 300，否则长插件名会再次截断"
+        );
+        assert!(window_factory::BUBBLE_DEFAULT_HEIGHT >= 500.0);
+    }
+
+    #[test]
+    fn bubble_width_is_clamped_to_the_safe_screen_width() {
+        // 宽屏保持设计宽度；窄屏/小屏只缩窗口，不伸出屏幕。
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 2560.0), 400.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 360.0), 360.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 320.0), 320.0);
+        assert_eq!(clamp_bubble_width_to_safe(400.0, 0.0), 1.0);
+    }
+
+    #[test]
     fn clamp_rect_moves_up_and_shrinks_only_when_needed() {
         let safe = ScreenRect::new(0, 0, 2560, 1384);
         assert_eq!(clamp_rect_to_safe(100, 1300, 300, 224, safe), (100, 1160, 300, 224));
@@ -7489,6 +7727,70 @@ mod tests {
         // 越过左上角也被拉回
         assert_eq!(clamp_to_work_area((-9999, -9999), (420, 560), work), (-1920, 0));
     }
+
+    #[test]
+    fn reset_interaction_keeps_default_bottom_center_unfrozen() {
+        let settled = IslandPosition { x: 1204, y: 1270 };
+        let dragged = IslandPosition { x: 300, y: 400 };
+        let frontend = IslandPosition { x: 500, y: 600 };
+
+        // 默认底部居中（None）展开后不能被 settled_anchor 冻结成固定坐标。
+        assert_eq!(
+            resolve_interaction_custom_position(None, Some(settled), None),
+            (None, "none")
+        );
+        // 首次挂载仅前端 localStorage 有值时继续采信。
+        assert_eq!(
+            resolve_interaction_custom_position(None, Some(settled), Some(frontend)),
+            (Some(frontend), "frontend")
+        );
+        // 已有自定义定位时优先刷新为刚落定的 settled_anchor。
+        assert_eq!(
+            resolve_interaction_custom_position(Some(dragged), Some(settled), None),
+            (Some(settled), "settled_rect")
+        );
+        assert_eq!(
+            resolve_interaction_custom_position(Some(dragged), None, None),
+            (Some(dragged), "prev_state")
+        );
+    }
+
+    #[test]
+    fn cross_monitor_reset_clamp_targets_destination_safe_area() {
+        // 实机双屏：副屏在左 (-1920,0,1920x1080)，主屏在 (0,0,2560x1440, safe bottom=1384)。
+        // 复位回主屏底部居中展开窗口时，若误按旧副屏裁剪会被夹成 x=-619；按目标主屏应原样保留。
+        let primary_safe = ScreenRect::new(0, 0, 2560, 1384);
+        let secondary_safe = ScreenRect::new(-1920, 0, 0, 1024);
+        let (x, y, w, h) = (1204, 864, 619, 520);
+        assert_eq!(clamp_rect_to_safe(x, y, w, h, primary_safe), (x, y, w, h));
+        let wrong = clamp_rect_to_safe(x, y, w, h, secondary_safe);
+        assert_eq!(wrong.0, -619);
+    }
+}
+
+fn tray_settings_error_message(error: &str) -> String {
+    format!(
+        "设置窗口打不开：{error}\n\n请再次点击托盘菜单「配置桌宠」重试；若仍然失败，请重启 Maltese 后再试。持续失败请把这张提示截图发给开发者。"
+    )
+}
+
+fn show_tray_settings_error(message: &str) {
+    let caption: Vec<u16> = "Maltese 设置窗口"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = message
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
 }
 
 fn build_tray(app: &App) -> tauri::Result<()> {
@@ -7518,6 +7820,8 @@ fn build_tray(app: &App) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     if let Err(error) = open_settings_window(app, Some("tray".to_string())).await {
                         eprintln!("failed to open the settings window from the tray: {error}");
+                        let message = tray_settings_error_message(&error);
+                        let _ = std::thread::spawn(move || show_tray_settings_error(&message));
                     }
                 });
             }
@@ -7586,6 +7890,26 @@ fn init_logging() {
     };
     let _ = log::set_logger(&STDERR_LOGGER);
     log::set_max_level(level);
+}
+
+/// P1-3：资产协议在运行时精确放行插件页面与桌宠/提示音素材目录。
+///
+/// `tauri.conf.json` 里的静态 scope 只覆盖 `$RESOURCE/assets`、`$RESOURCE/resources`
+/// 与旧 `%APPDATA%` 目录；数据根可能被挪到便携目录、`%LOCALAPPDATA%` 或
+/// `MALTESE_DATA_DIR`。这里按真实 `data_root()` 只放行 plugins / pet-gifs / sounds，
+/// 不放开 `data_root` 下的剪贴板历史、视频 profile/cookie、聊天记录与 WebView2 目录。
+fn allow_runtime_asset_scope(app: &App) {
+    let scope = app.asset_protocol_scope();
+    for name in ["plugins", "pet-gifs", "sounds"] {
+        let dir = paths::data_root().join(name);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            eprintln!("failed to create asset directory {}: {error}", dir.display());
+            continue;
+        }
+        if let Err(error) = scope.allow_directory(&dir, true) {
+            eprintln!("failed to allow asset directory {}: {error}", dir.display());
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -7701,6 +8025,8 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // 插件窗口与主岛都在这里之后才加载资产，先按真实数据根放行协议范围。
+            allow_runtime_asset_scope(app);
             build_tray(app)?;
             // 升级 / 换目录后把自启项指回当前 exe，避免开机拉起旧路径。
             sync_startup_path();
@@ -7776,17 +8102,22 @@ pub fn run() {
             netease::netease_focus,
             wechat_reminders::set_wechat_reminders_enabled,
             dsh_chat::dsh_chat,
+            dsh_diag::dsh_selftest,
+            dsh_diag::dsh_clear_log,
+            dsh_diag::dsh_log_mode,
+            dsh_diag::dsh_set_log_mode,
             doubao_chat::doubao_chat,
             doubao_chat::doubao_chat_cancel,
-            doubao_chat::doubao_cli_probe,
+            doubao_cli_status::doubao_cli_probe,
+            doubao_cli_status::doubao_cli_login,
             doubao_chat::doubao_models,
+            doubao_chat::doubao_model_catalog,
             local_chat::local_chat,
             local_chat::local_chat_stream,
             local_chat::local_chat_cancel,
             local_chat::local_model_load_cancel,
             local_chat::local_model_status,
             local_chat::local_chat_models,
-            local_chat::strata_launch,
             local_chat::ensure_local_model,
             wechat_reminders::open_wechat,
             qq_notifications::get_qq_notification_state,
@@ -7825,6 +8156,7 @@ pub fn run() {
             desktop_icons::desktop_icons_restore,
             desktop_icons::desktop_icons_available,
             open_billiards_window,
+            get_active_billiards_section,
             desktop_extras::get_pressed_keys,
             show_pet_bubble,
             resize_pet_bubble,
@@ -7857,6 +8189,9 @@ pub fn run() {
             usage::usage_record,
             usage::usage_summary,
             usage::usage_clear,
+            orca_monitor::orca_monitor_approvals,
+            orca_monitor::orca_monitor_desktop_summary,
+            orca_monitor::orca_monitor_usage,
             data_directory_info,
             open_data_directory,
             get_media_state,
@@ -7898,8 +8233,36 @@ pub fn run() {
             plugins::run_plugin_action,
             plugins::open_plugin_window,
             plugins::get_active_plugin,
+            orca_cli::orca_snapshot,
+            orca_cli_worktree::orca_activate_worktree,
+            orca_cli_worktree::orca_open_worktree,
+            orca_bubble::orca_notifications,
+            orca_bubble::orca_open_chat,
+            orca_cli::orca_switch_terminal,
+            orca_cli::orca_open,
+            douyin_open_cli_commands::douyin_cli_env,
+            douyin_open_cli_commands::douyin_cli_install,
+            douyin_open_cli_commands::douyin_cli_check_update,
+            douyin_open_cli_commands::douyin_cli_auth_status,
+            douyin_open_cli_commands::douyin_cli_auth_begin,
+            douyin_open_cli_commands::douyin_cli_auth_complete,
+            douyin_open_cli_commands::douyin_cli_auth_logout,
+            douyin_open_cli_commands::douyin_cli_profile,
+            douyin_open_cli_commands::douyin_cli_videos,
+            douyin_open_cli_commands::douyin_cli_comments,
+            douyin_open_cli_commands::douyin_cli_comment_reply,
+            douyin_open_cli_commands::douyin_cli_accounts,
+            douyin_open_cli_commands::douyin_cli_account_remember,
+            douyin_open_cli_commands::douyin_cli_account_forget,
             relay::relay_publish,
             relay::relay_fetch,
+            relation_proxy::relation_request,
+            relation_proxy::relation_admin_status,
+            relation_proxy::relation_admin_unlock,
+            relation_proxy::relation_admin_set_password,
+            relation_proxy::relation_admin_set_endpoint,
+            relation_proxy::relation_admin_reset,
+            relation_proxy::relation_admin_lock,
         web_search::web_search,
             pet_gifs::add_pet_gif,
             custom_sound::add_custom_sound,

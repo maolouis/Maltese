@@ -1,16 +1,25 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, LoaderCircle, Server, X } from "lucide-react";
 import { useTranslation } from "./i18n";
 import {
   DOUBAO_EFFORTS,
   loadLocalChatConfig,
+  resetLocalChatConfig,
   saveLocalChatConfig,
   LOCAL_CHAT_UPDATED_EVENT,
   type LocalChatConfig,
   THINKING_DEPTHS,
 } from "./localChat";
-import type { DoubaoCliInfo } from "./petChatTypes";
+import {
+  catalogStatusText,
+  doubaoModelEfforts,
+  effortSupportHint,
+  effortSupportSummary,
+  useDoubaoModelCatalog,
+} from "./petChatDoubaoModels";
+import { DoubaoModelPicker } from "./DoubaoModelPicker";
+import { DoubaoCliSetup } from "./DoubaoCliSetup";
 import {
   MEMORY_UPDATED_EVENT,
   clearMemory,
@@ -32,17 +41,14 @@ export function LocalChatSettings({
 }) {
   const t = useTranslation();
   const listId = useId();
-  const doubaoListId = useId();
   const [config, setConfig] = useState<LocalChatConfig>(loadLocalChatConfig);
   const [models, setModels] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
-  const [startingStrata, setStartingStrata] = useState(false);
   const [testStatus, setTestStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  /** 豆包 CLI：模型建议、CLI 探测状态。 */
-  const [doubaoModels, setDoubaoModels] = useState<string[]>([]);
-  const [checkingCli, setCheckingCli] = useState(false);
-  const [cliInfo, setCliInfo] = useState<DoubaoCliInfo | null>(null);
-  const doubaoModelsTriedRef = useRef(false);
+  /** 豆包 CLI：模型清单（来自 `doubao_model_catalog`，只读 + 缓存）。 */
+  const doubaoCatalog = useDoubaoModelCatalog(config.backend === "doubao");
+  /** T-43：设置页「恢复默认聊天设置」的二次确认（会清空聊天 API Key，历史保留）。 */
+  const [confirmingChatReset, setConfirmingChatReset] = useState(false);
   const [memoryDepth, setMemoryDepth] = useState<MemoryDepth>(loadMemoryDepth);
   const [memoryCleared, setMemoryCleared] = useState(false);
   const [watchMemory, setWatchMemory] = useState(() => watchMemoryEnabled());
@@ -91,38 +97,6 @@ export function LocalChatSettings({
     setTestStatus(null);
   };
 
-  // 切到豆包后端时自动拉一次模型建议（只读命令，失败就静默，让用户自己填）。
-  useEffect(() => {
-    if (config.backend !== "doubao" || doubaoModelsTriedRef.current) return;
-    doubaoModelsTriedRef.current = true;
-    let cancelled = false;
-    void invoke<string[]>("doubao_models")
-      .then((list) => {
-        if (!cancelled && Array.isArray(list)) setDoubaoModels(list);
-      })
-      .catch(() => {
-        if (!cancelled) doubaoModelsTriedRef.current = false;
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [config.backend]);
-
-  const checkDoubaoCli = async () => {
-    setCheckingCli(true);
-    setTestStatus(null);
-    try {
-      const info = await invoke<DoubaoCliInfo>("doubao_cli_probe");
-      setCliInfo(info);
-      setTestStatus({ ok: info.installed && info.loggedIn !== false, text: info.message });
-    } catch (error) {
-      setCliInfo(null);
-      setTestStatus({ ok: false, text: String(error) });
-    } finally {
-      setCheckingCli(false);
-    }
-  };
-
   const test = async () => {
     setTesting(true);
     setTestStatus(null);
@@ -140,23 +114,6 @@ export function LocalChatSettings({
       setTestStatus({ ok: false, text: String(error) });
     } finally {
       setTesting(false);
-    }
-  };
-
-  const startStrata = async () => {
-    setStartingStrata(true);
-    setTestStatus(null);
-    try {
-      await invoke("strata_launch");
-      update({
-        baseUrl: "http://127.0.0.1:8080/v1",
-        model: "qwen3.6-35b-a3b-ud-q4_k_xl",
-      });
-      setTestStatus({ ok: true, text: t.chat.modelStrataStarted });
-    } catch (error) {
-      setTestStatus({ ok: false, text: String(error) });
-    } finally {
-      setStartingStrata(false);
     }
   };
 
@@ -225,27 +182,6 @@ export function LocalChatSettings({
               onClick={() => update({ baseUrl: "http://127.0.0.1:1234/v1" })}
             >
               {t.chat.modelPresetLmStudio}
-            </button>
-            <button
-              type="button"
-              onClick={() => update({
-                baseUrl: "http://127.0.0.1:8080/v1",
-                model: config.model || "qwen3.6-35b-a3b-ud-q4_k_xl",
-              })}
-            >
-              {t.chat.modelPresetStrata}
-            </button>
-          </div>
-          <p className="local-chat-settings__hint">{t.chat.modelStrataHint}</p>
-          <div className="local-chat-settings__actions">
-            <button
-              type="button"
-              className="local-chat-settings__test"
-              disabled={startingStrata}
-              onClick={() => void startStrata()}
-            >
-              <Server size={13} />
-              {startingStrata ? t.chat.modelStartingStrata : t.chat.modelStartStrata}
             </button>
           </div>
           <label className="local-chat-settings__field">
@@ -348,8 +284,8 @@ export function LocalChatSettings({
             </div>
               <p className="local-chat-settings__hint">
                 {config.thinkingDepth === "off"
-                  ? "当前：关 —— 不推理，回复最快。"
-                  : `当前：${THINKING_DEPTHS.find((item) => item.value === config.thinkingDepth)?.label ?? "标准"} —— 先推理再回答；等待时聊天里显示「小狗正在思考…（Ns）」。`}
+                  ? "当前：关，不推理，最快。"
+                  : `当前：${THINKING_DEPTHS.find((item) => item.value === config.thinkingDepth)?.label ?? "标准"}，先推理再回答。`}
               </p>
             <div className="local-chat-settings__row">
               <span>记忆深度</span>
@@ -401,10 +337,10 @@ export function LocalChatSettings({
                   setWatchMemoryEnabled(next);
                 }}
               />
-              把看过的视频写进记忆（只记强兴趣/看较久的）
+              把看过的视频写进记忆（强兴趣/久看）
             </label>
             <p className="local-chat-settings__hint">
-              普通：最多注入约 70 token（事实 5 条 + 最近摘要）；深入：约 300 token。清空只删摘要与事实，不删聊天记录。
+              普通约 70 token；深入约 300；清空不删聊天。
             </p>
             <label className="local-chat-settings__check">
               <input
@@ -420,7 +356,7 @@ export function LocalChatSettings({
                 checked={config.showThinking}
                 onChange={(event) => update({ showThinking: event.currentTarget.checked })}
               />
-              <span>展示思考过程（默认折叠，可点开）</span>
+              <span>展示思考过程（默认折叠）</span>
             </label>
             <p className="local-chat-settings__hint">{t.chat.modelVision}</p>
           </fieldset>
@@ -448,49 +384,20 @@ export function LocalChatSettings({
       ) : config.backend === "doubao" ? (
         <>
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoHint}</p>
-          <div className="local-chat-settings__actions">
-            <button
-              type="button"
-              className="local-chat-settings__test"
-              disabled={checkingCli}
-              onClick={() => void checkDoubaoCli()}
-            >
-              {checkingCli
-                ? <LoaderCircle size={13} className="local-chat-settings__spin" />
-                : <Server size={13} />}
-              {checkingCli ? t.chat.modelDoubaoChecking : t.chat.modelDoubaoCheck}
-            </button>
-            {testStatus && (
-              <span
-                className={`local-chat-settings__status${testStatus.ok ? " is-ok" : " is-error"}`}
-                role={testStatus.ok ? "status" : "alert"}
-              >
-                {testStatus.ok && <Check size={12} aria-hidden="true" />}
-                {testStatus.text}
-              </span>
-            )}
-          </div>
-          {cliInfo?.path && (
-            <p className="local-chat-settings__hint" title={cliInfo.path}>
-              {t.chat.modelDoubaoPath}：{cliInfo.path}
-              {cliInfo.version ? `（${cliInfo.version}）` : ""}
-            </p>
-          )}
-          <label className="local-chat-settings__field">
-            <span>{t.chat.modelDoubaoModel}</span>
-            <input
-              type="text"
-              list={doubaoListId}
-              value={config.doubaoModel}
-              placeholder={t.chat.modelDoubaoModelPlaceholder}
-              spellCheck={false}
-              onChange={(event) => update({ doubaoModel: event.currentTarget.value })}
-            />
-            <datalist id={doubaoListId}>
-              {doubaoModels.map((model) => <option key={model} value={model} />)}
-            </datalist>
-          </label>
+          <p className="local-chat-settings__default-note">
+            <Check size={11} aria-hidden="true" />
+            {t.chat.doubaoCliDefaultNote}
+          </p>
+          {/* T-43：安装 / 登录 / 状态统一由共享组件负责（D4/D5）。 */}
+          <DoubaoCliSetup onSwitchBackend={(backend) => update({ backend })} />
+          <DoubaoModelPicker
+            value={config.doubaoModel}
+            onChange={(doubaoModel) => update({ doubaoModel })}
+            catalog={doubaoCatalog}
+            label={t.chat.modelDoubaoModel}
+          />
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoModelHint}</p>
+          <p className="local-chat-settings__hint">{catalogStatusText(doubaoCatalog)}</p>
           <label className="local-chat-settings__field">
             <span>{t.chat.modelDoubaoEffort}</span>
             <select
@@ -501,16 +408,63 @@ export function LocalChatSettings({
               {DOUBAO_EFFORTS.map((effort) => (
                 <option key={effort.value || "auto"} value={effort.value} title={effort.hint}>
                   {effort.label}
+                  {effortSupportHint(
+                    effort.value,
+                    doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
+                  )
+                    ? "（自动跟随 CLI）"
+                    : ""}
                 </option>
               ))}
             </select>
           </label>
+          {doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel) ? (
+            <p className="local-chat-settings__hint">
+              {effortSupportSummary(
+                doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
+              )}
+            </p>
+          ) : null}
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoTiming}</p>
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoPermission}</p>
         </>
       ) : (
         <p className="local-chat-settings__hint">{t.chat.modelDshHint}</p>
       )}
+
+      {/* T-43（D2）：聊天设置自己的恢复入口；二次确认明确提示会清空 API Key、保留历史。 */}
+      <div className="local-chat-settings__reset">
+        {confirmingChatReset ? (
+          <div className="local-chat-settings__reset-confirm" role="alertdialog">
+            <p>{t.chat.resetChatConfirm}</p>
+            <div className="local-chat-settings__reset-actions">
+              <button type="button" onClick={() => setConfirmingChatReset(false)}>
+                {t.chat.resetChatCancel}
+              </button>
+              <button
+                type="button"
+                className="is-danger"
+                onClick={() => {
+                  resetLocalChatConfig();
+                  setConfig(loadLocalChatConfig());
+                  setConfirmingChatReset(false);
+                  setTestStatus(null);
+                }}
+              >
+                {t.chat.resetChatConfirmAction}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="local-chat-settings__reset-button"
+            onClick={() => setConfirmingChatReset(true)}
+          >
+            {t.chat.resetChatDefaults}
+          </button>
+        )}
+      </div>
 
       {onClose && (
         <div className="local-chat-settings__footer">

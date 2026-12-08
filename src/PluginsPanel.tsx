@@ -3,42 +3,35 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { useTranslation } from "./i18n";
+import {
+  refreshPluginCatalog,
+  setPluginDisabled,
+  forgetPluginDisabled,
+  notifyPluginsChanged,
+  subscribePluginCatalog,
+  getPluginCatalogSnapshot,
+  type PluginAction,
+  type PluginInfo,
+} from "./pluginCatalog";
+import {
+  forgetPluginTabPreference,
+  isTabVisible,
+  pluginTabId,
+  setTabVisibility,
+  subscribeTabPreferences,
+  getTabPreferencesSnapshot,
+} from "./tabPreferences";
+import { clearPluginUiSettings } from "./plugins/pluginSettingsStore";
+import { requestPluginSettings } from "./plugins/pluginSettingsRequest";
 import "./PluginsPanel.css";
-
-type PluginAction = {
-  id: string;
-  label: string;
-  description: string;
-  command: string;
-  args: string[];
-};
-
-type PluginInfo = {
-  id: string;
-  name: string;
-  version: string;
-  description: string;
-  author: string;
-  homepage: string;
-  builtin: boolean;
-  locked: boolean;
-  path: string | null;
-  ui: string | null;
-  capabilities: string[];
-  actions: PluginAction[];
-};
-
-type PluginList = {
-  directory: string;
-  plugins: PluginInfo[];
-  errors: string[];
-};
 
 /**
  * 说明浮层的状态。
@@ -56,7 +49,6 @@ type HelpState = {
   maxHeight: number;
 };
 
-const DISABLED_PLUGINS_KEY = "maltese-disabled-plugins";
 const BILLIARDS_PLUGIN_ID = "billiards";
 
 const HELP_WIDTH = 320;
@@ -64,27 +56,6 @@ const HELP_MARGIN = 8;
 const HELP_GAP = 8;
 const HELP_MAX_HEIGHT = 320;
 const HELP_MIN_HEIGHT = 96;
-
-function loadDisabledPlugins(): string[] {
-  try {
-    const raw = window.localStorage.getItem(DISABLED_PLUGINS_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveDisabledPlugins(ids: string[]) {
-  try {
-    window.localStorage.setItem(DISABLED_PLUGINS_KEY, JSON.stringify([...new Set(ids)]));
-  } catch {
-    // 忽略 localStorage 写入失败
-  }
-}
 
 /**
  * 计算说明浮层的位置。
@@ -127,25 +98,27 @@ function layoutHelp(anchor: HTMLElement): Omit<HelpState, "plugin" | "anchor"> {
 
 export function PluginsPanel() {
   const t = useTranslation();
-  const [snapshot, setSnapshot] = useState<PluginList | null>(null);
+  const catalog = useSyncExternalStore(
+    subscribePluginCatalog,
+    getPluginCatalogSnapshot,
+    getPluginCatalogSnapshot,
+  );
+  const tabPreferences = useSyncExternalStore(
+    subscribeTabPreferences,
+    getTabPreferencesSnapshot,
+    getTabPreferencesSnapshot,
+  );
   const [installPath, setInstallPath] = useState("");
   const [installing, setInstalling] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [removeArmed, setRemoveArmed] = useState("");
-  const [disabled, setDisabled] = useState<string[]>(loadDisabledPlugins);
   const [notice, setNotice] = useState("");
   const [help, setHelp] = useState<HelpState | null>(null);
   const helpRef = useRef<HTMLElement | null>(null);
 
   const refresh = useCallback(async () => {
-    if (!isTauri()) return;
-    try {
-      const next = await invoke<PluginList>("list_plugins");
-      setSnapshot(next);
-    } catch (error) {
-      setNotice(t.plugins.loadFailed + String(error));
-    }
-  }, [t]);
+    await refreshPluginCatalog();
+  }, []);
 
   useEffect(() => {
     void refresh();
@@ -196,6 +169,11 @@ export function PluginsPanel() {
 
   const openPlugin = async (plugin: PluginInfo) => {
     setNotice("");
+    // 停用状态必须真正拦住入口，不能只把卡片置灰；插件窗口也不应绕过。
+    if (!plugin.builtin && catalog.disabledIds.includes(plugin.id)) {
+      setNotice(`${plugin.name} 已停用，请先在插件中心启用。`);
+      return;
+    }
     try {
       // 台球是覆盖整个桌面的独立窗口，不走普通插件窗口。
       if (plugin.id === BILLIARDS_PLUGIN_ID) {
@@ -217,6 +195,7 @@ export function PluginsPanel() {
       const plugin = await invoke<PluginInfo>("install_plugin", { source });
       setInstallPath("");
       setNotice(t.plugins.installed(plugin.name));
+      notifyPluginsChanged();
       await refresh();
     } catch (error) {
       setNotice(t.plugins.installFailed + String(error));
@@ -234,12 +213,13 @@ export function PluginsPanel() {
     setRemoveArmed("");
     try {
       await invoke("remove_plugin", { id: plugin.id });
-      setDisabled((current) => {
-        const next = current.filter((id) => id !== plugin.id);
-        saveDisabledPlugins(next);
-        return next;
-      });
+      // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
+      // 不会残留可见页签，也不会继承上一次的“已停用”或旧设置。
+      forgetPluginTabPreference(plugin.id);
+      clearPluginUiSettings(plugin.id);
+      forgetPluginDisabled(plugin.id);
       setNotice(`${plugin.name} 已卸载`);
+      notifyPluginsChanged();
       await refresh();
     } catch (error) {
       setNotice(String(error));
@@ -248,13 +228,50 @@ export function PluginsPanel() {
 
   const toggle = (plugin: PluginInfo) => {
     if (plugin.builtin) return;
-    setDisabled((current) => {
-      const next = current.includes(plugin.id)
-        ? current.filter((id) => id !== plugin.id)
-        : [...current, plugin.id];
-      saveDisabledPlugins(next);
-      return next;
-    });
+    setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+  };
+
+  const toggleTab = (plugin: PluginInfo, visible: boolean) => {
+    setTabVisibility(pluginTabId(plugin.id), visible);
+    setNotice(visible ? t.plugins.tabShown(plugin.name) : t.plugins.tabHidden(plugin.name));
+  };
+
+  /**
+   * 卡片「设置」入口：按插件类型和当前 Tab 可见性分派。
+   *
+   * 宿主四插件与第三方 HTML 在 Tab 可见时走设置意图 + 动态 Tab，隐藏时走独立
+   * 插件窗口；台球 Tab 可见时进轻量台球页，隐藏时打开全屏窗口的设置区（不 start）。
+   */
+  const openSettings = (plugin: PluginInfo, tabVisible: boolean, disabled: boolean) => {
+    setNotice("");
+    if (!plugin.ui) {
+      setNotice(t.plugins.settingsNoUi);
+      return;
+    }
+    if (disabled) {
+      setNotice(t.plugins.settingsDisabled);
+      return;
+    }
+    const tabId = pluginTabId(plugin.id);
+    const failed = (error: unknown) => setNotice(`打开设置失败：${String(error)}`);
+    try {
+      if (plugin.id === BILLIARDS_PLUGIN_ID) {
+        if (tabVisible) {
+          requestPluginSettings(plugin.id, "settings");
+          void emit("maltese-open-page", { page: tabId }).catch(failed);
+        } else {
+          void invoke("open_billiards_window", { section: "settings" }).catch(failed);
+        }
+      } else if (tabVisible) {
+        requestPluginSettings(plugin.id, "settings");
+        void emit("maltese-open-page", { page: tabId }).catch(failed);
+      } else {
+        void invoke("open_plugin_window", { id: plugin.id, section: "settings" }).catch(failed);
+      }
+      setNotice(t.plugins.settingsOpened(plugin.name));
+    } catch (error) {
+      failed(error);
+    }
   };
 
   const run = async (plugin: PluginInfo, action: PluginAction) => {
@@ -308,7 +325,8 @@ export function PluginsPanel() {
     toggleHelp(plugin, event.currentTarget);
   };
 
-  const plugins = snapshot?.plugins ?? [];
+  // 旧版 relationship 已由邀请制 relation 取代，插件中心不再暴露，避免双关系入口。
+  const plugins = (catalog.plugins ?? []).filter((plugin) => plugin.id !== "relationship");
   const external = plugins.filter((plugin) => !plugin.builtin);
   const helpPlugin = help
     ? plugins.find((plugin) => plugin.id === help.plugin.id) ?? help.plugin
@@ -344,14 +362,20 @@ export function PluginsPanel() {
       </div>
 
       {notice && <p className="plugins-panel__notice" role="status">{notice}</p>}
-      {snapshot?.errors.map((error) => (
+      {catalog.errors.map((error) => (
         <p className="plugins-panel__notice plugins-panel__notice--warn" key={error}>{error}</p>
       ))}
 
       <div className="plugins-panel__list">
         {plugins.map((plugin) => {
-          const isDisabled = !plugin.builtin && disabled.includes(plugin.id);
+          const isDisabled = !plugin.builtin && catalog.disabledIds.includes(plugin.id);
           const canManage = !plugin.builtin && !plugin.locked;
+          // 只要清单声明了界面（host 或第三方 HTML）就能进主 Tab / 打开设置；
+          // 纯 CLI/动作插件两个快捷动作都禁用并给出原因。
+          const hasUi = typeof plugin.ui === "string" && plugin.ui.trim().length > 0;
+          const tabActionDisabled = !hasUi || isDisabled;
+          const settingsDisabled = !hasUi || isDisabled;
+          const tabVisible = isTabVisible(tabPreferences, pluginTabId(plugin.id), "plugin");
           const helpOpen = help?.plugin.id === plugin.id;
           return (
             <article
@@ -364,6 +388,29 @@ export function PluginsPanel() {
               onClick={(event) => handleCardClick(plugin, event)}
               onKeyDown={(event) => handleCardKeyDown(plugin, event)}
             >
+              <div className="plugin-card__quick-actions" role="group" aria-label={`${plugin.name}：${t.plugins.quickActions}`}>
+                <button
+                  type="button"
+                  className={`plugin-card__quick-tab${tabVisible ? " plugin-card__quick-tab--active" : ""}`}
+                  aria-pressed={tabVisible}
+                  aria-label={`${plugin.name}：${tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}`}
+                  title={!hasUi ? t.plugins.tabNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
+                  disabled={tabActionDisabled}
+                  onClick={() => toggleTab(plugin, !tabVisible)}
+                >
+                  {tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}
+                </button>
+                <button
+                  type="button"
+                  className="plugin-card__quick-settings"
+                  aria-label={`${plugin.name}：${t.plugins.openSettings}`}
+                  title={!hasUi ? t.plugins.settingsNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
+                  disabled={settingsDisabled}
+                  onClick={() => openSettings(plugin, tabVisible, isDisabled)}
+                >
+                  {t.plugins.openSettings}
+                </button>
+              </div>
               <div className="plugin-card__main">
                 <strong className="plugin-card__name">{plugin.name}</strong>
                 <span className="plugin-card__badge">
@@ -389,7 +436,13 @@ export function PluginsPanel() {
                 </button>
               </div>
               <div className="plugin-card__actions">
-                <button type="button" className="plugin-card__primary" onClick={() => void openPlugin(plugin)}>
+                <button
+                  type="button"
+                  className="plugin-card__primary"
+                  disabled={isDisabled}
+                  title={isDisabled ? "插件已停用，先在插件中心启用" : undefined}
+                  onClick={() => void openPlugin(plugin)}
+                >
                   {t.plugins.open}
                 </button>
                 {plugin.actions.map((action) => (

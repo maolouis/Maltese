@@ -13,9 +13,14 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:f
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifySingleExe } from "./verify-single-exe.mjs";
+import { scanFile, defaultForbiddenPatterns } from "./verify-release-binary.mjs";
+import { withReproducibleRustflags } from "./rust-repro-env.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dryRun = process.argv.includes("--dry-run");
+// T-33：把用户主目录 / .cargo / 仓库路径映射成虚拟前缀，发布 exe 不再带
+// `C:\Users\<用户名>`；前缀按当前环境计算，仓库里不写死任何个人路径。
+const BUILD_ENV = withReproducibleRustflags(process.env, ROOT);
 
 const EXE_SOURCE = join(ROOT, "src-tauri", "target", "release", "maltese-assistant.exe");
 const RELEASE_DIR = join(ROOT, "release");
@@ -43,6 +48,7 @@ function run(pmInvoke, args) {
     stdio: "inherit",
     shell: process.platform === "win32",
     windowsHide: true,
+    env: BUILD_ENV,
   });
   if (result.error) fail(`${binary} could not run: ${result.error.message}`);
   return result.status === 0;
@@ -117,7 +123,15 @@ if (!dryRun || existsSync(EXE_SOURCE)) {
   } catch (error) {
     fail(error.message);
   }
-  console.log("exe ready: release/Maltese-assistant.exe (single file)");
+  // T-33：发布 exe 不允许出现本机私有路径（ASCII/UTF-8 与 UTF-16LE 都扫）。
+  const scan = scanFile(EXE_TARGET, defaultForbiddenPatterns());
+  if (scan.hits.length > 0) {
+    for (const hit of scan.hits) {
+      console.error(`  forbidden [${hit.label}] ${hit.pattern}: ascii=${hit.asciiUtf8.count} utf16=${hit.utf16le.count}`);
+    }
+    fail("Release exe contains local-private paths; rerun the build with scripts/rust-repro-env.mjs applied.");
+  }
+  console.log("exe ready: release/Maltese-assistant.exe (single file, private-path scan clean)");
 }
 
 console.log("\n[3/3] Building NSIS installer...");

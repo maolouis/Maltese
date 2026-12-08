@@ -1,0 +1,816 @@
+/* 「抖音运营」插件面板（T-32）。
+ * 与插件窗口的浅色绿底保持一致，只用抖音红做主要动作的点缀。
+ */
+
+.douyin {
+  --dy-ink: #17302a;
+  --dy-muted: #5d766c;
+  --dy-line: #dbe7da;
+  --dy-card: #ffffff;
+  --dy-soft: #f3f8f1;
+  --dy-green: #2f6b50;
+  --dy-red: #e5375c;
+  --dy-red-dark: #c62547;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  padding: 16px 18px 28px;
+  overflow-y: auto;
+  background: #f7fbf5;
+  color: var(--dy-ink);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.douyin *,
+.douyin *::before,
+.douyin *::after {
+  box-sizing: border-box;
+}
+
+.douyin h2,
+.douyin h3 {
+  margin: 0;
+}
+
+.douyin p {
+  margin: 0;
+}
+
+.douyin-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.douyin-toolbar__status {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.douyin-toolbar__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.douyin-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--dy-line);
+  background: #fff;
+  color: var(--dy-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.douyin-chip.is-ok {
+  border-color: #bcd9c4;
+  background: #eef8f0;
+  color: #21553d;
+}
+
+.douyin-chip.is-warn {
+  border-color: #efc9b7;
+  background: #fff4ee;
+  color: #8a3d1d;
+}
+
+.douyin-chip.is-idle {
+  background: #f4f6f3;
+}
+
+.douyin-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid #cfe0ce;
+  background: #ffffff;
+  color: #1f4437;
+  font-size: 13.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.douyin-button:hover:not(:disabled) {
+  background: #f2f8ef;
+}
+
+.douyin-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.douyin-button--primary {
+  border-color: var(--dy-red);
+  background: var(--dy-red);
+  color: #fff;
+}
+
+.douyin-button--primary:hover:not(:disabled) {
+  background: var(--dy-red-dark);
+}
+
+.douyin-button--danger {
+  border-color: #d92d20;
+  background: #d92d20;
+  color: #fff;
+}
+
+.douyin-button--ghost {
+  background: transparent;
+}
+
+.douyin-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #2a6d8f;
+  font-size: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.douyin-icon-button {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--dy-line);
+  border-radius: 9px;
+  background: #fff;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.douyin-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--dy-line);
+  background: #fff;
+}
+
+.douyin-banner--error {
+  border-color: #f0c2bd;
+  background: #fff6f5;
+  color: #8d2a23;
+}
+
+.douyin-banner--notice {
+  border-color: #bcd9c4;
+  background: #f0f9f2;
+  color: #21553d;
+}
+
+.douyin-banner--update {
+  border-color: #ecd9a5;
+  background: #fffbea;
+  color: #6b5312;
+}
+
+.douyin-banner span {
+  min-width: 0;
+  flex: 1;
+}
+
+.douyin-card {
+  padding: 16px;
+  border: 1px solid var(--dy-line);
+  border-radius: 16px;
+  background: var(--dy-card);
+}
+
+.douyin-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.douyin-card__head h2 {
+  font-size: 16px;
+  margin-bottom: 2px;
+}
+
+.douyin-muted {
+  color: var(--dy-muted);
+  font-size: 12.5px;
+}
+
+.douyin-warning {
+  margin: 8px 0;
+  color: #8a4b1d;
+  font-size: 12.5px;
+}
+
+.douyin-empty {
+  padding: 18px 8px;
+  color: var(--dy-muted);
+  text-align: center;
+  border: 1px dashed var(--dy-line);
+  border-radius: 12px;
+}
+
+.douyin-loading {
+  padding: 40px 0;
+  text-align: center;
+  color: var(--dy-muted);
+}
+
+.douyin-install {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px;
+  gap: 18px;
+}
+
+.douyin-install h2 {
+  font-size: 18px;
+  margin-bottom: 8px;
+}
+
+.douyin-install p {
+  color: var(--dy-muted);
+  font-size: 13px;
+}
+
+.douyin-install code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--dy-soft);
+  font-size: 12px;
+}
+
+.douyin-install__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.douyin-points {
+  margin: 12px 0 0;
+  padding-left: 18px;
+  color: var(--dy-muted);
+  font-size: 12.5px;
+}
+
+.douyin-points li + li {
+  margin-top: 4px;
+}
+
+.douyin-login-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.douyin-login-card h2 {
+  font-size: 17px;
+  margin-bottom: 4px;
+}
+
+.douyin-login-card p {
+  font-size: 13px;
+}
+
+.douyin-login-card__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.douyin-profile {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.douyin-profile__identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.douyin-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 50%;
+  background: #e9f2e6;
+  color: #2f5a45;
+  font-weight: 600;
+}
+
+.douyin-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.douyin-avatar--large {
+  width: 64px;
+  height: 64px;
+  font-size: 22px;
+}
+
+.douyin-avatar--small {
+  width: 34px;
+  height: 34px;
+  font-size: 13px;
+}
+
+.douyin-avatar--tiny {
+  width: 28px;
+  height: 28px;
+  font-size: 11px;
+}
+
+.douyin-profile__text {
+  min-width: 0;
+  flex: 1;
+}
+
+.douyin-profile__text h2 {
+  font-size: 18px;
+  margin-bottom: 2px;
+}
+
+.douyin-profile__signature {
+  margin: 6px 0;
+  color: #33564a;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.douyin-profile__stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.douyin-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--dy-line);
+  border-radius: 12px;
+  background: var(--dy-soft);
+}
+
+.douyin-stat strong {
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+  color: #1d4a36;
+}
+
+.douyin-stat span {
+  color: var(--dy-muted);
+  font-size: 12px;
+}
+
+.douyin-profile__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.douyin-accounts__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.douyin-accounts__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--dy-line);
+  border-radius: 12px;
+  background: #fbfdf9;
+}
+
+.douyin-accounts__info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.douyin-accounts__name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.douyin-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--dy-line);
+  background: #fff;
+  color: var(--dy-muted);
+}
+
+.douyin-badge--active {
+  border-color: #bcd9c4;
+  background: #eef8f0;
+  color: #21553d;
+}
+
+.douyin-accounts__actions {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
+.douyin-video-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.douyin-video {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--dy-line);
+  border-radius: 14px;
+  background: #fbfdf9;
+}
+
+.douyin-video__cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 112px;
+  height: 66px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: #e8efe5;
+  color: #7b947f;
+  font-size: 22px;
+}
+
+.douyin-video__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.douyin-video__body {
+  min-width: 0;
+  flex: 1;
+}
+
+.douyin-video__body h3 {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 2px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.douyin-stats {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  color: #33564a;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.douyin-video__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: none;
+}
+
+.douyin-footnote {
+  color: #7b9184;
+  font-size: 11.5px;
+  text-align: center;
+  padding: 0 12px;
+}
+
+/* ---------- 弹层 ---------- */
+
+.douyin-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(12, 24, 20, 0.45);
+}
+
+.douyin-modal__panel {
+  width: min(460px, 100%);
+  max-height: min(86vh, 760px);
+  padding: 18px;
+  border-radius: 16px;
+  border: 1px solid #d5e3d3;
+  background: #fff;
+  box-shadow: 0 18px 50px rgba(12, 30, 22, 0.24);
+  overflow: auto;
+}
+
+.douyin-modal__panel h3 {
+  font-size: 16px;
+  margin-bottom: 8px;
+}
+
+.douyin-modal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+
+.douyin-confirm__message {
+  white-space: pre-wrap;
+  color: #33564a;
+  font-size: 13px;
+}
+
+.douyin-login {
+  width: min(430px, 100%);
+  text-align: center;
+}
+
+.douyin-qr {
+  display: block;
+  width: 240px;
+  height: 240px;
+  margin: 12px auto;
+  object-fit: contain;
+  border-radius: 12px;
+  border: 1px solid var(--dy-line);
+  background: #fff;
+}
+
+.douyin-login__hint {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #fff8e8;
+  color: #7a5512;
+  font-size: 12.5px;
+}
+
+/* ---------- 评论弹层 ---------- */
+
+.douyin-comments {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, 100%);
+  height: min(84vh, 720px);
+  padding: 0;
+  overflow: hidden;
+}
+
+.douyin-comments__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 10px;
+  border-bottom: 1px solid var(--dy-line);
+}
+
+.douyin-comments__head h3 {
+  font-size: 16px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.douyin-comments__error {
+  margin: 8px 18px 0;
+}
+
+.douyin-comments__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: #fbfdf9;
+}
+
+.douyin-comment {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--dy-line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.douyin-comment__body {
+  min-width: 0;
+  flex: 1;
+}
+
+.douyin-comment__meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.douyin-comment__text {
+  margin: 4px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+}
+
+.douyin-comment__foot {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.douyin-comments__more {
+  align-self: center;
+}
+
+.douyin-compose {
+  flex: none;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--dy-line);
+  background: #fff;
+}
+
+.douyin-compose--confirm {
+  background: #fffaf7;
+}
+
+.douyin-compose__title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.douyin-compose__quote {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--dy-red);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.douyin-textarea {
+  width: 100%;
+  min-height: 76px;
+  margin-top: 8px;
+  padding: 9px 10px;
+  border: 1px solid #cfdccf;
+  border-radius: 10px;
+  background: #fff;
+  color: var(--dy-ink);
+  font: inherit;
+  resize: vertical;
+  outline: none;
+}
+
+.douyin-textarea:focus {
+  border-color: #8cb79b;
+  box-shadow: 0 0 0 3px rgba(47, 107, 80, 0.12);
+}
+
+.douyin-compose__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.douyin-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 8px;
+  color: #33564a;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.douyin-check input {
+  margin-top: 2px;
+}
+
+@media (max-width: 720px) {
+  .douyin-install {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .douyin-profile__stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .douyin-video {
+    flex-wrap: wrap;
+  }
+
+  .douyin-video__cover {
+    width: 84px;
+    height: 50px;
+  }
+
+  .douyin-video__actions {
+    flex-direction: row;
+  }
+}
+
+/* 插件内部设置卡：只放界面偏好，和登录/账号流程分开。 */
+.douyin-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.douyin-settings__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-top: 1px solid rgba(31, 42, 36, 0.08);
+  padding-top: 9px;
+}
+
+.douyin-settings__row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.douyin-settings__row strong {
+  font-size: 13px;
+}
+
+.douyin-settings__options {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.douyin-settings__options .douyin-button.is-active {
+  border-color: #2f7d58;
+  background: #e6f2e9;
+  color: #2f7d58;
+  font-weight: 600;
+}
+
+.douyin-settings__hint {
+  margin: 0;
+  font-size: 11px;
+}

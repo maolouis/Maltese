@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.8-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.9-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -51,7 +51,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 摸头、陪玩、追球、庆祝等互动；双击弹气泡，右键开聊天，按住左键直接拖。
 - 体力 / 情绪 / 亲密 / 专注只影响待机时轮播哪张表情，默认开启、可一键关。细节见 [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md)。
 - 可指定主屏 / 副屏，DPI 与拔插恢复都按那块屏算，见 [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md)。
-- 睡觉缩边、Bongo 键盘模式、云朵气泡、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
+- 睡觉缩边、Bongo 键盘模式、云朵气泡（串行排队，聊天与通知不丢条）、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
 
 **快捷面板**
 
@@ -66,7 +66,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **聊天**
 
-- 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；支持多轮、图片、公式渲染与表情包。
+- 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
 
 **消息提醒**
@@ -79,15 +79,20 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 用独立浏览器 profile 登录 B 站 / 抖音，后台自动翻页；不碰你日常浏览器的登录态。
 - 评论默认只预演，开启后才提交并回读；遇到验证码直接停止，不绕过风控。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
 
-**Agent 控制台**
+**Orca 监控**
 
-- 把本机 agent 的任务、耗时与用量接进桌宠，见 [docs/agent-hub.md](docs/agent-hub.md)。
+- Agent 页直接读本机 `orca` CLI 的只读 JSON：待审批（仅 `needs_you` 的 `items[]`）、运行中会话与
+  模型额度；点击只回到工作区/终端级，审批条目仅在本页高亮。边界与实测口径见
+  [docs/research-t15-orca-cli-plugin.md](docs/research-t15-orca-cli-plugin.md)。
+- T-15 追加的桌宠气泡会提醒待审批、待回复提问和任务完成/失败；点气泡打开对应会话或监控页，
+  同一稳定 id 不重复弹，重启不补播。见 [docs/t15-orca-bubble.md](docs/t15-orca-bubble.md)。
 
 ## 文档入口
 
 | 想看什么 | 去哪里 |
 | --- | --- |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.8.md](docs/releases/v2.0.8.md) |
+| 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.9.md](docs/releases/v2.0.9.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |

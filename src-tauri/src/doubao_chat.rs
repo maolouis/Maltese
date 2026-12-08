@@ -19,10 +19,9 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +31,7 @@ use crate::doubao_acp::{
     handle_notification, parse_acp_error, parse_session_info, AcpClient, AcpTimeouts, AcpTurn,
     PromptWatch, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
 };
+use crate::doubao_cli_status::run_capture;
 
 /// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -43,8 +43,6 @@ const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const ACP_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 拒绝工具调用后，等 CLI 处理 `session/cancel` 的宽限时间。
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(1200);
-/// `--version` / `model list` 这类探测命令的上限。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 与 DSH 后端一致的输入上限。
 const MAX_MESSAGE_CHARS: usize = 4_000;
 
@@ -105,17 +103,11 @@ fn is_cancelled(request_id: &str) -> bool {
 pub struct DoubaoChatReply {
     text: String,
     session_id: Option<String>,
+    /// 非阻断提示：模型/强度按 CLI 实际能力自动回退时给用户看，聊天照常继续。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DoubaoCliInfo {
-    installed: bool,
-    path: Option<String>,
-    version: Option<String>,
-    logged_in: Option<bool>,
-    message: String,
-}
 
 /// 「停止生成」：只置标记，主循环每 80ms 检查一次并发送 `session/cancel`、杀进程树。
 #[tauri::command]
@@ -187,13 +179,6 @@ pub(crate) async fn generate_video_comment(
     .map_err(|error| format!("评论模型线程失败：{error}"))?
 }
 
-/// 设置页「检查 CLI」：跑 `--version` 与 `auth status`，不触发任何任务。
-#[tauri::command]
-pub async fn doubao_cli_probe() -> Result<DoubaoCliInfo, String> {
-    tauri::async_runtime::spawn_blocking(probe_cli)
-        .await
-        .map_err(|error| format!("豆包探测线程失败：{error}"))?
-}
 
 /// 设置页的模型建议：`doubao model list --json` 只读，用模型名而不是 ID，方便直接填。
 #[tauri::command]
@@ -201,6 +186,32 @@ pub async fn doubao_models() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(list_models)
         .await
         .map_err(|error| format!("豆包模型列表线程失败：{error}"))?
+}
+
+/// T-35：设置页 / 聊天栏的模型下拉数据源。
+///
+/// 返回每个模型的 id、名称、**该模型实际支持的推理强度**与默认强度；带 3 分钟进程内
+/// 缓存与失败降级（拉取失败时返回过期快照 + `error`，前端提示后继续留空走 CLI 默认）。
+/// 只读、不阻塞启动：前端只在切到豆包后端时才调用。
+#[tauri::command]
+pub async fn doubao_model_catalog(force_refresh: Option<bool>) -> Result<
+    crate::doubao_model_catalog::ModelCatalogView,
+    String,
+> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let force = force_refresh.unwrap_or(false);
+        match doubao_cli() {
+            Ok(cli) => Ok(crate::doubao_model_catalog::catalog_view(force, &|args| {
+                run_capture(&cli, args)
+            })),
+            // 没装 CLI 不是前端崩溃的理由：把原因交回去，由前端提示「留空走 CLI 默认」。
+            Err(error) => Ok(crate::doubao_model_catalog::ModelCatalogView::unavailable(
+                error,
+            )),
+        }
+    })
+    .await
+    .map_err(|error| format!("豆包模型清单线程失败：{error}"))?
 }
 
 fn chat(
@@ -250,7 +261,7 @@ fn chat(
 ///
 /// 不直接调用 `doubao.cmd`：npm 包装脚本在启动前会检查更新，发现新版本时**读终端输入**等待 Y/N，
 /// 无人值守场景会一直卡住；原生 exe 没有这一步（实测 `doubao.cmd` 由它透传）。
-fn doubao_cli() -> Result<PathBuf, String> {
+pub(crate) fn doubao_cli() -> Result<PathBuf, String> {
     if let Ok(value) = std::env::var("MALTESE_DOUBAO_CLI") {
         let path = PathBuf::from(&value);
         if path.is_file() {
@@ -452,6 +463,22 @@ impl<'a> AcpRun<'a> {
     }
 }
 
+/// ACP initialize 参数。
+///
+/// 注意：不要声明 `clientCapabilities.auth`。doubao 2.38.4 在收到 auth 能力后
+/// 会拒绝 `--permission-mode default`（报「所选权限模式不可用」），导致
+/// `session/new` 直接失败。CLI 已在本机登录，客户端不需要 auth 能力。
+fn initialize_params() -> serde_json::Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false
+        },
+        "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION }
+    })
+}
+
 /// ACP 一轮对话：握手 → 建/载会话 → 配置模型/强度 → prompt → 收流。
 fn run_acp(
     cli: &Path,
@@ -473,15 +500,7 @@ fn run_acp(
         .send_request(
             init_id,
             "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                    "auth": { "terminal": false }
-                },
-                "clientInfo": { "name": CLIENT_NAME, "version": CLIENT_VERSION }
-            }),
+            initialize_params(),
         )
         .map_err(|error| {
             run.kill();
@@ -495,6 +514,7 @@ fn run_acp(
     // 2) session/new 或 session/load
     let session = open_session(
         &mut run,
+        cli,
         workspace,
         resume_session,
         model,
@@ -505,7 +525,7 @@ fn run_acp(
         run.kill();
         error
     })?;
-    run.session_id = Some(session.session_id.clone());
+    run.session_id = Some(session.info.session_id.clone());
 
     // 3) prompt
     let prompt_id = next_request_id();
@@ -514,7 +534,7 @@ fn run_acp(
             prompt_id,
             "session/prompt",
             json!({
-                "sessionId": session.session_id,
+                "sessionId": session.info.session_id,
                 "prompt": [{ "type": "text", "text": prompt }]
             }),
         )
@@ -642,6 +662,11 @@ fn run_acp(
     }
 
     let session_id = run.session_id.clone();
+    let notice = if session.notices.is_empty() {
+        None
+    } else {
+        Some(session.notices.join(" "))
+    };
     // 正常结束：关闭 stdin，给 CLI 500ms 收尾；仍在就杀进程树，避免遗留。
     run.client.close_stdin();
     let wait_until = Instant::now() + Duration::from_millis(500);
@@ -652,17 +677,33 @@ fn run_acp(
         thread::sleep(Duration::from_millis(20));
     }
     run.kill();
-    Ok(DoubaoChatReply { text, session_id })
+    Ok(DoubaoChatReply {
+        text,
+        session_id,
+        notice,
+    })
+}
+
+struct OpenSession {
+    info: crate::doubao_acp::SessionInfo,
+    /// 模型 / 强度按 CLI 实际能力自动回退时的非阻断提示。
+    notices: Vec<String>,
+}
+
+/// -32602（Invalid params）在 `parse_acp_error` 里会被翻译成「不接受这次的参数」。
+fn parameter_rejected(error: &str) -> bool {
+    error.contains("不接受这次的参数") || error.contains("Invalid params")
 }
 
 fn open_session(
     run: &mut AcpRun<'_>,
+    cli: &Path,
     workspace: &Path,
     resume: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     deadline: Instant,
-) -> Result<crate::doubao_acp::SessionInfo, String> {
+) -> Result<OpenSession, String> {
     let resume = resume.map(str::trim).filter(|value| !value.is_empty());
     let id = next_request_id();
     let (method, params) = match resume {
@@ -690,19 +731,85 @@ fn open_session(
     let mut info = parse_session_info(&result, resume)?;
     run.session_id = Some(info.session_id.clone());
 
-    if let Some(requested) = model {
-        if let Some(value) = info.resolve_model(requested)? {
-            let result = set_config(run, &info.session_id, "model", &value, deadline)?;
-            // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
-            info.update_config(&result);
+    // T-35：`session/new` 自带 configOptions（但 effort 是**全局五档**，会「骗人」）；
+    // `session/load` 实测只返回 sessionId，必须用 `doubao model list` 校验后才知道
+    // 该模型支持哪些档位。首次会话优先用缓存、不额外跑 CLI；续聊/旧版 CLI 允许拉一次。
+    let session_declares_models = info
+        .option("model")
+        .map(|option| !option.options.is_empty())
+        .unwrap_or(false);
+    let catalog = crate::doubao_model_catalog::models_for_chat(!session_declares_models, &|args| {
+        run_capture(cli, args)
+    });
+    let mut notices: Vec<String> = Vec::new();
+    let mut effective_model = info
+        .option("model")
+        .map(|option| option.current_value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    if let Some(requested) = model.map(str::trim).filter(|value| !value.is_empty()) {
+        // 会话声明 / 模型清单都没有该模型时返回可行动错误（当前值 + 可用值 + 下一步）。
+        let choice = info.resolve_model_with(requested, &catalog)?;
+        if let Some(value) = choice.value {
+            match set_config(run, &info.session_id, "model", &value, deadline) {
+                Ok(result) => {
+                    // 换模型后 CLI 可能返回不同的 effort 档位：用最新 configOptions 校验强度。
+                    info.update_config(&result);
+                    effective_model = Some(value);
+                }
+                Err(error) if parameter_rejected(&error) => {
+                    // 清单与实际不一致（模型刚被下线/改名）：回退 CLI 默认，不让聊天中断。
+                    notices.push(format!(
+                        "豆包 CLI 拒绝了模型「{requested}」（{error}）。\
+本轮已回退为 CLI 默认模型、聊天继续；\
+下一步：到聊天设置点「刷新模型列表」后重选。"
+                    ));
+                    effective_model = info
+                        .option("model")
+                        .map(|option| option.current_value.trim().to_string())
+                        .filter(|value| !value.is_empty());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(notice) = choice.notice {
+            notices.push(notice);
         }
     }
-    if let Some(requested) = effort {
-        if let Some(value) = info.resolve_effort(requested)? {
-            set_config(run, &info.session_id, "effort", &value, deadline)?;
+    if effective_model.is_none() {
+        effective_model = catalog
+            .iter()
+            .find(|model| model.is_default)
+            .map(|model| model.id.clone());
+    }
+
+    if let Some(requested) = effort.map(str::trim).filter(|value| !value.is_empty()) {
+        let model_entry = effective_model.as_deref().and_then(|value| {
+            catalog.iter().find(|model| {
+                model.id.eq_ignore_ascii_case(value) || model.name.trim().eq_ignore_ascii_case(value)
+            })
+        });
+        // 只下发 CLI 明确声明支持的档位；其余情况自动回退为「跟随 CLI」并给非阻断提示。
+        let choice = info.resolve_effort_with(requested, model_entry);
+        if let Some(value) = choice.value {
+            match set_config(run, &info.session_id, "effort", &value, deadline) {
+                Ok(result) => info.update_config(&result),
+                Err(error) if parameter_rejected(&error) => {
+                    // 声明与实际不一致（档位表过期）：不下发，聊天继续。
+                    notices.push(format!(
+                        "豆包 CLI 没有接受强度「{value}」（{error}）。\
+本轮已自动回退为「跟随 CLI」、聊天继续；\
+下一步：到聊天设置改一档，或保持「跟随 CLI」。"
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(notice) = choice.notice {
+            notices.push(notice);
         }
     }
-    Ok(info)
+    Ok(OpenSession { info, notices })
 }
 
 fn set_config(
@@ -858,7 +965,7 @@ fn cli_detail(stderr: &str) -> Option<String> {
 }
 
 /// `taskkill /T /F` 才能把 CLI 拉起的子进程（沙箱/工具宿主）一起收掉。
-fn kill_child_tree(child: &mut Child, pid: u32) {
+pub(crate) fn kill_child_tree(child: &mut Child, pid: u32) {
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -887,48 +994,6 @@ fn kill_child_tree(child: &mut Child, pid: u32) {
     let _ = child.wait();
 }
 
-fn probe_cli() -> Result<DoubaoCliInfo, String> {
-    let cli =
-        match doubao_cli() {
-            Ok(cli) => cli,
-            Err(_) => return Ok(DoubaoCliInfo {
-                installed: false,
-                path: None,
-                version: None,
-                logged_in: None,
-                message:
-                    "没找到豆包 CLI。先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`。"
-                        .into(),
-            }),
-        };
-    let version_output = run_capture(&cli, &["--version"]).unwrap_or_default();
-    let version = version_output
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().trim_start_matches("doubao").trim().to_string())
-        .filter(|value| !value.is_empty());
-    let auth_output = run_capture(&cli, &["auth", "status"]).unwrap_or_default();
-    let logged_in = if auth_output.trim().is_empty() {
-        None
-    } else {
-        Some(auth_output.contains("登录成功") || auth_output.contains("已通过验证"))
-    };
-    let message = match (&version, logged_in) {
-        (Some(version), Some(true)) => format!("豆包 CLI {version}，已登录。"),
-        (Some(version), Some(false)) => {
-            format!("豆包 CLI {version}，但还没登录：先跑 `doubao login`。")
-        }
-        (Some(version), None) => format!("豆包 CLI {version}，登录状态未知。"),
-        _ => "找到了豆包 CLI，但读不到版本号。".to_string(),
-    };
-    Ok(DoubaoCliInfo {
-        installed: true,
-        path: Some(cli.display().to_string()),
-        version,
-        logged_in,
-        message,
-    })
-}
 
 fn list_models() -> Result<Vec<String>, String> {
     let cli = doubao_cli()?;
@@ -959,63 +1024,21 @@ fn list_models() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// 跑一条只读命令：stdin 置空、带超时、stdout+stderr 合并返回。
-fn run_capture(cli: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(cli);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动豆包 CLI：{error}"))?;
-    let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<(String, String)>();
-    thread::spawn(move || {
-        let mut out = String::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_string(&mut out);
-        }
-        let mut err = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut err);
-        }
-        let _ = tx.send((out, err));
-    });
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
-                thread::sleep(Duration::from_millis(40));
-            }
-            Ok(None) => {
-                kill_child_tree(&mut child, pid);
-                return Err("豆包 CLI 探测超时。".into());
-            }
-            Err(error) => return Err(format!("等待豆包 CLI 失败：{error}")),
-        }
-    }
-    let _ = child.wait();
-    let (out, err) = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    if out.trim().is_empty() {
-        Ok(err)
-    } else {
-        Ok(out)
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_params_do_not_declare_auth_capability() {
+        let params = initialize_params();
+        let caps = params["clientCapabilities"].as_object().expect("capabilities");
+        assert!(caps.contains_key("terminal"));
+        assert!(
+            !caps.contains_key("auth"),
+            "doubao 2.38.4 rejects session/new with --permission-mode default when client declares auth capability"
+        );
+    }
 
     #[test]
     fn persona_matches_each_pet_character() {
@@ -1066,4 +1089,5 @@ mod tests {
         assert_eq!(cli_detail(stderr).as_deref(), Some("真正的错误：磁盘满了"));
         assert_eq!(cli_detail("[cli-chat] {\"level\":\"info\"}\n"), None);
     }
+
 }

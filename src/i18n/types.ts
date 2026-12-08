@@ -44,11 +44,6 @@ export type Translations = {
     modelApiKeyHint: string;
     modelPresetOllama: string;
     modelPresetLmStudio: string;
-    modelPresetStrata: string;
-    modelStartStrata: string;
-    modelStartingStrata: string;
-    modelStrataStarted: string;
-    modelStrataHint: string;
     modelGenerationTitle: string;
     modelMaxTokens: string;
     modelTemperature: string;
@@ -76,6 +71,33 @@ export type Translations = {
     modelDoubaoTiming: string;
     modelDoubaoPermission: string;
     modelBadgeDoubao: (model: string) => string;
+    /** T-43：豆包 CLI 安装 / 登录 / 状态引导。 */
+    doubaoCliInstall: string;
+    doubaoCliInstallHint: string;
+    doubaoCliCopyCommand: string;
+    doubaoCliCopied: string;
+    doubaoCliLogin: string;
+    doubaoCliLoginWaiting: (seconds: number) => string;
+    doubaoCliLoginDone: string;
+    doubaoCliLoginAfterInstall: string;
+    doubaoCliReady: string;
+    doubaoCliLoginTimeout: string;
+    doubaoCliRecheck: string;
+    doubaoCliChecking: string;
+    doubaoCliLoggedIn: string;
+    doubaoCliNeverLoggedIn: string;
+    doubaoCliUnknown: string;
+    doubaoCliNotInstalled: string;
+    doubaoCliSwitchHint: string;
+    doubaoCliSwitchDsh: string;
+    doubaoCliSwitchLocal: string;
+    doubaoCliOpenFailed: string;
+    doubaoCliCopyFailed: string;
+    resetChatDefaults: string;
+    resetChatConfirm: string;
+    resetChatCancel: string;
+    resetChatConfirmAction: string;
+    doubaoCliDefaultNote: string;
     imageAttach: string;
     imageRemove: string;
     imageAttached: (count: number) => string;
@@ -265,6 +287,8 @@ export type Translations = {
     chat: string;
     video: string;
     plugins: string;
+    settings: string;
+    shortcuts: string;
     agentConsole: string;
   };
 
@@ -468,8 +492,6 @@ export type Translations = {
     libraryTotal: (count: number) => string;
     libraryGroup: (name: string, count: number) => string;
     librarySampled: (visible: number, pool: number) => string;
-    /** 同框素材只在 duo 形象下可选（一行短注）。 */
-    librarySharedOnly: string;
   };
 
   petLink: {
@@ -613,6 +635,21 @@ export type Translations = {
     openVideo: string;
     version: string;
     by: string;
+    showInTabs: string;
+    hideFromTabs: string;
+    tabToggleHint: string;
+    tabShown: (name: string) => string;
+    tabHidden: (name: string) => string;
+    tabEmpty: string;
+    tabLoading: string;
+    addToTabs: string;
+    removeFromTabs: string;
+    openSettings: string;
+    settingsOpened: (name: string) => string;
+    quickActions: string;
+    tabNoUi: string;
+    settingsNoUi: string;
+    settingsDisabled: string;
   };
 
   music: {
@@ -734,6 +771,14 @@ export type Translations = {
     messageReception: string;
     title: string;
     reset: string;
+
+    /** T-43：全局「恢复默认设置」的二次确认（会同时重置聊天配置并清空 API Key）。 */
+    resetConfirm: {
+      title: string;
+      body: string;
+      confirm: string;
+      cancel: string;
+    };
 
     project: {
       title: string;

@@ -1,0 +1,6 @@
+# /etc/cron.d/maltese-relation-backup
+# 每天 03:00 UTC 热备份；日志追加到 /var/log/maltese-relation-backup.log。
+# setup-ubuntu.sh 会把下面路径替换成实际 APP_DIR / DB_PATH / BACKUP_DIR。
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+3 3 * * * root DB_PATH=/var/lib/maltese-relation/relation.sqlite BACKUP_DIR=/var/backups/maltese-relation RETENTION_DAYS=7 /bin/bash /opt/maltese-relation/deploy/backup.sh >> /var/log/maltese-relation-backup.log 2>&1

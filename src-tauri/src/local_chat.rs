@@ -5,7 +5,6 @@ use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -49,8 +48,6 @@ const EMPTY_RETRY_MIN_TOKENS: u32 = 512;
 /// 空正文兜底：仍为空时给用户的人话（绝不返回空白）。
 const EMPTY_REPLY_FALLBACK: &str =
     "我在，但这轮没想好怎么回……你再说一遍，或者把「思考」调浅一点试试。";
-const STRATA_LAUNCHER: &str = r"F:\Strata\bin\strata.cmd";
-const STRATA_BASE_URL: &str = "http://127.0.0.1:8080";
 
 /// 环回或局域网私有地址必须绕过系统 HTTP 代理（如 Clash 127.0.0.1:7897），
 /// 因为 Windows WinInet 的 `127.*` 例外规则不会被 `reqwest` 识别，经代理转发
@@ -916,8 +913,9 @@ pub async fn local_model_status(base_url: String) -> Result<LocalModelStatus, St
     Ok(LocalModelStatus { loaded, processing })
 }
 
-/// 确保本机模型（F:\Strata 里的 Strata 服务）已经在跑。
-/// 主动聊天、聊天发送前调用：服务没起来就顺手拉起，避免一路退化成模板台词。
+/// 确保用户配置的本地模型服务已经就绪：只对 `127.0.0.1/localhost:8080`
+/// 做 lazy-load 探测，其它地址直接放行。服务没起来时只返回 `Ok(false)`，
+/// 不代替用户启动任何外部程序。
 #[tauri::command]
 pub async fn ensure_local_model(
     base_url: String,
@@ -928,7 +926,7 @@ pub async fn ensure_local_model(
         Ok(url) => url,
         Err(_) => return Ok(false),
     };
-    // 只对 Strata 的默认本地地址做自动启动，别去拉起别人的服务。
+    // 只对本地默认端口做自动探测，别去打扰别的服务。
     let host = endpoint.host_str().unwrap_or("");
     let port = endpoint.port_or_known_default().unwrap_or(0);
     if !(host == "127.0.0.1" || host == "localhost") || port != 8080 {
@@ -975,7 +973,7 @@ pub async fn ensure_local_model(
         if loaded {
             return Ok(true);
         }
-        // 端口在跑，但模型是 lazy/unloaded（Strata 的 `lazy_load` 预设）：
+        // 端口在跑，但模型是 lazy/unloaded（部分本地服务的 `lazy_load` 预设）：
         // 发一次 HTTP POST /load 让它真正把权重读进显存，然后轮询到 loaded:true。
         let control = format!("{}://{host}:{port}/load", endpoint.scheme());
         let load_client = build_http_client(
@@ -1013,105 +1011,9 @@ pub async fn ensure_local_model(
             }
         }
         return Ok(false);
-    }    // 没在跑：拉起 Strata，最多等 120 秒。
-    strata_launch().await?;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if client.get(&health).send().await.map(|response| response.status().is_success()).unwrap_or(false) {
-            return Ok(true);
-        }
     }
+    // 服务没在跑：只报告未就绪，由用户自己启动本地模型服务。
     Ok(false)
-}
-
-#[tauri::command]
-pub async fn strata_launch() -> Result<(), String> {
-    let launcher = std::path::Path::new(STRATA_LAUNCHER);
-    if !launcher.is_file() {
-        return Err(format!("找不到 Strata 启动器：{STRATA_LAUNCHER}"));
-    }
-    let mut command = Command::new("cmd.exe");
-    command.args([
-        "/d",
-        "/c",
-        STRATA_LAUNCHER,
-        "launch",
-        "--family",
-        "qwen36",
-        "--model",
-        "ud-q4_k_xl",
-        "--context",
-        "8192",
-        "--vision",
-        "cpu",
-        "--mtp",
-        "on",
-        "--tune",
-        "skip",
-        "--access",
-        "local",
-        "--port",
-        "8080",
-        "--restart",
-        "--no-tui",
-        "--yes",
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    command
-        .spawn()
-        .map_err(|error| format!("启动 Strata 失败：{error}"))?;
-
-    let client = build_http_client(
-        STRATA_BASE_URL,
-        Duration::from_secs(2),
-        Duration::from_secs(4),
-    )
-    .map_err(|error| format!("无法准备 Strata 设置同步：{error}"))?;
-    let health_url = Url::parse(&format!("{STRATA_BASE_URL}/health"))
-        .map_err(|error| format!("Strata 地址无效：{error}"))?;
-    let settings_url = Url::parse(&format!("{STRATA_BASE_URL}/settings"))
-        .map_err(|error| format!("Strata 设置地址无效：{error}"))?;
-    let mut observed_restart = false;
-    let mut ready = false;
-    for _ in 0..60 {
-        match client.get(health_url.clone()).send().await {
-            Ok(response) if response.status().is_success() => {
-                if observed_restart {
-                    ready = true;
-                    break;
-                }
-            }
-            _ => observed_restart = true,
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    if !ready {
-        return Err("Strata 启动超时，请查看 F:\\Strata\\Strata\\launch\\ud-q4_k_xl-8k.engine.log。".into());
-    }
-    let settings = json!({
-        "defaults": {
-            "reasoning_effort": "none",
-            "temperature": 0.7,
-            "top_p": 0.9,
-            "top_k": 40,
-            "max_tokens": 256,
-            "reasoning_budget_tokens": 0
-        }
-    });
-    client
-        .post(settings_url)
-        .header("Origin", STRATA_BASE_URL)
-        .json(&settings)
-        .send()
-        .await
-        .map_err(|error| format!("同步 Strata 低延迟设置失败：{error}"))?
-        .error_for_status()
-        .map_err(|error| format!("同步 Strata 低延迟设置失败：{error}"))?;
-    Ok(())
 }
 
 #[tauri::command]

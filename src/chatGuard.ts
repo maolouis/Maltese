@@ -8,7 +8,7 @@ import { thinkingBudget, type ThinkingDepth } from "./localChat.ts";
 
 /**
  * 超时策略（2026-11-17 实测修正）：
- * - 本机 Strata 首次 prefill 实测可到 16–55s，**首字 8s 会误杀正常请求**；
+ * - 本机本地引擎首次 prefill 实测可到 16–55s，**首字 8s 会误杀正常请求**；
  * - 改为「空闲超时」：只要还有事件（reasoning/delta/progress）就不算卡死；
  * - 首字（无任何事件）15s；思考档 25s；总上限 120s；一旦开始输出，只看空窗与总时长。
  */
@@ -122,6 +122,35 @@ export type ChatErrorInfo = {
 /** 调用方已知的聊天后端；只用于错误提示归因，不影响任何后端选择。 */
 export type ChatErrorBackend = "dsh" | "local" | "doubao";
 
+/**
+ * T-43（D7）：错误区的可点击下一步（最多一个主动作 + 切后端）。
+ * - install-doubao：没装 CLI → 打开官方 npm 页 / 复制安装命令；
+ * - login-doubao：已装未登录 → `doubao_cli_login` 新控制台扫码；
+ * - check-doubao：进程/协议/超时类错误 → `doubao_cli_probe(force)` 重查；
+ * - switch-dsh / switch-local：始终保留旧后端入口。
+ */
+export type ChatErrorAction =
+  | "install-doubao"
+  | "login-doubao"
+  | "check-doubao"
+  | "switch-dsh"
+  | "switch-local";
+
+/** 只按豆包专属错误码给动作；未知码不加动作，保留原来的「重试」。 */
+export function chatErrorAction(code: string): ChatErrorAction | null {
+  if (code === "CHAT_DOUBAO_MISSING") return "install-doubao";
+  if (code === "CHAT_DOUBAO_AUTH") return "login-doubao";
+  if (
+    code === "CHAT_DOUBAO_EXIT" ||
+    code === "CHAT_DOUBAO_PROTOCOL" ||
+    code === "CHAT_DOUBAO_ERROR" ||
+    code === "CHAT_DOUBAO_TIMEOUT"
+  ) {
+    return "check-doubao";
+  }
+  return null;
+}
+
 export type DescribeChatErrorOptions = {
   /**
    * 调用方确认的后端：仅用于区分「多后端共用同一句文案、单看字符串无法判断来源」的报错
@@ -141,6 +170,8 @@ type ChatErrorRule = {
   notDsh?: boolean;
   /** 只在调用方明确 backend === 该值时生效（用于多后端同名、无法从字符串区分来源的文案）。 */
   backendOnly?: ChatErrorBackend;
+  /** true = 实际展示以原始错误为主（参数类错误必须带当前值 / 可用值 / 下一步，不能被一句通用指引盖掉）。 */
+  rawFirst?: boolean;
 };
 
 /**
@@ -383,7 +414,7 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /豆包 CLI 还没登录|doubao login/i, code: "CHAT_DOUBAO_AUTH", message: "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。" },
   { test: /没找到豆包 CLI|未安装豆包 CLI/i, code: "CHAT_DOUBAO_MISSING", message: "这台电脑还没装豆包 CLI：先 `npm install -g @bytedance/doubao-cli`，再 `doubao login`；装好后到聊天设置点「检查 CLI」。" },
   { test: /豆包想调用工具|安全策略.*拒绝|拒绝并取消|permission_denials|工具被权限策略拒绝/i, code: "CHAT_DOUBAO_TOOL_DENIED", message: "豆包想读写文件或执行命令，桌宠已按安全策略拒绝并取消这一轮（只保留已经生成的正文）。需要动手请切到 DSH / 本地模型；只是闲聊的话换个说法，不要让它看文件。" },
-  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里把「模型」留空或按 `doubao model list` 的名字填；推理强度只选「跟随 CLI / 浅 / 中 / 深 / 很高 / 最大」。" },
+  { test: /豆包 CLI 不接受这次的参数|豆包 CLI 只支持|推理强度|没有模型「/i, code: "CHAT_DOUBAO_ARGUMENTS", rawFirst: true, message: "豆包 CLI 不接受这次的模型/强度参数：到聊天设置里从模型列表重选（留空 = 跟随 CLI 默认），强度选可用档位或「跟随 CLI」。" },
   { test: /豆包 CLI 异常退出|豆包 CLI 提前结束|输出连接中断|退出码/i, code: "CHAT_DOUBAO_EXIT", message: "豆包 CLI 进程异常退出（已记录退出码和 stderr）。可以点「重试」；反复出现就到设置里点「检查 CLI」，或换 DSH / 本地模型。", notDsh: true },
   { test: /ACP 协议错误|协议错误|sessionId|stopReason/i, code: "CHAT_DOUBAO_PROTOCOL", message: "豆包 CLI 的 ACP 协议这次没对上（可能 CLI 版本太旧）。先把豆包 CLI 升级到 2.38 以上；仍不行就换 DSH / 本地模型。", notDsh: true },
   { test: /豆包 CLI 正忙/i, code: "CHAT_DOUBAO_BUSY", message: "豆包 CLI 正忙：等当前任务结束再发，或点「重试」。" },
@@ -393,16 +424,32 @@ const ERROR_MAP: ChatErrorRule[] = [
   { test: /豆包 CLI 出错/i, code: "CHAT_DOUBAO_ERROR", message: "豆包 CLI 这次返回错误（原因已记录到控制台），可以点「重试」，或换个模型/后端。" },
   // T-19-S1：DSH 细分错误（全部 dshOnly 规则都要求 DSH 上下文才生效）。
   ...DSH_ERROR_RULES,
-  { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
+  { test: /没有准备好|加载失败|模型没有|unloaded/i, code: "CHAT_MODEL_NOT_READY", message: "模型没能加载：请检查本地模型服务是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /排队|模型忙|一直忙|单槽位/i, code: "CHAT_QUEUED", message: "前面还有请求在跑，这次排队太久没轮到（已停止）。可以稍后再发，或调浅思考。" },
   { test: /(?:^|:\s*)已停止/, code: "CHAT_STOPPED", message: "已停止生成。想继续可以点「重试」或再说一句。" },
-  { test: /连接不到|ECONNREFUSED|Connection refused|os error 10061/i, code: "CHAT_BACKEND_DOWN", message: "模型没能加载：请检查 Strata 是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
+  { test: /连接不到|ECONNREFUSED|Connection refused|os error 10061/i, code: "CHAT_BACKEND_DOWN", message: "模型没能加载：请检查本地模型服务是否在运行、显存是否够，或聊天设置里的地址是否正确。" },
   { test: /没有新内容|输出后|超时|timeout|timed out/i, code: "CHAT_TIMEOUT", message: "已经输出了一部分但中途 45 秒没有新内容，已停止。可以点「重试」。\n（还没轮到属于排队，会显示「排队中…」而不是这个错误。）" },
   { test: /5\d\d|服务返回错误|请求本地模型失败|读取本地模型流失败|stream|连接被重置|reset/i, code: "CHAT_BACKEND_ERROR", message: "模型服务这次返回错误（原因已记录到控制台），稍后重试或重启模型。" },
   { test: /400|template|chat template|Bad Request/i, code: "CHAT_BAD_REQUEST", message: "模型拒绝了这次请求（可能是对话模板不兼容），已尝试去掉状态上下文重试。" },
   { test: /401|403|api.?key|鉴权|unauthorized/i, code: "CHAT_AUTH", message: "模型接口鉴权失败，请检查聊天设置里的 API Key。" },
   { test: /没有返回|空|empty/i, code: "CHAT_EMPTY", message: "模型没有返回正文，已自动重试；仍无内容请调浅思考再试。" },
 ];
+
+/**
+ * 豆包参数被拒时的可行动文案：必须含「当前值 + 可用值（列表，或明确的“无声明”）+ 下一步」。
+ * Rust 的模型/强度解析已经把三要素写进 raw；前端只负责把它完整展示出来，
+ * 不再用一句通用指引把细节盖掉（T-35 回归的正是这种「只知道参数错了」的提示）。
+ */
+export function doubaoArgumentMessage(raw: string): string {
+  const trimmed = raw.trim();
+  const detail = trimmed.replace(/^豆包 CLI 不接受这次的参数：/, "");
+  const actionable = /当前值：|可用模型：|可用档位：/.test(trimmed);
+  if (actionable) {
+    // Rust 已经把「当前值 + 可用值 + 下一步」写全了：原样展示，别再加一层前缀。
+    return trimmed;
+  }
+  return `豆包 CLI 不接受这次的参数：${detail}。当前值：聊天设置里的模型/强度。可用值：点「刷新模型列表」查看 CLI 实际列表；读不到时留空跟随 CLI 默认。下一步：从模型列表重选，强度选可用档位或「跟随 CLI」。`;
+}
 
 /** 把任意错误映射成中文可读原因 + 错误码（原始内容进 console）。 */
 export function describeChatError(error: unknown, options?: DescribeChatErrorOptions): ChatErrorInfo {
@@ -428,7 +475,8 @@ export function describeChatError(error: unknown, options?: DescribeChatErrorOpt
     // 多后端同名文案（如「评论模型线程失败」）只在调用方确认后端时参与匹配。
     if (item.backendOnly && item.backendOnly !== backend) continue;
     if (item.test.test(raw)) {
-      const info: ChatErrorInfo = { code: item.code, message: item.message, raw };
+      const message = item.rawFirst ? doubaoArgumentMessage(raw) : item.message;
+      const info: ChatErrorInfo = { code: item.code, message, raw };
       // DSH 码附带脱敏后的前 4 行诊断，供 UI 折叠展示；其它后端保持原返回结构。
       if (item.code.startsWith("DSH_")) info.detail = sanitizeDshDiagnostic(raw);
       return info;

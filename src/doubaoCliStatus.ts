@@ -1,0 +1,293 @@
+// T-43：豆包 CLI 的全局状态源（前端唯一真相）。
+//
+// 负责四件事：
+// 1. 探测结果缓存：前端 60 秒内不重复 invoke（Rust 侧还有一层 60 秒缓存）；
+// 2. 跨 WebView 同步：监听 Rust `maltese-doubao-cli-status` 事件（安装/登录/重查后同步）；
+// 3. 登录轮询：`startDoubaoLogin()` 后每 2 秒串行 `refresh(true)`，最长 180 秒，
+//    成功即刷新状态、无需重启；超时停止且按钮恢复；
+// 4. 不泄露凭据：只保存 `installed/path/version/loggedIn/message`，不保留 `auth status` 原文。
+//
+// 纯逻辑放在可注入的 controller 里，node 单测可以直接跑；React hook 只做订阅。
+
+import { useEffect, useSyncExternalStore } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { DoubaoCliInfo, DoubaoLoginStart } from "./petChatTypes";
+
+export const DOUBAO_CLI_STATUS_EVENT = "maltese-doubao-cli-status";
+/** D4：固定安装命令；安装按钮只复制/打开官方页，绝不自动执行。 */
+export const DOUBAO_INSTALL_COMMAND = "npm install -g @bytedance/doubao-cli";
+/** 官方 npm 包页（固定来源，不访问第三方镜像）。 */
+export const DOUBAO_NPM_URL = "https://www.npmjs.com/package/@bytedance/doubao-cli";
+export const DOUBAO_LOGIN_POLL_MS = 2_000;
+export const DOUBAO_LOGIN_TIMEOUT_MS = 180_000;
+export const DOUBAO_CLI_CACHE_MS = 60_000;
+
+export type DoubaoLoginPhase = "idle" | "waiting" | "success" | "timeout" | "error";
+
+export type DoubaoLoginState = {
+  phase: DoubaoLoginPhase;
+  startedAt: number | null;
+  message: string | null;
+};
+
+export type DoubaoCliStatusState = {
+  info: DoubaoCliInfo | null;
+  loading: boolean;
+  error: string | null;
+  lastCheckedAt: number;
+  login: DoubaoLoginState;
+};
+
+export type DoubaoLoginStartResult = DoubaoLoginStart & { token: number };
+
+export type DoubaoCliStatusControllerOptions = {
+  /** 注入探测实现（单测用）；默认走 `doubao_cli_probe(force)`。 */
+  probe?: (force: boolean) => Promise<DoubaoCliInfo>;
+  /** 注入登录实现（单测用）；默认走 `doubao_cli_login`。 */
+  login?: () => Promise<DoubaoLoginStart>;
+  now?: () => number;
+  cacheMs?: number;
+  pollMs?: number;
+  timeoutMs?: number;
+  seed?: DoubaoCliInfo | null;
+};
+
+const INITIAL: DoubaoCliStatusState = {
+  info: null,
+  loading: false,
+  error: null,
+  lastCheckedAt: 0,
+  login: { phase: "idle", startedAt: null, message: null },
+};
+
+export function createDoubaoCliStatusController(options: DoubaoCliStatusControllerOptions = {}) {
+  const now = options.now ?? (() => Date.now());
+  const cacheMs = options.cacheMs ?? DOUBAO_CLI_CACHE_MS;
+  const pollMs = options.pollMs ?? DOUBAO_LOGIN_POLL_MS;
+  const timeoutMs = options.timeoutMs ?? DOUBAO_LOGIN_TIMEOUT_MS;
+  const probe =
+    options.probe ?? ((force: boolean) => invoke<DoubaoCliInfo>("doubao_cli_probe", { force }));
+  const login = options.login ?? (() => invoke<DoubaoLoginStart>("doubao_cli_login"));
+
+  let state: DoubaoCliStatusState = {
+    ...INITIAL,
+    info: options.seed ?? null,
+    lastCheckedAt: options.seed ? now() : 0,
+  };
+  const listeners = new Set<() => void>();
+  let inflight: Promise<DoubaoCliInfo | null> | null = null;
+  let loginToken = 0;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakePoll: (() => void) | null = null;
+
+  function publish(patch: Partial<DoubaoCliStatusState>) {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  function getState(): DoubaoCliStatusState {
+    return state;
+  }
+
+  /** 跨窗口事件（Rust emit）写入：视同一次成功探测，清 error。 */
+  function absorb(info: DoubaoCliInfo) {
+    publish({ info, loading: false, error: null, lastCheckedAt: now() });
+  }
+
+  /**
+   * 探测一次。`force=false` 命中 60 秒缓存；`force=true` 绕过缓存。
+   * 同一控制器内串行：已有探测在跑时，非 force 直接复用结果；
+   * force 会等当前探测结束后再跑一次（登录轮询需要拿到最新状态）。
+   * 失败保留上一次 `info`，只写 `error`；聊天页据此「未知态不阻塞发送」。
+   */
+  async function refresh(force = false): Promise<DoubaoCliInfo | null> {
+    if (!force && state.info && now() - state.lastCheckedAt < cacheMs) return state.info;
+    if (inflight) {
+      await inflight;
+      if (!force) return state.info;
+    }
+    if (inflight) return state.info;
+    publish({ loading: true });
+    const task = (async () => {
+      try {
+        const info = await probe(force);
+        publish({ info, loading: false, error: null, lastCheckedAt: now() });
+        return info;
+      } catch (error) {
+        publish({ loading: false, error: String(error) });
+        return state.info;
+      } finally {
+        inflight = null;
+      }
+    })();
+    inflight = task;
+    return task;
+  }
+
+  function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      wakePoll = resolve;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        wakePoll = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  async function pollLogin(token: number) {
+    const startedAt = now();
+    while (loginToken === token) {
+      const info = await refresh(true);
+      if (loginToken !== token) return;
+      if (info?.loggedIn === true) {
+        publish({
+          login: { phase: "success", startedAt, message: "已登录，可以重试。" },
+        });
+        return;
+      }
+      if (now() - startedAt >= timeoutMs) {
+        publish({
+          login: {
+            phase: "timeout",
+            startedAt,
+            message: "没有检测到登录，可重试或改用 DSH。",
+          },
+        });
+        return;
+      }
+      await delay(pollMs);
+    }
+  }
+
+  /**
+   * 启动登录：固定 `doubao_cli_login`（Rust 侧新控制台 + 固定 login 参数）。
+   * 已经等待扫码时不会重复启动；Rust 也会拦重复弹窗。
+   */
+  async function startLogin(): Promise<DoubaoLoginStartResult> {
+    if (state.login.phase === "waiting") {
+      return {
+        started: false,
+        message: state.login.message ?? "登录窗口已经打开：请扫码。",
+        token: loginToken,
+      };
+    }
+    let result: DoubaoLoginStart;
+    try {
+      result = await login();
+    } catch (error) {
+      publish({ login: { phase: "error", startedAt: now(), message: String(error) } });
+      throw error;
+    }
+    const token = ++loginToken;
+    publish({
+      login: { phase: "waiting", startedAt: now(), message: result.message },
+    });
+    void pollLogin(token);
+    return { ...result, token };
+  }
+
+  /** 取消轮询：传 token 时只取消自己发起的那一次（组件卸载用）。 */
+  function cancelLogin(token?: number) {
+    if (token !== undefined && token !== loginToken) return;
+    loginToken += 1;
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    const wake = wakePoll;
+    wakePoll = null;
+    if (wake) wake();
+    if (state.login.phase === "waiting" || state.login.phase === "error") {
+      publish({ login: { phase: "idle", startedAt: null, message: null } });
+    }
+  }
+
+  return { subscribe, getState, refresh, absorb, startLogin, cancelLogin };
+}
+
+export type DoubaoCliStatusController = ReturnType<typeof createDoubaoCliStatusController>;
+
+/** 默认控制器：桌面应用里走真实 Tauri 命令。 */
+export const doubaoCliStatus: DoubaoCliStatusController = createDoubaoCliStatusController();
+
+let nativeListenerStarted = false;
+
+/** 跨窗口同步只装一次监听；非 Tauri 环境直接跳过。 */
+function ensureNativeListener() {
+  if (nativeListenerStarted || !isTauri()) return;
+  nativeListenerStarted = true;
+  void listen<DoubaoCliInfo>(DOUBAO_CLI_STATUS_EVENT, (event) => {
+    const payload = event.payload;
+    if (payload && typeof payload.installed === "boolean") {
+      doubaoCliStatus.absorb(payload);
+    }
+  }).catch(() => {
+    nativeListenerStarted = false;
+  });
+}
+
+/** 强制/缓存探测；非 Tauri 返回当前快照（不调用命令）。 */
+export function refreshDoubaoCliStatus(force = false): Promise<DoubaoCliInfo | null> {
+  ensureNativeListener();
+  if (!isTauri()) return Promise.resolve(doubaoCliStatus.getState().info);
+  return doubaoCliStatus.refresh(force);
+}
+
+let warmStarted = false;
+
+/** 启动后空闲时静默探测一次：requestIdleCallback 优先，没有就 2 秒兜底，不阻塞首屏。 */
+export function warmDoubaoCliStatus() {
+  if (warmStarted || !isTauri()) return;
+  warmStarted = true;
+  const run = () => {
+    void refreshDoubaoCliStatus(false);
+  };
+  const idle = (window as Window & {
+    requestIdleCallback?: (callback: () => void, opts?: { timeout: number }) => number;
+  }).requestIdleCallback;
+  if (typeof idle === "function") idle(run, { timeout: 3_000 });
+  else window.setTimeout(run, 2_000);
+}
+
+/** 组件挂载时触发一次静默探测；App 只调用这个 hook，不直接写 useEffect。 */
+export function useWarmDoubaoCliStatus() {
+  useEffect(() => {
+    warmDoubaoCliStatus();
+  }, []);
+}
+
+/** D5：启动外部控制台登录并进入 2 秒串行轮询（最长 180 秒）。 */
+export function startDoubaoLogin(): Promise<DoubaoLoginStartResult> {
+  ensureNativeListener();
+  if (!isTauri()) {
+    return Promise.reject(new Error("只有在桌面应用里才能启动豆包 CLI 登录。"));
+  }
+  return doubaoCliStatus.startLogin();
+}
+
+export function cancelDoubaoLogin(token?: number) {
+  doubaoCliStatus.cancelLogin(token);
+}
+
+/** 发送前预检用的同步快照（不触发渲染）。 */
+export function doubaoCliSnapshot(): DoubaoCliStatusState {
+  return doubaoCliStatus.getState();
+}
+
+/** 设置页 / 聊天错误区共用：状态变化自动重渲染。 */
+export function useDoubaoCliStatus(): DoubaoCliStatusState {
+  return useSyncExternalStore(
+    doubaoCliStatus.subscribe,
+    doubaoCliStatus.getState,
+    doubaoCliStatus.getState,
+  );
+}

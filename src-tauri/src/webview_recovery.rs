@@ -542,6 +542,11 @@ fn recreate_main_window(app: &AppHandle) -> bool {
     let mut saved_size: Option<PhysicalSize<u32>> = None;
     let mut target_url = WebviewUrl::App("index.html".into());
 
+    // 主窗口重建必须复用原 data directory 和 WebView2 选项
+    // （additionalBrowserArgs / browserExtensionsEnabled / scrollBarStyle）。
+    // 同一个 profile 上 EnvironmentOptions 变化会报 0x8007139F，
+    // 重建出来的主窗口会只剩原生壳、没有 WebView。
+
     if let Some(old) = app.get_webview_window(crate::WINDOW_LABEL) {
         saved_pos = old.outer_position().ok();
         saved_size = old.outer_size().ok();
@@ -562,7 +567,7 @@ fn recreate_main_window(app: &AppHandle) -> bool {
         crate::WINDOW_LABEL,
         false,
         || {
-            WebviewWindowBuilder::new(app, crate::WINDOW_LABEL, target_url)
+            let mut builder = WebviewWindowBuilder::new(app, crate::WINDOW_LABEL, target_url)
                 .title("Maltese 线条小狗桌面助手")
                 .inner_size(640.0, 540.0)
                 .decorations(false)
@@ -573,8 +578,26 @@ fn recreate_main_window(app: &AppHandle) -> bool {
                 .shadow(false)
                 .visible(false)
                 .disable_drag_drop_handler()
-                .build()
-                .map_err(|error| error.to_string())
+                .data_directory(crate::window_factory::webview_data_directory(app));
+            // 重建主窗口也要沿用主窗口配置里的 WebView2 选项，否则同一
+            // data directory 上的 EnvironmentOptions 变化会报 0x8007139F。
+            if let Some(main_config) = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == crate::WINDOW_LABEL)
+            {
+                if let Some(args) = main_config.additional_browser_args.as_deref() {
+                    builder = builder.additional_browser_args(args);
+                }
+                builder = builder
+                    .browser_extensions_enabled(main_config.browser_extensions_enabled)
+                    .scroll_bar_style(crate::window_factory::webview_scroll_bar_style(
+                        main_config.scroll_bar_style.clone(),
+                    ));
+            }
+            builder.build().map_err(|error| error.to_string())
         },
     );
 

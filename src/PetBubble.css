@@ -174,13 +174,40 @@ body,
   border: 1px solid rgba(247, 188, 125, 0.32);
 }
 
+/* T-15：可点击的 Orca 消息气泡。独立 bubble 窗口仍然不抢焦点，
+   点击只发一个主窗口事件，不会阻塞小狗拖动/点击。 */
+.pet-bubble-cloud--clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.pet-bubble-cloud--clickable:hover,
+.pet-bubble-cloud--clickable:focus-visible {
+  border-color: rgba(247, 188, 125, 0.66);
+  box-shadow: 0 0 0 2px rgba(247, 188, 125, 0.16);
+  outline: none;
+}
+
+.pet-bubble-cloud__hint {
+  display: block;
+  margin-top: 6px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: #b17838;
+  text-align: right;
+  opacity: 0.9;
+}
+
 /* ---------- hover 互动面板（云朵形） ---------- */
 
+/* 互动面板默认宽度预算（窗口逻辑宽 400）：400 - 舞台左右 24×2 = 352。
+   面板再留 15×2 内边距，链接区有 322px；3 列、列间距 5px 时每格 104px，
+   去掉按钮左右 6px 内边距后约 92px 文本宽，可完整放下 8 个中文字符的插件名。 */
 .pet-bubble-panel {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 272px;
+  max-width: 352px;
   padding: 13px 15px;
 }
 
@@ -262,16 +289,31 @@ body,
   opacity: 1;
 }
 
+/* 快捷入口按“至少 96px 一格”自动排布：宽面板 3 列，窄面板/小屏自动退到
+   2 列甚至 1 列。插件名（如「抖音运营」「关系（邀请制）」「Orca 监控」）
+   不用换行或缩成半个字；动态注册的长名称也不会把相邻按钮挤扁。
+   #131 QA P2：minmax 的 min 用 min(96px, 100%) 兜底，280px 极窄窗不能把格子算到负宽。 */
 .pet-bubble-panel__links {
+  --pet-bubble-link-min: 96px;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(var(--pet-bubble-link-min), 100%), 1fr));
   gap: 5px;
+}
+
+/* 280px 级极窄窗直接单列，保证 8 字中文插件名整字放下。 */
+@media (max-width: 300px) {
+  .pet-bubble-panel__links {
+    grid-template-columns: 1fr;
+  }
 }
 
 .pet-bubble-panel__links button {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding-inline: 6px;
   font-size: 11.5px;
+  line-height: 1.4;
 }
 
 .pet-bubble-panel__sleep {

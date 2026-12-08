@@ -63,6 +63,22 @@
 - 禁止在 `package.json` 或脚本里新增"万能清理"命令（`clean:all`、`reset`、`nuke` 之类），
   这类命令一旦被 agent 当作尝试修复手段，就会重演本次事故。
 
+### 3.1 构建缓存清理（2026-12-04 主人指令）
+
+主人明确：**以后每次构建完成后都要清缓存**。构建缓存按以下口径处理：
+
+- Cargo 构建统一把 `CARGO_TARGET_DIR` / `TEMP` / `TMP` 放到 `F:\temp` 下的独立目录
+  （`*-target`、`*-cache`），不要写进仓库 `src-tauri/target`，避免把 E 盘撑满。
+- **构建或验证一结束（含 QA / 冒烟 / 打包）即清掉本次用到的 `*-target`、`*-cache`**；
+  仓库侧只允许清 `src-tauri/target/debug` 与已失效的跨平台 target（`x86_64-pc-windows-msvc`）。
+- 只清缓存，**不得**顺手删除：`node_modules`、锁文件、`%APPDATA%\npm`、`%LOCALAPPDATA%\pnpm`、
+  `E:\.pnpm-store`、git worktree、源码 checkout、`release/` 产物目录。
+- 清理前打印绝对路径 + 体积/文件数，日志落到 `.tmp-build/clean-<timestamp>.log`（`F:\temp` 侧
+  可落 `C:\Users\Administrator\AppData\Local\Doubao\cache-clean-*.log`）；批量清理脚本必须写
+  `OK/FAIL` 明细与清理前后剩余空间。
+- `cargo clean` 仅在「对已结束构建的独立 `CARGO_TARGET_DIR`」时允许；禁止对仓库根、依赖目录、
+  或仍有构建进程占用的 target 执行。
+
 ## 4. 环境自检（每次发版 / 每天第一次构建）
 
 ```powershell

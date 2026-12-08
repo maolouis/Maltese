@@ -420,7 +420,7 @@ mod tests {
             false
         ));
         assert!(!should_sync_startup_path(
-            Path::new(r"C:\Users\Administrator\AppData\Local\Temp\maltese-assistant.exe"),
+            Path::new(r"C:\Users\Someone\AppData\Local\Temp\maltese-assistant.exe"),
             false
         ));
         assert!(!should_sync_startup_path(

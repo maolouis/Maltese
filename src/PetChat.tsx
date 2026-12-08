@@ -18,6 +18,7 @@ import { petAvatarUrl } from "./petAvatars";
 import {
   DOUBAO_SESSION_KEY,
   loadLocalChatConfig,
+  saveLocalChatConfig,
   LOCAL_CHAT_UPDATED_EVENT,
   thinkingBudget,
   thinkingEffort,
@@ -25,6 +26,7 @@ import {
 } from "./localChat";
 import {
   CHAT_TOTAL_TIMEOUT_MS,
+  chatErrorAction,
   chatMaxTokens,
   chatTimeouts,
   clearChatBusy,
@@ -34,7 +36,9 @@ import {
   markChatBusy,
   shouldAbortStream,
   shouldPersistReply,
+  type ChatErrorAction,
 } from "./chatGuard";
+import { doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
 import { buildChatVitalsContext, loadVitalsSummary } from "./petContext";
 import { RECENT_TURNS, buildMemoryContext, loadMemory, loadMemoryDepth } from "./petMemory";
 import {
@@ -91,18 +95,14 @@ export function PetChat() {
   // 模型「开思考」时首字会晚很多，用计时器让用户看到确实在工作。
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  /** T-43（D7）：错误区可点击的下一步动作（安装 / 登录 / 重查豆包 CLI）。 */
+  const [errorAction, setErrorAction] = useState<ChatErrorAction | null>(null);
+  /** 豆包 CLI 共享状态：发送前预检 + 登录成功后自动清错。 */
+  const cliStatus = useDoubaoCliStatus();
   const [chatConfig, setChatConfig] = useState<LocalChatConfig>(loadLocalChatConfig);
   // 是否展示思考过程：模型设置里的开关，默认展示但折叠。
   const showThinking = chatConfig.showThinking !== false;
   const thinkingOn = chatConfig.thinkingDepth !== "off";
-  const thinkingLabel =
-    chatConfig.thinkingDepth === "shallow"
-      ? "浅"
-      : chatConfig.thinkingDepth === "deep"
-        ? "深"
-        : chatConfig.thinkingDepth === "normal"
-          ? "标准"
-          : "关";
   const [showModelSettings, setShowModelSettings] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [agentEnabled, setAgentEnabled] = useState(() => {
@@ -124,7 +124,7 @@ export function PetChat() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, [showModelSettings, showSkills]);
-  // 打开聊天就后台预热本地模型：Strata 端口在跑但模型可能还是 unloaded，
+  // 打开聊天就后台预热本地模型：本地服务端口在跑但模型可能还是 unloaded，
   // 第一个请求会长时间没有 SSE 事件（用户看到「完全没回复」）。
   useEffect(() => {
     if (!isTauri() || chatConfig.backend !== "local" || !chatConfig.baseUrl.trim()) return;
@@ -209,6 +209,45 @@ export function PetChat() {
       window.removeEventListener(LOCAL_CHAT_UPDATED_EVENT, sync);
     };
   }, []);
+
+  // T-43（D5）：登录轮询成功后清掉「登录」动作、提示可直接重试；不自动发送。
+  const errorActionRef = useRef<ChatErrorAction | null>(errorAction);
+  errorActionRef.current = errorAction;
+  useEffect(() => {
+    if (errorActionRef.current !== "login-doubao") return;
+    if (cliStatus.login.phase === "success") {
+      setError(t.chat.doubaoCliLoginDone);
+      setErrorAction(null);
+    } else if (cliStatus.login.phase === "timeout") {
+      setError(t.chat.doubaoCliLoginTimeout);
+    }
+  }, [cliStatus.login.phase, t.chat.doubaoCliLoginDone, t.chat.doubaoCliLoginTimeout]);
+
+  // T-43（D5/D7）：安装/登录完成后（包括在另一个窗口登录，本窗只收到状态事件）自动推进动作：
+  // install → login 或直接清动作；login → 清动作并提示可重试。不自动发送。
+  useEffect(() => {
+    const action = errorActionRef.current;
+    const info = cliStatus.info;
+    if (!action || !info) return;
+    if (action === "install-doubao" && info.installed === true) {
+      if (info.loggedIn === false) {
+        setError(t.chat.doubaoCliLoginAfterInstall);
+        setErrorAction("login-doubao");
+      } else {
+        setError(t.chat.doubaoCliReady);
+        setErrorAction(null);
+      }
+    } else if (action === "login-doubao" && info.loggedIn === true) {
+      setError(t.chat.doubaoCliLoginDone);
+      setErrorAction(null);
+    }
+  }, [
+    cliStatus.info?.installed,
+    cliStatus.info?.loggedIn,
+    t.chat.doubaoCliLoginAfterInstall,
+    t.chat.doubaoCliLoginDone,
+    t.chat.doubaoCliReady,
+  ]);
 
   const persist = useCallback((next: ChatMessage[]) => {
     const trimmed = next.slice(-MAX_MESSAGES);
@@ -320,7 +359,7 @@ export function PetChat() {
           },
         });
       } catch (streamError) {
-        // 连不上：先看是不是 Strata 没开，开了再试一次；仍失败就退回非流式。
+        // 连不上：先确认本地模型服务是否就绪，就绪后再试一次；仍失败就退回非流式。
         const text = String(streamError);
         if (text.includes("连接不到") || text.includes("Connection")) {
           const ready = await ensureModel();
@@ -594,6 +633,27 @@ export function PetChat() {
       setError(t.chat.multimodalLocalOnly);
       return;
     }
+    // T-43（D7）：豆包后端发送前轻量预检。只拦「明确未安装 / 明确未登录」，
+    // 登录状态未知或探测失败一律允许尝试（不误判）；失败时保留草稿、不写用户消息。
+    if (chatConfig.backend === "doubao") {
+      const cli = doubaoCliSnapshot();
+      if (cli.info && cli.info.installed === false) {
+        setError(
+          "这台电脑还没装豆包 CLI：先安装（应用只打开官方 npm 页 / 复制安装命令），装好后点「重新检查」。",
+        );
+        setErrorAction("install-doubao");
+        void refreshDoubaoCliStatus(false);
+        return;
+      }
+      if (cli.info && cli.info.installed === true && cli.info.loggedIn === false) {
+        setError("豆包 CLI 还没登录：点「登录豆包 CLI」扫码，完成后即可重试。");
+        setErrorAction("login-doubao");
+        void refreshDoubaoCliStatus(false);
+        return;
+      }
+      // 未知态不阻塞发送；顺手刷新一次（60 秒缓存内不会重复跑 CLI）。
+      void refreshDoubaoCliStatus(false);
+    }
     const userMessage: ChatMessage = {
       id: createId(),
       role: "user",
@@ -608,6 +668,7 @@ export function PetChat() {
     if (textareaRef.current) textareaRef.current.value = "";
     setAttachments([]);
     setError(null);
+    setErrorAction(null);
     setBusy(true);
     setStreamingReply("");
     setStreamingReasoning("");
@@ -640,7 +701,7 @@ export function PetChat() {
         }
         if (cancelRef.current || activeRequestRef.current?.cancelled) throw new Error("已停止生成。");
         if (!ready) {
-          throw new Error("模型没能加载：请检查 Strata 是否在运行、显存是否够（首次加载约 1–4 分钟）。");
+          throw new Error("模型没能加载：请检查本地模型服务是否在运行、显存是否够（首次加载约 1–4 分钟）。");
         }
       }
       let replyText: string | undefined;
@@ -803,7 +864,7 @@ export function PetChat() {
             window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
           }
           replyText = reply.text;
-          if (toolNotes.length > 0) doubaoNote = toolNotes.join("；");
+          doubaoNote = [toolNotes.join("；"), reply.notice ?? ""].filter((part) => part.trim()).join("；") || undefined;
         } finally {
           if (guardTimer !== null) window.clearTimeout(guardTimer);
           unlisten();
@@ -953,6 +1014,8 @@ export function PetChat() {
         ]);
       }
       setError(message);
+      // T-43（D7）：按错误码给「安装 / 登录 / 重新检查」动作；未知码只保留重试。
+      setErrorAction(chatErrorAction(info.code));
       // 失败/取消时不要把思考内容当答案留在界面上。
       setStreamingReply("");
       setStreamingReasoning("");
@@ -1035,9 +1098,17 @@ export function PetChat() {
   const retryFailed = useCallback(() => {
     if (!failedPrompt || busy) return;
     setError(null);
+    setErrorAction(null);
     setDraft("");
     void send(failedPrompt);
   }, [busy, failedPrompt, send]);
+
+  /** 错误区「改用 DSH / 本地模型」：写回配置，各窗口同步，清掉错误动作。 */
+  const switchBackend = useCallback((backend: "dsh" | "local") => {
+    saveLocalChatConfig({ ...loadLocalChatConfig(), backend });
+    setError(null);
+    setErrorAction(null);
+  }, []);
 
   const clear = useCallback(() => {
     persist([]);
@@ -1046,6 +1117,7 @@ export function PetChat() {
     setAttachments([]);
     setStreamingReply("");
     setError(null);
+    setErrorAction(null);
     window.localStorage.removeItem(SESSION_KEY);
     window.localStorage.removeItem(DOUBAO_SESSION_KEY);
   }, [persist]);
@@ -1078,10 +1150,11 @@ export function PetChat() {
       modelLoading={modelLoading}
       sendQueue={sendQueue}
       queueing={queueing}
-      thinkingLabel={thinkingLabel}
       stopGeneration={stopGeneration}
       stateNotices={stateNotices}
       error={error}
+      errorAction={errorAction}
+      onSwitchBackend={switchBackend}
       failedPrompt={failedPrompt}
       retryFailed={retryFailed}
       attachments={attachments}

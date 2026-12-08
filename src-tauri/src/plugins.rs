@@ -13,7 +13,8 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Mutex, Once},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -21,9 +22,67 @@ const PLUGINS_DIRECTORY: &str = "plugins";
 const MANIFEST_FILE: &str = "plugin.json";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PLUGIN_WINDOW_LABEL: &str = "plugin";
+const QA_HOLD_PLUGIN_ENV: &str = "MALTESE_QA_HOLD_PLUGIN";
 
-/// 当前插件窗口正在显示哪个插件。窗口只有一个，靠这个状态切换内容。
-static ACTIVE_PLUGIN: Mutex<Option<String>> = Mutex::new(None);
+/// QA 专用：`MALTESE_QA_HOLD_PLUGIN=1` 时把插件窗口钉在最上层，避免取证时
+/// 被主岛或其他窗口盖住。未设置或值不是明确的 `1` 时不改变正常行为。
+fn qa_hold_plugin_value(value: Option<&str>) -> bool {
+    value.map(|value| value.trim() == "1").unwrap_or(false)
+}
+
+fn qa_hold_plugin_enabled() -> bool {
+    qa_hold_plugin_value(std::env::var(QA_HOLD_PLUGIN_ENV).ok().as_deref())
+}
+
+/// QA 保持：即使插件窗口因为失焦被宿主隐藏，也每秒把它重新显示出来。
+/// 只在 `MALTESE_QA_HOLD_PLUGIN=1` 时启动，正常用户不会进入这条路径。
+fn spawn_qa_hold_guard(window: tauri::WebviewWindow) {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(move || {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            match window.is_visible() {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = window.show();
+                }
+                Err(_) => break,
+            }
+        });
+    });
+}
+
+/// 当前插件窗口正在显示哪个插件、请求了哪个分区。窗口只有一个，靠这个状态
+/// 切换内容；`id` 与 `section` 放在同一把锁里，避免并发打开时读到「B 插件 +
+/// A 插件分区」的撕裂组合。
+static ACTIVE_PLUGIN: Mutex<Option<ActivePluginState>> = Mutex::new(None);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePluginState {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+/// 写入当前插件与分区（整笔替换，单次加锁）。
+fn activate_plugin(slot: &mut Option<ActivePluginState>, id: &str, section: Option<String>) {
+    *slot = Some(ActivePluginState {
+        id: id.to_string(),
+        section,
+    });
+}
+
+/// 一次性读取：`id` 保留给刷新兜底，`section` 直接 `take()` 消费掉。
+///
+/// 冷启动时 `maltese-plugin-open` 事件与 `get_active_plugin` 兜底会同时到达，
+/// 只让先到的一路拿到分区，后到的一路看到 `section: None`，不会重复弹设置区。
+fn take_active_plugin(slot: &mut Option<ActivePluginState>) -> Option<ActivePluginState> {
+    slot.as_mut().map(|state| ActivePluginState {
+        id: state.id.clone(),
+        section: state.section.take(),
+    })
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +165,12 @@ fn preset_plugins_root(app: &AppHandle) -> Option<PathBuf> {
 
 /// 清单里声明的 ui 页面：必须留在插件目录内，避免指到系统目录。
 /// 特殊值 `host` 表示「界面由宿主渲染」，内置插件也能用普通插件目录的形式分发。
+///
+/// 校验分三层：
+/// 1. 拒绝 `..` 与 `:`（后者覆盖 `C:foo` 这种盘符相对路径与 NTFS 备用流语法）；
+/// 2. 拒绝绝对路径、UNC、以及以 `/`、`\` 开头的写法——Windows 下
+///    `directory.join("\\foo")` 会丢弃目录前缀；
+/// 3. 解析结果 `canonicalize()` 后必须仍落在插件目录内，兜住符号链接/短路径。
 fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
     let name = ui.trim();
     if name.eq_ignore_ascii_case("host") {
@@ -114,12 +179,25 @@ fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
     if name.is_empty() || name.contains("..") || name.contains(':') {
         return None;
     }
-    let candidate = directory.join(name);
-    if candidate.is_file() {
-        Some(candidate.to_string_lossy().to_string())
-    } else {
-        None
+    if matches!(name.chars().next(), Some('/') | Some('\\')) {
+        return None;
     }
+    let relative = Path::new(name);
+    if relative.is_absolute() {
+        return None;
+    }
+    let candidate = directory.join(relative);
+    if !candidate.is_file() {
+        return None;
+    }
+    let directory_canonical = directory.canonicalize().ok()?;
+    let candidate_canonical = candidate.canonicalize().ok()?;
+    if !candidate_canonical.starts_with(&directory_canonical) {
+        return None;
+    }
+    // 返回原始路径而不是 `\\?\C:\...` 形式：前端 convertFileSrc 与资产协议
+    // 都按普通绝对路径匹配。
+    Some(candidate.to_string_lossy().to_string())
 }
 
 fn valid_plugin_id(id: &str) -> bool {
@@ -359,6 +437,9 @@ pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, Stri
     if let Some(stage) = staging {
         let _ = fs::remove_dir_all(stage);
     }
+    if result.is_ok() {
+        let _ = app.emit("maltese-plugins-changed", ());
+    }
     result
 }
 
@@ -380,7 +461,9 @@ pub fn remove_plugin(app: AppHandle, id: String) -> Result<(), String> {
     if canonical.parent() != Some(root.as_path()) {
         return Err("拒绝删除插件目录之外的路径。".to_string());
     }
-    fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))
+    fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))?;
+    let _ = app.emit("maltese-plugins-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -399,7 +482,11 @@ pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
 /// async：插件窗口是懒创建的，Windows 下建窗口必须在非主线程发起
 /// （原因见 `crate::open_settings_window` 的注释）。
 #[tauri::command]
-pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn open_plugin_window(
+    app: AppHandle,
+    id: String,
+    section: Option<String>,
+) -> Result<(), String> {
     if !valid_plugin_id(&id) {
         return Err("插件 id 无效。".to_string());
     }
@@ -408,16 +495,26 @@ pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String
         .into_iter()
         .find(|plugin| plugin.id == id)
         .ok_or_else(|| "插件不存在。".to_string())?;
+    let section = section
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     // 插件窗口改成懒创建：第一次打开插件时才建 WebView。
     let window = crate::window_factory::ensure(&app, PLUGIN_WINDOW_LABEL)?;
 
     if let Ok(mut active) = ACTIVE_PLUGIN.lock() {
-        *active = Some(id.clone());
+        activate_plugin(&mut active, &id, section.clone());
     }
 
     let title = format!("Maltese · {}", plugin.name);
     let _ = window.set_title(&title);
+    if qa_hold_plugin_enabled() {
+        // 仅测试环境：插件窗口保持在最上层并恢复任务栏入口，便于 QA 在
+        // 736/520 宽度下反复切换焦点截图，不会被主岛或截图工具盖住。
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_skip_taskbar(false);
+        spawn_qa_hold_guard(window.clone());
+    }
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     let _ = window.emit(
@@ -427,15 +524,19 @@ pub async fn open_plugin_window(app: AppHandle, id: String) -> Result<(), String
             "name": plugin.name,
             "builtin": plugin.builtin,
             "ui": plugin.ui,
+            "section": section,
         }),
     );
     Ok(())
 }
 
-/// 插件窗口打开时问一次「我现在该显示哪个插件」，避免错过 emit。
+/// 插件窗口打开时问一次「我现在该显示哪个插件、哪个分区」，避免错过 emit。
+///
+/// 分区只交付一次：`section` 读取后即被清空，后续刷新/重载不会再次弹出设置区。
 #[tauri::command]
-pub fn get_active_plugin() -> Option<String> {
-    ACTIVE_PLUGIN.lock().ok().and_then(|id| id.clone())
+pub fn get_active_plugin() -> Option<ActivePluginState> {
+    let mut active = ACTIVE_PLUGIN.lock().ok()?;
+    take_active_plugin(&mut active)
 }
 
 fn find_installed_plugin(app: &AppHandle, id: &str) -> Result<(PathBuf, PluginManifest), String> {
@@ -488,4 +589,103 @@ pub fn run_plugin_action(app: AppHandle, id: String, action_id: String) -> Resul
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("启动插件失败：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_plugin_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "maltese-plugins-test-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ui_file_only_resolves_inside_the_plugin_directory() {
+        let dir = temp_plugin_dir("ui-file");
+        fs::write(dir.join("index.html"), "<h1>ok</h1>").unwrap();
+        fs::create_dir_all(dir.join("pages")).unwrap();
+        fs::write(dir.join("pages").join("settings.html"), "<h1>s</h1>").unwrap();
+        // 目录外的诱饵文件：任何写法都不应该解析到它。
+        let outside = dir.parent().unwrap().join(format!(
+            "maltese-plugins-outside-{}.html",
+            std::process::id()
+        ));
+        fs::write(&outside, "secret").unwrap();
+
+        assert_eq!(resolve_ui_file(&dir, "host"), Some("host".to_string()));
+        assert_eq!(
+            resolve_ui_file(&dir, "index.html").as_deref().map(Path::new),
+            Some(dir.join("index.html").as_path())
+        );
+        assert_eq!(
+            resolve_ui_file(&dir, "pages/settings.html")
+                .as_deref()
+                .map(Path::new),
+            Some(dir.join("pages").join("settings.html").as_path())
+        );
+        // 空白、非文件、缺文件都不给路径。
+        assert_eq!(resolve_ui_file(&dir, "   "), None);
+        assert_eq!(resolve_ui_file(&dir, "missing.html"), None);
+        assert_eq!(resolve_ui_file(&dir, "pages"), None);
+
+        // 目录逃逸：`..`、盘符路径、UNC、前导分隔符、盘符相对路径。
+        assert_eq!(resolve_ui_file(&dir, "../evil.html"), None);
+        assert_eq!(resolve_ui_file(&dir, "..\\evil.html"), None);
+        assert_eq!(
+            resolve_ui_file(&dir, outside.to_string_lossy().as_ref()),
+            None
+        );
+        assert_eq!(
+            resolve_ui_file(&dir, r"C:\Windows\System32\drivers\etc\hosts"),
+            None
+        );
+        assert_eq!(resolve_ui_file(&dir, r"C:index.html"), None);
+        assert_eq!(resolve_ui_file(&dir, r"\\server\share\evil.html"), None);
+        assert_eq!(resolve_ui_file(&dir, "/etc/passwd"), None);
+        assert_eq!(resolve_ui_file(&dir, r"\evil.html"), None);
+
+        // 符号链接仍指向目录外时，canonicalize 兜底必须拒绝；无权限建链接就跳过。
+        let link = dir.join("linked.html");
+        let created = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        if created {
+            assert_eq!(resolve_ui_file(&dir, "linked.html"), None);
+        }
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_plugin_is_read_atomically_and_section_is_consumed_once() {
+        let mut slot: Option<ActivePluginState> = None;
+        activate_plugin(&mut slot, "video-automation", Some("settings".to_string()));
+
+        let first = take_active_plugin(&mut slot).expect("active plugin");
+        assert_eq!(first.id, "video-automation");
+        assert_eq!(first.section.as_deref(), Some("settings"));
+
+        // 第二次只保留 id 供刷新兜底，section 已被消费。
+        let second = take_active_plugin(&mut slot).expect("id stays");
+        assert_eq!(second.id, "video-automation");
+        assert_eq!(second.section, None);
+
+        // 再次打开会整笔替换，不会残留上一个插件的分区。
+        activate_plugin(&mut slot, "orca-monitor", None);
+        let third = take_active_plugin(&mut slot).expect("active plugin");
+        assert_eq!(third.id, "orca-monitor");
+        assert_eq!(third.section, None);
+
+        // 没有活动插件时返回 None。
+        slot = None;
+        assert!(take_active_plugin(&mut slot).is_none());
+    }
 }
