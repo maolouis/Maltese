@@ -29,7 +29,8 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 use crate::doubao_auth_diag::{
-    auth_error_token, login_dir_exists, login_fix_command, stderr_first_line_redacted,
+    auth_error_token, login_dir_exists, login_fix_command, redact_user_path,
+    stderr_first_line_redacted,
 };
 use crate::doubao_chat::{doubao_cli, kill_child_tree};
 
@@ -273,8 +274,8 @@ fn run_probe(force: bool, base: Option<DoubaoCliInfo>) -> Result<DoubaoCliInfo, 
 }
 
 /// T-43（D5）：固定 `doubao login`（不经过 shell 拼接任何用户参数），
-/// Windows 先用 `cmd.exe /C start "" /WAIT "<cli>" login` 开真实控制台，
-/// 失败再回退 `CREATE_NEW_CONSOLE` 直接 spawn；防重复弹窗。
+/// Windows 用 `cmd.exe /C "<cli>" login` + `CREATE_NEW_CONSOLE` 开真实控制台；
+/// cmd 直接等待 CLI，退出码能原样传回；失败再回退直接 spawn；防重复弹窗。
 #[tauri::command]
 pub fn doubao_cli_login(app: AppHandle) -> Result<DoubaoLoginStart, String> {
     let cli = doubao_cli()?;
@@ -329,7 +330,7 @@ pub fn doubao_cli_login(app: AppHandle) -> Result<DoubaoLoginStart, String> {
 }
 
 /// 只有“5 秒内且非 0 退出”才算 2.36.2 的二维码早退；正常扫码后退出不提示。
-fn early_login_exit_code(elapsed: Duration, code: i32) -> Option<i32> {
+pub(crate) fn early_login_exit_code(elapsed: Duration, code: i32) -> Option<i32> {
     (elapsed <= LOGIN_EARLY_EXIT_WINDOW && code != 0).then_some(code)
 }
 
@@ -344,9 +345,13 @@ fn is_safe_cli_path(cli: &Path) -> bool {
             .any(|ch| matches!(ch, '"' | '%' | '\r' | '\n' | '&' | '>' | '<' | '|' | '^'))
 }
 
-/// 经 `%SystemRoot%\System32\cmd.exe /C start "" /WAIT "<cli>" login` 打开真实控制台。
-/// `/WAIT` 让 cmd 保留到 CLI 退出，早退检测才拿得到真实退出码。
-fn spawn_via_cmd_start(cli: &Path) -> io::Result<Child> {
+/// 经 `%SystemRoot%\System32\cmd.exe /C ""<cli>" login"` 打开真实控制台。
+/// 不用 `start`：cmd 直接等 CLI，外层 cmd.exe 的退出码就是 CLI 的退出码。
+/// 新控制台由 `CREATE_NEW_CONSOLE` 分配，命令行只含固定 `login`，不接管道。
+#[cfg(windows)]
+fn spawn_via_cmd_console(cli: &Path) -> io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+
     let Some(cli_text) = cli.to_str() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "CLI 路径不是 UTF-8"));
     };
@@ -357,20 +362,21 @@ fn spawn_via_cmd_start(cli: &Path) -> io::Result<Child> {
     if !cmd.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "cmd.exe 不存在"));
     }
-    Command::new(cmd)
-        .args(["/C", "start", "", "/WAIT", cli_text, "login"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut command = Command::new(cmd);
+    // cmd /C 的首尾引号规则：`""<cli>" login"` 会留下 `"<cli>" login`。
+    // raw_arg 避免 Rust 再给整段参数加一层引号，路径中的空格仍被内层双引号保护。
+    command.raw_arg(format!("/C \"\"{}\" login\"", cli_text));
+    command.creation_flags(CREATE_NEW_CONSOLE);
+    command.spawn()
 }
 
 fn spawn_login_console(cli: &Path) -> io::Result<(Child, &'static str)> {
+    #[cfg(windows)]
     if is_safe_cli_path(cli) {
-        match spawn_via_cmd_start(cli) {
-            Ok(child) => return Ok((child, "cmd-start")),
+        match spawn_via_cmd_console(cli) {
+            Ok(child) => return Ok((child, "cmd-console")),
             Err(error) => {
-                eprintln!("[doubao-auth] cmd-start 失败，回退直接 spawn：{error}");
+                eprintln!("[doubao-auth] cmd-console 失败，回退直接 spawn：{error}");
             }
         }
     } else {
@@ -385,6 +391,12 @@ fn spawn_login_console(cli: &Path) -> io::Result<(Child, &'static str)> {
         command.creation_flags(CREATE_NEW_CONSOLE);
     }
     command.spawn().map(|child| (child, "console-direct"))
+}
+
+/// 仅供单测：走生产登录启动路径，验证 cmd 控制台是否真实透传子进程退出码。
+#[cfg(test)]
+pub(crate) fn spawn_login_console_for_test(cli: &Path) -> io::Result<(Child, &'static str)> {
+    spawn_login_console(cli)
 }
 
 fn log_login_launch(launch_method: &'static str, cli: &Path) {
@@ -447,7 +459,7 @@ fn probe_cli_with(
 }
 
 fn probe_cli_at(cli: &Path, reuse: Option<&DoubaoCliInfo>) -> Result<DoubaoCliInfo, String> {
-    let path = cli.display().to_string();
+    let path = redact_user_path(&cli.display().to_string());
     let started = Instant::now();
     let version = reusable_probe_version(reuse, &path).or_else(|| {
         let version_output = run_capture(cli, &["--version"]).unwrap_or_default();

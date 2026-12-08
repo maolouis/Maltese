@@ -324,15 +324,26 @@ test("D4 安装引导只打开官方 npm 页 / 复制固定命令，不自动跑
 
 test("D5 Rust 登录只跑固定 login，Windows 新控制台，且带防重复", () => {
   const rust = source("src-tauri/src/doubao_cli_status.rs");
+  const diag = source("src-tauri/src/doubao_auth_diag.rs");
   assert.match(rust, /command\.arg\("login"\)/);
   assert.match(rust, /CREATE_NEW_CONSOLE/);
   assert.match(rust, /pub fn doubao_cli_login\(app: AppHandle\)/);
   assert.match(rust, /LoginLaunchGuard/);
   assert.match(rust, /guard\.begin\(Instant::now\(\), token\)/);
-  // 2.0.9.1：真控制台用 cmd start；/WAIT 才能拿到早退码。
-  assert.match(rust, /"\/C", "start", "", "\/WAIT", cli_text, "login"/);
+  // 2.0.9.1 返工：不用 start /WAIT（外层 cmd 恒返回 0），改 cmd /C + 新控制台直传退出码。
+  assert.match(rust, /raw_arg/);
+  assert.doesNotMatch(rust, /"start", "", "\/WAIT"/);
+  assert.doesNotMatch(rust, /\/WAIT/);
+  assert.match(diag, /cmd_console_propagates_real_cli_exit_code_and_triggers_early_exit/);
+  assert.match(rust, /redact_user_path/);
   assert.match(rust, /DOUBAO_CLI_LOGIN_EXIT_EVENT/);
   assert.match(rust, /early_login_exit_code/);
+});
+
+test("2.0.9.1 企业态：改用 DSH / 本地模型为主按钮，换企业账号为次按钮", () => {
+  const setup = source("src/DoubaoCliSetup.tsx");
+  assert.ok(setup.includes('className={authState === "enterpriseRequired" ? "is-primary" : undefined}'));
+  assert.ok(setup.includes('className="is-secondary" onClick={() => void openManual()}'));
 });
 
 test("2.0.9.1 安全存储只检测 + 给出可复制命令，不自动改 ACL / 不自动 logout", () => {

@@ -8,7 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Check, ClipboardCopy, Download, ExternalLink, LoaderCircle, LogIn, RefreshCw } from "lucide-react";
+import { Check, ClipboardCopy, Download, LoaderCircle, LogIn, RefreshCw } from "lucide-react";
 import { useTranslation } from "./i18n";
 import {
   DOUBAO_FIX_COMMAND,
@@ -241,12 +241,6 @@ export function DoubaoCliSetup({
             {t.chat.doubaoCliLogin}
           </button>
         )}
-        {info?.installed && authState === "enterpriseRequired" && (
-          <button type="button" onClick={() => void openManual()}>
-            <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
-            {t.chat.doubaoCliEnterpriseSwitchAccount}
-          </button>
-        )}
         {info?.installed && authState === "authUnavailable" && (
           <button type="button" className="is-primary" onClick={() => void copyFixCommand()}>
             <ClipboardCopy size={12} strokeWidth={2} aria-hidden="true" />
@@ -298,12 +292,25 @@ export function DoubaoCliSetup({
       {onSwitchBackend && (
         <p className="doubaoCliSetup__switch">
           <span>{authState === "enterpriseRequired" ? t.chat.doubaoCliSwitchMain : t.chat.doubaoCliSwitchHint}</span>
-          <button type="button" onClick={() => onSwitchBackend("dsh")}>
+          <button
+            type="button"
+            className={authState === "enterpriseRequired" ? "is-primary" : undefined}
+            onClick={() => onSwitchBackend("dsh")}
+          >
             {t.chat.doubaoCliSwitchDsh}
           </button>
-          <button type="button" onClick={() => onSwitchBackend("local")}>
+          <button
+            type="button"
+            className={authState === "enterpriseRequired" ? "is-primary" : undefined}
+            onClick={() => onSwitchBackend("local")}
+          >
             {t.chat.doubaoCliSwitchLocal}
           </button>
+          {authState === "enterpriseRequired" && (
+            <button type="button" className="is-secondary" onClick={() => void openManual()}>
+              {t.chat.doubaoCliEnterpriseSwitchAccount}
+            </button>
+          )}
         </p>
       )}
     </section>

@@ -134,6 +134,26 @@
   cursor: pointer;
 }
 
+/* 企业账号态：改用 DSH / 本地模型是主按钮，换账号登录是次按钮。 */
+.doubaoCliSetup__switch button.is-primary {
+  padding: 3px 9px;
+  border: 1px solid #e6c49f;
+  border-radius: 8px;
+  background: #fff8ef;
+  color: #a65f1d;
+  font-size: 10.5px;
+  text-decoration: none;
+}
+
+.doubaoCliSetup__switch button.is-primary:hover {
+  background: #fff0dc;
+}
+
+.doubaoCliSetup__switch button.is-secondary {
+  color: #8a919d;
+  text-decoration: underline;
+}
+
 .doubaoCliSetup__spin {
   animation: doubaoCliSetup-spin 900ms linear infinite;
 }

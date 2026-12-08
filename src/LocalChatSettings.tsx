@@ -11,10 +11,7 @@ import {
   type LocalChatConfig,
   THINKING_DEPTHS,
 } from "./localChat";
-import {
-  catalogStatusText,
-  useDoubaoModelCatalog,
-} from "./petChatDoubaoModels";
+import { useDoubaoModelCatalog } from "./petChatDoubaoModels";
 import { DoubaoModelPicker } from "./DoubaoModelPicker";
 import { DoubaoCliSetup } from "./DoubaoCliSetup";
 import {
@@ -385,7 +382,7 @@ export function LocalChatSettings({
             label={t.chat.modelDoubaoModel}
           />
           <p className="local-chat-settings__hint">
-            {t.chat.modelDoubaoModelHint} · {catalogStatusText(doubaoCatalog)}
+            {t.chat.modelDoubaoModelHint}
           </p>
           <label className="local-chat-settings__field">
             <span>{t.chat.modelDoubaoEffort}</span>

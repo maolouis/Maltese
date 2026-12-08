@@ -123,6 +123,11 @@ fn replace_user_paths(text: &str) -> String {
     out
 }
 
+/// 状态 payload 展示用：把 `C:\Users\<真实用户名>` 换成 `<user>`，不暴露本机账户。
+pub(crate) fn redact_user_path(text: &str) -> String {
+    replace_user_paths(text)
+}
+
 /// `S-1-5-21-...` → `<sid>`。
 fn replace_sids(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
@@ -306,5 +311,55 @@ mod tests {
         assert!(command.starts_with("icacls \"%LOCALAPPDATA%\\doubao_cli"));
         assert!(!command.contains("C:\\Users"));
         assert!(!command.contains("doubao logout"));
+    }
+
+    #[test]
+    fn payload_path_redacts_real_user_directory() {
+        let redacted = redact_user_path(r"C:\Users\alice\AppData\Local\doubao_cli\doubao.exe");
+        assert_eq!(
+            redacted,
+            r"C:\Users\<user>\AppData\Local\doubao_cli\doubao.exe"
+        );
+        assert!(!redacted.contains("alice"));
+    }
+
+    /// 真实 Windows 进程：cmd /C + CREATE_NEW_CONSOLE 必须把 stub 的 exit 4 透传回来。
+    /// 这条用例专门防止退回 `start "" /WAIT`（外层 cmd 恒返回 0，5 秒早退永远触发不了）。
+    #[test]
+    #[cfg(windows)]
+    fn cmd_console_propagates_real_cli_exit_code_and_triggers_early_exit() {
+        use std::fs;
+        use std::time::{Duration, Instant};
+
+        use crate::doubao_cli_status::{
+            early_login_exit_code, spawn_login_console_for_test,
+        };
+
+        let dir = std::env::temp_dir().join(format!("doubao-login-exit-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create stub dir");
+        let stub = dir.join("login stub 4.cmd");
+        fs::write(
+            &stub,
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 4\r\n",
+        )
+        .expect("write stub");
+
+        let started = Instant::now();
+        let (mut child, method) = spawn_login_console_for_test(&stub).expect("spawn login stub");
+        let status = child.wait().expect("wait login stub");
+        let elapsed = started.elapsed();
+        assert_eq!(method, "cmd-console");
+        assert_eq!(
+            status.code(),
+            Some(4),
+            "cmd.exe 必须透传子进程退出码，不能恒为 0"
+        );
+        assert_eq!(
+            early_login_exit_code(elapsed, status.code().unwrap()),
+            Some(4),
+            "1 秒内 exit 4 必须触发 5 秒早退"
+        );
+        assert!(elapsed < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
