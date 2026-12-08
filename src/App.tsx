@@ -189,6 +189,7 @@ import { IslandTabBar } from "./IslandTabBar";
 import { PluginTabPage } from "./PluginTabPage";
 import { PluginsPanel } from "./PluginsPanel";
 import { usePluginCatalog, refreshPluginCatalog } from "./pluginCatalog";
+import { bubbleAvailablePages, showVideoWindowLink } from "./petBubblePages.ts";
 import {
   buildTabs,
   initialPageFromPreferences,
@@ -1526,6 +1527,7 @@ export function IslandShell({
   children,
 }: IslandShellProps) {
   const t = useTranslation();
+  const pluginCatalog = usePluginCatalog();
   // 插件页签的标题来自动态插件名，不再只认 PAGE_LABELS 里的内置页。
   const pageLabel = tabs.find((tab) => tab.id === page)?.label
     ?? PAGE_LABELS[page]
@@ -2266,7 +2268,7 @@ export function IslandShell({
                     {tabs.filter((tab) => tab.id !== "plugins").map((tab) => (
                       <button key={tab.id} type="button" onClick={() => onOpenPage(tab.id)}>{tab.label}</button>
                     ))}
-                    {!tabs.some((tab) => tab.id === "plugin:video-automation") && (
+                    {showVideoWindowLink(tabs, pluginCatalog.plugins, pluginCatalog.disabledIds) && (
                       <button type="button" onClick={() => { void invoke("open_plugin_window", { id: "video-automation" }).catch(() => undefined); onOverlayClose(); }}>看视频</button>
                     )}
                   </div>
@@ -4508,10 +4510,6 @@ function formatMediaTime(ms: number) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-
-
-
-
 function IslandApp({
   locale,
   onLocaleChange,
@@ -5400,14 +5398,16 @@ function IslandApp({
   const updateState = useSyncExternalStore(subscribeToUpdate, getUpdateState);
   const shownUpdateVersionRef = useRef("");
   const pageLabel = tabs.find((tab) => tab.id === page)?.label ?? PAGE_LABELS[page] ?? "当前标签";
+  const bubblePages = bubbleAvailablePages(tabs, pluginCatalog.plugins, pluginCatalog.disabledIds);
   const bubbleMetaRef = useRef({
     bubbleDurationMs: settings.bubbleDurationMs,
     activeTodoTitle,
     page,
     pageLabel,
     tabs,
+    pages: bubblePages,
   });
-  bubbleMetaRef.current = { ...bubbleMetaRef.current, bubbleDurationMs: settings.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs };
+  bubbleMetaRef.current = { ...bubbleMetaRef.current, bubbleDurationMs: settings.bubbleDurationMs, activeTodoTitle, page, pageLabel, tabs, pages: bubblePages };
 
   const applyPetOverlay = useCallback((next: PetOverlay | null, ttlMs?: number) => {
     const current = petOverlayRef.current;
@@ -5431,7 +5431,7 @@ function IslandApp({
           todoTitle: next.todoTitle ?? meta.activeTodoTitle ?? null,
           currentPage: meta.page,
           currentPageLabel: meta.pageLabel,
-          availablePages: meta.tabs.map((tab) => tab.id),
+          availablePages: meta.pages,
           pluginPages: meta.tabs.filter((tab) => tab.kind === "plugin").map((tab) => ({ id: tab.id, label: tab.label })),
           action: next.action ?? null,
         }).catch(() => undefined);
