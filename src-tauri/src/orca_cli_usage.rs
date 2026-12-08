@@ -181,36 +181,113 @@ fn private_text(value: Option<&Value>, limit: usize) -> Option<String> {
     truncated_text(value, limit).map(|text| redact_sensitive(&text))
 }
 
-/// CLI 的错误文案偶尔会带登录邮箱或账号 ID；展示前统一抹成 `[已隐藏]`，
-/// 让快照、界面和日志都拿不到隐私值。
+/// CLI 的错误文案偶尔会带登录邮箱、账号 ID、Bearer/JWT/API Key；展示前统一
+/// 抹成 `[已隐藏]`，让快照、界面和日志都拿不到隐私值。
+///
+/// 除了识别「自带凭据的单个词」，还要处理「字段名 + 独立凭据」：`Authorization:
+/// Bearer eyJ...`、`token: abc...` 这类文本里，凭据本身是下一个分词，只看当前
+/// 词会漏掉它。因此遍历分词时维护 `redact_next`：字段名命中后无条件脱敏下一词。
 fn redact_sensitive(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if token_looks_private(token) {
-                "[已隐藏]"
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut parts: Vec<&str> = Vec::new();
+    let mut redact_next = false;
+    for token in text.split_whitespace() {
+        let announces = token_announces_secret(token);
+        if redact_next || token_looks_private(token) {
+            parts.push("[已隐藏]");
+            // 被隐藏的词本身还是字段名（`Bearer`、`token:`）时继续盯住下一词：
+            // `Authorization: Bearer <opaque>` 里的真凭据在第二跳之后。
+            redact_next = announces;
+            continue;
+        }
+        redact_next = announces;
+        parts.push(token);
+    }
+    parts.join(" ")
+}
+
+/// 字段名/前缀形态（`Authorization:`、`Bearer`、`token:`、`AccountId:`、
+/// `subject:`、`token=` 等）：真正的凭据在下一个分词里。字段名本身保留，
+/// 方便看清是哪一类鉴权失败。
+fn token_announces_secret(token: &str) -> bool {
+    let cleaned = token.trim_matches(is_wrapping_punctuation);
+    let lower = cleaned.to_ascii_lowercase();
+    if lower == "bearer" {
+        return true;
+    }
+    let Some(name) = lower
+        .strip_suffix(':')
+        .or_else(|| lower.strip_suffix('='))
+    else {
+        return false;
+    };
+    is_secret_field_name(name)
+}
+
+fn is_secret_field_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bearer"
+            | "authorization"
+            | "token"
+            | "accountid"
+            | "account_id"
+            | "subject"
+            | "access_token"
+            | "refresh_token"
+            | "api_key"
+            | "apikey"
+    )
+}
+
+fn is_wrapping_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '`' | '*'
+    )
 }
 
 fn token_looks_private(token: &str) -> bool {
     if token.contains('@') {
         return true;
     }
-    let lower = token.to_ascii_lowercase();
-    if lower.starts_with("token=")
-        || lower.starts_with("bearer")
-        || lower.starts_with("accountid")
-        || lower.starts_with("account_id")
-        || lower.starts_with("subject=")
-    {
+    let core = token.trim_matches(|ch: char| {
+        !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '.'
+    });
+    let lower = core.to_ascii_lowercase();
+    if lower.starts_with("eyj") || lower.starts_with("sk-") {
         return true;
     }
-    let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-');
-    is_uuid_like(trimmed)
+    // 字段名和值粘在一起（token=abc、token:abc、accountId=xxx、subject=xxx）。
+    if let Some((name, value)) = lower.split_once(['=', ':']) {
+        if !value.is_empty()
+            && is_secret_field_name(name.trim_matches(is_wrapping_punctuation))
+        {
+            return true;
+        }
+    }
+    let trimmed = core.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-');
+    is_uuid_like(trimmed) || looks_like_high_entropy_secret(core)
+}
+
+fn looks_like_high_entropy_secret(token: &str) -> bool {
+    if token.len() < 32 {
+        return false;
+    }
+    if !token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return false;
+    }
+    let has_digit = token.bytes().any(|byte| byte.is_ascii_digit());
+    let has_upper = token.bytes().any(|byte| byte.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|byte| byte.is_ascii_lowercase());
+    let is_hex_charset = token
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+    // 纯 hex（32 位以上）或大小写/数字混排的 base64url 串按凭据处理；
+    // 纯小写英文单词不误伤。
+    is_hex_charset || has_digit || (has_upper && has_lower)
 }
 
 fn is_uuid_like(token: &str) -> bool {
@@ -479,5 +556,70 @@ mod tests {
         let usage = parse_rate_limits(&value);
         assert_eq!(usage.providers.len(), 2);
         assert!(usage.all_unavailable);
+    }
+
+    #[test]
+    fn redaction_masks_bearer_jwt_and_standalone_secrets() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbm";
+        let text = format!("Authorization: Bearer {jwt}");
+        let redacted = redact_sensitive(&text);
+        assert!(!redacted.contains("eyJ"), "jwt leaked: {redacted}");
+        assert!(!redacted.contains("c2lnbm"), "signature leaked: {redacted}");
+        assert!(
+            redacted.matches("[已隐藏]").count() >= 2,
+            "expected both bearer and jwt masked: {redacted}"
+        );
+
+        let redacted = redact_sensitive("token: abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+        assert!(
+            !redacted.contains("abcdefghijklmnopqrstuvwxyz0123456789ABCD"),
+            "token value leaked: {redacted}"
+        );
+
+        // 独立出现的 JWT / sk- API Key / 32 位以上 hex、base64url 串。
+        let redacted = redact_sensitive("failed with eyJhbGciOiJIUzI1NiJ9.payload.signature");
+        assert!(!redacted.contains("eyJ"));
+        let redacted = redact_sensitive("api_key sk-abcdef1234567890abcdef1234567890");
+        assert!(!redacted.contains("sk-abcdef"));
+        let hex = "0123456789abcdef0123456789abcdef0123";
+        assert!(!redact_sensitive(&format!("quota probe failed: {hex}")).contains(hex));
+        let mixed = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        assert!(!redact_sensitive(mixed).contains(mixed));
+    }
+
+    #[test]
+    fn redaction_keeps_diagnostic_labels_but_hides_values() {
+        let redacted = redact_sensitive(
+            "accountId: 7d632b05-dc58-4e72-874b-bdf910b0c8d2 subject: user@example.com",
+        );
+        assert_eq!(redacted, "accountId: [已隐藏] subject: [已隐藏]");
+
+        // 字段名和值粘在一起的写法仍然整词隐藏。
+        assert_eq!(redact_sensitive("token=abc123"), "[已隐藏]");
+        assert_eq!(redact_sensitive("AccountId=123456"), "[已隐藏]");
+
+        // 纯小写英文长词（< 32 或没有数字/大写）不误伤。
+        let prose = "internationalizationinternationalization";
+        assert_eq!(redact_sensitive(prose), prose);
+        assert_eq!(
+            redact_sensitive("Signed in as miles.luogz@example.com"),
+            "Signed in as [已隐藏]"
+        );
+    }
+
+    #[test]
+    fn redaction_chains_through_bearer_to_the_next_token() {
+        // `Bearer` 自己也是字段名：脱敏它之后必须继续盯住后面那个短凭据，
+        // 否则 `Authorization: Bearer abc123` 里的 abc123 会原样透传。
+        assert_eq!(
+            redact_sensitive("Authorization: Bearer abc123"),
+            "Authorization: [已隐藏] [已隐藏]"
+        );
+        assert_eq!(redact_sensitive("Bearer s3cr3t"), "Bearer [已隐藏]");
+        // 普通文案里的 bearer 之后没有凭据，吞掉的只是紧随的那一个词。
+        assert_eq!(
+            redact_sensitive("missing bearer header"),
+            "missing bearer [已隐藏]"
+        );
     }
 }

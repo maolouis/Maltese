@@ -107,6 +107,16 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 第三方插件在清单里写 `"ui": "index.html"`，宿主就把插件目录里的这个文件装进
   iframe 显示。页面可以是任何前端技术写的静态文件，页面内的相对路径资源同样
   会从插件目录加载。
+- **iframe 安全边界（2.0.9 起）**：第三方 HTML 的 sandbox 只有
+  `allow-scripts allow-forms allow-popups`，**不再包含 `allow-same-origin`**。页面因此
+  落在 opaque origin：拿不到主壳 `localStorage`，也不能用 `fetch`/XHR 读取
+  `asset.localhost` 上的其它文件（包括 `data_root` 下的剪贴板历史、视频 profile、聊天记录）。
+  相对路径的经典 `<script>` / `<link>` / `<img>` 仍可加载；`<script type="module">`、
+  `import`、`fetch` 这类需要同源/CORS 的写法会被拦截，请内联或打包进单个 HTML，
+  状态放在内存里（不要依赖 `localStorage`）。
+- 清单里的 `ui` 路径必须是插件目录内的相对文件名：`..`、盘符路径（`C:...`）、
+  UNC（`\\server\...`）、以 `/` 或 `\` 开头的写法一律拒绝，解析后的真实路径还必须
+  落在插件目录内（符号链接也逃不出去）。
 - 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营就是这样分发的**：它们的
   `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、
   `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1`
@@ -131,7 +141,9 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   `orca-monitor.zip`（Orca 监控）、`douyin-open-cli.zip`（抖音运营）、`hello-world.zip`（最小示例）。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
-- **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。
+- **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
+  置灰：插件窗口收到打开事件或刷新时会同步校验 `maltese-disabled-plugins`，已停用的
+  第三方插件只显示「插件已停用，请在插件中心启用」，不渲染页面。
 - **卸载**：只删除 `%APPDATA%` 插件目录里的副本，不会动你原来的开发目录和 zip。
 - **预置目录**：宿主也会扫描 `<安装目录>\resources\plugins`（标「预置」、只读），
   但默认发布不带任何预置插件；用户目录里同 id 的插件会覆盖它。
@@ -146,6 +158,17 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 发布插件时把源码放在仓库里，方便用户审查；
 - 不要要求用户以管理员身份运行 Maltese；
 - 如果插件需要长期后台运行，应自己提供退出方式，避免残留进程。
+
+资产协议（`asset.localhost`）只放行插件页面本身和桌宠素材：
+
+- 打包资源只开 `$RESOURCE/assets/**` 与 `$RESOURCE/resources/**`，不再整盘放行
+  `$RESOURCE/**`（Windows 下 `$RESOURCE` 就是 exe 所在目录，`data/` 里有剪贴板历史、
+  视频 profile/cookie、聊天记录与 WebView2 数据）；
+- 启动时按真实 `paths::data_root()` 精确 `allow_directory()` 放行
+  `plugins/`、`pet-gifs/`、`sounds/` 三个目录，兼容便携目录、`%LOCALAPPDATA%`
+  回退和 `MALTESE_DATA_DIR` 自定义路径；
+- 第三方 HTML 的 opaque origin 再叠一层：即使协议范围意外放宽，页面里的
+  `fetch` 也读不到跨源文件。
 
 ## 最小示例
 

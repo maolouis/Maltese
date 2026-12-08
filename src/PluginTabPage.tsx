@@ -50,7 +50,11 @@ export function PluginTabPage({
           className="plugin-tab-page__frame"
           title={label}
           src={`${convertFileSrc(pluginUi)}${hash}`}
-          sandbox="allow-scripts allow-forms allow-same-origin allow-popups"
+          // 第三方 HTML 不加 allow-same-origin：页面落在 opaque origin，无法用
+          // fetch 读取 asset.localhost 下的其它文件，也拿不到主壳 localStorage。
+          // 经典相对 script/style/图片仍可加载；ES module（type="module"/import）
+          // 与 fetch 需要同源/CORS，请内联或打包进单个 HTML。
+          sandbox="allow-scripts allow-forms allow-popups"
         />
         <div className="plugin-tab-page__bar">
           <span>第三方插件页面；设置由插件页面自行提供。</span>
