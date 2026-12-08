@@ -60,7 +60,6 @@ export type Translations = {
     modelBaseUrlMissing: string;
     modelBadgeLocal: (model: string) => string;
     modelDoubao: string;
-    modelDoubaoHint: string;
     modelDoubaoCheck: string;
     modelDoubaoChecking: string;
     modelDoubaoPath: string;
@@ -68,7 +67,6 @@ export type Translations = {
     modelDoubaoModelPlaceholder: string;
     modelDoubaoModelHint: string;
     modelDoubaoEffort: string;
-    modelDoubaoTiming: string;
     modelDoubaoPermission: string;
     modelBadgeDoubao: (model: string) => string;
     /** T-43：豆包 CLI 安装 / 登录 / 状态引导。 */
@@ -531,7 +529,6 @@ export type Translations = {
   /** 多屏放置：小狗 / Bongo 落在哪块显示器。 */
   screenPlacement: {
     title: string;
-    hint: string;
     island: string;
     bongo: string;
     followLast: string;
@@ -568,7 +565,6 @@ export type Translations = {
   };
   petVitals: {
     title: string;
-    hint: string;
     toggle: string;
     energy: string;
     mood: string;

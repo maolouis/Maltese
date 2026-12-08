@@ -129,19 +129,6 @@ export function doubaoModelEfforts(
   return findDoubaoModel(models, value)?.efforts;
 }
 
-/** 强度档位的支持提示：选中了模型不支持的档位时，说明会自动跟随 CLI。 */
-export function effortSupportHint(effort: string, supported: string[] | undefined): string {
-  if (!effort || !supported) return "";
-  return supported.includes(effort) ? "" : "当前模型不支持该档位，将自动跟随 CLI";
-}
-
-/** 所选模型支持的档位文案（用于设置页/聊天栏的说明行）。 */
-export function effortSupportSummary(supported: string[] | undefined): string {
-  if (!supported) return "";
-  if (supported.length === 0) return "该模型没有声明推理强度，强度将跟随 CLI。";
-  return `该模型支持：${supported.join(" / ")}；其他档位会自动跟随 CLI、不会报错。`;
-}
-
 /** 当前值是否已不在 CLI 列表里（模型可能被下线/改名）。 */
 export function isModelMissing(models: DoubaoModelEntry[], value: string): boolean {
   const trimmed = value.trim();
@@ -152,9 +139,8 @@ export function isModelMissing(models: DoubaoModelEntry[], value: string): boole
 export function catalogStatusText(state: DoubaoCatalogSnapshot): string {
   const models = state.catalog?.models ?? [];
   if (models.length > 0) {
-    const suffix = state.catalog?.stale ? "（缓存，可能过期）" : "";
-    return `已从豆包 CLI 读取 ${models.length} 个可用模型${suffix}。`;
+    return state.catalog?.stale ? `${models.length} 个模型（缓存）` : `${models.length} 个模型`;
   }
-  if (state.status === "loading") return "正在读取豆包 CLI 模型列表…";
-  return `读不到豆包 CLI 模型列表：${state.error || "未知原因"}。已留空走 CLI 默认，聊天不受影响。`;
+  if (state.status === "loading") return "读取模型…";
+  return "读不到模型列表，走 CLI 默认";
 }

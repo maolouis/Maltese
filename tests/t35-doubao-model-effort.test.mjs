@@ -17,8 +17,6 @@ const {
   catalogStatusText,
   doubaoModelEfforts,
   doubaoModelLabel,
-  effortSupportHint,
-  effortSupportSummary,
   filterDoubaoModels,
   findDoubaoModel,
   isModelMissing,
@@ -80,20 +78,11 @@ test("T-35 模型：搜索按名称/ID 过滤，空关键词返回全部", () =>
   assert.deepEqual(filterDoubaoModels(MODELS, "不存在"), []);
 });
 
-// 场景二：换强度（支持档位 / 不支持档位自动回退跟随 CLI + 提示且不硬失败）。
+// 场景二：换强度（不支持的档位由 CLI 自动回退，界面不再堆解释）。
 test("T-35 强度：按所选模型实际 efforts 判断支持情况", () => {
   assert.deepEqual(doubaoModelEfforts(MODELS, "person-glm-5-4"), ["low", "high", "max"]);
-  // GLM 5.4 不支持 xhigh / medium：提示「将自动跟随 CLI」，而不是让用户以为会报错。
-  assert.match(effortSupportHint("xhigh", ["low", "high", "max"]), /自动跟随 CLI/);
-  assert.match(effortSupportHint("medium", ["low", "high", "max"]), /自动跟随 CLI/);
-  assert.equal(effortSupportHint("max", ["low", "high", "max"]), "");
-  // 留空（跟随 CLI）永远不带提示。
-  assert.equal(effortSupportHint("", ["low"]), "");
   // 未知模型不做限制（后端会用 session 声明兜底）。
-  assert.equal(effortSupportHint("xhigh", undefined), "");
-  assert.match(effortSupportSummary(["low", "high", "max"]), /low \/ high \/ max/);
-  assert.match(effortSupportSummary([]), /没有声明推理强度/);
-  assert.equal(effortSupportSummary(undefined), "");
+  assert.equal(doubaoModelEfforts(MODELS, "unknown-model"), undefined);
 });
 
 // 场景三：旧版 CLI / session 无 configOptions（前端侧：清单拉取失败时的降级文案）。
@@ -103,20 +92,19 @@ test("T-35 旧版 CLI：读不到清单时明确提示并默认留空走 CLI 默
     catalog: null,
     error: "豆包 CLI 没有返回可用模型（可能还没登录）。",
   };
-  assert.match(catalogStatusText(failed), /读不到豆包 CLI 模型列表/);
-  assert.match(catalogStatusText(failed), /留空走 CLI 默认/);
-  assert.match(catalogStatusText(failed), /聊天不受影响/);
+  assert.match(catalogStatusText(failed), /读不到模型列表/);
+  assert.match(catalogStatusText(failed), /走 CLI 默认/);
 
   const loading = { status: "loading", catalog: null, error: null };
-  assert.match(catalogStatusText(loading), /正在读取/);
+  assert.match(catalogStatusText(loading), /读取模型/);
 
   const stale = {
     status: "ready",
     catalog: { models: MODELS, error: "探测超时", fromCache: true, stale: true, fetchedAtMs: 1 },
     error: "探测超时",
   };
-  assert.match(catalogStatusText(stale), /3 个可用模型/);
-  assert.match(catalogStatusText(stale), /缓存，可能过期/);
+  assert.match(catalogStatusText(stale), /3 个模型/);
+  assert.match(catalogStatusText(stale), /缓存/);
 });
 
 // 场景四：空值（model / effort 留空走 CLI 默认）。

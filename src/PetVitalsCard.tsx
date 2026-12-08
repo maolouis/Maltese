@@ -84,8 +84,6 @@ export default function PetVitalsCard({
         </label>
       </div>
 
-      <p className="pet-vitals__hint">{copy.hint.replace(/\*\*/g, "")}</p>
-
       <p className="pet-vitals__level" data-level={level}>
         {copy.levels[level]}
         {focusActive ? ` · ${copy.focusing}` : ""}

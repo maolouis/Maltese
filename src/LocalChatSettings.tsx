@@ -13,9 +13,6 @@ import {
 } from "./localChat";
 import {
   catalogStatusText,
-  doubaoModelEfforts,
-  effortSupportHint,
-  effortSupportSummary,
   useDoubaoModelCatalog,
 } from "./petChatDoubaoModels";
 import { DoubaoModelPicker } from "./DoubaoModelPicker";
@@ -282,11 +279,6 @@ export function LocalChatSettings({
                 ))}
               </div>
             </div>
-              <p className="local-chat-settings__hint">
-                {config.thinkingDepth === "off"
-                  ? "当前：关，不推理，最快。"
-                  : `当前：${THINKING_DEPTHS.find((item) => item.value === config.thinkingDepth)?.label ?? "标准"}，先推理再回答。`}
-              </p>
             <div className="local-chat-settings__row">
               <span>记忆深度</span>
               <div className="local-chat-settings__segments" role="group" aria-label="记忆深度">
@@ -339,9 +331,6 @@ export function LocalChatSettings({
               />
               把看过的视频写进记忆（强兴趣/久看）
             </label>
-            <p className="local-chat-settings__hint">
-              普通约 70 token；深入约 300；清空不删聊天。
-            </p>
             <label className="local-chat-settings__check">
               <input
                 type="checkbox"
@@ -383,7 +372,6 @@ export function LocalChatSettings({
         </>
       ) : config.backend === "doubao" ? (
         <>
-          <p className="local-chat-settings__hint">{t.chat.modelDoubaoHint}</p>
           <p className="local-chat-settings__default-note">
             <Check size={11} aria-hidden="true" />
             {t.chat.doubaoCliDefaultNote}
@@ -396,8 +384,9 @@ export function LocalChatSettings({
             catalog={doubaoCatalog}
             label={t.chat.modelDoubaoModel}
           />
-          <p className="local-chat-settings__hint">{t.chat.modelDoubaoModelHint}</p>
-          <p className="local-chat-settings__hint">{catalogStatusText(doubaoCatalog)}</p>
+          <p className="local-chat-settings__hint">
+            {t.chat.modelDoubaoModelHint} · {catalogStatusText(doubaoCatalog)}
+          </p>
           <label className="local-chat-settings__field">
             <span>{t.chat.modelDoubaoEffort}</span>
             <select
@@ -408,24 +397,10 @@ export function LocalChatSettings({
               {DOUBAO_EFFORTS.map((effort) => (
                 <option key={effort.value || "auto"} value={effort.value} title={effort.hint}>
                   {effort.label}
-                  {effortSupportHint(
-                    effort.value,
-                    doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
-                  )
-                    ? "（自动跟随 CLI）"
-                    : ""}
                 </option>
               ))}
             </select>
           </label>
-          {doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel) ? (
-            <p className="local-chat-settings__hint">
-              {effortSupportSummary(
-                doubaoModelEfforts(doubaoCatalog.catalog?.models ?? [], config.doubaoModel),
-              )}
-            </p>
-          ) : null}
-          <p className="local-chat-settings__hint">{t.chat.modelDoubaoTiming}</p>
           <p className="local-chat-settings__hint">{t.chat.modelDoubaoPermission}</p>
         </>
       ) : (

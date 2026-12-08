@@ -84,9 +84,6 @@ export function PetStateBar({
         <span className="pet-state__dot" aria-hidden="true" />
         {!collapsed && <span className="pet-state__text">{text}</span>}
       </button>
-      {!collapsed && (
-        <span className="pet-state__hint">回复会参考它的状态</span>
-      )}
       {!collapsed && vitals && vitals.mood < 40 && (
         <span className="pet-state__hint" aria-live="polite">
           小狗今天有点低落，可能需要陪陪它

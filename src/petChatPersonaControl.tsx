@@ -71,7 +71,7 @@ export function PetPersonaControl() {
             );
           })}
           <p className="pet-chat__persona-note">
-            选择会本地保存，下一条消息起对豆包 CLI / DSH / 本地模型同时生效。
+            本地保存，下一条生效
           </p>
         </div>
       )}

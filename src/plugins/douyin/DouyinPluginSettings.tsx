@@ -81,7 +81,7 @@ export function DouyinPluginSettingsCard({ onClose }: { onClose: () => void }) {
       </div>
 
       <p className="douyin-muted douyin-settings__hint">
-        这些偏好按插件独立保存；统一设置「恢复默认」不会重置这里。
+        按插件保存。
       </p>
     </section>
   );

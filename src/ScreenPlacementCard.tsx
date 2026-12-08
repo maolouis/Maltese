@@ -61,7 +61,6 @@ export default function ScreenPlacementCard({
   return (
     <div className="screen-placement">
       <div className="screen-placement__head">{copy.title}</div>
-      <p className="screen-placement__hint">{copy.hint}</p>
       <div className="screen-placement__row">
         <label htmlFor="screen-placement-island">{copy.island}</label>
         <select

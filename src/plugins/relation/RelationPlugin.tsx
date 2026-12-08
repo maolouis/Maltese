@@ -517,7 +517,7 @@ export function RelationPlugin() {
                 <UserPlus size={16} strokeWidth={2} aria-hidden="true" />
                 {registering ? "注册中…" : "注册并加入"}
               </button>
-              <p className="relation__hint">没有邀请码就无法注册；首个账号由管理员用引导码开通。</p>
+              <p className="relation__hint">需要邀请码才能注册</p>
             </div>
           )}
         </div>
@@ -637,7 +637,7 @@ export function RelationPlugin() {
                 </button>
               </div>
             )}
-            <p className="relation__hint">一次性、10 分钟过期；对方若还没账号，可以拿它注册。</p>
+            <p className="relation__hint">一次性 · 10 分钟有效</p>
           </div>
 
           <div className="relation__card">
@@ -662,7 +662,6 @@ export function RelationPlugin() {
                 绑定
               </button>
             </div>
-            <p className="relation__hint">绑定成功后双方都会在列表里看到对方。</p>
           </div>
 
           <div className="relation__card relation__foot-card">

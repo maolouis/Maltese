@@ -506,11 +506,6 @@ export function PetChatView({
             </div>
           </div>
         )}
-        {busy && thinkingOn && waitSeconds >= 3 && !streamingReasoning && (
-          <p className="pet-chat__hint">
-            思考中：深度越大首字越慢，可在设置调低。
-          </p>
-        )}
         {/* 状态阈值跨越的灰色小字：不写进消息、不发给模型 */}
         {stateNotices.map((notice, index) => (
           <p key={`${notice}-${index}`} className="pet-chat__state-notice">

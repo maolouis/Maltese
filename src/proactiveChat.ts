@@ -576,10 +576,7 @@ export function proactivePlan(level: number): ProactivePlan {
 
 /** 一句话解释当前档位，直接显示在设置里。 */
 export function describeProactivePlan(plan: ProactivePlan): string {
-  const quiet = plan.quietHours
-    ? `，${plan.quietHours[0]}–${plan.quietHours[1]} 点不打扰`
-    : "，全天都可以说话";
-  return `大约每 ${plan.cooldownMinutes} 分钟最多一次，每小时不超过 ${plan.maxPerHour} 次${quiet}`;
+  return `${plan.cooldownMinutes} 分钟一次 · 每小时 ≤ ${plan.maxPerHour} 次`;
 }
 
 const TIMES_KEY = "maltese-proactive-times";
