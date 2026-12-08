@@ -29,6 +29,12 @@ sudo bash deploy/setup-ubuntu.sh install
 - 最小运行包：`bash deploy/make-bundle.sh` → `dist/maltese-relation-*.tar.gz`
 - 目标机缺 Node 时自动用 NodeSource 装 24；`ufw` 已启用时自动放行 `8787/tcp`；备份不依赖 `sqlite3` CLI。
 
+### 并发与就绪探针加固（2.0.9 P1-1 / P1-6）
+
+- `SqliteD1.batch()` 的 `BEGIN IMMEDIATE → COMMIT` 之间**零 `await`**：改为同步循环 `runSync()`，Node 单线程下不会被并发注册、`/readyz` 探针或第二条 batch 插进事务中间（不再出现 `cannot start a transaction within a transaction` 与互相回滚导致的半提交）。对外仍是 `async batch()`，`D1DatabaseLike` 契约不变。
+- `readyProbe()` 成功结果缓存 `READY_PROBE_TTL_MS`（3 秒），失败结果不缓存：连续 `/readyz` 不会每次都抢 SQLite 写锁，故障也能立刻暴露。
+- `/readyz`：本机回环来源（`127.0.0.0/8`、`::1`，且 socket 与解析后 IP 同时回环）轻量放行并返回完整探针；非回环来源纳入 `IpGate` 限流（超限 429 + `Retry-After`），响应只保留 `{ ok, db }`，不暴露 `environment` / `user_version` / `uptime_seconds`。
+
 ## 已实现
 
 | 端点 | 状态 |

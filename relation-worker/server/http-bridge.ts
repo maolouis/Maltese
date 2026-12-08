@@ -7,6 +7,8 @@
  *   - 把 `Response` 写回 node:http，补安全头、request id、Retry-After；
  *   - 桥接层硬上限 16KB body → 413；429 补 `Retry-After`；
  *   - `/readyz` 与 `/robots.txt` 在本层处理，其余全部走 Worker；
+ *   - `/readyz`：本机回环请求轻量放行、返回完整探针；非回环请求纳入 IpGate
+ *     限流，且响应只保留 `{ ok, db }`，不暴露 environment / user_version / uptime；
  *   - 日志只记 method / 脱敏路径 / status / request_id / 耗时，不记 query、header、body。
  *
  * IP 口径：默认只信 `socket.remoteAddress`，客户端传来的 `x-forwarded-for` /
@@ -21,9 +23,10 @@ import worker from "../src/index.ts";
 import type { Env } from "../src/db.ts";
 import {
   buildReadyzPayload,
+  type ReadyPayload,
   type ServerConfig,
 } from "./config.ts";
-import { IpGate, type GateDecision, type IpGateOptions } from "./ip-gate.ts";
+import { IpGate, type GateDecision, type GateReject, type IpGateOptions } from "./ip-gate.ts";
 import type { Logger } from "./logger.ts";
 import {
   FORWARDED_REQUEST_HEADERS,
@@ -84,6 +87,23 @@ export function resolveClientIp(req: IncomingMessage, trustProxy: boolean): stri
   const first = raw.split(",")[0]?.trim() ?? "";
   if (!/^[0-9A-Fa-f:.]{2,64}$/.test(first)) return socketIp;
   return first;
+}
+
+const IPV4_LOOPBACK_RE = /^127(?:\.\d{1,3}){3}$/;
+
+/**
+ * 本机回环判定：127.0.0.0/8 与 ::1（`normalizeRemoteAddress` 已把 `::1` /
+ * `::ffff:127.0.0.1` 归一成 `127.0.0.1`）。`"local"` 表示 socket 没有远端地址
+ * （进程内 / Unix socket），同样视为本机。
+ */
+export function isLoopbackClientIp(ip: string): boolean {
+  if (ip === "local" || ip === "::1") return true;
+  return IPV4_LOOPBACK_RE.test(ip);
+}
+
+/** 非回环调用只保留存活语义：不返回 environment / user_version / uptime / server_time。 */
+function publicReadyzBody(body: ReadyPayload["body"]): { ok: boolean; db: "ok" | "error" } {
+  return { ok: body.ok, db: body.db };
 }
 
 function singleHeader(value: string | string[] | undefined): string | undefined {
@@ -264,10 +284,33 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     ...options.envOverrides,
   });
 
+  /** 统一 429/503 拒绝响应：业务路径与公网 `/readyz` 共用同一套 Retry-After 语义。 */
+  function sendGateRejection(
+    req: IncomingMessage,
+    res: ServerResponse,
+    requestId: string,
+    decision: GateReject,
+    log: (status: number, extra?: Record<string, unknown>) => void,
+  ): void {
+    const code =
+      decision.reason === "register_circuit_open" ? "service_unavailable" : "rate_limited";
+    const message =
+      decision.reason === "register_circuit_open"
+        ? "注册入口临时熔断，请稍后再试"
+        : decision.reason === "ip_auth_failed"
+          ? "认证失败过于频繁，请稍后再试"
+          : "请求过于频繁，请稍后再试";
+    sendBridgeError(req, res, config, requestId, decision.status, code, message, {
+      retry_after_seconds: decision.retryAfterSeconds,
+    });
+    log(decision.status, { gate: decision.reason });
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const requestId = randomUUID();
     const started = performance.now();
     const method = (req.method ?? "GET").toUpperCase();
+    const socketIp = normalizeRemoteAddress(req.socket.remoteAddress);
     const clientIp = resolveClientIp(req, config.trustProxy);
     const origin = singleHeader(req.headers.origin) ?? null;
 
@@ -300,8 +343,18 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       });
     };
 
-    /* ---- /readyz：不过 IP 闸门、不走 Worker，避免监控被业务限流误伤 ---- */
+    /* ---- /readyz：回环轻量放行；非回环纳入 IP 闸门并脱敏 ---- */
     if (pathname === "/readyz") {
+      // 只有 socket 与解析后的客户端 IP 同时是回环才走轻量分支：
+      // TRUST_PROXY=1 时伪造 `X-Forwarded-For: 127.0.0.1` 无法绕过限流。
+      const localProbe = isLoopbackClientIp(socketIp) && isLoopbackClientIp(clientIp);
+      if (!localProbe) {
+        const probeGate = gate.checkRequest(clientIp, pathname);
+        if (!probeGate.ok) {
+          sendGateRejection(req, res, requestId, probeGate, log);
+          return;
+        }
+      }
       if (method !== "GET" && method !== "HEAD") {
         sendBridgeError(req, res, config, requestId, 405, "method_not_allowed", "GET /readyz only", {
           allow: "GET",
@@ -311,7 +364,14 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       }
       const ready = buildReadyzPayload(db, config, startedAtMs);
       const headers = baseResponseHeaders(config, requestId, origin);
-      writeJsonResponse(res, ready.status, ready.body, headers, false);
+      writeJsonResponse(
+        res,
+        ready.status,
+        localProbe ? ready.body : publicReadyzBody(ready.body),
+        headers,
+        false,
+      );
+      if (!localProbe) gate.noteResponse(clientIp, pathname, ready.status);
       if (!ready.body.ok) {
         logger.error("readiness probe failed", {
           request_id: requestId,
@@ -343,18 +403,7 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     /* ---- IP 闸门（真实 socket IP；伪造 XFF 无效） ---- */
     const decision: GateDecision = gate.checkRequest(clientIp, pathname);
     if (!decision.ok) {
-      const code =
-        decision.reason === "register_circuit_open" ? "service_unavailable" : "rate_limited";
-      const message =
-        decision.reason === "register_circuit_open"
-          ? "注册入口临时熔断，请稍后再试"
-          : decision.reason === "ip_auth_failed"
-            ? "认证失败过于频繁，请稍后再试"
-            : "请求过于频繁，请稍后再试";
-      sendBridgeError(req, res, config, requestId, decision.status, code, message, {
-        retry_after_seconds: decision.retryAfterSeconds,
-      });
-      log(decision.status, { gate: decision.reason });
+      sendGateRejection(req, res, requestId, decision, log);
       return;
     }
 

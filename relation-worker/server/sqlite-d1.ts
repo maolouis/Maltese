@@ -5,9 +5,12 @@
  * 但补齐生产要求：
  *   - 打开即 WAL + synchronous=NORMAL + foreign_keys=ON + busy_timeout=5000；
  *   - batch 用 BEGIN IMMEDIATE / COMMIT / ROLLBACK，和 D1 的原子批量一致；
+ *     事务窗口内零 `await`（BEGIN → runSync 循环 → COMMIT 全部同步执行），
+ *     单线程下不会被并发请求或 /readyz 探针插进事务中间；
  *   - `PRAGMA user_version` 幂等迁移 0001_init.sql（只有 8 张表，不建 meta 表）；
  *   - 启动前创建目录（700）、启动后收紧 DB 文件（600）；
- *   - /readyz 用 SELECT 1 + BEGIN IMMEDIATE/ROLLBACK 做读写探针。
+ *   - /readyz 用 SELECT 1 + BEGIN IMMEDIATE/ROLLBACK 做读写探针，成功结果缓存
+ *     READY_PROBE_TTL_MS（3 秒），避免公网探针每次都抢写锁。
  *
  * 生产不 import tests/，实现是复制而非引用。
  */
@@ -36,6 +39,8 @@ import type { Logger } from "./logger.ts";
 
 export const SCHEMA_VERSION = 1;
 export const MIGRATION_FILE = "0001_init.sql";
+/** `readyProbe()` 成功结果的缓存窗口；失败结果永不复用。 */
+export const READY_PROBE_TTL_MS = 3_000;
 
 function isPosix(): boolean {
   return process.platform !== "win32";
@@ -81,7 +86,13 @@ class SqliteStatement implements D1PreparedStatementLike {
     return { results: rows };
   }
 
-  async run(): Promise<D1ResultLike> {
+  /**
+   * 同步执行（仅供 `batch()` 的事务窗口内使用）。
+   *
+   * `StatementSync.run` 本来就是同步的；单独拆出这个方法是让 `batch()` 能证明
+   * BEGIN IMMEDIATE → COMMIT 之间没有任何 `await` 让出点。
+   */
+  runSync(): D1ResultLike {
     const result = this.owner.statementFor(this.sql).run(...this.params);
     const changes = Number(result.changes);
     return {
@@ -89,6 +100,10 @@ class SqliteStatement implements D1PreparedStatementLike {
       meta: { changes, rows_written: changes },
       changes,
     };
+  }
+
+  async run(): Promise<D1ResultLike> {
+    return this.runSync();
   }
 }
 
@@ -100,21 +115,40 @@ export interface MigrationResult {
   stampedExisting: boolean;
 }
 
+export interface SqliteD1Options {
+  /** `readyProbe()` 成功结果的 TTL（毫秒）；0 表示关闭缓存。 */
+  readyProbeTtlMs?: number;
+  /** 测试注入时钟（默认 `Date.now`）。 */
+  now?: () => number;
+}
+
 export class SqliteD1 implements D1DatabaseLike {
   readonly db: DatabaseSync;
   readonly location: string;
   private readonly statements = new Map<string, StatementSync>();
+  private readonly readyProbeTtlMs: number;
+  private readonly clock: () => number;
+  private readyCache: { atMs: number; result: { ok: true } } | null = null;
+  private readyProbeExecutions = 0;
+  private readyProbeCacheHits = 0;
   private journalModeValue = "unknown";
   private closed = false;
 
-  constructor(location: string) {
+  constructor(location: string, options: SqliteD1Options = {}) {
     this.location = location;
     this.db = new DatabaseSync(location);
+    this.readyProbeTtlMs = options.readyProbeTtlMs ?? READY_PROBE_TTL_MS;
+    this.clock = options.now ?? (() => Date.now());
     this.applyPragmas();
   }
 
   get journalMode(): string {
     return this.journalModeValue;
+  }
+
+  /** 探针真实执行次数 / 缓存命中次数（运维与测试用）。 */
+  get readyProbeStats(): { executions: number; cacheHits: number } {
+    return { executions: this.readyProbeExecutions, cacheHits: this.readyProbeCacheHits };
   }
 
   private applyPragmas(): void {
@@ -141,12 +175,30 @@ export class SqliteD1 implements D1DatabaseLike {
     return new SqliteStatement(this, query);
   }
 
+  /**
+   * 原子批量：与 D1 语义一致，但事务窗口内绝不 `await`。
+   *
+   * Node 单线程下，一个不含 `await` 的同步区间不会被其它请求、`/readyz` 探针
+   * 或第二条 `batch()` 插入。旧实现 `await statement.run()` 会让出微任务队列，
+   * 并发时会出现：
+   *   1. `cannot start a transaction within a transaction`；
+   *   2. 第二个 batch 的 ROLLBACK 把第一个 batch 的事务一起回滚（半提交撕裂）。
+   *
+   * 对外仍保持 `async batch()` 签名，与 `D1DatabaseLike` 契约兼容。
+   */
   async batch(statements: D1PreparedStatementLike[]): Promise<D1ResultLike[]> {
+    // 非本适配器的语句只能异步执行，无法塞进同步事务窗口——先校验再开事务。
+    for (const statement of statements) {
+      if (!(statement instanceof SqliteStatement)) {
+        throw new TypeError("sqlite-d1: batch() 只接受本适配器 prepare() 产生的语句");
+      }
+    }
+
     const results: D1ResultLike[] = [];
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const statement of statements) {
-        results.push(await statement.run());
+      for (const statement of statements as SqliteStatement[]) {
+        results.push(statement.runSync());
       }
       this.db.exec("COMMIT");
       return results;
@@ -259,15 +311,35 @@ export class SqliteD1 implements D1DatabaseLike {
     return { from, to: SCHEMA_VERSION, applied: true, stampedExisting: false };
   }
 
-  /** SELECT 1 + BEGIN IMMEDIATE/ROLLBACK：只证明“能读能拿写锁”，不改任何表。 */
+  /**
+   * SELECT 1 + BEGIN IMMEDIATE/ROLLBACK：只证明“能读能拿写锁”，不改任何表。
+   *
+   * 成功结果在 `READY_PROBE_TTL_MS`（默认 3 秒）内复用：公网 `/readyz` 高频请求
+   * 不再每次都抢 SQLite 写锁。失败结果绝不缓存，下一请求立刻重试并暴露故障。
+   */
   readyProbe(): { ok: true } | { ok: false; error: string } {
+    const now = this.clock();
+    const cached = this.readyCache;
+    const ageMs = cached ? now - cached.atMs : -1;
+    if (cached && this.readyProbeTtlMs > 0 && ageMs >= 0 && ageMs < this.readyProbeTtlMs) {
+      this.readyProbeCacheHits += 1;
+      return cached.result;
+    }
+
+    this.readyProbeExecutions += 1;
     try {
       const row = this.statementFor("SELECT 1 AS ok").get() as { ok?: number } | undefined;
-      if (!row || row.ok !== 1) return { ok: false, error: "select_probe_failed" };
+      if (!row || row.ok !== 1) {
+        this.readyCache = null;
+        return { ok: false, error: "select_probe_failed" };
+      }
       this.db.exec("BEGIN IMMEDIATE;");
       this.db.exec("ROLLBACK;");
-      return { ok: true };
+      const result: { ok: true } = { ok: true };
+      this.readyCache = { atMs: now, result };
+      return result;
     } catch (error) {
+      this.readyCache = null;
       const message = error instanceof Error ? error.message : String(error);
       return { ok: false, error: message.slice(0, 160) };
     }
@@ -288,6 +360,7 @@ export class SqliteD1 implements D1DatabaseLike {
     if (this.closed) return;
     this.closed = true;
     this.statements.clear();
+    this.readyCache = null;
     this.db.close();
   }
 }
