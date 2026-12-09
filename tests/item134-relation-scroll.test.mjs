@@ -24,6 +24,7 @@ function rule(css, selector) {
 const relationCss = read("src/plugins/relation/RelationPlugin.css");
 const appCss = read("src/App.css");
 const pluginWindowCss = read("src/plugins/PluginWindow.css");
+const videoAutomationCss = read("src/plugins/video/VideoAutomationPlugin.css");
 const pluginTabPage = read("src/PluginTabPage.tsx");
 const relationPlugin = read("src/plugins/relation/RelationPlugin.tsx");
 
@@ -74,4 +75,33 @@ test("独立插件窗口仍由 flex 定高 body 约束关系页，关系页内�
   const child = rule(pluginWindowCss, ".plugin-window__body > *");
   assert.match(child, /flex:\s*1/);
   assert.match(child, /min-height:\s*0/);
+});
+
+test("视频插件独立窗闭合三级 flex 高度链，最小 520×420 也可内部滚动", () => {
+  const page = rule(pluginWindowCss, ".plugin-window__body > .plugins-page");
+  assert.match(page, /flex:\s*1/);
+  assert.match(page, /min-height:\s*0/);
+  assert.match(page, /display:\s*flex/);
+  assert.match(page, /overflow:\s*hidden/);
+
+  const card = rule(pluginWindowCss, ".plugin-window__body .plugin-video-card");
+  assert.match(card, /box-sizing:\s*border-box/);
+  assert.match(card, /flex:\s*1/);
+  assert.match(card, /min-height:\s*0/);
+  assert.match(card, /display:\s*flex/);
+  assert.match(card, /overflow:\s*hidden/);
+
+  const video = rule(pluginWindowCss, ".plugin-window__body .video-automation");
+  assert.match(video, /box-sizing:\s*border-box/);
+  assert.match(video, /flex:\s*1/);
+  assert.match(video, /min-height:\s*0/);
+  assert.match(video, /overflow-y:\s*auto/);
+
+  // 小结/历史区块在插件窗和 Tab 页里不能再出内层滚动条。
+  const section = rule(
+    videoAutomationCss,
+    ":is(.plugin-window, .plugin-tab-page) .video-automation .video-section__body",
+  );
+  assert.match(section, /max-height:\s*none/);
+  assert.match(section, /overflow-y:\s*visible/);
 });

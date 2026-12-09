@@ -131,6 +131,9 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - **宿主插件滚动布局（2.0.9 起）**：独立插件窗口由 `.plugin-window__body` 的 flex 定高约束，
   插件根节点自己设 `min-height: 0; overflow-y: auto`（如 `.relation`）；主面板标签页统一由
   `.plugin-tab-page__scroll` 作为唯一滚动层，`.plugin-tab-page` 本身不设 `overflow-y`。
+  视频页还多 `.plugins-page` / `.plugin-video-card` 两层，独立窗内两层都要
+  `flex:1; min-height:0`，由 `.video-automation` 自身滚动；Tab 页由外层滚动层负责，
+  `.video-section__body` 在独立窗/Tab 页不再开内层滚动，避免双滚动条。
   新增 host 插件时不要再套第二层滚动容器，否则会出现双滚动条或提示条被裁切。
 
 插件页面里的 iframe 与宿主隔离，只能用自己的前端能力；需要启动本机程序时，仍然
