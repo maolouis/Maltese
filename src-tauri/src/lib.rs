@@ -3,6 +3,7 @@ mod clipboard_history;
 mod netease;
 mod desktop_extras;
 mod island_rect_store;
+mod island_size_store;
 mod geometry_invariant;
 mod geometry_authority;
 mod mutex_trace;
@@ -77,7 +78,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -365,6 +366,7 @@ pub(crate) fn on_main_window_recreated(
         })
         .is_some()
         {
+            note_programmatic_phys(window, size.width, size.height);
             let _ = window.set_size(Size::Physical(size));
             let _ = window.set_position(Position::Physical(pos));
         }
@@ -409,7 +411,7 @@ fn probe_lock<T>(index: usize, mutex: &Mutex<T>) -> String {
 
 fn log_lock_probe(tag: &str) {
     eprintln!(
-        "MUTEX_TRACE lock=PROBE thread={} phase=probe tag={tag} window_state={} last_settled={} pre_minimize={} last_persisted={} pinned_last_set={} pinned_manual={} user_size={} frontend_ready={}",
+        "MUTEX_TRACE lock=PROBE thread={} phase=probe tag={tag} window_state={} last_settled={} pre_minimize={} last_persisted={} pinned_last_set={} pinned_manual={} frontend_ready={}",
         unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
         probe_lock(mutex_trace::WINDOW_STATE, window_state()),
         probe_lock(
@@ -426,7 +428,6 @@ fn log_lock_probe(tag: &str) {
             mutex_trace::PINNED_MANUAL_POSITION,
             &PINNED_MANUAL_POSITION
         ),
-        probe_lock(mutex_trace::USER_ISLAND_SIZE, &USER_ISLAND_SIZE),
         FRONTEND_READY_AT.get().is_some(),
     );
 }
@@ -821,6 +822,10 @@ struct IslandWindowState {
     tucked_visible_height: f64,
     collapsed_width: f64,
     expanded_height: f64,
+    /// 用户拖拽边框保存的面板内容逻辑尺寸；false = 使用默认 460×520 / 前端高度。
+    has_user_panel_size: bool,
+    user_panel_width: f64,
+    user_panel_height: f64,
     custom_position: Option<IslandPosition>,
     is_dragging: bool,
     glass_enabled: bool,
@@ -868,6 +873,9 @@ impl Default for IslandWindowState {
             tucked_visible_height: DEFAULT_TUCKED_VISIBLE_HEIGHT,
             collapsed_width: COLLAPSED_ISLAND_WIDTH,
             expanded_height: DEFAULT_EXPANDED_ISLAND_HEIGHT,
+            has_user_panel_size: false,
+            user_panel_width: 0.0,
+            user_panel_height: 0.0,
             custom_position: None,
             is_dragging: false,
             glass_enabled: false,
@@ -1470,55 +1478,112 @@ struct PlannedOverlay {
 
 static PLANNED_OVERLAY: std::sync::Mutex<Option<PlannedOverlay>> = std::sync::Mutex::new(None);
 
-/// 用户拖拽边缘调整后的展开尺寸（逻辑像素）。None = 用默认/内容尺寸。
-static USER_ISLAND_SIZE: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+/// 程序性 set_size / SetWindowPos 的物理尺寸：用于过滤由几何代码自己触发的
+/// `Resized` 回声，避免把程序落位误记成用户拖拽。
+static EXPECTED_PROGRAMMATIC_PHYS_W: AtomicU32 = AtomicU32::new(0);
+static EXPECTED_PROGRAMMATIC_PHYS_H: AtomicU32 = AtomicU32::new(0);
+/// 最近一次 `Resized` 到达时左键是否按下：只有用户按着鼠标拖边框才置位。
+static USER_RESIZE_INTENT: AtomicBool = AtomicBool::new(false);
+/// 用户尺寸写入内存后，静默 350ms 再原子落盘；0 表示没有待写。
+static ISLAND_SIZE_SAVE_AT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// 缓存锁 try_lock：拿不到就跳过本次记忆（下次窗口事件/设置同步会再写）。
-fn store_user_island_size(width: f64, height: f64) {
-    if let Some(mut guard) =
-        mutex_trace::try_lock(mutex_trace::USER_ISLAND_SIZE, &USER_ISLAND_SIZE)
-    {
-        *guard = Some((width, height));
+fn note_programmatic_phys(window: &WebviewWindow, width: u32, height: u32) {
+    if window.label() == WINDOW_LABEL {
+        EXPECTED_PROGRAMMATIC_PHYS_W.store(width, Ordering::SeqCst);
+        EXPECTED_PROGRAMMATIC_PHYS_H.store(height, Ordering::SeqCst);
     }
+}
+
+fn expected_programmatic_phys() -> Option<(u32, u32)> {
+    let width = EXPECTED_PROGRAMMATIC_PHYS_W.load(Ordering::SeqCst);
+    let height = EXPECTED_PROGRAMMATIC_PHYS_H.load(Ordering::SeqCst);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn clear_expected_programmatic_phys() {
+    EXPECTED_PROGRAMMATIC_PHYS_W.store(0, Ordering::SeqCst);
+    EXPECTED_PROGRAMMATIC_PHYS_H.store(0, Ordering::SeqCst);
+}
+
+/// 记录用户尺寸的纯判定：必须展开态、非浮层/动画/最小化/缩边，且这次 Resized
+/// 有左键意图、实际物理尺寸不是程序性落位的回声。
+fn should_accept_user_resize(
+    expanded: bool,
+    overlay: bool,
+    animating: bool,
+    minimized: bool,
+    tucked: bool,
+    intent: bool,
+    actual_phys: (u32, u32),
+    expected_phys: Option<(u32, u32)>,
+) -> bool {
+    expanded
+        && !overlay
+        && !animating
+        && !minimized
+        && !tucked
+        && intent
+        && expected_phys != Some(actual_phys)
 }
 
 fn island_size_path() -> std::path::PathBuf {
-    island_rect_store::snapshot_path().with_file_name("island-size.json")
+    island_size_store::size_path()
 }
 
 fn load_user_island_size() {
-    let path = island_size_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
-    };
-    let width = value.get("width").and_then(serde_json::Value::as_f64);
-    let height = value.get("height").and_then(serde_json::Value::as_f64);
-    if let (Some(width), Some(height)) = (width, height) {
-        if width >= 300.0 && height >= 200.0 && width <= 2400.0 && height <= 1600.0 {
-            store_user_island_size(width, height);
-            eprintln!("ISLAND_SIZE_LOAD width={width} height={height}");
+    match island_size_store::load(&island_size_path()) {
+        island_size_store::LoadOutcome::Loaded(snapshot) => {
+            mutate_window_state(|state| {
+                state.has_user_panel_size = true;
+                state.user_panel_width = snapshot.panel_width;
+                state.user_panel_height = snapshot.panel_height;
+                *state
+            });
+            eprintln!(
+                "ISLAND_SIZE_LOAD panelWidth={:.1} panelHeight={:.1}",
+                snapshot.panel_width, snapshot.panel_height
+            );
         }
+        island_size_store::LoadOutcome::LegacyV1 => {
+            eprintln!("ISLAND_SIZE_IGNORE reason=legacy_v1");
+        }
+        island_size_store::LoadOutcome::Invalid => {
+            eprintln!("ISLAND_SIZE_IGNORE reason=invalid");
+        }
+        island_size_store::LoadOutcome::Missing => {}
     }
 }
 
-fn save_user_island_size(width: f64, height: f64) {
-    let path = island_size_path();
-    let payload = serde_json::json!({ "width": width, "height": height, "updatedAt": now_unix_millis() });
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn save_user_island_size(panel_width: f64, panel_height: f64) {
+    let snapshot = island_size_store::IslandSizeSnapshot {
+        version: 2,
+        panel_width,
+        panel_height,
+        explicit: true,
+        updated_at: now_unix_millis(),
+    };
+    match island_size_store::save(&island_size_path(), &snapshot) {
+        Ok(()) => eprintln!(
+            "ISLAND_SIZE_SAVE panelWidth={panel_width:.1} panelHeight={panel_height:.1}"
+        ),
+        Err(error) => eprintln!("ISLAND_SIZE_SAVE failed: {error}"),
     }
-    let mut tmp = path.clone();
-    tmp.set_extension("json.tmp");
-    if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-    eprintln!("ISLAND_SIZE_SAVE width={width} height={height}");
 }
+
+/// 把当前内存中的用户面板尺寸原子落盘。没有用户尺寸（例如刚复位）时什么也不写。
+fn flush_user_island_size() {
+    let Some(state) = try_read_window_state() else {
+        return;
+    };
+    if state.has_user_panel_size {
+        save_user_island_size(state.user_panel_width, state.user_panel_height);
+    }
+}
+
+fn schedule_user_island_size_save() {
+    ISLAND_SIZE_SAVE_AT_MS.store(now_unix_millis().saturating_add(350), Ordering::SeqCst);
+}
+
 /// 本次几何操作是否已经用实测 offset 预纠正过（防止 offset 被减两次）。
 static OFFSET_ALREADY_APPLIED: AtomicBool = AtomicBool::new(false);
 
@@ -1937,6 +2002,7 @@ fn restore_island_rect_after_unminimize(window: &WebviewWindow) {
     };
     // 注意：set_size / set_position 是窗口 API，必须在任何缓存锁 guard drop 之后调用。
     if read_sane_island_rect(window) != Some(rect) {
+        note_programmatic_phys(window, rect.width, rect.height);
         let _ = window.set_size(Size::Physical(PhysicalSize::new(rect.width, rect.height)));
         let _ = window.set_position(Position::Physical(PhysicalPosition::new(rect.x, rect.y)));
     }
@@ -2008,7 +2074,16 @@ fn ensure_island_geometry_worker(app: &AppHandle) {
         .name("island-geometry".into())
         .spawn(move || loop {
             // 最多等 250ms：即使唤醒丢了，脏位也会在下一次轮询里被消费。
-            let _ = receiver.recv_timeout(Duration::from_millis(250));
+            // 用户尺寸落盘有 350ms 静默期：临近截止时缩短等待，避免多睡一整拍。
+            let pending_at = ISLAND_SIZE_SAVE_AT_MS.load(Ordering::SeqCst);
+            let wait_ms = if pending_at == 0 {
+                250
+            } else {
+                pending_at
+                    .saturating_sub(now_unix_millis())
+                    .clamp(1, 250)
+            };
+            let _ = receiver.recv_timeout(Duration::from_millis(wait_ms));
             loop {
                 let dirty = ISLAND_GEO_DIRTY.swap(0, Ordering::SeqCst);
                 if dirty == 0 {
@@ -2016,11 +2091,32 @@ fn ensure_island_geometry_worker(app: &AppHandle) {
                 }
                 dispatch_island_geometry(&app_handle, dirty);
             }
+            maybe_dispatch_user_size_save(&app_handle);
         });
     if let Err(error) = spawned {
         eprintln!("failed to spawn island geometry worker: {error}");
     }
 }
+
+/// 350ms 静默期到点后，把写盘动作投递到主线程执行（文件 IO 不占窗口事件派发栈）。
+fn maybe_dispatch_user_size_save(app: &AppHandle) {
+    let pending_at = ISLAND_SIZE_SAVE_AT_MS.load(Ordering::SeqCst);
+    if pending_at == 0 || now_unix_millis() < pending_at {
+        return;
+    }
+    if ISLAND_SIZE_SAVE_AT_MS
+        .compare_exchange(pending_at, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if let Err(error) = app.run_on_main_thread(move || {
+        flush_user_island_size();
+    }) {
+        eprintln!("ISLAND_SIZE_SAVE dispatch failed: {error}");
+    }
+}
+
 
 /// 把脏位对应的几何动作投递到主线程执行（不在窗口事件派发栈里重入）。
 fn dispatch_island_geometry(app: &AppHandle, dirty: u8) {
@@ -2058,36 +2154,91 @@ fn dispatch_island_geometry(app: &AppHandle, dirty: u8) {
     }
 }
 
-/// 用户拖拽边缘改大小：展开态且不在动画/浮层/最小化时，记录逻辑尺寸并持久化。
+/// 用户拖拽边框改大小：展开态且不在动画/浮层/最小化/缩边时，把窗口尺寸换算成
+/// **面板内容逻辑像素**，更新内存并触发 350ms 静默落盘。
 fn record_user_island_size(window: &WebviewWindow) {
     // 主线程路径：状态锁只 try_lock，拿不到就跳过这一次（下一次 Resized 还会来）。
     let Some(state) = try_read_window_state() else {
         return;
     };
-    if !matches!(state.mode, IslandMode::Expanded)
-        || POSITION_ANIMATING.load(Ordering::SeqCst)
-        || ISLAND_MINIMIZED.load(Ordering::SeqCst)
-        || OVERLAY_ACTIVE.load(Ordering::SeqCst)
-        || window.is_minimized().unwrap_or(false)
-    {
-        return;
-    }
+    let intent = USER_RESIZE_INTENT.swap(false, Ordering::SeqCst);
     let (Ok(inner), Ok(scale)) = (window.inner_size(), window.scale_factor()) else {
         return;
     };
-    let logical_w = inner.width as f64 / scale;
-    let logical_h = inner.height as f64 / scale;
-    if logical_w < 320.0 || logical_h < 220.0 || (logical_w, logical_h) == (0.0, 0.0) {
+    let actual = (inner.width, inner.height);
+    let expected = expected_programmatic_phys();
+    let overlay = OVERLAY_ACTIVE.load(Ordering::SeqCst)
+        || OVERLAY_SNAPSHOT
+            .try_lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(true);
+    let eligible = should_accept_user_resize(
+        matches!(state.mode, IslandMode::Expanded),
+        overlay,
+        POSITION_ANIMATING.load(Ordering::SeqCst),
+        ISLAND_MINIMIZED.load(Ordering::SeqCst) || window.is_minimized().unwrap_or(false),
+        state.is_tucked,
+        intent,
+        actual,
+        expected,
+    );
+    if !eligible {
+        // 程序性落位的回声：消费掉 EXPECTED_PHYS，避免它一直压着后续真实拖拽。
+        if expected == Some(actual) {
+            clear_expected_programmatic_phys();
+        }
         return;
     }
-    let changed = user_island_size()
-        .map(|(w, h)| (w - logical_w).abs() > 1.0 || (h - logical_h).abs() > 1.0)
-        .unwrap_or(true);
-    if changed {
-        store_user_island_size(logical_w, logical_h);
-        save_user_island_size(logical_w, logical_h);
+    // 第一个真实用户 Resized 之后，后续同尺寸回声不再拿旧期望值说事。
+    clear_expected_programmatic_phys();
+
+    let logical_w = inner.width as f64 / scale;
+    let logical_h = inner.height as f64 / scale;
+    let slot_w = slot_width_css(state.collapsed_scale);
+    let slot_h = slot_height_css(state.collapsed_scale);
+    let below = PANEL_BELOW.load(Ordering::Relaxed);
+    let (panel_w, panel_h) = island_size_store::window_to_panel(
+        logical_w,
+        logical_h,
+        below,
+        slot_w,
+        slot_h,
+        EXPANDED_PANEL_GAP,
+    );
+    if !island_size_store::panel_size_is_accepted(panel_w, panel_h) {
+        eprintln!(
+            "ISLAND_SIZE_REJECT panelWidth={panel_w:.1} panelHeight={panel_h:.1} reason=out_of_bounds"
+        );
+        return;
     }
+    let same = state.has_user_panel_size
+        && (state.user_panel_width - panel_w).abs() <= 0.5
+        && (state.user_panel_height - panel_h).abs() <= 0.5;
+    if same {
+        return;
+    }
+    let dog_slot = dog_slot_now(window);
+    mutate_window_state(|state| {
+        state.has_user_panel_size = true;
+        state.user_panel_width = panel_w;
+        state.user_panel_height = panel_h;
+        if let Some(slot) = dog_slot {
+            // 拖左/上边缘会让窗口原点移动，但狗槽在屏幕上的位置不变；同步 custom_position，
+            // 否则收起再展开会按旧锚点把小狗挪回去。
+            state.custom_position = Some(IslandPosition {
+                x: slot.x,
+                y: slot.y,
+            });
+        }
+        *state
+    });
+    eprintln!(
+        "ISLAND_SIZE_RECORD panelWidth={panel_w:.1} panelHeight={panel_h:.1} below={below} dogSlot={:?}",
+        dog_slot.map(|slot| (slot.x, slot.y))
+    );
+    schedule_user_island_size_save();
 }
+
 
 /// 「固定在桌面的标签页」被拖动：记住用户坐标（程序位移 / 最小化哨兵值都过滤掉）。
 fn handle_pinned_window_moved(app: &AppHandle) {
@@ -2703,8 +2854,9 @@ fn set_window_rect_atomic(
 ) -> Result<(), String> {
     let phys_w = (width * scale).round().max(1.0) as i32;
     let phys_h = (height * scale).round().max(1.0) as i32;
+    note_programmatic_phys(window, phys_w as u32, phys_h as u32);
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-    unsafe {
+    let result = unsafe {
         SetWindowPos(
             HWND(hwnd.0 as *mut _),
             None,
@@ -2715,7 +2867,11 @@ fn set_window_rect_atomic(
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
         )
         .map_err(|error| error.to_string())
+    };
+    if result.is_err() && window.label() == WINDOW_LABEL {
+        clear_expected_programmatic_phys();
     }
+    result
 }
 /// 展开态面板当前是否长在小狗下方。面板在下方时，窗口还要额外容纳
 /// 小狗槽 + 间隙，否则面板会被窗口底边裁掉，表现为“向下展开比向上展开矮”。
@@ -2837,13 +2993,7 @@ fn set_island_overlay(
             // 只有浮层期间尺寸设置真的变了才重算几何。否则这里再“套一次”会把窗口
             // 按 custom_position / 居中算法归位，小狗在气泡关掉时会跳一下。
             let state = read_window_state();
-            let (mut stage_w, mut stage_h) = stage_dimensions(state);
-    if matches!(state.mode, IslandMode::Expanded) {
-        if let Some((user_w, user_h)) = user_island_size() {
-            stage_w = user_w;
-            stage_h = user_h;
-        }
-    }
+            let (stage_w, stage_h) = stage_dimensions(state);
             let base_w = snapshot.map(|snapshot| snapshot.base_w).unwrap_or(stage_w);
             let base_h = snapshot.map(|snapshot| snapshot.base_h).unwrap_or(stage_h);
             if (stage_w - base_w).abs() > 0.5 || (stage_h - base_h).abs() > 0.5 {
@@ -6330,20 +6480,22 @@ fn apply_glass_material(
     }
 }
 
-fn user_island_size() -> Option<(f64, f64)> {
-    mutex_trace::try_lock(mutex_trace::USER_ISLAND_SIZE, &USER_ISLAND_SIZE).and_then(|guard| *guard)
-}
-
 #[tauri::command]
 fn reset_island_size(app: AppHandle) -> Result<(), String> {
-    if let Some(mut slot) =
-        mutex_trace::try_lock(mutex_trace::USER_ISLAND_SIZE, &USER_ISLAND_SIZE)
-    {
-        *slot = None;
-    }
+    ISLAND_SIZE_SAVE_AT_MS.store(0, Ordering::SeqCst);
+    USER_RESIZE_INTENT.store(false, Ordering::SeqCst);
+    clear_expected_programmatic_phys();
+    let state = mutate_window_state(|state| {
+        state.has_user_panel_size = false;
+        state.user_panel_width = 0.0;
+        state.user_panel_height = 0.0;
+        *state
+    });
     let _ = std::fs::remove_file(island_size_path());
+    let mut tmp = island_size_path();
+    tmp.set_extension("json.tmp");
+    let _ = std::fs::remove_file(tmp);
     let window = main_window(&app)?;
-    let state = read_window_state();
     apply_stage_geometry(&window, state, false)?;
     eprintln!("ISLAND_SIZE_RESET");
     Ok(())
@@ -6704,6 +6856,7 @@ fn apply_stage_geometry(
     // 只有缩边/唤醒这类位移动画才保留「先定尺寸、再动画位置」的旧路径；
     // 动画本身逐帧改位置，无法和尺寸合成一次 SetWindowPos。
     if current_phys != target_phys {
+        note_programmatic_phys(window, target_phys.width, target_phys.height);
         window
             .set_size(Size::Logical(LogicalSize::new(target_w, target_h)))
             .map_err(|error| error.to_string())?;
@@ -6841,11 +6994,22 @@ fn stage_dimensions(state: IslandWindowState) -> (f64, f64) {
         ),
         IslandMode::Expanded => {
             // 云朵面板窗口：宽度 = 小狗槽 + 间隙 + 面板；高度取面板与小狗槽的较大值。
-            // 这里必须用前端传进来的 expanded_height（各页面不一样，聊天框可调），
-            // 之前写死成 520，导致设置里的聊天框高度改了也不生效。
+            // 用户拖拽过边框时优先用持久化的**面板内容逻辑尺寸**；否则用前端传入的
+            // expanded_height（聊天框可调），之前写死成 520 导致设置不生效。
             let slot_w = slot_width_css(state.collapsed_scale);
             let slot_h = slot_height_css(state.collapsed_scale);
-            let height = if PANEL_BELOW.load(Ordering::Relaxed) {
+            let below = PANEL_BELOW.load(Ordering::Relaxed);
+            if state.has_user_panel_size {
+                return island_size_store::panel_to_window(
+                    state.user_panel_width,
+                    state.user_panel_height,
+                    below,
+                    slot_w,
+                    slot_h,
+                    EXPANDED_PANEL_GAP,
+                );
+            }
+            let height = if below {
                 // 面板在小狗下方：狗槽 + 间隙 + 面板，否则面板会被窗口底边裁掉。
                 slot_h + EXPANDED_PANEL_GAP + state.expanded_height
             } else {
@@ -7135,6 +7299,58 @@ mod tests {
         let expected = slot_height_css(0.89) + EXPANDED_PANEL_GAP + 800.0;
         assert!((below_height - expected).abs() < 0.5);
         PANEL_BELOW.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn island_size_user_panel_size_wins_in_stage_dimensions() {
+        PANEL_BELOW.store(false, Ordering::Relaxed);
+        let mut expanded = state(IslandMode::Expanded, 0.89, 520.0);
+        expanded.has_user_panel_size = true;
+        expanded.user_panel_width = 620.0;
+        expanded.user_panel_height = 700.0;
+        let (width, height) = stage_dimensions(expanded);
+        assert!(
+            (width - (slot_width_css(0.89) + EXPANDED_PANEL_GAP + 620.0)).abs() < 0.5
+        );
+        assert!((height - slot_height_css(0.89).max(700.0)).abs() < 0.5);
+
+        PANEL_BELOW.store(true, Ordering::Relaxed);
+        let (_, below_height) = stage_dimensions(expanded);
+        assert!(
+            (below_height
+                - (slot_height_css(0.89) + EXPANDED_PANEL_GAP + 700.0))
+                .abs()
+                < 0.5
+        );
+        PANEL_BELOW.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn island_size_resize_gate_requires_intent_and_rejects_programmatic_echo() {
+        let actual = (729, 520);
+        let expected = Some(actual);
+        assert!(!should_accept_user_resize(
+            true, false, false, false, false, true, actual, expected
+        ));
+        assert!(should_accept_user_resize(
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            actual,
+            Some((741, 526))
+        ));
+        assert!(!should_accept_user_resize(
+            true, true, false, false, false, true, actual, None
+        ));
+        assert!(!should_accept_user_resize(
+            true, false, false, false, false, false, actual, None
+        ));
+        assert!(!should_accept_user_resize(
+            false, false, false, false, false, true, actual, None
+        ));
     }
 
     #[test]
@@ -8006,6 +8222,11 @@ pub fn run() {
             // 判定（is_minimized / 哨兵坐标过滤）也一起挪到几何线程里做。
             match event {
                 WindowEvent::Resized(_) => {
+                    // 这里只读一个全局键状态，不碰窗口 API、不取业务锁。
+                    // 用户拖边框时左键按住；几何代码自己 set_size 的回声通常左键未按下。
+                    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+                        USER_RESIZE_INTENT.store(true, Ordering::SeqCst);
+                    }
                     mark_island_geometry_dirty(
                         window.app_handle(),
                         GEO_DIRTY_MINIMIZE | GEO_DIRTY_RESIZE,
@@ -8349,6 +8570,9 @@ pub fn run() {
                 }
                 // 退出前再落盘一次最终矩形（启动恢复用）。
                 persist_island_snapshot(app);
+                // 用户尺寸可能还在 350ms 防抖窗口里：退出必须同步 flush，不能丢最后一拖。
+                ISLAND_SIZE_SAVE_AT_MS.store(0, Ordering::SeqCst);
+                flush_user_island_size();
                 // U10：退出应用时关掉刷视频专用的浏览器，避免残留实例占住 profile/端口。
                 let _ = video::session::engine(app).close_browser();
             }
