@@ -457,7 +457,7 @@ export function RelationPlugin() {
       <section className="relation" aria-label="关系">
         <div className="relation__intro">
           <div className="relation__hero">
-            <span className="relation__eyebrow">Maltese 2.0.9 · 邀请制内测</span>
+            <span className="relation__eyebrow">Maltese 2.0.10 · 邀请制内测</span>
             <h2 className="relation__title">先有一个被邀请的账号</h2>
             <p className="relation__lead">
               关系插件只做账号与 1:1 关系：注册、绑定、解绑。没有聊天，也不会上传聊天正文。

@@ -114,7 +114,7 @@ export async function adminTestConnection(): Promise<boolean> {
       body: null,
       token: null,
       platform: "windows",
-      appVersion: "2.0.9",
+      appVersion: "2.0.10",
     });
     return response.status === 200;
   } catch (error) {

@@ -151,7 +151,7 @@ test("Tauri 分支走 relation_request invoke，不向前端暴露 baseUrl", asy
   assert.equal(captured.args.token, TOKEN);
   assert.equal(captured.args.body, null);
   assert.equal(typeof captured.args.platform, "string");
-  assert.equal(captured.args.appVersion, "2.0.9");
+  assert.equal(captured.args.appVersion, "2.0.10");
   assert.equal(
     Object.values(captured.args).some((value) => String(value).includes("119.91.31.134")),
     false,

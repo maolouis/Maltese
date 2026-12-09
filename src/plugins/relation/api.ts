@@ -362,7 +362,7 @@ export class RelationApi {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-maltese-platform": platformHint(),
-      "x-maltese-app-version": "2.0.9",
+      "x-maltese-app-version": "2.0.10",
       ...(init.headers as Record<string, string> | undefined),
     };
     if (isDesktopRuntime()) {

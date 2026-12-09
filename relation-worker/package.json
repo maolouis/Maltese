@@ -1,6 +1,6 @@
 {
   "name": "maltese-relation-worker",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "private": true,
   "type": "module",
   "description": "Maltese T-31 relation service: Cloudflare Workers free tier, M0 contract freeze (no deploy in M0)",
