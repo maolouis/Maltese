@@ -8,6 +8,12 @@
   font-size: 14px;
   line-height: 1.6;
   background: #fbfdf9;
+  /* 独立插件窗口的 body 是 flex 定高容器；关系页自己成为滚动层。
+     主面板标签页由 .plugin-tab-page__scroll 滚动，这里不会出现双滚动条。 */
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .relation__intro {

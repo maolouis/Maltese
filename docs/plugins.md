@@ -128,6 +128,10 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - **桌面图标台球也是独立插件**：`examples/plugins/billiards`（`ui: "host"`），装好后插件页出现
   「桌面图标台球」，它的「打开」走覆盖桌面的独立窗口（`open_billiards_window`），
   玩法与安全设计见 `docs/billiards.md`。
+- **宿主插件滚动布局（2.0.9 起）**：独立插件窗口由 `.plugin-window__body` 的 flex 定高约束，
+  插件根节点自己设 `min-height: 0; overflow-y: auto`（如 `.relation`）；主面板标签页统一由
+  `.plugin-tab-page__scroll` 作为唯一滚动层，`.plugin-tab-page` 本身不设 `overflow-y`。
+  新增 host 插件时不要再套第二层滚动容器，否则会出现双滚动条或提示条被裁切。
 
 插件页面里的 iframe 与宿主隔离，只能用自己的前端能力；需要启动本机程序时，仍然
 在插件中心点它声明的动作。

@@ -4647,7 +4647,17 @@ html.maltese-page-opening .island__collapsed {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  height: 100%;
   min-height: 0;
+}
+
+/* 标签页唯一滚动层：宿主插件（关系/Orca/抖音/视频）超出高度时在这里滚动，
+   页面本身不再 overflow，避免「外层 + 插件内层」两条滚动条。 */
+.plugin-tab-page__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .plugin-tab-page__empty {
