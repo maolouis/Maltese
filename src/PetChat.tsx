@@ -38,12 +38,7 @@ import {
   shouldPersistReply,
   type ChatErrorAction,
 } from "./chatGuard";
-import {
-  doubaoAuthState,
-  doubaoCliSnapshot,
-  refreshDoubaoCliStatus,
-  useDoubaoCliStatus,
-} from "./doubaoCliStatus";
+import { doubaoAuthState, doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
 import { buildChatVitalsContext, loadVitalsSummary } from "./petContext";
 import { RECENT_TURNS, buildMemoryContext, loadMemory, loadMemoryDepth } from "./petMemory";
 import {
@@ -225,8 +220,11 @@ export function PetChat() {
       setErrorAction(null);
     } else if (cliStatus.login.phase === "timeout") {
       setError(t.chat.doubaoCliLoginTimeout);
+    } else if (cliStatus.login.phase === "error" && cliStatus.login.message) {
+      // 早退/启动失败：直接把详细原因放到错误条，动作保持可点击以便重试。
+      setError(cliStatus.login.message);
     }
-  }, [cliStatus.login.phase, t.chat.doubaoCliLoginDone, t.chat.doubaoCliLoginTimeout]);
+  }, [cliStatus.login.phase, cliStatus.login.message, t.chat.doubaoCliLoginDone, t.chat.doubaoCliLoginTimeout]);
 
   // T-43（D5/D7）：安装/登录完成后（包括在另一个窗口登录，本窗只收到状态事件）自动推进动作：
   // install → login 或直接清动作；login → 清动作并提示可重试。不自动发送。

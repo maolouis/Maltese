@@ -531,6 +531,12 @@ export function PetChatView({
           {errorAction === "login-doubao" && cliStatus.login.phase === "success" && (
             <span className="pet-chat__error-ok">{t.chat.doubaoCliLoginDone}</span>
           )}
+          {errorAction === "login-doubao" &&
+            cliStatus.login.phase === "error" &&
+            cliStatus.login.message &&
+            cliStatus.login.message !== error && (
+              <span className="pet-chat__error-detail">{cliStatus.login.message}</span>
+            )}
           <div className="pet-chat__error-actions">
             {errorAction && errorAction !== "enterprise-doubao" && (
               <button

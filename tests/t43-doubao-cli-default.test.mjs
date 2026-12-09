@@ -301,6 +301,36 @@ test("2.0.9.1 登录 5 秒早退：转 error、停止轮询、提示升级或 --
   assert.equal(controller.handleLoginExit({ code: 0, elapsedMs: 100 }), false);
 });
 
+test("2.0.9.1 P1 快退竞态：login resolve 前收到早退事件仍落地 error 且不启动轮询", async () => {
+  let probeCalls = 0;
+  let resolveLogin;
+  const controller = createDoubaoCliStatusController({
+    pollMs: 5,
+    timeoutMs: 2_000,
+    probe: async () => {
+      probeCalls += 1;
+      return readyInfo({ loggedIn: false, authState: "loginRequired" });
+    },
+    login: () =>
+      new Promise((resolve) => {
+        resolveLogin = resolve;
+      }),
+  });
+
+  const started = controller.startLogin();
+  assert.equal(controller.getState().login.phase, "waiting", "发起 invoke 前必须已进入 waiting");
+  assert.equal(controller.handleLoginExit({ code: 4, elapsedMs: 30 }), true);
+  assert.equal(controller.getState().login.phase, "error");
+  assert.match(controller.getState().login.message ?? "", /code 4/);
+
+  resolveLogin({ started: true, message: "已打开登录控制台" });
+  const result = await started;
+  assert.equal(result.token, 1);
+  assert.equal(controller.getState().login.phase, "error", "login resolve 不得覆盖早退 error");
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(probeCalls, 0, "早退后绝不启动 180 秒轮询");
+});
+
 test("2.0.9.1 authState 五态与老 payload 回退", () => {
   assert.equal(doubaoAuthState({ installed: true, loggedIn: true }), "loggedIn");
   assert.equal(doubaoAuthState({ installed: true, loggedIn: false }), "loginRequired");
@@ -338,6 +368,22 @@ test("D5 Rust 登录只跑固定 login，Windows 新控制台，且带防重复"
   assert.match(rust, /redact_user_path/);
   assert.match(rust, /DOUBAO_CLI_LOGIN_EXIT_EVENT/);
   assert.match(rust, /early_login_exit_code/);
+});
+
+test("2.0.9.1 P1-1 聊天窗错误条消费 login.phase=error 的早退文案", () => {
+  const chat = source("src/PetChat.tsx");
+  assert.match(chat, /cliStatus\.login\.phase === "error" && cliStatus\.login\.message/);
+  assert.match(chat, /setError\(cliStatus\.login\.message\)/);
+  const view = source("src/PetChatView.tsx");
+  assert.match(view, /cliStatus\.login\.phase === "error"/);
+  assert.match(view, /cliStatus\.login\.message/);
+});
+
+test("2.0.9.1 P1-2 startDoubaoLogin 在 invoke 前等待两路事件监听", () => {
+  const status = source("src/doubaoCliStatus.ts");
+  assert.match(status, /await ensureNativeListener\(\)/);
+  assert.match(status, /nativeStatusListener/);
+  assert.match(status, /nativeLoginExitListener/);
 });
 
 test("2.0.9.1 企业态：改用 DSH / 本地模型为主按钮，换企业账号为次按钮", () => {
