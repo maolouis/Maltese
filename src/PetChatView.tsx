@@ -273,6 +273,7 @@ export function PetChatView({
     now: Date.now(),
     thinkingOn,
     thinkingFallback: t.chat.thinking,
+    locale: t.localeTag,
   });
   const latestPermission = [...messages].reverse().find((item) => item.permissionMode)?.permissionMode;
   const showAutoPermission = chatConfig.backend === "doubao" && latestPermission === "Auto";

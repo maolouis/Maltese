@@ -146,6 +146,7 @@ export function chatErrorAction(code: string): ChatErrorAction | null {
   if (code === "CHAT_DOUBAO_AUTH") return "login-doubao";
   if (code === "CHAT_DOUBAO_ENTERPRISE") return "enterprise-doubao";
   if (code === "CHAT_DOUBAO_STORAGE") return "storage-doubao";
+  if (code === "CHAT_DOUBAO_SERVICE" || code === "CHAT_DOUBAO_SECURITY") return "check-doubao";
   if (
     code === "CHAT_DOUBAO_EXIT" ||
     code === "CHAT_DOUBAO_PROTOCOL" ||
@@ -416,6 +417,19 @@ const DSH_ERROR_RULES: ChatErrorRule[] = [
 ];
 
 const ERROR_MAP: ChatErrorRule[] = [
+  // 豆包 CLI 服务冲突：ACP 在 session/new 与 session/prompt 都会原样返回这段文案。
+  // 必须放在所有兜底规则之前，否则会落到 CHAT_UNKNOWN。
+  {
+    test: /service_unavailable|服务(?:版本|配置)[^\n]*不一致|正在运行的 Doubao CLI 服务[^\n]*配置不一致|退出所有豆包 CLI/i,
+    code: "CHAT_DOUBAO_SERVICE",
+    message: "豆包 CLI 服务版本/配置不一致：请先退出所有豆包 CLI 进程（含后台 shim），再回聊天重试；仍失败就升级 CLI，或改用 DSH / 本地模型。",
+  },
+  // 安全拒绝：只匹配豆包/桌宠安全文案，避免被 DSH_CONTEXT 的裸词「DSH」误判成 DSH CLI 退出。
+  {
+    test: /bypass_permissions[^\n]*(?:豆包 CLI|桌宠已拒绝)|豆包 CLI[^\n]*bypass_permissions|桌宠已拒绝[^\n]*(?:bypass_permissions|无法确认只读边界)|豆包 CLI 没有提供 default 或 auto/i,
+    code: "CHAT_DOUBAO_SECURITY",
+    message: "豆包 CLI 只提供 bypass_permissions 或缺少 default/auto 安全模式，桌宠已拒绝启动以保护本机；请升级 CLI、换企业/标准账号，或改用 DSH / 本地模型。",
+  },
   // 豆包 CLI 后端（T-16 / 2.0.9.1）：错误文案由 Rust 侧生成，这里再补一句「下一步怎么做」。
   // 企业/存储规则必须排在“未登录”之前：文案里可能同时带 `login_required` 或 `doubao login`。
   { test: /enterprise_required|企业账号|团队账号/i, code: "CHAT_DOUBAO_ENTERPRISE", message: "豆包 CLI 需要企业/团队账号：当前账号不是企业订阅。换企业账号登录（终端 doubao logout → doubao login），或改用 DSH / 本地模型。" },

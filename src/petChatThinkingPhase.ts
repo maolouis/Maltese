@@ -21,6 +21,8 @@ export type ChatThinkingInput = {
   now?: number;
   thinkingOn: boolean;
   thinkingFallback: string;
+  /** 当前界面语言（如 `zh-CN` / `en`）；只影响收尾等忙碌态文案。 */
+  locale?: string;
 };
 
 /** 距离最后一段正文的秒数；还没收到正文时退回本轮总等待秒数。 */
@@ -48,21 +50,45 @@ export function chatThinkingText(input: ChatThinkingInput): string {
   if (!input.busy) return "";
   const phase = chatThinkingPhase(input);
   const total = Math.max(0, Math.round(input.waitSeconds));
+  const en = (input.locale ?? "").toLowerCase().startsWith("en");
   if (phase === "model-loading") {
-    return `正在加载本地模型…（已 ${total}s，首次约 1–4 分钟）`;
+    return en
+      ? `Loading local model... (${total}s, first run takes 1–4 min)`
+      : `正在加载本地模型…（已 ${total}s，首次约 1–4 分钟）`;
   }
-  if (phase === "queued") return `已排队 ${input.queueLength} 条，等前面回答完就发…`;
-  if (phase === "queueing") return `前面还有请求，排队中…（已 ${total}s）`;
+  if (phase === "queued") {
+    return en
+      ? `Queued ${input.queueLength}; sending after the current reply...`
+      : `已排队 ${input.queueLength} 条，等前面回答完就发…`;
+  }
+  if (phase === "queueing") {
+    return en ? `Waiting in queue... (${total}s)` : `前面还有请求，排队中…（已 ${total}s）`;
+  }
   if (phase === "post-content") {
     const since = sinceLastDeltaSeconds(input.lastDeltaAt, input.now ?? Date.now(), total);
+    if (en) {
+      return since >= 1
+        ? `Reply received, finishing up... (${since}s)`
+        : "Reply received, finishing up...";
+    }
     return since >= 1 ? `已收到回复，正在结束对话…（${since}s）` : "已收到回复，正在结束对话…";
   }
   if (phase === "tool") {
+    if (en) {
+      return total >= 1
+        ? `Looking up memory / running an internal tool... (${total}s)`
+        : "Looking up memory / running an internal tool...";
+    }
     return total >= 1
       ? `正在查找记忆 / 执行内部工具…（${total}s）`
       : "正在查找记忆 / 执行内部工具…";
   }
   // 首正文阶段沿用既有文案，但只在这里出现；收到正文后永远走不到这条。
+  if (en) {
+    if (total >= 3) return `The dog is loading the model or thinking, one moment (${total}s)`;
+    if (total >= 1) return `The dog is thinking... (${total}s)`;
+    return input.thinkingOn ? "The dog is thinking..." : input.thinkingFallback;
+  }
   if (total >= 3) return `小狗在加载模型或思考，稍等（${total}s）`;
   if (total >= 1) return `${input.thinkingOn ? "小狗正在思考" : "小狗在想"}…（${total}s）`;
   return input.thinkingOn ? "小狗正在思考…" : input.thinkingFallback;

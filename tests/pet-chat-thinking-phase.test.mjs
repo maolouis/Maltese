@@ -55,6 +55,28 @@ test("lastDeltaAt 优先于总时长，未收到正文时回退总时长", () =>
   assert.equal(waiting, "小狗在加载模型或思考，稍等（6s）");
 });
 
+test("英文界面收尾态使用英文文案与计时格式", () => {
+  const text = chatThinkingText(
+    input({
+      hasReply: true,
+      waitSeconds: 39,
+      lastDeltaAt: 10_000 - 2_000,
+      now: 10_000,
+      locale: "en-US",
+    }),
+  );
+  assert.equal(text, "Reply received, finishing up... (2s)");
+  assert.doesNotMatch(text, /已收到|结束对话/);
+  const noSeconds = chatThinkingText(
+    input({ hasReply: true, lastDeltaAt: 10_000, now: 10_000, locale: "en" }),
+  );
+  assert.equal(noSeconds, "Reply received, finishing up...");
+  const zh = chatThinkingText(
+    input({ hasReply: true, lastDeltaAt: 10_000 - 2_000, now: 10_000, locale: "zh-CN" }),
+  );
+  assert.equal(zh, "已收到回复，正在结束对话…（2s）");
+});
+
 test("加载、排队、首正文三种忙碌分支保持既有优先级", () => {
   assert.equal(chatThinkingPhase(input({ modelLoading: true, hasReply: true })), "model-loading");
   assert.match(chatThinkingText(input({ modelLoading: true, waitSeconds: 9 })), /正在加载本地模型/);
@@ -70,6 +92,7 @@ test("前端接线：Auto 风险横幅、StateBar 共用文案、delta 时钟已
   assert.match(view, /pet-chat__permission-warn/);
   assert.match(view, /t\.chat\.doubaoAutoPermissionNotice/);
   assert.match(view, /<PetStateBar busy=\{busy\} busyText=\{thinkingText\}/);
+  assert.match(view, /locale: t\.localeTag/);
   assert.match(stateBar, /busyText \|\| busyStateText/);
   assert.match(petChat, /streamClockRef\.current\.lastDeltaAt = Date\.now\(\)/);
   assert.match(petChat, /kind === "phase"/);
