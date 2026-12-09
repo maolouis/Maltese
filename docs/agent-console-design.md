@@ -1,6 +1,7 @@
 # Agent 控制台设计（余额/任务进度/工作分配 + 对话控制）
 
 > 2026-11-19 · 版本 2.0.2（不改版本号）
+> 2026-12-09 状态：Agent 控制台已在 2.0.9 移除（`src/AgentConsole.tsx` 删除），Orca 监控改由 `src/plugins/orca-monitor` 插件承载；本文保留为历史设计。
 > 目标：主面板新增「Agent」页签，把「模型用量 / 正在跑的任务 / 谁在干什么」集中可见，并允许在聊天里用自然语言查询与控制。
 > 现状依据：`local_chat.rs` 无任何统计；`dsh_api.rs` 只有视频 HTTP 接口；视频状态有 `video_get_snapshot` + `video-session-updated` 事件；待办在 localStorage；`scripts/team-progress.mjs` 读 `.arts/team-progress.json` 属开发期数据，不随应用分发。
 

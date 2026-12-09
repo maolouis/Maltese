@@ -79,10 +79,10 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 用独立浏览器 profile 登录 B 站 / 抖音，后台自动翻页；不碰你日常浏览器的登录态。
 - 评论默认只预演，开启后才提交并回读；遇到验证码直接停止，不绕过风控。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
 
-**Orca 监控**
+**Orca 监控（插件）**
 
-- Agent 页直接读本机 `orca` CLI 的只读 JSON：待审批（仅 `needs_you` 的 `items[]`）、运行中会话与
-  模型额度；点击只回到工作区/终端级，审批条目仅在本页高亮。边界与实测口径见
+- 从插件中心安装 `orca-monitor` 后打开，直接读本机 `orca` CLI 的只读 JSON：待审批（仅 `needs_you` 的
+  `items[]`）、运行中会话与模型额度；点击只回到工作区/终端级，审批条目只在插件内高亮。边界与实测口径见
   [docs/research-t15-orca-cli-plugin.md](docs/research-t15-orca-cli-plugin.md)。
 
 ## 文档入口

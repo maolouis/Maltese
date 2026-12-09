@@ -1,7 +1,8 @@
 # Maltese 插件
 
-Maltese 的「插件」页同时管理内置功能和第三方插件。当前的「自动刷视频」就是
-内置插件；第三方开发者不需要重新编译 Maltese，只要提供插件文件夹即可。
+Maltese 的「插件」页同时管理内置功能页和第三方插件。当前的「自动刷视频」是
+内置功能页（`src/VideoPage.tsx`），同时在 `examples/plugins/video-automation` 提供同 id 的插件 zip；
+第三方开发者不需要重新编译 Maltese，只要提供插件文件夹即可。
 
 > 刷视频插件的实际用法（安装、首次登录、参数、在视频下评论、数据位置与故障排查）
 > 见 [video-plugin-usage.md](video-plugin-usage.md)。
@@ -107,10 +108,10 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 第三方插件在清单里写 `"ui": "index.html"`，宿主就把插件目录里的这个文件装进
   iframe 显示。页面可以是任何前端技术写的静态文件，页面内的相对路径资源同样
   会从插件目录加载。
-- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营就是这样分发的**：它们的
-  `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、
-  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1`
-  打成 zip 后由用户自行安装，应用本身不内置、不预置任何插件。
+- 写 `"ui": "host"` 表示界面由宿主渲染。**关系、Orca 监控、抖音运营就是这样分发的**：它们的
+  `plugin.json` 在 `examples/plugins/relationship`、`examples/plugins/orca-monitor`、
+  `examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1` 打成 zip 后由用户自行安装，
+  应用默认不预装这些插件；自动刷视频另有内置页，同时提供同 id 插件 zip 供独立插件窗使用。
 - **抖音运营**（`douyin-open-cli`，T-32）：宿主面板接入官方 `douyin-open-cli`，支持 Windows
   检测/安装、扫码登录、账号公开资料与作品/评论数据；登录凭据由 CLI 存放在 Windows 注册表 +
   DPAPI，插件只保存昵称/头像等公开资料，回复评论前必须二次确认。命令面与限制见

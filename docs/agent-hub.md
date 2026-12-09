@@ -28,10 +28,11 @@
 | --- | --- |
 | `src-tauri/src/agent_hub.rs`（新） | Agent 配置加载/探测、子进程运行、流式事件、并发槽位、取消、日志、流水线、单测 |
 | `src-tauri/src/lib.rs` | 只加 `mod agent_hub;` 与 7 个命令注册 |
-| `src/AgentConsole.tsx` / `.css`（新） | 控制台三段（用量/任务进度/工作分配）+ 多 Agent 运行区 |
-| `src/App.tsx` | 只做最小挂载：`IslandPage` 加 `"agent"`、顶部页签、渲染 `<AgentConsole />` |
-| `src/assistantSupport.ts` | `PAGE_LABELS` 增加「Agent 控制台」（固定到桌面用） |
-| `src/i18n/{types,locales/zh-CN,locales/en}.ts` | `island.agentConsole` + 完整 `agentHub` 文案 |
+| `src/AgentConsole.tsx` / `.css`（2.0.9 已删除） | 原控制台三段（用量/任务进度/工作分配）+ 多 Agent 运行区；Orca 监控改由 `src/plugins/orca-monitor` 插件承载 |
+| `src/plugins/orca-monitor/`（2.0.9） | `ui: "host"` 插件：Orca 审批 / 运行中 / 可用额度三栏 |
+| `src/App.tsx` | （2.0.9 已移除）原最小挂载：`IslandPage` 加 `"agent"`、顶部页签、渲染 `<AgentConsole />` |
+| `src/assistantSupport.ts` | （2.0.9 已移除）原 `PAGE_LABELS` 的「Agent 控制台」（固定到桌面用） |
+| `src/i18n/{types,locales/zh-CN,locales/en}.ts` | `island.agentConsole`（现文案为「Orca」）+ 完整 `agentHub` 文案 |
 | `src/petSkills.ts` | 2 个只读技能 `agent_registry` / `agent_status` |
 
 ### 数据流
