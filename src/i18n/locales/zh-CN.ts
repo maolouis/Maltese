@@ -92,6 +92,8 @@ const zhCN: Translations = {
     doubaoCliEnterpriseSwitchAccount: "换企业账号登录",
     doubaoCliEnterpriseChat:
       "需要企业/团队账号：当前账号不是企业订阅。换企业账号，或改用 DSH / 本地模型。",
+    doubaoAutoPermissionNotice:
+      "当前豆包账号仅支持自动权限模式，收到工具调用会立即中断，不能保证零本地副作用；严格只读请切 DSH / 本地模型。",
     doubaoCliStorageBadge: "存储不可用",
     doubaoCliStorageHint: "登录数据目录权限异常；复制修复命令手动执行。",
     doubaoCliStorageChat:

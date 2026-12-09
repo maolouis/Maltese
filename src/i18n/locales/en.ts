@@ -92,6 +92,8 @@ const en: Translations = {
     doubaoCliEnterpriseSwitchAccount: "Switch enterprise account",
     doubaoCliEnterpriseChat:
       "Enterprise/team account required: this account is not an enterprise subscription. Switch accounts, or use DSH / local model.",
+    doubaoAutoPermissionNotice:
+      "This Doubao account only supports automatic permission mode. Tool calls will be interrupted immediately, so zero local side effects cannot be guaranteed; use DSH / a local model for strict read-only behavior.",
     doubaoCliStorageBadge: "Storage unavailable",
     doubaoCliStorageHint: "The login data folder has broken permissions; copy the fix command and run it manually.",
     doubaoCliStorageChat:

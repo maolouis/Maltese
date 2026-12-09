@@ -48,24 +48,11 @@ import {
   stripStickerMarkup,
 } from "./chatSticker";
 import { pickStickerForVitals } from "./petVitals";
-import type {
-  ChatMessage,
-  DoubaoChatReply,
-  DoubaoStreamEvent,
-  DshChatReply,
-  LocalChatStreamEvent,
-} from "./petChatTypes";
+import type { ChatMessage, DoubaoChatReply, DoubaoStreamEvent, DshChatReply, LocalChatStreamEvent } from "./petChatTypes";
 import { PetChatView } from "./PetChatView";
 import {
-  createId,
-  fileToDataUrl,
-  loadMessages,
-  MAX_IMAGES,
-  MAX_MESSAGES,
-  MESSAGES_KEY,
-  SEND_IMAGE_MAX_SIDE,
-  SESSION_KEY,
-  THUMB_IMAGE_MAX_SIDE,
+  createId, fileToDataUrl, loadMessages, MAX_IMAGES, MAX_MESSAGES,
+  MESSAGES_KEY, SEND_IMAGE_MAX_SIDE, SESSION_KEY, THUMB_IMAGE_MAX_SIDE,
 } from "./petChatStorage";
 import { usePetChatStateNotices } from "./usePetChatStateNotices";
 import "./PetChat.css";
@@ -148,6 +135,7 @@ export function PetChat() {
   const [failedPrompt, setFailedPrompt] = useState<string | null>(null);
   /** 首字是否已经到达（分级超时用）。 */
   const firstDeltaRef = useRef(false);
+  const streamClockRef = useRef<{ lastDeltaAt: number | null; toolActive: boolean }>({ lastDeltaAt: null, toolActive: false });
   // 聊天里的「小狗状态条」+ 阈值跨越灰色提示（只展示，不写记录、不发给模型）。
   const stateNotices = usePetChatStateNotices(character);
   /** 正在加载本地模型（预热）：用来把 busy 文案从「思考」换成「加载模型…」。 */
@@ -702,9 +690,11 @@ export function PetChat() {
     setFailedPrompt(null);
     markChatBusy(window.localStorage);
     cancelRef.current = false;
+    streamClockRef.current = { lastDeltaAt: null, toolActive: false };
     setQueueing(false);
     /** 豆包这次已经流到前端的正文；取消/超时/被安全策略拦下时用它保留“已生成的部分”。 */
     let partialDoubao = "";
+    let doubaoPermissionMode: "Default" | "Auto" | undefined;
     try {
       // 本地模型：发送前确认「端口在跑 + 模型已加载」。冷启动可能要 1–2 分钟，
       // 期间 busy 文案会显示加载中；加载失败/超时给中文原因，不让请求静默挂着。
@@ -850,9 +840,13 @@ export function PetChat() {
             streamed += event.payload.text;
             partialDoubao = streamed;
             setStreamingReply(stripStickerMarkup(streamed));
+            streamClockRef.current.lastDeltaAt = Date.now();
           } else if (event.payload.kind === "tool") {
             // 只留痕；真正的阻断在 Rust 的 ACP 取消逻辑里。
             toolNotes.push(event.payload.text);
+            streamClockRef.current.toolActive = true;
+          } else if (event.payload.kind === "phase") {
+            streamClockRef.current.toolActive = false;
           } else if (event.payload.kind === "error") {
             setError(event.payload.text);
           }
@@ -891,6 +885,7 @@ export function PetChat() {
             window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
           }
           replyText = reply.text;
+          doubaoPermissionMode = reply.permissionMode === "Auto" ? "Auto" : "Default";
           doubaoNote = [toolNotes.join("；"), reply.notice ?? ""].filter((part) => part.trim()).join("；") || undefined;
         } finally {
           if (guardTimer !== null) window.clearTimeout(guardTimer);
@@ -989,6 +984,7 @@ export function PetChat() {
           at,
           reasoning: reasoningText ? reasoningText : undefined,
           toolNote: doubaoNote,
+          permissionMode: doubaoPermissionMode,
         });
       }
       if (sticker) {
@@ -1166,6 +1162,8 @@ export function PetChat() {
       clear={clear}
       thinkingOn={thinkingOn}
       waitSeconds={waitSeconds}
+      lastDeltaAt={streamClockRef.current.lastDeltaAt}
+      toolActive={streamClockRef.current.toolActive}
       showThinking={showThinking}
       listRef={listRef}
       stickerUrl={(id) => stickerUrlFor(id, character)}

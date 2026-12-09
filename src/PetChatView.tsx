@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Send,
   Settings2,
+  ShieldAlert,
   Square,
   Trash2,
   Wrench,
@@ -41,6 +42,7 @@ import {
 } from "./doubaoCliStatus";
 import { stickerDisplayWidth, stickerOfMessage, type StickerId } from "./chatSticker";
 import type { ChatMessage } from "./petChatTypes";
+import { chatThinkingText } from "./petChatThinkingPhase";
 
 type Attachment = { send: string; thumb: string };
 
@@ -60,6 +62,8 @@ type PetChatViewProps = {
   clear: () => void;
   thinkingOn: boolean;
   waitSeconds: number;
+  lastDeltaAt: number | null;
+  toolActive: boolean;
   showThinking: boolean;
   listRef: RefObject<HTMLDivElement | null>;
   stickerUrl: (id: StickerId | null | undefined) => string | null;
@@ -105,6 +109,8 @@ export function PetChatView({
   clear,
   thinkingOn,
   waitSeconds,
+  lastDeltaAt,
+  toolActive,
   showThinking,
   listRef,
   stickerUrl,
@@ -254,6 +260,23 @@ export function PetChatView({
             ? t.chat.doubaoCliEnterpriseSwitchAccount
             : t.chat.doubaoCliRecheck;
 
+  const hasReply = streamingReply.trim().length > 0;
+  const thinkingText = chatThinkingText({
+    busy,
+    hasReply,
+    modelLoading,
+    queueLength: sendQueue.length,
+    queueing,
+    toolActive,
+    waitSeconds,
+    lastDeltaAt,
+    now: Date.now(),
+    thinkingOn,
+    thinkingFallback: t.chat.thinking,
+  });
+  const latestPermission = [...messages].reverse().find((item) => item.permissionMode)?.permissionMode;
+  const showAutoPermission = chatConfig.backend === "doubao" && latestPermission === "Auto";
+
   return (
 
     <section className="pet-chat" aria-label={t.chat.title}>
@@ -270,7 +293,7 @@ export function PetChatView({
             <strong>{t.chat.title}</strong>
             <small>
               {busy
-                ? t.chat.thinking
+                ? thinkingText
                 : chatConfig.backend === "local"
                   ? t.chat.modelBadgeLocal(chatConfig.model)
                   : chatConfig.backend === "doubao"
@@ -339,7 +362,14 @@ export function PetChatView({
       <PetModelControls />
 
       {/* 小狗状态条：一行紧凑显示体力/情绪/亲密/专注；无数据时整行不渲染。 */}
-      <PetStateBar busy={busy} waitSeconds={waitSeconds} thinkingOn={thinkingOn} />
+      <PetStateBar busy={busy} busyText={thinkingText} />
+
+      {showAutoPermission && (
+        <div className="pet-chat__permission-warn" role="alert">
+          <ShieldAlert size={15} strokeWidth={2} />
+          <span>{t.chat.doubaoAutoPermissionNotice}</span>
+        </div>
+      )}
 
       {showModelSettings && (
         <LocalChatSettings onClose={() => setShowModelSettings(false)} />
@@ -480,18 +510,7 @@ export function PetChatView({
             <div className="pet-chat__bubble pet-chat__bubble--assistant pet-chat__bubble--typing" role="status">
               <LoaderCircle size={15} className="pet-chat__spin" />
               <span>
-                {modelLoading
-                  ? `正在加载本地模型…（已 ${waitSeconds}s，首次约 1–4 分钟）`
-                  : sendQueue.length > 0
-                    ? `已排队 ${sendQueue.length} 条，等前面回答完就发…`
-                    : queueing
-                    ? `前面还有请求，排队中…（已 ${waitSeconds}s）`
-                    : waitSeconds >= 3
-                    ? `小狗在加载模型或思考，稍等（${waitSeconds}s）`
-                    : thinkingOn
-                      ? "小狗正在思考…"
-                      : t.chat.thinking}
-                {!modelLoading && waitSeconds >= 1 && waitSeconds < 3 ? `（${waitSeconds}s）` : ""}
+                {thinkingText}
               </span>
               <button
                 type="button"

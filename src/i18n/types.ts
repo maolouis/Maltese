@@ -99,6 +99,7 @@ export type Translations = {
     doubaoCliEnterpriseHint: string;
     doubaoCliEnterpriseSwitchAccount: string;
     doubaoCliEnterpriseChat: string;
+    doubaoAutoPermissionNotice: string;
     doubaoCliStorageBadge: string;
     doubaoCliStorageHint: string;
     doubaoCliStorageChat: string;

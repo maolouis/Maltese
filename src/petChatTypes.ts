@@ -11,6 +11,8 @@ export type ChatMessage = {
   reasoning?: string;
   sticker?: StickerId;
   kind?: "text" | "sticker";
+  /** 产生这条回复时的豆包权限模式；懒渲染 Auto 风险横幅用。 */
+  permissionMode?: "Default" | "Auto";
 };
 
 export type DshChatReply = { text: string; sessionId: string | null };
@@ -21,12 +23,16 @@ export type DoubaoChatReply = {
   sessionId: string | null;
   /** 模型/强度按 CLI 实际能力自动回退时的说明，聊天照常继续。 */
   notice?: string | null;
+  /** 当前会话实际权限模式；Auto 时前端必须显眼提示风险。 */
+  permissionMode?: "Default" | "Auto" | null;
+  /** 工具被拦截但正文保留：用醒目样式说明可能副作用。 */
+  securityDenied?: boolean;
 };
 
-/** `doubao-chat-stream` 事件：delta 正文增量、tool 工具调用提示、done 收尾。 */
+/** `doubao-chat-stream` 事件：delta 正文增量、tool 工具调用提示、phase 工具收尾。 */
 export type DoubaoStreamEvent = {
   requestId: string;
-  kind: "delta" | "done" | "error" | "tool";
+  kind: "delta" | "done" | "error" | "tool" | "phase";
   text: string;
 };
 
