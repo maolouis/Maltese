@@ -72,3 +72,14 @@ test("Job Object KILL_ON_JOB_CLOSE + Drop/kill 双保险", () => {
   assert.match(acp, /self\.job\.take\(\)/);
   assert.match(acp, /taskkill_tree\(&mut self\.child, pid\)/);
 });
+
+test("P1-3 taskkill 锁定 System32 且无黑窗，Drop 正常退出不再重复拉起", () => {
+  assert.match(acp, /System32/);
+  assert.match(acp, /taskkill\.exe/);
+  assert.match(acp, /0x0800_0000/);
+  assert.match(acp, /creation_flags\(0x0800_0000\)/);
+  assert.doesNotMatch(acp, /Command::new\("taskkill"\)/);
+  assert.match(acp, /let had_job = self\.job\.take\(\)\.is_some\(\);/, "Drop 必须先记录 Job 是否存在");
+  assert.match(acp, /matches!\(self\.child\.try_wait\(\), Ok\(Some\(_\)\)\)/, "子进程已退出时跳过多余 taskkill");
+  assert.match(acp, /\.stdin\(Stdio::null\(\)\)/);
+});

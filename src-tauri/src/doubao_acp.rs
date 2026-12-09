@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -1335,9 +1335,12 @@ impl Drop for AcpClient {
     fn drop(&mut self) {
         self.stdin.take();
         #[cfg(windows)]
-        {
-            // 先关 Job Handle：KILL_ON_JOB_CLOSE 由内核一次性收掉父+孙进程。
-            self.job.take();
+        let had_job = self.job.take().is_some();
+        #[cfg(not(windows))]
+        let had_job = false;
+        // Job 已关闭且子进程已正常退出时不再拉起 taskkill，避免 GUI 下多余的黑窗/进程。
+        if had_job && matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
         }
         let pid = self.child.id();
         taskkill_tree(&mut self.child, pid);
@@ -1348,12 +1351,25 @@ impl Drop for AcpClient {
 fn taskkill_tree(child: &mut Child, pid: u32) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let taskkill = system_root.join("System32").join("taskkill.exe");
+        let program = if taskkill.is_file() {
+            taskkill
+        } else {
+            PathBuf::from("taskkill.exe")
+        };
+        let mut command = Command::new(program);
+        command
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：Release GUI 构建下避免每轮聊天结束闪现控制台黑窗。
+        command.creation_flags(0x0800_0000);
+        let _ = command.status();
     }
     let _ = child.kill();
     let _ = child.wait();
