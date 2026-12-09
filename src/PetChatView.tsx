@@ -5,6 +5,7 @@ import {
   ClipboardCopy,
   Copy,
   Download,
+  ExternalLink,
   Hand,
   ImagePlus,
   LoaderCircle,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   Send,
   Settings2,
+  ShieldAlert,
   Square,
   Trash2,
   Wrench,
@@ -29,7 +31,9 @@ import type { Translations } from "./i18n";
 import type { LocalChatConfig } from "./localChat";
 import type { ChatErrorAction } from "./chatGuard";
 import {
+  DOUBAO_FIX_COMMAND,
   DOUBAO_INSTALL_COMMAND,
+  DOUBAO_MANUAL_URL,
   DOUBAO_NPM_URL,
   cancelDoubaoLogin,
   refreshDoubaoCliStatus,
@@ -38,6 +42,7 @@ import {
 } from "./doubaoCliStatus";
 import { stickerDisplayWidth, stickerOfMessage, type StickerId } from "./chatSticker";
 import type { ChatMessage } from "./petChatTypes";
+import { chatThinkingText } from "./petChatThinkingPhase";
 
 type Attachment = { send: string; thumb: string };
 
@@ -57,6 +62,8 @@ type PetChatViewProps = {
   clear: () => void;
   thinkingOn: boolean;
   waitSeconds: number;
+  lastDeltaAt: number | null;
+  toolActive: boolean;
   showThinking: boolean;
   listRef: RefObject<HTMLDivElement | null>;
   stickerUrl: (id: StickerId | null | undefined) => string | null;
@@ -102,6 +109,8 @@ export function PetChatView({
   clear,
   thinkingOn,
   waitSeconds,
+  lastDeltaAt,
+  toolActive,
   showThinking,
   listRef,
   stickerUrl,
@@ -132,6 +141,7 @@ export function PetChatView({
   // T-43（D7）：错误区的安装 / 登录 / 重查动作；登录轮询状态来自共享 store。
   const cliStatus = useDoubaoCliStatus();
   const [copied, setCopied] = useState(false);
+  const [fixCopied, setFixCopied] = useState(false);
   const [actionError, setActionError] = useState("");
   const [loginWaitSeconds, setLoginWaitSeconds] = useState(0);
   const loginTokenRef = useRef<number | null>(null);
@@ -190,6 +200,32 @@ export function PetChatView({
     window.setTimeout(() => setCopied(false), 2_000);
   };
 
+  const copyFixCommand = async () => {
+    setActionError("");
+    const command = cliStatus.info?.fixCommand || DOUBAO_FIX_COMMAND;
+    try {
+      await navigator.clipboard.writeText(command);
+    } catch {
+      try {
+        await invoke("set_clipboard_text", { text: command });
+      } catch {
+        setActionError(t.chat.doubaoCliCopyFailed);
+        return;
+      }
+    }
+    setFixCopied(true);
+    window.setTimeout(() => setFixCopied(false), 2_000);
+  };
+
+  const openManual = async () => {
+    setActionError("");
+    try {
+      await openUrl(DOUBAO_MANUAL_URL);
+    } catch {
+      setActionError(t.chat.doubaoCliManualOpenFailed);
+    }
+  };
+
   const runErrorAction = () => {
     if (errorAction === "install-doubao") {
       setActionError("");
@@ -198,6 +234,10 @@ export function PetChatView({
       );
     } else if (errorAction === "login-doubao") {
       void startCliLogin();
+    } else if (errorAction === "storage-doubao") {
+      void copyFixCommand();
+    } else if (errorAction === "enterprise-doubao") {
+      void openManual();
     } else if (errorAction === "check-doubao") {
       setActionError("");
       void refreshDoubaoCliStatus(true);
@@ -212,7 +252,31 @@ export function PetChatView({
         ? waitingLogin
           ? t.chat.doubaoCliLoginWaiting(loginWaitSeconds)
           : t.chat.doubaoCliLogin
-        : t.chat.doubaoCliRecheck;
+        : errorAction === "storage-doubao"
+          ? fixCopied
+            ? t.chat.doubaoCliFixCopied
+            : t.chat.doubaoCliCopyFix
+          : errorAction === "enterprise-doubao"
+            ? t.chat.doubaoCliEnterpriseSwitchAccount
+            : t.chat.doubaoCliRecheck;
+
+  const hasReply = streamingReply.trim().length > 0;
+  const thinkingText = chatThinkingText({
+    busy,
+    hasReply,
+    modelLoading,
+    queueLength: sendQueue.length,
+    queueing,
+    toolActive,
+    waitSeconds,
+    lastDeltaAt,
+    now: Date.now(),
+    thinkingOn,
+    thinkingFallback: t.chat.thinking,
+    locale: t.localeTag,
+  });
+  const latestPermission = [...messages].reverse().find((item) => item.permissionMode)?.permissionMode;
+  const showAutoPermission = chatConfig.backend === "doubao" && latestPermission === "Auto";
 
   return (
 
@@ -230,7 +294,7 @@ export function PetChatView({
             <strong>{t.chat.title}</strong>
             <small>
               {busy
-                ? t.chat.thinking
+                ? thinkingText
                 : chatConfig.backend === "local"
                   ? t.chat.modelBadgeLocal(chatConfig.model)
                   : chatConfig.backend === "doubao"
@@ -299,7 +363,14 @@ export function PetChatView({
       <PetModelControls />
 
       {/* 小狗状态条：一行紧凑显示体力/情绪/亲密/专注；无数据时整行不渲染。 */}
-      <PetStateBar busy={busy} waitSeconds={waitSeconds} thinkingOn={thinkingOn} />
+      <PetStateBar busy={busy} busyText={thinkingText} />
+
+      {showAutoPermission && (
+        <div className="pet-chat__permission-warn" role="alert">
+          <ShieldAlert size={15} strokeWidth={2} />
+          <span>{t.chat.doubaoAutoPermissionNotice}</span>
+        </div>
+      )}
 
       {showModelSettings && (
         <LocalChatSettings onClose={() => setShowModelSettings(false)} />
@@ -440,18 +511,7 @@ export function PetChatView({
             <div className="pet-chat__bubble pet-chat__bubble--assistant pet-chat__bubble--typing" role="status">
               <LoaderCircle size={15} className="pet-chat__spin" />
               <span>
-                {modelLoading
-                  ? `正在加载本地模型…（已 ${waitSeconds}s，首次约 1–4 分钟）`
-                  : sendQueue.length > 0
-                    ? `已排队 ${sendQueue.length} 条，等前面回答完就发…`
-                    : queueing
-                    ? `前面还有请求，排队中…（已 ${waitSeconds}s）`
-                    : waitSeconds >= 3
-                    ? `小狗在加载模型或思考，稍等（${waitSeconds}s）`
-                    : thinkingOn
-                      ? "小狗正在思考…"
-                      : t.chat.thinking}
-                {!modelLoading && waitSeconds >= 1 && waitSeconds < 3 ? `（${waitSeconds}s）` : ""}
+                {thinkingText}
               </span>
               <button
                 type="button"
@@ -465,11 +525,6 @@ export function PetChatView({
               </button>
             </div>
           </div>
-        )}
-        {busy && thinkingOn && waitSeconds >= 3 && !streamingReasoning && (
-          <p className="pet-chat__hint">
-            思考中：深度越大首字越慢，可在设置调低。
-          </p>
         )}
         {/* 状态阈值跨越的灰色小字：不写进消息、不发给模型 */}
         {stateNotices.map((notice, index) => (
@@ -496,8 +551,14 @@ export function PetChatView({
           {errorAction === "login-doubao" && cliStatus.login.phase === "success" && (
             <span className="pet-chat__error-ok">{t.chat.doubaoCliLoginDone}</span>
           )}
+          {errorAction === "login-doubao" &&
+            cliStatus.login.phase === "error" &&
+            cliStatus.login.message &&
+            cliStatus.login.message !== error && (
+              <span className="pet-chat__error-detail">{cliStatus.login.message}</span>
+            )}
           <div className="pet-chat__error-actions">
-            {errorAction && (
+            {errorAction && errorAction !== "enterprise-doubao" && (
               <button
                 type="button"
                 className="pet-chat__retry"
@@ -508,6 +569,8 @@ export function PetChatView({
                   <Download size={12} strokeWidth={2.2} />
                 ) : errorAction === "login-doubao" ? (
                   <LogIn size={12} strokeWidth={2.2} />
+                ) : errorAction === "storage-doubao" ? (
+                  <ClipboardCopy size={12} strokeWidth={2.2} />
                 ) : (
                   <RefreshCw size={12} strokeWidth={2.2} />
                 )}
@@ -558,9 +621,24 @@ export function PetChatView({
               </button>
             </p>
           )}
+          {errorAction === "enterprise-doubao" && (
+            <p className="pet-chat__error-hint">
+              {t.chat.doubaoCliEnterpriseHint}{" "}
+              <button
+                type="button"
+                className="pet-chat__error-link"
+                onClick={() => void openManual()}
+              >
+                <ExternalLink size={12} strokeWidth={2.2} />
+                {t.chat.doubaoCliEnterpriseSwitchAccount}
+              </button>
+            </p>
+          )}
           {errorAction && (
             <p className="pet-chat__error-switch">
-              {t.chat.doubaoCliSwitchHint}
+              {errorAction === "enterprise-doubao"
+                ? t.chat.doubaoCliSwitchMain
+                : t.chat.doubaoCliSwitchHint}
               <button type="button" onClick={() => onSwitchBackend("dsh")}>
                 {t.chat.doubaoCliSwitchDsh}
               </button>

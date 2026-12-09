@@ -80,7 +80,7 @@ export function PluginTabPage({
 
   return (
     <section className="plugin-tab-page" aria-label={label}>
-      {content}
+      <div className="plugin-tab-page__scroll">{content}</div>
       {notice && <p className="plugin-tab-page__notice" role="status">{notice}</p>}
     </section>
   );

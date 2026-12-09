@@ -2869,9 +2869,6 @@ function LayoutEditor({
               </button>
             ))}
           </div>
-          <small className="settings-section__hint">
-            选四角会立即把桌宠放到对应角落；点「复位」也会回到这里。
-          </small>
         </div>
       </section>
 
@@ -2896,9 +2893,6 @@ function LayoutEditor({
             ))}
           </div>
         </div>
-        <p className="settings-section__hint">
-          陪玩狗、Bongo 模式和鼠标跟随宠会使用独立的透明小窗口，不会挡住桌面点击。
-        </p>
         <SliderControl
           label="小狗数量（含主狗）"
           value={settings.petCount}
@@ -3024,9 +3018,7 @@ function LayoutEditor({
         <div className="settings-section__header">
           <span>感知与陪伴</span>
         </div>
-        <p className="settings-section__hint">
-          全部在本地完成，不截图、不联网。只读取前台窗口的进程名，用来决定说哪句陪你。
-        </p>
+        <p className="settings-section__hint">本地处理，不截图、不联网</p>
         <PetVitalsCard
           enabled={settings.petVitalsEnabled !== false}
           onToggleEnabled={(value) => onSettingsChange({ ...settings, petVitalsEnabled: value })}

@@ -222,6 +222,26 @@
   }
 }
 
+.pet-chat__permission-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  border: 1px solid rgba(166, 94, 0, 0.28);
+  border-radius: 9px;
+  background: #fff7df;
+  color: #7a4700;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.pet-chat__permission-warn svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
 .pet-chat__error {
   margin: 0;
   padding: 7px 9px;

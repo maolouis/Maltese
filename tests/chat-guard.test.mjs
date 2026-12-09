@@ -5,6 +5,7 @@ import {
   CHAT_BUSY_GRACE_MS,
   CHAT_MIN_REPLY_TOKENS,
   DSH_DIAGNOSTIC_MAX_LINES,
+  chatErrorAction,
   chatMaxTokens,
   chatTimeouts,
   clearChatBusy,
@@ -448,6 +449,40 @@ test("P1-4 DSH 内部优先级、.dsh 裸 stderr 兜底与死规则边界", () =
   assert.equal(describeChatError("豆包聊天线程失败：task panicked").code, "CHAT_UNKNOWN");
   // DSH 专属前缀的「聊天线程失败」仍单独归 DSH_WORKER_PANIC。
   assert.equal(describeChatError("聊天线程失败：task 42 panicked").code, "DSH_WORKER_PANIC");
+});
+
+test("P1 service_unavailable：session/new 与 session/prompt 都保留退出 CLI 引导", () => {
+  const newSession = describeChatError(
+    "豆包 CLI 服务版本/配置不一致（service_unavailable）。请先退出所有豆包 CLI 进程（含后台 shim），再回聊天重试。",
+  );
+  assert.equal(newSession.code, "CHAT_DOUBAO_SERVICE");
+  assert.match(newSession.message, /退出所有豆包 CLI 进程/);
+  assert.match(newSession.message, /后台 shim/);
+  assert.equal(chatErrorAction(newSession.code), "check-doubao");
+
+  const prompt = describeChatError(
+    "豆包 CLI 出错：正在运行的 Doubao CLI 服务与本次请求的配置不一致。请退出所有豆包 CLI 进程后重试。",
+  );
+  assert.equal(prompt.code, "CHAT_DOUBAO_SERVICE");
+  assert.notEqual(prompt.code, "CHAT_UNKNOWN");
+  assert.match(prompt.message, /退出所有豆包 CLI 进程/);
+});
+
+test("P2 bypass 安全拒绝不被 DSH 规则劫持", () => {
+  const bypass = describeChatError(
+    "豆包 CLI 只提供 bypass_permissions 权限模式，桌宠已拒绝启动以保护本机安全。请换企业/标准账号，或改用 DSH / 本地模型。",
+  );
+  assert.equal(bypass.code, "CHAT_DOUBAO_SECURITY");
+  assert.notEqual(bypass.code, "DSH_EXIT");
+  assert.match(bypass.message, /bypass_permissions/);
+  assert.match(bypass.message, /桌宠已拒绝启动/);
+  assert.equal(chatErrorAction(bypass.code), "check-doubao");
+
+  const noSafeMode = describeChatError(
+    "豆包 CLI 没有提供 default 或 auto 权限模式，桌宠已拒绝在无法确认只读边界时运行。请升级 CLI、换账号，或改用 DSH / 本地模型。",
+  );
+  assert.equal(noSafeMode.code, "CHAT_DOUBAO_SECURITY");
+  assert.notEqual(noSafeMode.code, "DSH_EXIT");
 });
 
 test("P1-4 生产调用点契约：chat catch 必须把当前 backend 传给 describeChatError", () => {

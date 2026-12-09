@@ -23,8 +23,8 @@
   下拉选项、偏好解析、pinned 目标屏/右下角/夹取/DPI、Bongo 跟随解析。
 - `tests/taskbar-safe.test.mjs`（9）：四边任务栏判定、自动隐藏细边、负坐标副屏、多任务栏、夹取、极小屏。
 - Rust tests：`pinned_anchor_*`、`pinned_clamp_*`、`taskbar_edge_*`、`bubble_safe_rect_*`、
-  `clamp_rect_*`、`expanded_panel_side_*`、`extras_target_*`（本机 `cargo test` 二进制因 DLL 入口问题跑不起，
-  只保证 `cargo check --tests` 通过；等价逻辑在 TS 单测里执行）。
+  `clamp_rect_*`、`expanded_panel_side_*`、`extras_target_*`、`island_size_*`（本机 `cargo test` 二进制因 DLL 入口问题跑不起，
+  只保证 `cargo check --tests` 通过；`island_size` 可用 `mt.exe` 注入清单后直接运行；等价逻辑在 TS 单测里执行）。
 
 ## 3. 未验证项
 
@@ -100,4 +100,22 @@ node scripts/geometry-invariant.mjs   # 跑 cargo test --lib geometry_invariant�
 - 点击 `invoke("island_geometry_selftest")`，表格展示 8 场景 × 通过/失败 × dx,dy，失败项标红，并显示总通过数；
 - 「复制 JSON」一键复制结果；有失败项时提示「请把这段发给我」。
 - 组件：`src/GeometrySelfCheck.tsx`；i18n：`geometrySelfCheck`（zh-CN / en）。
+
+### 5.6 用户拖拽尺寸持久化（2.0.10 / T-44 后）
+
+- 文件：`island-size.json`，schema `v2`，存**面板内容逻辑像素**（`panelWidth` / `panelHeight`），不是窗口外框。
+- 只有 `explicit=true` 才加载；旧 `v1`（`width`/`height` 外框尺寸）会被默认展开尺寸污染，因此写
+  `ISLAND_SIZE_IGNORE reason=legacy_v1` 后忽略，不迁移。
+- 窗口尺寸换算：`above` 为 `w = slotW + 8 + panelW`、`h = max(slotH, panelH)`；
+  `below` 为 `w = slotW + 8 + panelW`、`h = slotH + 8 + panelH`。
+- 程序性 `SetWindowPos` / `set_size` 前记 `EXPECTED_PHYS`；`Resized` 只在左键按住时置
+  `USER_RESIZE_INTENT`，两者不匹配才记为用户拖拽，避免展开动画/任务栏夹取回写污染。
+- 拖拽只更新内存并 350ms 静默防抖，由 `island-geometry` 线程投递主线程原子写；退出时同步 flush。
+- 不设 native `min_size`（避免 `tao` 二次 `set_inner_size` 破坏 T-44 单次落位）；低于边界只拒绝记账。
+- 「复位」保留用户尺寸；「复位尺寸」清空内存与磁盘、保留狗槽位置。
+- CSS：面板朝下时 `.island--panel-below .island__expanded` 用 `bottom:0; height:auto` 跟随原生窗口。
+
+验证补充：本机整包 `cargo test --lib` 仍受 `0xc0000139` 限制；可先
+`cargo test --lib --no-run`，再用 Windows SDK `mt.exe` 给测试 exe 注入 comctl32 v6 清单后直接运行，
+本次 `island_size` 7 个用例全部通过（见 2.0.10 提交说明）。
 

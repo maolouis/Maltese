@@ -8,10 +8,7 @@ import {
   type LocalChatConfig,
 } from "./localChat";
 import {
-  doubaoModelEfforts,
   doubaoModelLabel,
-  effortSupportHint,
-  effortSupportSummary,
   useDoubaoModelCatalog,
 } from "./petChatDoubaoModels";
 import { DoubaoModelPicker } from "./DoubaoModelPicker";
@@ -49,8 +46,6 @@ export function PetModelControls() {
   const models = catalog.catalog?.models ?? [];
   const effort = DOUBAO_EFFORTS.find((item) => item.value === config.doubaoEffort) ?? DOUBAO_EFFORTS[0];
   const modelLabel = doubaoModelLabel(models, config.doubaoModel);
-  const supported = doubaoModelEfforts(models, config.doubaoModel);
-  const effortHint = effortSupportHint(config.doubaoEffort, supported);
   const update = (patch: Partial<LocalChatConfig>) => {
     const next = { ...config, ...patch };
     setConfig(next);
@@ -70,7 +65,6 @@ export function PetModelControls() {
         <span className="pet-chat__model-chip-model">{modelLabel}</span>
         <span className="pet-chat__model-chip-effort">
           强度：{effort.label}
-          {effortHint ? "（跟随 CLI）" : ""}
         </span>
         <ChevronDown size={12} className="pet-chat__model-chip-arrow" />
       </button>
@@ -92,15 +86,10 @@ export function PetModelControls() {
               {DOUBAO_EFFORTS.map((item) => (
                 <option key={item.value || "auto"} value={item.value} title={item.hint}>
                   {item.label}
-                  {effortSupportHint(item.value, supported) ? "（自动跟随 CLI）" : ""}
                 </option>
               ))}
             </select>
           </label>
-          <p className="pet-chat__model-note">
-            {effortSupportSummary(supported) ||
-              "档位来自豆包 CLI（浅 / 中 / 深 / 很高 / 最大）；「跟随 CLI」不覆盖默认。改动立即保存，下一条消息生效。"}
-          </p>
         </div>
       )}
     </div>

@@ -18,8 +18,9 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -27,6 +28,22 @@ use std::{
     },
     thread,
     time::{Duration, Instant},
+};
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+
+#[cfg(windows)]
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+    },
 };
 
 /// ACP 协议版本（CLI 2.38.4 实测支持 1）。
@@ -42,8 +59,12 @@ pub struct AcpTimeouts {
     pub startup: Duration,
     /// 发出 prompt 后，一直没有正文（`agent_message_chunk`）的上限；thought 不解除首正文计时。
     pub first_event: Duration,
-    /// 已经开始输出后，两段内容之间允许的空窗。
-    pub idle: Duration,
+    /// 工具在途期间，连续没有事件的上限（不再套用 45s 首正文/空窗）。
+    pub tool_idle: Duration,
+    /// 已有正文、无工具在途，末字是句末标点后的软收口时限。
+    pub post_content_idle: Duration,
+    /// 已有正文、末字不是句末标点时的放宽软收口时限。
+    pub post_content_idle_open: Duration,
     /// 单轮总上限（从进程启动算）。
     pub total: Duration,
 }
@@ -53,7 +74,9 @@ impl Default for AcpTimeouts {
         Self {
             startup: Duration::from_secs(20),
             first_event: Duration::from_secs(45),
-            idle: Duration::from_secs(45),
+            tool_idle: Duration::from_secs(120),
+            post_content_idle: Duration::from_secs(15),
+            post_content_idle_open: Duration::from_secs(20),
             total: Duration::from_secs(240),
         }
     }
@@ -71,6 +94,7 @@ pub enum AcpErrorKind {
 #[derive(Clone, Debug)]
 pub struct AcpErrorInfo {
     pub code: i64,
+    pub raw: String,
     pub message: String,
     pub kind: AcpErrorKind,
 }
@@ -97,9 +121,35 @@ pub fn parse_acp_error(error: &Value) -> AcpErrorInfo {
         -32901 => AcpErrorKind::Busy,
         _ => AcpErrorKind::Protocol,
     };
+    let raw_lower = raw.to_ascii_lowercase();
+    if raw.contains("正在运行的 Doubao CLI 服务与本次请求的配置不一致")
+        || raw.contains("服务与本次请求的配置不一致")
+        || raw_lower.contains("service_unavailable")
+    {
+        return AcpErrorInfo {
+            code,
+            raw: raw.clone(),
+            message: format!(
+                "豆包 CLI 服务版本/配置不一致（{raw}）。请先退出所有豆包 CLI 进程（含后台 shim），再回聊天重试。"
+            ),
+            kind: AcpErrorKind::Protocol,
+        };
+    }
     let message = match kind {
         AcpErrorKind::Auth => {
-            format!("豆包 CLI 还没登录：{raw}。先在终端跑一次 `doubao login`，再回来聊天。")
+            // 2.0.9.1：先区分企业/团队账号与存储故障，否则前端会把所有 Auth 错误
+            // 都归成“未登录”，继续弹登录按钮形成死循环。
+            if raw.contains("企业账号") || raw.contains("团队账号") || raw_lower.contains("enterprise_required") {
+                format!(
+                    "豆包 CLI 需要企业/团队账号：{raw}。当前账号不是企业订阅；换企业账号（终端 doubao logout → doubao login），或改用 DSH / 本地模型。"
+                )
+            } else if raw.contains("安全存储") || raw.contains("无法访问登录数据") || raw_lower.contains("auth_unavailable") {
+                format!(
+                    "豆包 CLI 登录数据不可用：{raw}。检查登录数据目录权限，或改用 DSH / 本地模型。"
+                )
+            } else {
+                format!("豆包 CLI 还没登录：{raw}。先在终端跑一次 `doubao login`，再回来聊天。")
+            }
         }
         AcpErrorKind::NotFound => format!("豆包会话不存在或已被清理：{raw}"),
         AcpErrorKind::InvalidArguments => format!("豆包 CLI 不接受这次的参数：{raw}"),
@@ -108,9 +158,117 @@ pub fn parse_acp_error(error: &Value) -> AcpErrorInfo {
     };
     AcpErrorInfo {
         code,
+        raw,
         message,
         kind,
     }
+}
+
+/// `session/new` / `session/load` 返回的权限模式声明。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionModes {
+    pub current_mode_id: String,
+    pub available_mode_ids: Vec<String>,
+}
+
+impl SessionModes {
+    pub fn has(&self, mode: &str) -> bool {
+        self.available_mode_ids
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(mode))
+    }
+
+}
+
+/// 解析 ACP `modes`：`currentModeId` + `availableModes[].id`。
+///
+/// 2.38.4 不返回该字段；2.39.2 返回 `{ currentModeId, availableModes: [...] }`。
+/// 缺失时返回 `None`，由调用方按旧版 CLI 的受控默认处理，不靠版本号猜测。
+pub fn parse_session_modes(result: &Value) -> Option<SessionModes> {
+    let modes = result.get("modes")?;
+    if !modes.is_object() {
+        return None;
+    }
+    let current_mode_id = modes
+        .get("currentModeId")
+        .or_else(|| modes.get("currentMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut available_mode_ids = Vec::new();
+    if let Some(items) = modes.get("availableModes").and_then(Value::as_array) {
+        for item in items {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("modeId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !id.is_empty() {
+                available_mode_ids.push(id.to_string());
+            }
+        }
+    }
+    Some(SessionModes {
+        current_mode_id,
+        available_mode_ids,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionAction {
+    /// 当前已是 default，直接只读运行。
+    UseDefault,
+    /// available 含 default，但当前不是：调用 `session/set_mode` 切过去。
+    SetDefault,
+    /// 没有 default、只有 auto：老板已批准的显式条件回退。
+    UseAuto,
+    /// 当前/唯一安全选项是 bypass：立即杀进程，永久拒绝。
+    RejectBypass,
+    /// 没有任何可接受的模式。
+    RejectNoSafeMode,
+}
+
+/// 权限模式选择纯函数：default 优先；auto 仅在 default 完全不可用时兜底；
+/// `bypass_permissions` 永远不是候选。
+pub fn permission_action(modes: Option<&SessionModes>) -> PermissionAction {
+    let Some(modes) = modes else {
+        // 2.38.4 不返回 modes：沿用其受控默认（CLI 无 flag 时按 default 行为运行）。
+        return PermissionAction::UseDefault;
+    };
+    let current = modes.current_mode_id.to_ascii_lowercase();
+    if current == "bypass_permissions" || current == "bypass" {
+        return PermissionAction::RejectBypass;
+    }
+    if current == "default" {
+        return PermissionAction::UseDefault;
+    }
+    if modes.has("default") {
+        return PermissionAction::SetDefault;
+    }
+    if modes.has("auto") {
+        return PermissionAction::UseAuto;
+    }
+    PermissionAction::RejectNoSafeMode
+}
+
+/// `-32602` 只有同时带权限模式文案时才算「模式不可用」，其它参数错误不能误触发重启。
+pub fn mode_unavailable(error: &AcpErrorInfo) -> bool {
+    if error.code != -32602 {
+        return false;
+    }
+    let lower = error.raw.to_ascii_lowercase();
+    error.raw.contains("所选权限模式不可用")
+        || error.raw.contains("权限模式不可用")
+        || error.raw.contains("未知权限模式")
+        || lower.contains("permission mode")
+        || lower.contains("unknown mode")
+}
+
+/// `session/set_mode` 的 `-32601`（方法不存在）或 `-32602`（模式不可用）可单次重启。
+pub fn set_mode_retryable(error: &AcpErrorInfo) -> bool {
+    matches!(error.code, -32601 | -32602)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,6 +288,7 @@ pub struct ConfigOption {
 pub struct SessionInfo {
     pub session_id: String,
     pub config: Vec<ConfigOption>,
+    pub modes: Option<SessionModes>,
 }
 
 /// `doubao model list --json` 给出的单个模型能力（由 `doubao_model_catalog` 解析）。
@@ -381,7 +540,11 @@ pub fn parse_session_info(
         .or_else(|| fallback_id.map(str::to_string))
         .ok_or_else(|| "豆包 CLI 没有返回 sessionId，无法继续对话。".to_string())?;
     let config = parse_config_options(result);
-    Ok(SessionInfo { session_id, config })
+    Ok(SessionInfo {
+        session_id,
+        config,
+        modes: parse_session_modes(result),
+    })
 }
 
 /// 解析 `configOptions` 数组（session/new、session/load 与 set_config_option
@@ -423,16 +586,18 @@ fn parse_config_options(result: &Value) -> Vec<ConfigOption> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptTimeout {
-    /// 发出 prompt 后一直没有正文（45s 首正文分支）。
+    /// 未收到正文且无工具在途，45s 首正文分支。
     FirstEvent,
-    /// 已经开始输出，但两段内容之间空窗太久。
-    Idle,
+    /// 工具在途期间，连续 120s 没有事件。
+    ToolIdle,
+    /// 已有正文、无工具在途，尾部静默达到软收口时限：正常返回正文，不报错。
+    SoftDone,
     /// 单轮总时长超过上限。
     Total,
 }
 
-/// 单轮 prompt 的超时状态机。放进纯模块是为了能直接测「45 秒首正文分支」，
-/// 不必启动真实 CLI 等 45 秒。
+/// 单轮 prompt 的原生状态机：区分首正文、工具在途与已有正文后的软收口。
+/// 放进纯模块是为了能直接测三段超时，不必启动真实 CLI 等几十秒。
 #[derive(Clone, Debug)]
 pub struct PromptWatch {
     pub started: Instant,
@@ -440,6 +605,8 @@ pub struct PromptWatch {
     pub last_activity: Instant,
     pub saw_content: bool,
     pub timeouts: AcpTimeouts,
+    active_tools: HashSet<String>,
+    last_content_char: Option<char>,
 }
 
 impl PromptWatch {
@@ -451,15 +618,20 @@ impl PromptWatch {
             last_activity: now,
             saw_content: false,
             timeouts,
+            active_tools: HashSet::new(),
+            last_content_char: None,
         }
     }
 
     /// 真正发出 `session/prompt` 时调用：首正文时限从这一刻开始，不是从进程启动算。
     pub fn begin_prompt(&mut self) {
         let now = Instant::now();
+        self.started = now;
         self.prompt_started = now;
         self.last_activity = now;
         self.saw_content = false;
+        self.active_tools.clear();
+        self.last_content_char = None;
     }
 
     /// 收到任何 `session/update` 都刷新空窗时钟；首正文之前不解除首正文分支。
@@ -467,31 +639,70 @@ impl PromptWatch {
         self.last_activity = Instant::now();
     }
 
-    /// 收到第一段正文后，首正文分支永久关闭，只保留空窗与总时长。
-    pub fn mark_content(&mut self) {
+    /// 收到第一段正文后，首正文分支永久关闭，只保留工具态/软收口/总时长。
+    pub fn mark_content(&mut self, text: &str) {
         self.saw_content = true;
         self.last_activity = Instant::now();
+        if let Some(ch) = text.chars().last() {
+            self.last_content_char = Some(ch);
+        }
+    }
+
+    pub fn note_tool_started(&mut self, tool_call_id: &str) {
+        if !tool_call_id.is_empty() {
+            self.active_tools.insert(tool_call_id.to_string());
+        }
+        self.last_activity = Instant::now();
+    }
+
+    pub fn note_tool_finished(&mut self, tool_call_id: &str) {
+        if !tool_call_id.is_empty() {
+            self.active_tools.remove(tool_call_id);
+        }
+        self.last_activity = Instant::now();
+    }
+
+    pub fn tool_in_flight(&self) -> bool {
+        !self.active_tools.is_empty()
+    }
+
+    fn soft_done_idle(&self) -> Duration {
+        let ended = self
+            .last_content_char
+            .map(|ch| matches!(ch, '.' | '。' | '!' | '！' | '?' | '？'))
+            .unwrap_or(false);
+        if ended {
+            self.timeouts.post_content_idle
+        } else {
+            self.timeouts.post_content_idle_open
+        }
     }
 
     pub fn check(&self, now: Instant) -> Option<PromptTimeout> {
         if now.saturating_duration_since(self.started) >= self.timeouts.total {
             return Some(PromptTimeout::Total);
         }
-        if !self.saw_content
-            && now.saturating_duration_since(self.prompt_started) >= self.timeouts.first_event
-        {
-            return Some(PromptTimeout::FirstEvent);
+        if self.tool_in_flight() {
+            if now.saturating_duration_since(self.last_activity) >= self.timeouts.tool_idle {
+                return Some(PromptTimeout::ToolIdle);
+            }
+            // 工具在途时不走首正文/软收口分支，避免 45s 误杀长工具。
+            return None;
         }
-        if self.saw_content
-            && now.saturating_duration_since(self.last_activity) >= self.timeouts.idle
-        {
-            return Some(PromptTimeout::Idle);
+        if !self.saw_content {
+            if now.saturating_duration_since(self.prompt_started) >= self.timeouts.first_event {
+                return Some(PromptTimeout::FirstEvent);
+            }
+            return None;
+        }
+        if now.saturating_duration_since(self.last_activity) >= self.soft_done_idle() {
+            return Some(PromptTimeout::SoftDone);
         }
         None
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCallInfo {
     pub tool_call_id: String,
     pub title: String,
@@ -613,7 +824,9 @@ pub enum TurnEffect {
     /// 本轮思维片段：只刷新活动时钟，不进正文。
     Thought,
     /// 本轮 `pending` / `in_progress` 的工具调用：调用方提示后必须取消。
-    ToolCall(String),
+    ToolCall(ToolCallInfo),
+    /// 只看到 completed / failed 后置回执（无前置 pending）：轻量收尾，不置安全拒绝。
+    ToolFinished(ToolCallInfo),
 }
 
 /// 单轮 prompt 的事件闸门。
@@ -629,6 +842,8 @@ pub struct AcpTurn {
     denials: Vec<String>,
     security_denied: bool,
     accepting: bool,
+    known_tools: HashSet<String>,
+    denied_kind: String,
 }
 
 impl AcpTurn {
@@ -639,6 +854,8 @@ impl AcpTurn {
         self.denials.clear();
         self.security_denied = false;
         self.accepting = true;
+        self.known_tools.clear();
+        self.denied_kind.clear();
     }
 
     /// 是否已经进入本轮（`session/load` 回放阶段为 `false`）。
@@ -656,6 +873,14 @@ impl AcpTurn {
 
     pub fn has_denials(&self) -> bool {
         !self.denials.is_empty()
+    }
+
+    /// edit / execute / delete 是高副作用工具：不等待 cancel 宽限，立即杀进程树。
+    pub fn immediate_denial(&self) -> bool {
+        matches!(
+            self.denied_kind.to_ascii_lowercase().as_str(),
+            "edit" | "execute" | "delete"
+        )
     }
 
     pub fn apply_update(&mut self, update: &AcpUpdate) -> TurnEffect {
@@ -683,14 +908,28 @@ impl AcpTurn {
                 }
                 let summary = tool.summary();
                 self.tool_notes.push(summary.clone());
+                if !tool.tool_call_id.is_empty() {
+                    self.known_tools.insert(tool.tool_call_id.clone());
+                }
+                self.denied_kind = tool.kind.clone();
                 self.security_denied = true;
-                TurnEffect::ToolCall(summary)
+                TurnEffect::ToolCall(tool.clone())
             }
             AcpUpdate::ToolUpdate(tool) => {
                 if tool.status == "failed" && tool.title.to_ascii_lowercase().contains("permission")
                 {
                     // 只补错误详情，不再额外推送：前端提示已经由 tool_call 分支给过。
                     self.denials.push(tool.summary());
+                    return TurnEffect::Ignored;
+                }
+                // completed / failed 只有在本轮从未见过对应 pending 时，才是“迟到的
+                // 后置回执”：给前端一个轻量收尾 phase，绝不算安全违规。
+                let is_finished = matches!(tool.status.as_str(), "completed" | "failed");
+                if is_finished && !self.security_denied {
+                    if !tool.tool_call_id.is_empty() {
+                        self.known_tools.remove(&tool.tool_call_id);
+                    }
+                    return TurnEffect::ToolFinished(tool.clone());
                 }
                 TurnEffect::Ignored
             }
@@ -710,6 +949,7 @@ impl AcpTurn {
         } else {
             format!("{title}（{kind}）")
         });
+        self.denied_kind = kind.to_string();
         self.security_denied = true;
     }
 
@@ -746,27 +986,74 @@ pub enum RecvResult {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionMode {
+    Default,
+    Auto,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// 只允许两个启动 flag；bypass_permissions / -y 在类型层面就不存在入口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionStartup {
+    Default,
+    Auto,
+}
+
+impl PermissionStartup {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[cfg(windows)]
+struct JobHandle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// ACP stdio 客户端：一个子进程 + 一个读线程；写是同步的（每条消息一行 JSON）。
 pub struct AcpClient {
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
     stderr: Arc<Mutex<String>>,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
     _reader: thread::JoinHandle<()>,
     _stderr: thread::JoinHandle<()>,
 }
 
 impl AcpClient {
-    /// 启动 `<doubao> acp serve -C <workspace> --permission-mode default`。
-    pub fn spawn(cli: &Path, workspace: &Path) -> Result<Self, String> {
+    /// 启动 `<doubao> acp serve -C <workspace>`。
+    /// `startup=None` 是权限模式发现阶段；只有单次条件回退才传 default/auto。
+    pub fn spawn(
+        cli: &Path,
+        workspace: &Path,
+        startup: Option<PermissionStartup>,
+    ) -> Result<Self, String> {
         let mut command = Command::new(cli);
-        command
-            .arg("acp")
-            .arg("serve")
-            .arg("-C")
-            .arg(workspace)
-            .arg("--permission-mode")
-            .arg("default");
+        command.arg("acp").arg("serve").arg("-C").arg(workspace);
+        if let Some(mode) = startup {
+            command.arg("--permission-mode").arg(mode.flag());
+        }
         Self::spawn_command(command, workspace)
     }
 
@@ -786,6 +1073,8 @@ impl AcpClient {
         let mut child = command
             .spawn()
             .map_err(|error| format!("无法启动豆包 CLI ACP 服务（{program}）：{error}"))?;
+        #[cfg(windows)]
+        let job = attach_kill_on_close_job(&child);
         let stdout = child
             .stdout
             .take()
@@ -852,6 +1141,8 @@ impl AcpClient {
             stdin: Some(stdin),
             rx,
             stderr: stderr_text,
+            #[cfg(windows)]
+            job,
             _reader: reader,
             _stderr: stderr_reader,
         })
@@ -901,27 +1192,85 @@ impl AcpClient {
         }
     }
 
+    /// 内核级强杀整个 Job：即使子进程已经脱离父进程，也能被一起收掉。
+    pub fn terminate_job(&self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.as_ref() {
+            unsafe {
+                let _ = TerminateJobObject(job.0, 1);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn job_attached(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// 关闭 stdin，让 CLI 有机会正常退出（会话在不被 kill 的情况下也会持久化）。
     pub fn close_stdin(&mut self) {
         self.stdin.take();
     }
 }
 
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child) -> Option<JobHandle> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::HANDLE;
+
+    unsafe {
+        let job = match CreateJobObjectW(None, PCWSTR::null()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("DOUBAO_ACP_JOB_WARN stage=create error={error:?}");
+                return None;
+            }
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(error) = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) {
+            eprintln!("DOUBAO_ACP_JOB_WARN stage=limit error={error:?}");
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let process = HANDLE(child.as_raw_handle() as *mut core::ffi::c_void);
+        if let Err(error) = AssignProcessToJobObject(job, process) {
+            eprintln!(
+                "DOUBAO_ACP_JOB_WARN stage=assign pid={} error={error:?}; fallback=taskkill",
+                child.id()
+            );
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(JobHandle(job))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NotificationOutcome {
+    /// 这条 `session/update` 属于本轮（调用方可以刷新空窗时钟）。
+    pub active: bool,
+    pub tool_started: Option<String>,
+    pub tool_finished: Option<String>,
+}
+
 /// 处理一条服务端通知：`session/update` 交给 `AcpTurn` 判定，`session/request_permission`
 /// 一律拒绝，其它反向请求统一回 `-32601`（客户端能力声明为不支持 fs/terminal）。
-///
-/// 返回 `true` 表示这条 `session/update` 属于本轮（调用方可以刷新空窗时钟）；
-/// 历史回放阶段返回 `false`，一个字都不接收。
 pub fn handle_notification(
     turn: &mut AcpTurn,
     client: &mut AcpClient,
     session_id: Option<&str>,
     message: &Value,
     emit: &mut dyn FnMut(&str, &str),
-) -> Result<bool, String> {
+) -> Result<NotificationOutcome, String> {
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // 响应消息不属于通知，调用方按 id 自己处理。
-        return Ok(false);
+        return Ok(NotificationOutcome::default());
     };
     if method == "session/request_permission" {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -939,29 +1288,38 @@ pub fn handle_notification(
                 let _ = client.notify("session/cancel", json!({ "sessionId": session }));
             }
         }
-        return Ok(false);
+        return Ok(NotificationOutcome::default());
     }
     if method == "session/update" {
         if !turn.accepting() {
             // `session/load` 的历史回放：正文、工具调用、拒绝回执全部丢弃。
-            return Ok(false);
+            return Ok(NotificationOutcome::default());
         }
         let update = message
             .get("params")
             .and_then(|params| params.get("update"))
             .cloned()
             .unwrap_or(Value::Null);
+        let mut outcome = NotificationOutcome {
+            active: true,
+            ..NotificationOutcome::default()
+        };
         match turn.apply_update(&parse_update(&update)) {
             TurnEffect::Delta(text) => emit("delta", &text),
-            TurnEffect::ToolCall(summary) => {
-                emit("tool", &summary);
+            TurnEffect::ToolCall(tool) => {
+                emit("tool", &tool.summary());
+                outcome.tool_started = Some(tool.tool_call_id);
                 if let Some(session) = session_id {
                     let _ = client.notify("session/cancel", json!({ "sessionId": session }));
                 }
             }
+            TurnEffect::ToolFinished(tool) => {
+                emit("phase", &format!("{} 已返回，正在整理回复。", tool.summary()));
+                outcome.tool_finished = Some(tool.tool_call_id);
+            }
             TurnEffect::Thought | TurnEffect::Ignored => {}
         }
-        return Ok(true);
+        return Ok(outcome);
     }
     if let Some(id) = message.get("id").cloned() {
         let _ = client.send(&json!({
@@ -970,15 +1328,51 @@ pub fn handle_notification(
             "error": { "code": -32601, "message": "Maltese 不提供文件/终端类客户端能力。" }
         }));
     }
-    Ok(false)
+    Ok(NotificationOutcome::default())
 }
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
         self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(windows)]
+        let had_job = self.job.take().is_some();
+        #[cfg(not(windows))]
+        let had_job = false;
+        // Job 已关闭且子进程已正常退出时不再拉起 taskkill，避免 GUI 下多余的黑窗/进程。
+        if had_job && matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = self.child.id();
+        taskkill_tree(&mut self.child, pid);
     }
+}
+
+/// Drop 兜底：即使 Job 分配失败，也按 PID 杀整棵进程树。
+fn taskkill_tree(child: &mut Child, pid: u32) {
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let taskkill = system_root.join("System32").join("taskkill.exe");
+        let program = if taskkill.is_file() {
+            taskkill
+        } else {
+            PathBuf::from("taskkill.exe")
+        };
+        let mut command = Command::new(program);
+        command
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：Release GUI 构建下避免每轮聊天结束闪现控制台黑窗。
+        command.creation_flags(0x0800_0000);
+        let _ = command.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -986,14 +1380,288 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn prompt_watch_fires_first_event_branch_before_any_content() {
-        let watch = PromptWatch::new(AcpTimeouts {
+    fn prompt_timeouts() -> AcpTimeouts {
+        AcpTimeouts {
             startup: Duration::from_secs(10),
             first_event: Duration::from_secs(45),
-            idle: Duration::from_secs(45),
+            tool_idle: Duration::from_secs(120),
+            post_content_idle: Duration::from_secs(15),
+            post_content_idle_open: Duration::from_secs(20),
             total: Duration::from_secs(240),
-        });
+        }
+    }
+
+    fn error_info(code: i64, raw: &str) -> AcpErrorInfo {
+        AcpErrorInfo {
+            code,
+            raw: raw.to_string(),
+            message: raw.to_string(),
+            kind: AcpErrorKind::Protocol,
+        }
+    }
+
+    #[test]
+    fn parse_session_modes_2392_reads_current_and_available() {
+        let modes = parse_session_modes(&json!({
+            "sessionId": "s1",
+            "modes": {
+                "currentModeId": "auto",
+                "availableModes": [
+                    { "id": "default", "name": "Default" },
+                    { "id": "auto", "name": "Auto" }
+                ]
+            }
+        }))
+        .expect("2.39.2 必须解析 modes");
+        assert_eq!(modes.current_mode_id, "auto");
+        assert!(modes.has("default"));
+        assert!(modes.has("auto"));
+        assert_eq!(permission_action(Some(&modes)), PermissionAction::SetDefault);
+    }
+
+    #[test]
+    fn parse_session_modes_legacy_and_missing_are_none() {
+        assert!(parse_session_modes(&json!({ "sessionId": "s1" })).is_none());
+        assert!(parse_session_modes(&json!({ "sessionId": "s1", "modes": null })).is_none());
+        assert_eq!(permission_action(None), PermissionAction::UseDefault);
+    }
+
+    #[test]
+    fn permission_action_prefers_default_then_auto_never_bypass() {
+        let only_auto = SessionModes {
+            current_mode_id: "auto".into(),
+            available_mode_ids: vec!["auto".into()],
+        };
+        assert_eq!(permission_action(Some(&only_auto)), PermissionAction::UseAuto);
+
+        let already_default = SessionModes {
+            current_mode_id: "default".into(),
+            available_mode_ids: vec!["default".into(), "bypass_permissions".into()],
+        };
+        assert_eq!(
+            permission_action(Some(&already_default)),
+            PermissionAction::UseDefault
+        );
+
+        let current_bypass = SessionModes {
+            current_mode_id: "bypass_permissions".into(),
+            available_mode_ids: vec!["bypass_permissions".into()],
+        };
+        assert_eq!(
+            permission_action(Some(&current_bypass)),
+            PermissionAction::RejectBypass
+        );
+
+        let only_bypass = SessionModes {
+            current_mode_id: "auto".into(),
+            available_mode_ids: vec!["bypass_permissions".into()],
+        };
+        assert_eq!(
+            permission_action(Some(&only_bypass)),
+            PermissionAction::RejectNoSafeMode
+        );
+    }
+
+    #[test]
+    fn mode_unavailable_needs_32602_and_permission_text() {
+        assert!(mode_unavailable(&error_info(-32602, "所选权限模式不可用：unknown mode")));
+        assert!(mode_unavailable(&error_info(-32602, "permission mode is unknown")));
+        assert!(!mode_unavailable(&error_info(-32602, "缺少 cwd 参数")));
+        assert!(!mode_unavailable(&error_info(-32601, "permission mode not found")));
+        assert!(set_mode_retryable(&error_info(-32601, "method not found")));
+        assert!(set_mode_retryable(&error_info(-32602, "unknown mode")));
+        assert!(!set_mode_retryable(&error_info(-32000, "auth")));
+    }
+
+    #[test]
+    fn startup_flags_only_allow_default_or_auto() {
+        assert_eq!(PermissionStartup::Default.flag(), "default");
+        assert_eq!(PermissionStartup::Auto.flag(), "auto");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_object_drop_kills_parent_and_grandchild() {
+        use std::fs;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn process_alive(pid: u32) -> bool {
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output()
+                .ok();
+            output
+                .map(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")))
+                .unwrap_or(false)
+        }
+
+        fn wait_dead(pid: u32, within: Duration) -> bool {
+            let until = Instant::now() + within;
+            while Instant::now() < until {
+                if !process_alive(pid) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            !process_alive(pid)
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "maltese-job-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&root);
+        let pid_file = root.join("grandchild.pid");
+        let script = root.join("spawn-grandchild.ps1");
+        fs::write(
+            &script,
+            format!(
+                "Start-Sleep -Milliseconds 800\r\n\
+                 $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru\r\n\
+                 Set-Content -LiteralPath '{}' -Value $p.Id\r\n\
+                 Start-Sleep -Seconds 60\r\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write test script");
+
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script.to_str().unwrap(),
+        ]);
+        let mut client = AcpClient::spawn_command(command, &root).expect("spawn job test process");
+        let parent_pid = client.pid();
+        if !client.job_attached() {
+            eprintln!("DOUBAO_ACP_JOB_WARN test=skip reason=assign_failed_outside_nested_job");
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && !pid_file.exists() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        assert!(process_alive(parent_pid), "父进程应在 Drop 前存活");
+        assert!(process_alive(grandchild_pid), "孙进程应在 Drop 前存活");
+
+        drop(client);
+
+        assert!(
+            wait_dead(parent_pid, Duration::from_secs(8)),
+            "CloseHandle/Job Object 后父进程必须退出"
+        );
+        assert!(
+            wait_dead(grandchild_pid, Duration::from_secs(8)),
+            "CloseHandle/Job Object 后孙进程必须退出，不能只杀父进程"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_acp_server_reports_session_modes_over_stdio() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "maltese-fake-acp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&root);
+        let script = root.join("fake-acp.ps1");
+        fs::write(
+            &script,
+            r#"while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line -match '"id"\s*:\s*(\d+)') { $rid = $Matches[1] }
+  if ($line -match '"method"\s*:\s*"initialize"') {
+    Write-Output ('{"jsonrpc":"2.0","id":' + $rid + ',"result":{"protocolVersion":1,"modes":{"currentModeId":"auto","availableModes":[{"id":"auto"}]}}}')
+  } elseif ($line -match '"method"\s*:\s*"session/new"') {
+    Write-Output ('{"jsonrpc":"2.0","id":' + $rid + ',"result":{"sessionId":"fake-session","modes":{"currentModeId":"auto","availableModes":[{"id":"auto"}]},"configOptions":[]}}')
+  } else {
+    Write-Output ('{"jsonrpc":"2.0","id":' + $rid + ',"error":{"code":-32601,"message":"fake server: unsupported"}}')
+  }
+}
+"#,
+        )
+        .expect("write fake ACP server");
+
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script.to_str().unwrap(),
+        ]);
+        let mut client = AcpClient::spawn_command(command, &root).expect("spawn fake ACP server");
+
+        let init_id = 91;
+        client
+            .send_request(init_id, "initialize", json!({ "protocolVersion": 1 }))
+            .expect("send initialize");
+        let init = recv_response(&mut client, init_id);
+        let modes = parse_session_modes(&init["result"]).expect("fake initialize modes");
+        assert_eq!(modes.current_mode_id, "auto");
+        assert_eq!(modes.available_mode_ids, vec!["auto".to_string()]);
+        assert_eq!(permission_action(Some(&modes)), PermissionAction::UseAuto);
+
+        let new_id = 92;
+        client
+            .send_request(
+                new_id,
+                "session/new",
+                json!({ "cwd": root, "mcpServers": [] }),
+            )
+            .expect("send session/new");
+        let new = recv_response(&mut client, new_id);
+        assert_eq!(new["result"]["sessionId"], "fake-session");
+        let modes = parse_session_modes(&new["result"]).expect("fake session modes");
+        assert_eq!(permission_action(Some(&modes)), PermissionAction::UseAuto);
+
+        drop(client);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn recv_response(client: &mut AcpClient, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match client.recv(Duration::from_millis(50)) {
+                RecvResult::Message(value)
+                    if value.get("id").and_then(Value::as_u64) == Some(id) =>
+                {
+                    return value;
+                }
+                RecvResult::Closed => panic!("fake ACP server 提前关闭"),
+                RecvResult::Timeout if Instant::now() >= deadline => {
+                    panic!("fake ACP server 未在 5 秒内返回 id={id}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+
+    #[test]
+    fn prompt_watch_fires_first_event_branch_before_any_content() {
+        let watch = PromptWatch::new(prompt_timeouts());
         assert_eq!(
             watch.check(watch.prompt_started + Duration::from_secs(44)),
             None
@@ -1005,23 +1673,19 @@ mod tests {
     }
 
     #[test]
-    fn prompt_watch_switches_to_idle_after_content_and_never_fires_first_event_again() {
-        let mut watch = PromptWatch::new(AcpTimeouts {
-            startup: Duration::from_secs(10),
-            first_event: Duration::from_secs(45),
-            idle: Duration::from_secs(45),
-            total: Duration::from_secs(240),
-        });
-        watch.mark_content();
+    fn prompt_watch_switch_to_soft_done_after_content_never_fires_first_event_again() {
+        let mut watch = PromptWatch::new(prompt_timeouts());
+        watch.mark_content("已经开始输出。");
         let content_at = watch.last_activity;
         assert_eq!(
-            watch.check(content_at + Duration::from_secs(44)),
+            watch.check(content_at + Duration::from_secs(14)),
             None,
             "已经开始输出后，首正文 45s 分支必须关闭"
         );
         assert_eq!(
-            watch.check(content_at + Duration::from_secs(45)),
-            Some(PromptTimeout::Idle)
+            watch.check(content_at + Duration::from_secs(15)),
+            Some(PromptTimeout::SoftDone),
+            "句末标点后 15s 软收口，返回正文而不是报错"
         );
         assert_eq!(
             watch.check(content_at + Duration::from_secs(250)),
@@ -1030,18 +1694,45 @@ mod tests {
     }
 
     #[test]
+    fn post_content_idle_relaxes_to_20s_when_last_char_is_not_terminal() {
+        let mut watch = PromptWatch::new(prompt_timeouts());
+        watch.mark_content("话还没说完");
+        let content_at = watch.last_activity;
+        assert_eq!(watch.check(content_at + Duration::from_secs(15)), None);
+        assert_eq!(
+            watch.check(content_at + Duration::from_secs(20)),
+            Some(PromptTimeout::SoftDone)
+        );
+    }
+
+    #[test]
+    fn tool_in_flight_suppresses_first_event_until_120s() {
+        let mut watch = PromptWatch::new(prompt_timeouts());
+        watch.begin_prompt();
+        watch.note_tool_started("t1");
+        let tool_at = watch.last_activity;
+        assert_eq!(
+            watch.check(tool_at + Duration::from_secs(60)),
+            None,
+            "工具在途时 45s 首正文/空窗不能误杀"
+        );
+        assert_eq!(
+            watch.check(tool_at + Duration::from_secs(120)),
+            Some(PromptTimeout::ToolIdle)
+        );
+        watch.note_tool_finished("t1");
+        assert!(!watch.tool_in_flight());
+    }
+
+    #[test]
     fn begin_prompt_resets_first_event_clock_and_content_flag() {
-        let mut watch = PromptWatch::new(AcpTimeouts {
-            startup: Duration::from_secs(10),
-            first_event: Duration::from_secs(45),
-            idle: Duration::from_secs(45),
-            total: Duration::from_secs(240),
-        });
-        watch.mark_content();
+        let mut watch = PromptWatch::new(prompt_timeouts());
+        watch.mark_content("上一轮。");
         let old_prompt = watch.prompt_started;
         watch.begin_prompt();
         assert!(!watch.saw_content, "新一轮 prompt 必须重新等首正文");
         assert!(watch.prompt_started >= old_prompt);
+        assert!(!watch.tool_in_flight());
     }
 
     fn glm() -> ModelCapability {
@@ -1373,6 +2064,26 @@ mod tests {
         let error = parse_acp_error(&json!({ "code": -32000, "message": "login required" }));
         assert_eq!(error.kind, AcpErrorKind::Auth);
         assert!(error.message.contains("doubao login"));
+        assert!(error.message.contains("还没登录"));
+    }
+
+    #[test]
+    fn acp_auth_error_distinguishes_enterprise_and_storage() {
+        let enterprise = parse_acp_error(&json!({
+            "code": -32000,
+            "message": "enterprise_required: 豆包 CLI 需要企业账号，请使用企业账号登录后重试。"
+        }));
+        assert_eq!(enterprise.kind, AcpErrorKind::Auth);
+        assert!(enterprise.message.contains("企业/团队账号"));
+        assert!(!enterprise.message.contains("还没登录"));
+
+        let storage = parse_acp_error(&json!({
+            "code": -32000,
+            "message": "auth_unavailable: 安全存储无法访问登录数据"
+        }));
+        assert_eq!(storage.kind, AcpErrorKind::Auth);
+        assert!(storage.message.contains("登录数据不可用"));
+        assert!(!storage.message.contains("还没登录"));
     }
 
     fn chunk(text: &str) -> AcpUpdate {
@@ -1436,22 +2147,41 @@ mod tests {
         );
     }
 
+    fn finished_update(kind: &str, tool_id: &str, title: &str, status: &str) -> AcpUpdate {
+        AcpUpdate::ToolUpdate(ToolCallInfo {
+            tool_call_id: tool_id.to_string(),
+            title: title.to_string(),
+            kind: kind.to_string(),
+            status: status.to_string(),
+            locations: Vec::new(),
+        })
+    }
+
     #[test]
     fn only_pending_or_in_progress_tool_calls_count_for_this_turn() {
         let mut turn = AcpTurn::default();
-        for status in ["failed", "completed", "cancelled"] {
+        for status in ["failed", "completed"] {
             turn.begin_prompt();
-            assert_eq!(
-                turn.apply_update(&tool_update("read", "old", "Read", status)),
-                TurnEffect::Ignored,
-                "已结束的工具调用（{status}）属于历史或迟到回执"
+            assert!(
+                matches!(
+                    turn.apply_update(&finished_update("read", "old", "Read", status)),
+                    TurnEffect::ToolFinished(_)
+                ),
+                "只有 completed / failed 后置回执（{status}）属轻量收尾"
             );
             assert!(!turn.security_denied());
         }
+        turn.begin_prompt();
+        assert_eq!(
+            turn.apply_update(&finished_update("read", "old", "Read", "cancelled")),
+            TurnEffect::Ignored,
+            "cancelled 是历史/迟到回执"
+        );
+        assert!(!turn.security_denied());
 
         turn.begin_prompt();
         match turn.apply_update(&tool_update("read", "t1", "Read", "pending")) {
-            TurnEffect::ToolCall(summary) => assert!(summary.contains("Read")),
+            TurnEffect::ToolCall(tool) => assert!(tool.summary().contains("Read")),
             other => panic!("pending tool_call 必须算本轮：{other:?}"),
         }
         assert!(turn.security_denied());
@@ -1467,6 +2197,19 @@ mod tests {
             TurnEffect::ToolCall(_)
         ));
         assert!(turn.security_denied());
+    }
+
+    #[test]
+    fn dangerous_tool_kinds_are_marked_for_zero_grace_kill() {
+        let mut turn = AcpTurn::default();
+        for kind in ["edit", "execute", "delete"] {
+            turn.begin_prompt();
+            turn.apply_update(&tool_update(kind, "t1", "Tool", "pending"));
+            assert!(turn.immediate_denial(), "{kind} 必须 0ms 强杀");
+        }
+        turn.begin_prompt();
+        turn.apply_update(&tool_update("read", "t1", "Read", "pending"));
+        assert!(!turn.immediate_denial(), "只读工具保留 200ms cancel 宽限");
     }
 
     #[test]

@@ -1179,6 +1179,13 @@
   padding-right: 2px;
 }
 
+/* 独立插件窗和主面板 Tab 已经各有一根页面级滚动条；小结/历史区块再做内层滚动
+ * 会出现双滚动条。在这两种宿主里把区块展开，交给外层唯一滚动条统一滚动。 */
+:is(.plugin-window, .plugin-tab-page) .video-automation .video-section__body {
+  max-height: none;
+  overflow-y: visible;
+}
+
 .island__expanded .video-section__head {
   background: rgba(255, 255, 255, 0.08);
 }

@@ -69,9 +69,6 @@ export function TuckGifControl() {
         <span>
           {tuckPath ? "自定义 GIF" : `跟随当前形象（${PET_CHARACTER_LABELS[character]}）`}
         </span>
-        <small className="tuck-gif__hint">
-          自动趴下/缩边/手动睡觉都用这张。
-        </small>
       </div>
       <div className="tuck-gif__actions">
         <button type="button" disabled={busy} onClick={() => inputRef.current?.click()}>

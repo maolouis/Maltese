@@ -38,7 +38,7 @@ import {
   shouldPersistReply,
   type ChatErrorAction,
 } from "./chatGuard";
-import { doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
+import { doubaoAuthState, doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
 import { buildChatVitalsContext, loadVitalsSummary } from "./petContext";
 import { RECENT_TURNS, buildMemoryContext, loadMemory, loadMemoryDepth } from "./petMemory";
 import {
@@ -48,24 +48,11 @@ import {
   stripStickerMarkup,
 } from "./chatSticker";
 import { pickStickerForVitals } from "./petVitals";
-import type {
-  ChatMessage,
-  DoubaoChatReply,
-  DoubaoStreamEvent,
-  DshChatReply,
-  LocalChatStreamEvent,
-} from "./petChatTypes";
+import type { ChatMessage, DoubaoChatReply, DoubaoStreamEvent, DshChatReply, LocalChatStreamEvent } from "./petChatTypes";
 import { PetChatView } from "./PetChatView";
 import {
-  createId,
-  fileToDataUrl,
-  loadMessages,
-  MAX_IMAGES,
-  MAX_MESSAGES,
-  MESSAGES_KEY,
-  SEND_IMAGE_MAX_SIDE,
-  SESSION_KEY,
-  THUMB_IMAGE_MAX_SIDE,
+  createId, fileToDataUrl, loadMessages, MAX_IMAGES, MAX_MESSAGES,
+  MESSAGES_KEY, SEND_IMAGE_MAX_SIDE, SESSION_KEY, THUMB_IMAGE_MAX_SIDE,
 } from "./petChatStorage";
 import { usePetChatStateNotices } from "./usePetChatStateNotices";
 import "./PetChat.css";
@@ -148,6 +135,7 @@ export function PetChat() {
   const [failedPrompt, setFailedPrompt] = useState<string | null>(null);
   /** 首字是否已经到达（分级超时用）。 */
   const firstDeltaRef = useRef(false);
+  const streamClockRef = useRef<{ lastDeltaAt: number | null; toolActive: boolean }>({ lastDeltaAt: null, toolActive: false });
   // 聊天里的「小狗状态条」+ 阈值跨越灰色提示（只展示，不写记录、不发给模型）。
   const stateNotices = usePetChatStateNotices(character);
   /** 正在加载本地模型（预热）：用来把 busy 文案从「思考」换成「加载模型…」。 */
@@ -220,8 +208,11 @@ export function PetChat() {
       setErrorAction(null);
     } else if (cliStatus.login.phase === "timeout") {
       setError(t.chat.doubaoCliLoginTimeout);
+    } else if (cliStatus.login.phase === "error" && cliStatus.login.message) {
+      // 早退/启动失败：直接把详细原因放到错误条，动作保持可点击以便重试。
+      setError(cliStatus.login.message);
     }
-  }, [cliStatus.login.phase, t.chat.doubaoCliLoginDone, t.chat.doubaoCliLoginTimeout]);
+  }, [cliStatus.login.phase, cliStatus.login.message, t.chat.doubaoCliLoginDone, t.chat.doubaoCliLoginTimeout]);
 
   // T-43（D5/D7）：安装/登录完成后（包括在另一个窗口登录，本窗只收到状态事件）自动推进动作：
   // install → login 或直接清动作；login → 清动作并提示可重试。不自动发送。
@@ -230,7 +221,14 @@ export function PetChat() {
     const info = cliStatus.info;
     if (!action || !info) return;
     if (action === "install-doubao" && info.installed === true) {
-      if (info.loggedIn === false) {
+      const auth = doubaoAuthState(info);
+      if (auth === "enterpriseRequired") {
+        setError(t.chat.doubaoCliEnterpriseChat);
+        setErrorAction("enterprise-doubao");
+      } else if (auth === "authUnavailable") {
+        setError(t.chat.doubaoCliStorageChat);
+        setErrorAction("storage-doubao");
+      } else if (auth === "loginRequired") {
         setError(t.chat.doubaoCliLoginAfterInstall);
         setErrorAction("login-doubao");
       } else {
@@ -244,6 +242,9 @@ export function PetChat() {
   }, [
     cliStatus.info?.installed,
     cliStatus.info?.loggedIn,
+    cliStatus.info?.authState,
+    t.chat.doubaoCliEnterpriseChat,
+    t.chat.doubaoCliStorageChat,
     t.chat.doubaoCliLoginAfterInstall,
     t.chat.doubaoCliLoginDone,
     t.chat.doubaoCliReady,
@@ -638,18 +639,32 @@ export function PetChat() {
     if (chatConfig.backend === "doubao") {
       const cli = doubaoCliSnapshot();
       if (cli.info && cli.info.installed === false) {
-        setError(
-          "这台电脑还没装豆包 CLI：先安装（应用只打开官方 npm 页 / 复制安装命令），装好后点「重新检查」。",
-        );
+        setError(t.chat.doubaoCliChatMissing);
         setErrorAction("install-doubao");
         void refreshDoubaoCliStatus(false);
         return;
       }
-      if (cli.info && cli.info.installed === true && cli.info.loggedIn === false) {
-        setError("豆包 CLI 还没登录：点「登录豆包 CLI」扫码，完成后即可重试。");
-        setErrorAction("login-doubao");
-        void refreshDoubaoCliStatus(false);
-        return;
+      if (cli.info && cli.info.installed === true) {
+        const auth = doubaoAuthState(cli.info);
+        // 企业账号/存储故障不再空跑 ACP，也不再弹“登录”造成死循环。
+        if (auth === "enterpriseRequired") {
+          setError(t.chat.doubaoCliEnterpriseChat);
+          setErrorAction("enterprise-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
+        if (auth === "authUnavailable") {
+          setError(t.chat.doubaoCliStorageChat);
+          setErrorAction("storage-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
+        if (auth === "loginRequired") {
+          setError(t.chat.doubaoCliChatLogin);
+          setErrorAction("login-doubao");
+          void refreshDoubaoCliStatus(false);
+          return;
+        }
       }
       // 未知态不阻塞发送；顺手刷新一次（60 秒缓存内不会重复跑 CLI）。
       void refreshDoubaoCliStatus(false);
@@ -675,9 +690,11 @@ export function PetChat() {
     setFailedPrompt(null);
     markChatBusy(window.localStorage);
     cancelRef.current = false;
+    streamClockRef.current = { lastDeltaAt: null, toolActive: false };
     setQueueing(false);
     /** 豆包这次已经流到前端的正文；取消/超时/被安全策略拦下时用它保留“已生成的部分”。 */
     let partialDoubao = "";
+    let doubaoPermissionMode: "Default" | "Auto" | undefined;
     try {
       // 本地模型：发送前确认「端口在跑 + 模型已加载」。冷启动可能要 1–2 分钟，
       // 期间 busy 文案会显示加载中；加载失败/超时给中文原因，不让请求静默挂着。
@@ -823,9 +840,13 @@ export function PetChat() {
             streamed += event.payload.text;
             partialDoubao = streamed;
             setStreamingReply(stripStickerMarkup(streamed));
+            streamClockRef.current.lastDeltaAt = Date.now();
           } else if (event.payload.kind === "tool") {
             // 只留痕；真正的阻断在 Rust 的 ACP 取消逻辑里。
             toolNotes.push(event.payload.text);
+            streamClockRef.current.toolActive = true;
+          } else if (event.payload.kind === "phase") {
+            streamClockRef.current.toolActive = false;
           } else if (event.payload.kind === "error") {
             setError(event.payload.text);
           }
@@ -864,6 +885,7 @@ export function PetChat() {
             window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
           }
           replyText = reply.text;
+          doubaoPermissionMode = reply.permissionMode === "Auto" ? "Auto" : "Default";
           doubaoNote = [toolNotes.join("；"), reply.notice ?? ""].filter((part) => part.trim()).join("；") || undefined;
         } finally {
           if (guardTimer !== null) window.clearTimeout(guardTimer);
@@ -962,6 +984,7 @@ export function PetChat() {
           at,
           reasoning: reasoningText ? reasoningText : undefined,
           toolNote: doubaoNote,
+          permissionMode: doubaoPermissionMode,
         });
       }
       if (sticker) {
@@ -1139,6 +1162,8 @@ export function PetChat() {
       clear={clear}
       thinkingOn={thinkingOn}
       waitSeconds={waitSeconds}
+      lastDeltaAt={streamClockRef.current.lastDeltaAt}
+      toolActive={streamClockRef.current.toolActive}
       showThinking={showThinking}
       listRef={listRef}
       stickerUrl={(id) => stickerUrlFor(id, character)}

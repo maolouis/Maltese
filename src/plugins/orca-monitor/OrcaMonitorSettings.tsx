@@ -15,12 +15,12 @@ const ROWS: ReadonlyArray<readonly [OrcaBubbleSettingKey, string, string]> = [
   [
     "orcaBubbleTaskDone",
     "Orca「已完成」气泡",
-    "任务完成或失败（task_done / task_failed）；关闭后 Orca 页内记录仍保留。",
+    "完成 / 失败；关闭只关气泡",
   ],
   [
     "orcaBubbleNeedsYou",
     "Orca「Needs you」气泡",
-    "待审批、待回复（approval / question，含等待条目）；关闭后不弹，记录仍保留。",
+    "待审批 / 待回复；关闭只关气泡",
   ],
 ];
 
@@ -54,7 +54,6 @@ export function OrcaMonitorSettings({ onClose }: { onClose: () => void }) {
       <header className="orca-plugin-settings__head">
         <div>
           <strong>Orca 监控设置</strong>
-          <p>只控制桌宠气泡是否弹出；Orca 页内记录与去重状态仍然保留。</p>
         </div>
         <button type="button" className="orca-button orca-button--ghost" onClick={onClose}>
           收起
@@ -83,7 +82,6 @@ export function OrcaMonitorSettings({ onClose }: { onClose: () => void }) {
         >
           恢复本插件默认
         </button>
-        <small>统一设置里的「恢复默认」不会重置这里的插件设置。</small>
       </footer>
     </section>
   );

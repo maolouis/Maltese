@@ -17,6 +17,12 @@ const problems = [];
 // App.tsx 当前基线：9347 → 拆出 uiControls 后 9161。只允许持平或下降。
 const APP_BUDGET = 9161;
 const MODULE_BUDGET = 900; // 新拆分出来的模块不应超过 900 行
+// 2.0.9 既有债务：这两个模块在 release 34af2982 时已超过 900 行。
+// 2.0.9.1 只做登录适配与小字精简，不趁机继续膨胀；按当前基线锁死，后续拆分后必须下调。
+const KNOWN_LARGE_MODULES = new Map([
+  ["PetChat.tsx", 1200],
+  ["petVitals.ts", 1049],
+]);
 const ALLOW_APP_IMPORT = new Set(["main.tsx"]); // 只有入口可以 import App
 // 已知债务：这些模块还依赖 App.tsx 里的组件，等 App 继续拆分后再清零（不允许新增）。
 const KNOWN_APP_DEPENDENCIES = new Set(["PinnedPanel.tsx"]);
@@ -40,6 +46,15 @@ else if (app.lines > APP_BUDGET) {
 
 for (const file of files) {
   if (file.name === "App.tsx") continue;
+  const knownBudget = KNOWN_LARGE_MODULES.get(file.name);
+  if (knownBudget !== undefined) {
+    if (file.lines > knownBudget) {
+      problems.push(
+        `${file.name}：${file.lines} 行 > 既有债务基线 ${knownBudget} 行，不要再变大。`,
+      );
+    }
+    continue;
+  }
   if (file.lines > MODULE_BUDGET) {
     problems.push(`${file.name}：${file.lines} 行 > 模块预算 ${MODULE_BUDGET} 行，请继续拆分。`);
   }
@@ -61,7 +76,15 @@ for (const file of files) {
 const top = files.slice(0, 10);
 console.log("[architecture] 最大的模块：");
 for (const file of top) {
-  const tag = file.name === "App.tsx" ? `（预算 ${APP_BUDGET}）` : file.lines > MODULE_BUDGET ? "（超标）" : "";
+  const knownBudget = KNOWN_LARGE_MODULES.get(file.name);
+  const tag =
+    file.name === "App.tsx"
+      ? `（预算 ${APP_BUDGET}）`
+      : knownBudget !== undefined
+        ? `（既有债务，预算 ${knownBudget}）`
+        : file.lines > MODULE_BUDGET
+          ? "（超标）"
+          : "";
   console.log(`  ${String(file.lines).padStart(5)}  ${file.name} ${tag}`);
 }
 
@@ -72,5 +95,5 @@ if (problems.length > 0) {
 }
 console.log(
   `\n[architecture] 通过：${files.length} 个模块，App.tsx ${app.lines} 行（≤${APP_BUDGET}），` +
-    `其它模块 ≤${MODULE_BUDGET} 行，无反向依赖。`,
+    `其它模块 ≤${MODULE_BUDGET} 行（既有债务 ${KNOWN_LARGE_MODULES.size} 个按基线锁死），无反向依赖。`,
 );

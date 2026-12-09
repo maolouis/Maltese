@@ -72,6 +72,40 @@
   background: #ffffff;
 }
 
+/* 视频页在独立插件窗里是三段式 flex：plugins-page → plugin-video-card → video-automation。
+ * 两层容器都必须是可收缩的 flex 列，否则 video-automation 会保持 0 1 auto、
+ * 按内容撑到 500px+，再被 body 的 overflow:hidden 裁掉（520×420 最小窗必现）。 */
+.plugin-window__body > .plugins-page {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.plugin-window__body .plugin-video-card {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.plugin-window__body .plugin-video-card__head {
+  flex: 0 0 auto;
+}
+
+.plugin-window__body .video-automation {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .plugin-window__notice {
   margin: 0;
   padding: 10px 18px 14px;

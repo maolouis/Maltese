@@ -12,18 +12,41 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { DoubaoCliInfo, DoubaoLoginStart } from "./petChatTypes";
+import type { DoubaoAuthState, DoubaoCliInfo, DoubaoLoginStart } from "./petChatTypes";
 
 export const DOUBAO_CLI_STATUS_EVENT = "maltese-doubao-cli-status";
+/** 2.0.9.1：登录控制台 5 秒内非 0 退出（2.36.2 二维码无法交互显示）时 Rust emit。 */
+export const DOUBAO_CLI_LOGIN_EXIT_EVENT = "maltese-doubao-cli-login-exit";
+export const DOUBAO_LOGIN_EARLY_EXIT_MS = 5_000;
 /** D4：固定安装命令；安装按钮只复制/打开官方页，绝不自动执行。 */
 export const DOUBAO_INSTALL_COMMAND = "npm install -g @bytedance/doubao-cli";
 /** 官方 npm 包页（固定来源，不访问第三方镜像）。 */
 export const DOUBAO_NPM_URL = "https://www.npmjs.com/package/@bytedance/doubao-cli";
+/** 企业账号/存储故障的手册指引（只打开文档，不自动执行 `doubao logout`）。 */
+export const DOUBAO_MANUAL_URL = "https://github.com/maolouis/Maltese/blob/release/docs/user-manual.md";
+/** 后端未给出 fixCommand 时的兜底：只复制，不自动执行。 */
+export const DOUBAO_FIX_COMMAND =
+  'icacls "%LOCALAPPDATA%\\doubao_cli\\doubao-cli-pc-login" /reset /T /C && ' +
+  'icacls "%LOCALAPPDATA%\\doubao_cli\\doubao-cli-pc-login-display" /reset /T /C';
 export const DOUBAO_LOGIN_POLL_MS = 2_000;
 export const DOUBAO_LOGIN_TIMEOUT_MS = 180_000;
 export const DOUBAO_CLI_CACHE_MS = 60_000;
 
+/** 老 payload / 单测假数据没有 authState 时，按 loggedIn 推导，避免误判。 */
+export function doubaoAuthState(info: DoubaoCliInfo | null | undefined): DoubaoAuthState {
+  if (!info || info.installed === false) return "unknown";
+  if (info.authState) return info.authState;
+  if (info.loggedIn === true) return "loggedIn";
+  if (info.loggedIn === false) return "loginRequired";
+  return "unknown";
+}
+
 export type DoubaoLoginPhase = "idle" | "waiting" | "success" | "timeout" | "error";
+
+export type DoubaoLoginExitEvent = {
+  code?: number | null;
+  elapsedMs?: number | null;
+};
 
 export type DoubaoLoginState = {
   phase: DoubaoLoginPhase;
@@ -171,6 +194,8 @@ export function createDoubaoCliStatusController(options: DoubaoCliStatusControll
   /**
    * 启动登录：固定 `doubao_cli_login`（Rust 侧新控制台 + 固定 login 参数）。
    * 已经等待扫码时不会重复启动；Rust 也会拦重复弹窗。
+   * 关键：在 `await login()` 之前先进入 waiting，快退事件到达时不会因 phase=idle 被丢；
+   * 事件会把 loginToken 前移，login resolve 后据此跳过 180 秒轮询。
    */
   async function startLogin(): Promise<DoubaoLoginStartResult> {
     if (state.login.phase === "waiting") {
@@ -180,25 +205,34 @@ export function createDoubaoCliStatusController(options: DoubaoCliStatusControll
         token: loginToken,
       };
     }
+    const token = ++loginToken;
+    const startedAt = now();
+    publish({
+      login: { phase: "waiting", startedAt, message: "正在打开登录控制台…" },
+    });
     let result: DoubaoLoginStart;
     try {
       result = await login();
     } catch (error) {
-      publish({ login: { phase: "error", startedAt: now(), message: String(error) } });
+      // 早退事件已经落地 error 时保留详细文案；取消/换代也不让旧请求覆盖新状态。
+      if (loginToken === token) {
+        publish({ login: { phase: "error", startedAt, message: String(error) } });
+      }
       throw error;
     }
-    const token = ++loginToken;
+    // 早退（或取消）会先推进 token：不覆盖 error，也不启动轮询。
+    if (loginToken !== token) {
+      return { ...result, token };
+    }
     publish({
-      login: { phase: "waiting", startedAt: now(), message: result.message },
+      login: { phase: "waiting", startedAt, message: result.message },
     });
     void pollLogin(token);
     return { ...result, token };
   }
 
-  /** 取消轮询：传 token 时只取消自己发起的那一次（组件卸载用）。 */
-  function cancelLogin(token?: number) {
-    if (token !== undefined && token !== loginToken) return;
-    loginToken += 1;
+  /** 停止当前轮询定时器并唤醒等待中的循环。 */
+  function stopPoll() {
     if (pollTimer !== null) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -206,12 +240,43 @@ export function createDoubaoCliStatusController(options: DoubaoCliStatusControll
     const wake = wakePoll;
     wakePoll = null;
     if (wake) wake();
+  }
+
+  /** 取消轮询：传 token 时只取消自己发起的那一次（组件卸载用）。 */
+  function cancelLogin(token?: number) {
+    if (token !== undefined && token !== loginToken) return;
+    loginToken += 1;
+    stopPoll();
     if (state.login.phase === "waiting" || state.login.phase === "error") {
       publish({ login: { phase: "idle", startedAt: null, message: null } });
     }
   }
 
-  return { subscribe, getState, refresh, absorb, startLogin, cancelLogin };
+  /**
+   * 2.0.9.1：登录控制台 5 秒内非 0 退出（2.36.2 二维码无法交互显示）。
+   * 立刻停止 180 秒轮询并给出升级/终端 `--qr=png` 的下一步，不再空等。
+   */
+  function handleLoginExit(payload: DoubaoLoginExitEvent): boolean {
+    if (state.login.phase !== "waiting") return false;
+    const code = payload.code;
+    if (code === undefined || code === null || code === 0) return false;
+    const elapsed = typeof payload.elapsedMs === "number" ? payload.elapsedMs : 0;
+    if (elapsed > DOUBAO_LOGIN_EARLY_EXIT_MS) return false;
+    loginToken += 1;
+    stopPoll();
+    publish({
+      login: {
+        phase: "error",
+        startedAt: state.login.startedAt,
+        message:
+          `登录窗口已退出（code ${code}）：CLI 2.36 可能不支持当前终端显示二维码，` +
+          "建议升级到 2.38 以上，或在终端执行 doubao login --qr=png。",
+      },
+    });
+    return true;
+  }
+
+  return { subscribe, getState, refresh, absorb, startLogin, cancelLogin, handleLoginExit };
 }
 
 export type DoubaoCliStatusController = ReturnType<typeof createDoubaoCliStatusController>;
@@ -219,25 +284,43 @@ export type DoubaoCliStatusController = ReturnType<typeof createDoubaoCliStatusC
 /** 默认控制器：桌面应用里走真实 Tauri 命令。 */
 export const doubaoCliStatus: DoubaoCliStatusController = createDoubaoCliStatusController();
 
-let nativeListenerStarted = false;
+let nativeStatusListener: Promise<void> | null = null;
+let nativeLoginExitListener: Promise<void> | null = null;
 
-/** 跨窗口同步只装一次监听；非 Tauri 环境直接跳过。 */
-function ensureNativeListener() {
-  if (nativeListenerStarted || !isTauri()) return;
-  nativeListenerStarted = true;
-  void listen<DoubaoCliInfo>(DOUBAO_CLI_STATUS_EVENT, (event) => {
-    const payload = event.payload;
-    if (payload && typeof payload.installed === "boolean") {
-      doubaoCliStatus.absorb(payload);
-    }
-  }).catch(() => {
-    nativeListenerStarted = false;
-  });
+/** 两路监听各自追踪 Promise，互不影响；失败只重置自己，下一次调用可重试。 */
+function ensureNativeListener(): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  if (!nativeStatusListener) {
+    nativeStatusListener = listen<DoubaoCliInfo>(DOUBAO_CLI_STATUS_EVENT, (event) => {
+      const payload = event.payload;
+      if (payload && typeof payload.installed === "boolean") {
+        doubaoCliStatus.absorb(payload);
+      }
+    })
+      .then(() => undefined)
+      .catch(() => {
+        nativeStatusListener = null;
+      });
+  }
+  // 2.0.9.1：登录控制台早退 → 立即把 waiting 转成 error，不再空等 180 秒。
+  if (!nativeLoginExitListener) {
+    nativeLoginExitListener = listen<DoubaoLoginExitEvent>(
+      DOUBAO_CLI_LOGIN_EXIT_EVENT,
+      (event) => {
+        if (event.payload) doubaoCliStatus.handleLoginExit(event.payload);
+      },
+    )
+      .then(() => undefined)
+      .catch(() => {
+        nativeLoginExitListener = null;
+      });
+  }
+  return Promise.all([nativeStatusListener, nativeLoginExitListener]).then(() => undefined);
 }
 
 /** 强制/缓存探测；非 Tauri 返回当前快照（不调用命令）。 */
 export function refreshDoubaoCliStatus(force = false): Promise<DoubaoCliInfo | null> {
-  ensureNativeListener();
+  void ensureNativeListener();
   if (!isTauri()) return Promise.resolve(doubaoCliStatus.getState().info);
   return doubaoCliStatus.refresh(force);
 }
@@ -266,11 +349,12 @@ export function useWarmDoubaoCliStatus() {
 }
 
 /** D5：启动外部控制台登录并进入 2 秒串行轮询（最长 180 秒）。 */
-export function startDoubaoLogin(): Promise<DoubaoLoginStartResult> {
-  ensureNativeListener();
+export async function startDoubaoLogin(): Promise<DoubaoLoginStartResult> {
   if (!isTauri()) {
-    return Promise.reject(new Error("只有在桌面应用里才能启动豆包 CLI 登录。"));
+    throw new Error("只有在桌面应用里才能启动豆包 CLI 登录。");
   }
+  // 先等两路事件监听注册完成，再 invoke；避免冷启动首次登录漏掉快退事件。
+  await ensureNativeListener();
   return doubaoCliStatus.startLogin();
 }
 

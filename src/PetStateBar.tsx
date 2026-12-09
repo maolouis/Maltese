@@ -31,12 +31,14 @@ function readVitalsEnabled(): boolean {
 
 export function PetStateBar({
   busy,
-  waitSeconds,
-  thinkingOn,
+  busyText,
+  waitSeconds = 0,
+  thinkingOn = true,
 }: {
   busy: boolean;
-  waitSeconds: number;
-  thinkingOn: boolean;
+  busyText?: string;
+  waitSeconds?: number;
+  thinkingOn?: boolean;
 }) {
   // 首次读取就写回默认值：新装/清缓存用户也有数据可显示（只有开关关闭才隐藏）。
   const [vitals, setVitals] = useState<VitalsSummary | null>(() =>
@@ -84,9 +86,6 @@ export function PetStateBar({
         <span className="pet-state__dot" aria-hidden="true" />
         {!collapsed && <span className="pet-state__text">{text}</span>}
       </button>
-      {!collapsed && (
-        <span className="pet-state__hint">回复会参考它的状态</span>
-      )}
       {!collapsed && vitals && vitals.mood < 40 && (
         <span className="pet-state__hint" aria-live="polite">
           小狗今天有点低落，可能需要陪陪它
@@ -94,7 +93,7 @@ export function PetStateBar({
       )}
       {busy && (
         <span className="pet-state__busy" aria-live="polite">
-          {busyStateText(busy, waitSeconds, thinkingOn)}
+          {busyText || busyStateText(busy, waitSeconds, thinkingOn)}
         </span>
       )}
     </div>
