@@ -198,10 +198,12 @@ pub fn all_tier_enabled() -> bool {
 }
 
 pub fn normalize_cli_id(cli_id: &str) -> String {
-    match cli_id.trim().to_ascii_lowercase().as_str() {
-        "dsh" => "dsh".to_string(),
-        "local" => "local".to_string(),
-        _ => "doubao".to_string(),
+    let value = cli_id.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        // 只有命令入参显式为空时才默认 doubao；未知 CLI 必须原样保留并 fail-closed。
+        "doubao".to_string()
+    } else {
+        value
     }
 }
 
@@ -252,27 +254,50 @@ pub fn resolve_policy_at(cli_id: &str, root: &Path) -> ResolvedPolicy {
             return strict("supported_tiers_missing");
         }
     }
-    let workspace = entry
+    // 配置里的 workspace 只能等于默认聊天工作区，绝不能接受篡改后的任意目录。
+    let default_workspace = normalize_path(&workspace.to_string_lossy(), &workspace)
+        .unwrap_or_else(|_| workspace.clone());
+    let configured_workspace = match entry
         .workspace
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|value| value.is_absolute())
-        .unwrap_or(workspace);
-    let read_roots = entry
-        .read_roots
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|value| value.is_absolute())
-        .collect();
+    {
+        Some(raw) => match normalize_path(raw, &workspace) {
+            Ok(path)
+                if path_within(&default_workspace, &path)
+                    && path_within(&path, &default_workspace) =>
+            {
+                default_workspace.clone()
+            }
+            _ => return strict("workspace_tampered"),
+        },
+        None => default_workspace.clone(),
+    };
+    // 授权目录逐条重新规范化；路径穿越、失效 junction、敏感目录或受保护路径一律整单回 strict。
+    let mut read_roots = Vec::new();
+    for raw in &entry.read_roots {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let path = match normalize_path(raw, &workspace) {
+            Ok(path) => path,
+            Err(_) => return strict("read_root_invalid"),
+        };
+        if !path.is_dir() || is_protected_path(&path, root) || is_sensitive_path(&path, &workspace, root)
+        {
+            return strict("read_root_sensitive");
+        }
+        if !read_roots.iter().any(|item: &PathBuf| item == &path) {
+            read_roots.push(path);
+        }
+    }
     ResolvedPolicy {
         cli_id,
         tier,
         supported_tiers: supported,
-        workspace,
+        workspace: configured_workspace,
         read_roots,
         reason: entry.reason.clone(),
         updated_at: entry.updated_at.clone(),
@@ -343,6 +368,11 @@ pub fn apply_tier_at(
     root: &Path,
 ) -> Result<ResolvedPolicy, String> {
     let cli_id = normalize_cli_id(cli_id);
+    if cli_id != "doubao" {
+        return Err(format!(
+            "{cli_id} 暂无工具协议，固定严格档，不能修改权限档位。"
+        ));
+    }
     let supported = if cli_id == "doubao" && allow_all {
         vec![
             AgentTier::Strict,
@@ -454,6 +484,18 @@ pub fn all_confirmed_this_run() -> bool {
 }
 
 /// 聊天前的运行时判定：重启后未确认的 `all` 不允许静默执行。
+/// 计算聊天轮次的最终档位；`force_strict` 供后台视频评论等公网输入强制锁死严格档。
+pub fn effective_chat_tier(
+    policy: &ResolvedPolicy,
+    force_strict: bool,
+) -> Result<AgentTier, String> {
+    if force_strict {
+        Ok(AgentTier::Strict)
+    } else {
+        runtime_tier(policy)
+    }
+}
+
 pub fn runtime_tier(policy: &ResolvedPolicy) -> Result<AgentTier, String> {
     match policy.tier {
         AgentTier::All if !all_tier_enabled() => Ok(AgentTier::Strict),
@@ -570,8 +612,9 @@ fn read_decision(ctx: &PolicyContext<'_>, locations: &[String]) -> Decision {
     }
     let mut labels = Vec::new();
     for raw in locations {
-        let Ok(path) = normalize_path(raw, ctx.workspace) else {
-            return Decision::deny(normalize_path(raw, ctx.workspace).unwrap_err().as_str());
+        let path = match normalize_path(raw, ctx.workspace) {
+            Ok(path) => path,
+            Err(issue) => return Decision::deny(issue.as_str()),
         };
         if is_sensitive_path(&path, ctx.workspace, ctx.data_root) {
             return Decision::deny("sensitive_path");
@@ -597,8 +640,9 @@ fn write_decision(ctx: &PolicyContext<'_>, locations: &[String]) -> Decision {
     }
     let mut labels = Vec::new();
     for raw in locations {
-        let Ok(path) = normalize_path(raw, ctx.workspace) else {
-            return Decision::deny(normalize_path(raw, ctx.workspace).unwrap_err().as_str());
+        let path = match normalize_path(raw, ctx.workspace) {
+            Ok(path) => path,
+            Err(issue) => return Decision::deny(issue.as_str()),
         };
         if is_protected_path(&path, ctx.data_root) {
             return Decision::deny("self_protected");
@@ -713,6 +757,19 @@ pub fn effective_kind(tool_kind: &str, raw_input: Option<&Value>) -> ToolKind {
                     return kind;
                 }
             }
+        }
+        // 空/未知 kind 但携带命令或文件目标：按高危处理，避免漏掉 0ms 强杀。
+        if ["command", "cmd", "script", "shell"]
+            .iter()
+            .any(|key| raw.contains_key(*key))
+        {
+            return ToolKind::Execute;
+        }
+        if ["path", "paths", "file_path", "target", "destination", "source"]
+            .iter()
+            .any(|key| raw.contains_key(*key))
+        {
+            return ToolKind::Edit;
         }
     }
     direct
@@ -904,9 +961,13 @@ pub fn set_read_roots_at(
         reason: None,
         updated_at: None,
     });
+    let changed = entry.read_roots != clean;
     entry.read_roots = clean;
     entry.updated_at = Some(now_rfc3339());
     save_policy_file_at(&file, root)?;
+    if changed {
+        bump_epoch();
+    }
     Ok(resolve_policy_at("doubao", root))
 }
 

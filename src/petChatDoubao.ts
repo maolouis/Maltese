@@ -52,6 +52,7 @@ export type DoubaoStreamRun = {
   totalMs: number;
   onDelta: (streamed: string) => void;
   onTool: (text: string) => void;
+  onWarn?: (text: string) => void;
   onPhase: () => void;
   onError: (text: string) => void;
 };
@@ -70,6 +71,10 @@ export async function streamDoubaoChat(
       // 只留痕；真正的阻断在 Rust 的 ACP 取消逻辑里。
       toolNotes.push(event.payload.text);
       input.onTool(event.payload.text);
+    } else if (event.payload.kind === "warn") {
+      // 迟到回执/模式违规等非致命告警：保留在 toolNotes 里随回复展示，不能被静默丢弃。
+      toolNotes.push(event.payload.text);
+      (input.onWarn ?? input.onTool)(event.payload.text);
     } else if (event.payload.kind === "phase") {
       input.onPhase();
     } else if (event.payload.kind === "error") {

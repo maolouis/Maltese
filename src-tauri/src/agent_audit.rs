@@ -130,6 +130,7 @@ pub struct ToolAudit<'a> {
     pub backend: &'a str,
     pub tier: AgentTier,
     pub effective_mode: &'a str,
+    pub mode_source: &'a str,
     pub session_id: Option<&'a str>,
     pub request_id: Option<&'a str>,
     pub tool_call_id: &'a str,
@@ -151,6 +152,7 @@ pub struct ModeAudit<'a> {
     pub backend: &'a str,
     pub tier: AgentTier,
     pub effective_mode: &'a str,
+    pub mode_source: &'a str,
     pub session_id: Option<&'a str>,
     pub request_id: Option<&'a str>,
 }
@@ -250,6 +252,10 @@ impl AuditWriter {
         )
         .map_err(|error| format!("无法写入审计链头：{error}"))?;
         let target = self.head_path();
+        let old = self.dir.join("audit-head.json.old");
+        if target.is_file() {
+            let _ = fs::copy(&target, &old);
+        }
         let _ = fs::remove_file(&target);
         fs::rename(&tmp, &target).map_err(|error| format!("无法更新审计链头：{error}"))
     }
@@ -333,7 +339,9 @@ impl AuditWriter {
             };
             let path = self.dir.join(&name);
             let len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            if len < self.max_bytes {
+            // 只追加当前分片（同一天且未满）或新建空分片；绝不再往已有旧分片尾部写，
+            // 否则 seq/prev 会从新链起点插到旧记录后面，造成断链。
+            if !path.exists() || len == 0 {
                 break name;
             }
             index += 1;
@@ -347,9 +355,9 @@ impl AuditWriter {
 
     fn append(&mut self, mut record: AuditRecord) -> Result<(), String> {
         self.rotate_if_needed()?;
-        self.head.seq += 1;
+        let next_seq = self.head.seq + 1;
         record.v = AUDIT_SCHEMA_VERSION;
-        record.seq = self.head.seq;
+        record.seq = next_seq;
         record.prev = self.head.last_hash.clone();
         record.hash = String::new();
         record.hash = record.compute_hash();
@@ -365,6 +373,7 @@ impl AuditWriter {
             .and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.flush())
             .map_err(|error| format!("无法写入审计记录：{error}"))?;
+        self.head.seq = next_seq;
         self.head.last_hash = record.hash;
         self.save_head()
     }
@@ -376,6 +385,7 @@ impl AuditWriter {
         backend: &str,
         tier: AgentTier,
         effective_mode: &str,
+        mode_source: &str,
     ) -> AuditRecord {
         AuditRecord {
             v: AUDIT_SCHEMA_VERSION,
@@ -387,7 +397,7 @@ impl AuditWriter {
             cli_id: cli_id.to_string(),
             tier,
             effective_mode: Some(effective_mode.to_string()),
-            mode_source: Some("session_declared".to_string()),
+            mode_source: Some(mode_source.to_string()),
             session_id: None,
             request_id: None,
             tool_call_id: None,
@@ -417,6 +427,7 @@ impl AuditWriter {
             audit.backend,
             audit.tier,
             audit.effective_mode,
+            audit.mode_source,
         );
         record.session_id = audit.session_id.map(short_session);
         record.request_id = audit.request_id.map(str::to_string);
@@ -460,6 +471,7 @@ impl AuditWriter {
             audit.backend,
             audit.tier,
             audit.effective_mode,
+            audit.mode_source,
         );
         record.session_id = audit.session_id.map(short_session);
         record.request_id = audit.request_id.map(str::to_string);
@@ -477,7 +489,7 @@ impl AuditWriter {
         new: AgentTier,
         token_hash: Option<&str>,
     ) -> Result<(), String> {
-        let mut record = self.base_record("tier_changed", cli_id, "doubao", new, "unknown");
+        let mut record = self.base_record("tier_changed", cli_id, "doubao", new, "unknown", "tier_change");
         record.old_tier = Some(old);
         record.new_tier = Some(new);
         record.decision = Some("allow".to_string());
@@ -487,7 +499,7 @@ impl AuditWriter {
     }
 
     pub fn write_audit_event(&mut self, event: &str, detail: &str) -> Result<(), String> {
-        let mut record = self.base_record(event, "system", "system", AgentTier::Strict, "unknown");
+        let mut record = self.base_record(event, "system", "system", AgentTier::Strict, "unknown", "system");
         record.reason_code = Some(sanitize_text(detail, 80));
         self.append(record)
     }
@@ -691,10 +703,12 @@ pub fn verify_dir(dir: &Path) -> AuditVerifyReport {
     let mut previous_hash: Option<String> = None;
     let mut records = 0usize;
     let mut broken_at = None;
-    for path in &files {
+    for (file_index, path) in files.iter().enumerate() {
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
+        let mut first_non_empty = true;
+        let mut last_seq: Option<u64> = None;
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -709,8 +723,18 @@ pub fn verify_dir(dir: &Path) -> AuditVerifyReport {
                 break;
             };
             let expected_prev = previous_hash.clone().unwrap_or_default();
-            // 每个分片的第一条允许 prev 为空（轮转/清空后新链），其余必须首尾相接。
-            if index > 0 && record.prev != expected_prev {
+            // 首分片的第一条非空记录必须是新链起点；轮转后的后续分片允许
+            // 从空 prev 重新起链，但若携带 prev 则必须与上一分片链尾一致。
+            let prev_ok = if first_non_empty {
+                if file_index == 0 {
+                    record.prev.is_empty()
+                } else {
+                    record.prev.is_empty() || record.prev == expected_prev
+                }
+            } else {
+                record.prev == expected_prev
+            };
+            if !prev_ok {
                 broken_at = Some(format!(
                     "{}:{}（prev 断链）",
                     path.file_name().unwrap_or_default().to_string_lossy(),
@@ -726,6 +750,18 @@ pub fn verify_dir(dir: &Path) -> AuditVerifyReport {
                 ));
                 break;
             }
+            if let Some(prev_seq) = last_seq {
+                if record.seq != prev_seq + 1 {
+                    broken_at = Some(format!(
+                        "{}:{}（seq 不连续）",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        index + 1
+                    ));
+                    break;
+                }
+            }
+            last_seq = Some(record.seq);
+            first_non_empty = false;
             previous_hash = Some(record.hash);
         }
         if broken_at.is_some() {
@@ -845,7 +881,8 @@ pub fn agent_audit_export() -> Result<String, String> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + 8 * 3600;
     let name = format!(
         "audit-export-{year:04}{month:02}{day:02}-{:02}{:02}{:02}.jsonl",
         (seconds % 86400) / 3600,

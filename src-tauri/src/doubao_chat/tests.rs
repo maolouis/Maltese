@@ -159,3 +159,19 @@ fn stale_session_reset_notice_is_user_visible_and_non_blocking() {
     assert!(!STALE_SESSION_RESET_NOTICE.trim().is_empty());
     assert!(STALE_SESSION_RESET_NOTICE.contains("自动新建会话"));
 }
+
+
+#[test]
+fn video_comment_forces_strict_even_when_doubao_is_read_write() {
+    let policy = crate::agent_permission::ResolvedPolicy {
+        cli_id: "doubao".to_string(),
+        tier: AgentTier::ReadWrite,
+        supported_tiers: vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite],
+        workspace: std::path::PathBuf::from(r"C:\Users\a\doubao-chat"),
+        read_roots: Vec::new(),
+        reason: None,
+        updated_at: None,
+    };
+    assert_eq!(crate::agent_permission::effective_chat_tier(&policy, false).unwrap(), AgentTier::ReadWrite);
+    assert_eq!(crate::agent_permission::effective_chat_tier(&policy, true).unwrap(), AgentTier::Strict);
+}

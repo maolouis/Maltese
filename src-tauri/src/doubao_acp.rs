@@ -18,7 +18,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -798,14 +798,81 @@ pub struct AcpTurn {
     text: String,
     tool_notes: Vec<String>,
     denials: Vec<String>,
+    denial_messages: Vec<String>,
     security_denied: bool,
     accepting: bool,
-    known_tools: HashSet<String>,
-    denied_kind: String,
+    /// 合并后的进行态工具调用：重复/增量 update 必须携带最新 kind、locations、rawInput 重新过门禁。
+    known_tools: BTreeMap<String, ToolCallInfo>,
+    denied_immediate: bool,
     late_violation: bool,
     late_tool: Option<ToolCallInfo>,
     mode_violation: bool,
     violated_mode: String,
+}
+
+fn merge_raw_input(existing: Option<&Value>, incoming: Option<&Value>) -> Option<Value> {
+    match (existing, incoming) {
+        (Some(Value::Object(old)), Some(Value::Object(new))) => {
+            let mut merged = old.clone();
+            for (key, value) in new {
+                merged.insert(key.clone(), value.clone());
+            }
+            Some(Value::Object(merged))
+        }
+        (_, Some(new)) => Some(new.clone()),
+        (old, None) => old.cloned(),
+    }
+}
+
+fn merge_tool(existing: &ToolCallInfo, incoming: &ToolCallInfo) -> ToolCallInfo {
+    let mut locations = existing.locations.clone();
+    for location in &incoming.locations {
+        if !locations
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(location))
+        {
+            locations.push(location.clone());
+        }
+    }
+    ToolCallInfo {
+        tool_call_id: existing.tool_call_id.clone(),
+        title: if incoming.title.trim().is_empty() {
+            existing.title.clone()
+        } else {
+            incoming.title.clone()
+        },
+        kind: if incoming.kind.trim().is_empty() {
+            existing.kind.clone()
+        } else {
+            incoming.kind.clone()
+        },
+        status: if incoming.status.trim().is_empty() {
+            existing.status.clone()
+        } else {
+            incoming.status.clone()
+        },
+        locations,
+        raw_input: merge_raw_input(existing.raw_input.as_ref(), incoming.raw_input.as_ref()),
+    }
+}
+
+fn tool_carries_new_gate_input(existing: &ToolCallInfo, incoming: &ToolCallInfo) -> bool {
+    let kind_changed = !incoming.kind.trim().is_empty()
+        && !incoming.kind.eq_ignore_ascii_case(&existing.kind);
+    let locations_changed = incoming
+        .locations
+        .iter()
+        .any(|location| {
+            !existing
+                .locations
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(location))
+        });
+    let raw_changed = incoming
+        .raw_input
+        .as_ref()
+        .is_some_and(|value| existing.raw_input.as_ref() != Some(value));
+    kind_changed || locations_changed || raw_changed
 }
 
 impl AcpTurn {
@@ -814,10 +881,11 @@ impl AcpTurn {
         self.text.clear();
         self.tool_notes.clear();
         self.denials.clear();
+        self.denial_messages.clear();
         self.security_denied = false;
         self.accepting = true;
         self.known_tools.clear();
-        self.denied_kind.clear();
+        self.denied_immediate = false;
         self.late_violation = false;
         self.late_tool = None;
         self.mode_violation = false;
@@ -857,12 +925,9 @@ impl AcpTurn {
         &self.violated_mode
     }
 
-    /// edit / execute / delete 是高副作用工具：不等待 cancel 宽限，立即杀进程树。
+    /// 是否必须 0ms 强杀。直接使用 `GateDecision.immediate`，不再从原始 kind 猜测。
     pub fn immediate_denial(&self) -> bool {
-        matches!(
-            self.denied_kind.to_ascii_lowercase().as_str(),
-            "edit" | "execute" | "delete"
-        )
+        self.denied_immediate
     }
 
     /// 旧行为（严格档、无审计）：保留给单测与纯解析调用点。
@@ -878,6 +943,16 @@ impl AcpTurn {
         gate: &mut dyn crate::doubao_permission::ToolGate,
     ) -> TurnEffect {
         if !self.accepting {
+            // P2：握手期的 current_mode_update 同样纳入监控；正文/工具仍属于 session/load 历史回放，
+            // 不能因为回放里的旧工具调用把新一轮判成拒绝。
+            if let AcpUpdate::ModeChanged(mode) = update {
+                let decision = gate.on_mode_update(mode);
+                if !decision.allow {
+                    self.mode_violation = true;
+                    self.violated_mode = mode.clone();
+                    return TurnEffect::ModeViolation(mode.clone());
+                }
+            }
             return TurnEffect::Ignored;
         }
         match update {
@@ -895,38 +970,65 @@ impl AcpTurn {
                 }
                 let active = matches!(tool.status.as_str(), "" | "pending" | "in_progress");
                 if !active {
-                    // G1：`tool_call` 也可能直接是 completed/failed（历史或迟到），
-                    // 没有前置登记就按 late_violation 处理，不能静默当正常结束。
+                    // G1：`tool_call` 也可能直接是 completed/failed（历史或迟到）。
                     return self.handle_late_update(tool.clone(), gate);
                 }
-                if !tool.tool_call_id.is_empty() && self.known_tools.contains(&tool.tool_call_id) {
-                    return TurnEffect::Ignored;
+                if !tool.tool_call_id.is_empty() {
+                    if let Some(existing) = self.known_tools.get(&tool.tool_call_id).cloned() {
+                        // 重复 tool_call 可能携带升级后的 kind/locations/rawInput，必须重新 gate。
+                        return self.regate_known_tool(existing, tool.clone(), gate);
+                    }
                 }
                 self.gate_tool_call(tool.clone(), gate)
             }
             AcpUpdate::ToolUpdate(tool) => {
                 if tool.status == "failed" && tool.title.to_ascii_lowercase().contains("permission")
                 {
-                    // 只补错误详情，不再额外推送：前端提示已经由 tool_call 分支给过。
                     self.denials.push(tool.summary());
                     return TurnEffect::Ignored;
                 }
                 let finished = matches!(tool.status.as_str(), "completed" | "failed" | "cancelled");
                 let known = !tool.tool_call_id.is_empty()
-                    && self.known_tools.contains(&tool.tool_call_id);
+                    && self.known_tools.contains_key(&tool.tool_call_id);
                 if finished {
                     if known {
-                        self.known_tools.remove(&tool.tool_call_id);
+                        let existing = self
+                            .known_tools
+                            .remove(&tool.tool_call_id)
+                            .expect("known tool exists");
+                        let merged = merge_tool(&existing, &tool);
+                        let update = gate.on_tool_update(&merged, true);
+                        if !update.decision.allow {
+                            self.security_denied = true;
+                            self.denied_immediate = update.decision.immediate;
+                            if let Some(message) = update.decision.message {
+                                self.denial_messages.push(message);
+                            }
+                            self.denials.push(merged.summary());
+                        }
                         if self.security_denied {
                             return TurnEffect::Ignored;
                         }
-                        return TurnEffect::ToolFinished(tool.clone());
+                        return TurnEffect::ToolFinished(merged);
                     }
                     return self.handle_late_update(tool.clone(), gate);
                 }
-                if matches!(tool.status.as_str(), "" | "pending" | "in_progress") && !known {
-                    // G1：只有 update 没有前置 tool_call 的 in_progress：补齐闸门。
-                    return self.gate_tool_call(tool.clone(), gate);
+                if matches!(tool.status.as_str(), "" | "pending" | "in_progress") {
+                    if known {
+                        let existing = self
+                            .known_tools
+                            .get(&tool.tool_call_id)
+                            .cloned()
+                            .expect("known tool exists");
+                        if tool_carries_new_gate_input(&existing, &tool) {
+                            return self.regate_known_tool(existing, tool.clone(), gate);
+                        }
+                        let merged = merge_tool(&existing, &tool);
+                        self.known_tools.insert(tool.tool_call_id.clone(), merged);
+                        return TurnEffect::Ignored;
+                    }
+                    // G1：只有 update 没有前置 tool_call 的进行态：按 late_violation 过门禁。
+                    return self.handle_late_update(tool.clone(), gate);
                 }
                 TurnEffect::Ignored
             }
@@ -943,6 +1045,30 @@ impl AcpTurn {
         }
     }
 
+    fn regate_known_tool(
+        &mut self,
+        existing: ToolCallInfo,
+        incoming: ToolCallInfo,
+        gate: &mut dyn crate::doubao_permission::ToolGate,
+    ) -> TurnEffect {
+        let merged = merge_tool(&existing, &incoming);
+        let decision = gate.on_tool_call(&merged);
+        if decision.allow {
+            self.known_tools.insert(merged.tool_call_id.clone(), merged.clone());
+            self.tool_notes.push(merged.summary());
+            return TurnEffect::ToolCallAllowed(merged);
+        }
+        self.known_tools.remove(&merged.tool_call_id);
+        self.tool_notes.push(merged.summary());
+        self.denied_immediate = decision.immediate;
+        if let Some(message) = decision.message {
+            self.denial_messages.push(message);
+        }
+        self.denials.push(merged.summary());
+        self.security_denied = true;
+        TurnEffect::ToolCall(merged)
+    }
+
     fn gate_tool_call(
         &mut self,
         tool: ToolCallInfo,
@@ -950,14 +1076,17 @@ impl AcpTurn {
     ) -> TurnEffect {
         let decision = gate.on_tool_call(&tool);
         if !tool.tool_call_id.is_empty() {
-            self.known_tools.insert(tool.tool_call_id.clone());
+            self.known_tools.insert(tool.tool_call_id.clone(), tool.clone());
         }
         if decision.allow {
             self.tool_notes.push(tool.summary());
             return TurnEffect::ToolCallAllowed(tool);
         }
         self.tool_notes.push(tool.summary());
-        self.denied_kind = tool.kind.clone();
+        self.denied_immediate = decision.immediate;
+        if let Some(message) = decision.message {
+            self.denial_messages.push(message);
+        }
         self.security_denied = true;
         TurnEffect::ToolCall(tool)
     }
@@ -971,7 +1100,10 @@ impl AcpTurn {
         self.late_violation = true;
         self.late_tool = Some(tool.clone());
         if !update.decision.allow {
-            self.denied_kind = tool.kind.clone();
+            self.denied_immediate = update.decision.immediate;
+            if let Some(message) = &update.decision.message {
+                self.denial_messages.push(message.clone());
+            }
             self.security_denied = true;
             self.denials.push(tool.summary());
         }
@@ -994,12 +1126,13 @@ impl AcpTurn {
         } else {
             format!("{title}（{kind}）")
         });
-        self.denied_kind = kind.to_string();
         self.security_denied = true;
     }
 
     pub fn tool_denied_error(&self) -> String {
-        let details = if self.denials.is_empty() {
+        let details = if !self.denial_messages.is_empty() {
+            self.denial_messages.join("；")
+        } else if self.denials.is_empty() {
             self.tool_notes.join("；")
         } else {
             self.denials.join("；")
@@ -1256,10 +1389,6 @@ pub fn handle_notification(
         return Ok(NotificationOutcome::default());
     }
     if method == "session/update" {
-        if !turn.accepting() {
-            // `session/load` 的历史回放：正文、工具调用、拒绝回执全部丢弃。
-            return Ok(NotificationOutcome::default());
-        }
         let update = message
             .get("params")
             .and_then(|params| params.get("update"))
@@ -2106,6 +2235,78 @@ mod tests {
         AcpUpdate::MessageChunk(text.to_string())
     }
 
+    #[derive(Default)]
+    struct PolicyTestGate {
+        call_count: usize,
+        updated_known: Option<bool>,
+    }
+
+    fn test_decision(tool: &ToolCallInfo) -> crate::doubao_permission::GateDecision {
+        let deny = matches!(tool.kind.as_str(), "bash" | "write");
+        crate::doubao_permission::GateDecision {
+            allow: !deny,
+            reason: if deny { "test_high_risk" } else { "test_allowed" },
+            immediate: deny,
+            message: deny.then(|| format!("test denied {}", tool.kind)),
+            risk_flags: Vec::new(),
+            locations: Vec::new(),
+        }
+    }
+
+    impl crate::doubao_permission::ToolGate for PolicyTestGate {
+        fn on_tool_call(&mut self, tool: &ToolCallInfo) -> crate::doubao_permission::GateDecision {
+            self.call_count += 1;
+            test_decision(tool)
+        }
+
+        fn on_tool_update(
+            &mut self,
+            tool: &ToolCallInfo,
+            known: bool,
+        ) -> crate::doubao_permission::UpdateDecision {
+            self.updated_known = Some(known);
+            crate::doubao_permission::UpdateDecision {
+                decision: test_decision(tool),
+                late_violation: !known,
+            }
+        }
+
+        fn on_permission_request(
+            &mut self,
+            _params: &Value,
+            _tool: &Value,
+        ) -> crate::doubao_permission::PermissionDecision {
+            crate::doubao_permission::PermissionDecision {
+                allow: false,
+                result: json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}}),
+                reason: "test_deny",
+                message: None,
+            }
+        }
+
+        fn on_mode_update(&mut self, _mode_id: &str) -> crate::doubao_permission::GateDecision {
+            crate::doubao_permission::GateDecision {
+                allow: true,
+                reason: "test_mode",
+                immediate: false,
+                message: None,
+                risk_flags: Vec::new(),
+                locations: Vec::new(),
+            }
+        }
+    }
+
+    fn tool_info(kind: &str, id: &str, status: &str, locations: Vec<&str>) -> ToolCallInfo {
+        ToolCallInfo {
+            tool_call_id: id.to_string(),
+            title: format!("{kind} tool"),
+            kind: kind.to_string(),
+            status: status.to_string(),
+            locations: locations.into_iter().map(str::to_string).collect(),
+            raw_input: None,
+        }
+    }
+
     fn tool_update(kind: &str, tool_id: &str, title: &str, status: &str) -> AcpUpdate {
         AcpUpdate::ToolCall(ToolCallInfo {
             tool_call_id: tool_id.to_string(),
@@ -2242,4 +2443,63 @@ mod tests {
         );
         assert!(turn.text().is_empty());
     }
+    #[test]
+    fn known_tool_streaming_upgrade_is_regated_and_denied() {
+        let mut turn = AcpTurn::default();
+        let mut gate = PolicyTestGate::default();
+        turn.begin_prompt();
+        let first = AcpUpdate::ToolCall(tool_info("read", "t1", "in_progress", vec![]));
+        assert!(matches!(
+            turn.apply_update_with_gate(&first, &mut gate),
+            TurnEffect::ToolCallAllowed(_)
+        ));
+        let upgrade = AcpUpdate::ToolUpdate(tool_info(
+            "bash",
+            "t1",
+            "in_progress",
+            vec!["C:\\Windows\\win.ini"],
+        ));
+        assert!(matches!(
+            turn.apply_update_with_gate(&upgrade, &mut gate),
+            TurnEffect::ToolCall(_)
+        ));
+        assert!(turn.security_denied());
+        assert!(turn.immediate_denial());
+        assert!(gate.call_count >= 2, "升级后的工具必须再次过门禁");
+    }
+
+    #[test]
+    fn known_tool_terminal_update_uses_known_audit_path() {
+        let mut turn = AcpTurn::default();
+        let mut gate = PolicyTestGate::default();
+        turn.begin_prompt();
+        let first = AcpUpdate::ToolCall(tool_info("read", "t1", "in_progress", vec![]));
+        assert!(matches!(
+            turn.apply_update_with_gate(&first, &mut gate),
+            TurnEffect::ToolCallAllowed(_)
+        ));
+        let done = AcpUpdate::ToolUpdate(tool_info("read", "t1", "completed", vec![]));
+        assert!(matches!(
+            turn.apply_update_with_gate(&done, &mut gate),
+            TurnEffect::ToolFinished(_)
+        ));
+        assert_eq!(gate.updated_known, Some(true));
+        assert!(!turn.security_denied());
+    }
+
+    #[test]
+    fn write_and_bash_keep_zero_ms_immediate_denial() {
+        for kind in ["write", "bash"] {
+            let mut turn = AcpTurn::default();
+            let mut gate = PolicyTestGate::default();
+            turn.begin_prompt();
+            let call = AcpUpdate::ToolCall(tool_info(kind, "t1", "in_progress", vec![]));
+            assert!(matches!(
+                turn.apply_update_with_gate(&call, &mut gate),
+                TurnEffect::ToolCall(_)
+            ));
+            assert!(turn.immediate_denial(), "{kind} 必须由 GateDecision.immediate 驱动 0ms 强杀");
+        }
+    }
+
 }

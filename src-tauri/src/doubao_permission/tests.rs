@@ -164,6 +164,7 @@ fn read_only_gate_allows_workspace_read_and_audits_denial() {
 
     let text = audit_text(&root);
     assert!(text.contains("tool_decision"));
+    assert!(text.contains("tool_result"), "正常终态必须落盘 tool_result：{text}");
     assert!(text.contains("readonly_whitelist"));
     assert!(text.contains("write_denied"));
     assert!(text.contains("<workspace>\\\\note.txt"), "审计里只出现路径占位（JSON 转义）");

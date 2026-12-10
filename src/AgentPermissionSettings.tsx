@@ -63,6 +63,7 @@ export function AgentPermissionSettings() {
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<AllConfirmView | null>(null);
   const [checked, setChecked] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [phrase, setPhrase] = useState("");
   const [countdown, setCountdown] = useState(5);
   const [rootInput, setRootInput] = useState("");
@@ -75,6 +76,7 @@ export function AgentPermissionSettings() {
     void loadAgentAuditStatus()
       .then(setAudit)
       .catch(() => undefined);
+    setRefreshKey((current) => current + 1);
   };
 
   useEffect(() => {
@@ -247,7 +249,7 @@ export function AgentPermissionSettings() {
               type="button"
               role="radio"
               aria-checked={active}
-              aria-disabled={autoDisabled || fixedCli}
+              aria-disabled={locked || !supported || autoDisabled || fixedCli}
               className={`agent-permission__tier${active ? " is-active" : ""}${locked ? " is-locked" : ""}${autoDisabled ? " is-auto-disabled" : ""}`}
               disabled={busy || fixedCli || !supported || locked}
               onClick={() => chooseTier(tier)}
@@ -351,7 +353,7 @@ export function AgentPermissionSettings() {
         </div>
       )}
 
-      <AgentAuditLog />
+      <AgentAuditLog refreshKey={refreshKey} />
 
       {confirm && (
         <div className="agent-permission__modal" role="dialog" aria-modal="true" aria-label={copy.allConfirmTitle}>

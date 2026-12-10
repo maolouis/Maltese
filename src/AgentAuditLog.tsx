@@ -19,7 +19,7 @@ import {
 } from "./agentPermission";
 import "./AgentAuditLog.css";
 
-export function AgentAuditLog() {
+export function AgentAuditLog({ refreshKey = 0 }: { refreshKey?: number }) {
   const t = useTranslation();
   const copy = t.agentPermission;
   const [status, setStatus] = useState<AgentAuditStatus | null>(null);
@@ -48,7 +48,7 @@ export function AgentAuditLog() {
 
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, refreshKey]);
 
   const runVerify = () => {
     setBusy(true);

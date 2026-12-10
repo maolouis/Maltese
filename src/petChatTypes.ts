@@ -25,6 +25,12 @@ export type DoubaoChatReply = {
   notice?: string | null;
   /** 当前会话实际权限模式；Auto 时前端必须显眼提示风险。 */
   permissionMode?: "Default" | "Auto" | null;
+  /** T-46：本轮生效的 Agent 权限档位。 */
+  permissionTier?: "strict" | "read_only" | "read_write" | "all" | null;
+  /** T-46：CLI 实际运行模式（default / auto / ...）。 */
+  effectiveMode?: string | null;
+  /** T-46：模式来源（session_declared / assumed）。 */
+  modeSource?: string | null;
   /** 工具被拦截但正文保留：用醒目样式说明可能副作用。 */
   securityDenied?: boolean;
 };
@@ -32,7 +38,7 @@ export type DoubaoChatReply = {
 /** `doubao-chat-stream` 事件：delta 正文增量、tool 工具调用提示、phase 工具收尾。 */
 export type DoubaoStreamEvent = {
   requestId: string;
-  kind: "delta" | "done" | "error" | "tool" | "phase";
+  kind: "delta" | "done" | "error" | "tool" | "phase" | "warn";
   text: string;
 };
 

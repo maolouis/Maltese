@@ -100,7 +100,7 @@ pub fn sanitize_title(raw: &str) -> String {
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(collapsed.trim(), 80)
+    redact_user_home(&truncate_chars(collapsed.trim(), 80))
 }
 
 /// 通用文本清洗（审计摘要/错误文案）：去控制字符并截断。
@@ -110,7 +110,7 @@ pub fn sanitize_text(raw: &str, max_chars: usize) -> String {
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(collapsed.trim(), max_chars)
+    redact_user_home(&truncate_chars(collapsed.trim(), max_chars))
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -138,50 +138,194 @@ fn is_jwt(token: &str) -> bool {
     token.starts_with("eyJ") && token.matches('.').count() == 2 && token.len() > 20
 }
 
+fn is_secret_key(raw: &str) -> bool {
+    let key = raw
+        .trim()
+        .trim_start_matches('-')
+        .trim_end_matches(':')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    SECRET_KEYS
+        .iter()
+        .any(|secret| key == *secret || key.ends_with(&format!("_{secret}")))
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower = haystack.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(found) = lower[cursor..].find(&needle) {
+        let start = cursor + found;
+        out.push_str(&haystack[cursor..start]);
+        out.push_str(replacement);
+        cursor = start + needle.len();
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+/// 用户主目录统一脱敏：`%USERPROFILE%`、`C:\Users\<name>` 一律替换为 `<user>`。
+pub fn redact_user_home(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = std::env::var(key) {
+            let home = home.trim_end_matches(['\\', '/']);
+            if !home.is_empty() {
+                out = replace_case_insensitive(&out, home, "<user>");
+            }
+        }
+    }
+    out = replace_case_insensitive(&out, "%USERPROFILE%", "<user>");
+    for prefix in ["C:\\Users\\", "C:/Users/"] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(start) = lower.find(&prefix.to_ascii_lowercase()) else {
+                break;
+            };
+            let name_start = start + prefix.len();
+            let tail = &out[name_start..];
+            let name_end = tail
+                .find(['\\', '/'])
+                .map(|offset| name_start + offset)
+                .unwrap_or(out.len());
+            if name_end == name_start {
+                break;
+            }
+            out.replace_range(start..name_end, "<user>");
+        }
+    }
+    out
+}
+
+fn split_wrapped(token: &str) -> (String, String, String) {
+    let mut chars = token.char_indices();
+    let mut open = String::new();
+    let mut core_start = 0usize;
+    for (index, ch) in chars.by_ref() {
+        if matches!(ch, '\'' | '"' | '(' | '[' | '{' | '<') {
+            open.push(ch);
+            core_start = index + ch.len_utf8();
+        } else {
+            core_start = index;
+            break;
+        }
+    }
+    if open.is_empty() {
+        core_start = 0;
+    }
+    let mut close = String::new();
+    let mut core_end = token.len();
+    for (index, ch) in token.char_indices().rev() {
+        if index < core_start {
+            break;
+        }
+        if matches!(ch, '\'' | '"' | ')' | ']' | '}' | '>' | ',' | ';' | '.') {
+            close.insert(0, ch);
+            core_end = index;
+        } else {
+            break;
+        }
+    }
+    (
+        open,
+        token[core_start..core_end.max(core_start)].to_string(),
+        close,
+    )
+}
+
+fn redact_url_query(token: &str) -> String {
+    let Some(question) = token.find('?') else {
+        return token.to_string();
+    };
+    let (base, query) = token.split_at(question + 1);
+    let rendered: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            if let Some(eq) = part.find('=') {
+                if is_secret_key(&part[..eq]) {
+                    return format!("{}=<redacted>", &part[..eq]);
+                }
+            }
+            part.to_string()
+        })
+        .collect();
+    format!("{base}{}", rendered.join("&"))
+}
+
 /// 审计/日志脱敏。token 间空白会被折叠（审计只需要语义，不需要原文排版）。
 pub fn redact_secrets(text: &str) -> String {
+    let text = redact_user_home(text);
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
-    for token in text.split_whitespace() {
+    for raw in text.split_whitespace() {
+        let (open, core, close) = split_wrapped(raw);
         if redact_next {
-            out.push("<redacted>".to_string());
+            if core.eq_ignore_ascii_case("bearer") {
+                out.push(raw.to_string());
+                continue;
+            }
+            out.push(format!("{open}<redacted>{close}"));
             redact_next = false;
             continue;
         }
-        let lower = token.to_ascii_lowercase();
+        if core.is_empty() {
+            out.push(raw.to_string());
+            continue;
+        }
+        let lower = core.to_ascii_lowercase();
         if lower == "bearer" {
-            out.push(token.to_string());
+            out.push(raw.to_string());
             redact_next = true;
             continue;
         }
         if lower.starts_with("bearer:") || lower.starts_with("bearer=") {
-            out.push("<redacted>".to_string());
+            out.push(format!("{open}<redacted>{close}"));
             continue;
         }
-        if lower.starts_with("sk-") && token.len() >= 8 {
-            out.push("<redacted>".to_string());
+        if lower.starts_with("sk-") && core.len() >= 8 {
+            out.push(format!("{open}<redacted>{close}"));
             continue;
         }
-        if is_jwt(token) {
-            out.push("<redacted>".to_string());
+        if is_jwt(&core) {
+            out.push(format!("{open}<redacted>{close}"));
             continue;
         }
-        if let Some(eq) = token.find('=') {
-            let key = token[..eq].to_ascii_lowercase();
-            let key = key.trim_end_matches(':');
-            if SECRET_KEYS.iter().any(|secret| key == *secret || key.ends_with(secret)) {
-                out.push(format!("{}=<redacted>", &token[..eq]));
+        let query_redacted = redact_url_query(&core);
+        if query_redacted != core {
+            out.push(format!("{open}{query_redacted}{close}"));
+            continue;
+        }
+        if let Some(eq) = core.find('=') {
+            if is_secret_key(&core[..eq]) {
+                out.push(format!("{open}{}=<redacted>{close}", &core[..eq]));
                 continue;
             }
         }
-        if let Some(colon) = token.find(':') {
-            let key = token[..colon].to_ascii_lowercase();
-            if SECRET_KEYS.iter().any(|secret| key == *secret) {
-                out.push(format!("{}=<redacted>", &token[..colon]));
+        if let Some(colon) = core.find(':') {
+            if is_secret_key(&core[..colon]) {
+                let value = core[colon + 1..].trim();
+                if value.is_empty() {
+                    out.push(format!("{open}{}:{close}", &core[..colon]));
+                    redact_next = true;
+                } else {
+                    out.push(format!("{open}{}: <redacted>{close}", &core[..colon]));
+                }
                 continue;
             }
         }
-        out.push(token.to_string());
+        if lower.starts_with("--") {
+            let flag = lower.trim_start_matches('-');
+            if is_secret_key(flag) {
+                out.push(raw.to_string());
+                redact_next = true;
+                continue;
+            }
+        }
+        out.push(raw.to_string());
     }
     out.join(" ")
 }
@@ -299,15 +443,17 @@ pub fn args_summary(
                 }
                 if key == "command" || key == "cmd" {
                     parts.push(format!("{key}={}", redact_secrets(&text)));
-                } else if key == "path" || key == "file_path" || key == "filePath" || key == "target" {
+                } else if key == "path"
+                    || key == "file_path"
+                    || key == "filePath"
+                    || key == "target"
+                    || key == "paths"
+                {
                     let placeholder = placeholder_path(&text, workspace, data_root);
                     paths.push(placeholder.clone());
                     parts.push(format!("{key}={placeholder}"));
-                } else if key == "paths" {
-                    // paths 是字符串数组，不会走到这里；保留分支便于将来扩展。
-                    parts.push(format!("{key}={text}"));
                 } else {
-                    parts.push(format!("{key}={text}"));
+                    parts.push(format!("{key}={}", redact_secrets(&text)));
                 }
             }
             Value::Array(items) => {
@@ -374,4 +520,63 @@ pub fn path_hash(raw: &str) -> String {
 /// 兼容旧代码：把字符串转成 `PathBuf`（不做安全校验，只用于内部已知路径）。
 pub fn as_path(value: &str) -> PathBuf {
     PathBuf::from(value)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redact_secrets_covers_quotes_flags_headers_and_urls() {
+        for raw in [
+            "\"sk-abc12345\"",
+            "'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456'",
+            "--token abc12345",
+            "--password=secret123",
+            "--api-key key12345",
+            "--secret s3cr3t",
+            "Authorization: Bearer bearer12345",
+            "Cookie: session=abc12345",
+            "https://example.test/a?token=abc12345&x=1",
+        ] {
+            let redacted = redact_secrets(raw);
+            assert!(
+                !redacted.contains("sk-abc12345")
+                    && !redacted.contains("eyJhbGci")
+                    && !redacted.contains("abc12345")
+                    && !redacted.contains("secret123")
+                    && !redacted.contains("key12345")
+                    && !redacted.contains("s3cr3t")
+                    && !redacted.contains("bearer12345"),
+                "{raw} 未完全脱敏：{redacted}"
+            );
+            assert!(redacted.contains("<redacted>"), "{raw} 缺少脱敏标记：{redacted}");
+        }
+    }
+
+    #[test]
+    fn user_home_is_redacted_in_title_and_args() {
+        let title = sanitize_title(r"C:\Users\alice\.ssh\id_rsa");
+        assert!(!title.contains("alice"), "{title}");
+        assert!(title.contains("<user>"), "{title}");
+        let env_title = sanitize_title(r"%USERPROFILE%\.ssh\id_rsa");
+        assert!(!env_title.contains("%USERPROFILE%"), "{env_title}");
+
+        let root = Path::new(r"C:\data");
+        let workspace = Path::new(r"C:\data\doubao-chat");
+        let (summary, paths, _) = args_summary(
+            Some(&json!({
+                "paths": r"C:\Users\alice\secret.txt",
+                "command": "--token abc12345"
+            })),
+            workspace,
+            root,
+        );
+        assert!(!summary.contains("alice"), "{summary}");
+        assert!(!summary.contains("abc12345"), "{summary}");
+        assert_eq!(paths.len(), 1, "字符串型 paths 也必须走占位：{paths:?}");
+        assert!(!paths[0].contains("alice"), "{paths:?}");
+    }
 }

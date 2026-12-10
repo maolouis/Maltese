@@ -193,6 +193,7 @@ pub async fn doubao_chat(
             request_id.as_deref(),
             model.as_deref(),
             effort.as_deref(),
+            false,
         )
     })
     .await
@@ -218,6 +219,7 @@ pub(crate) async fn generate_video_comment(
             Some("video-comment"),
             model.as_deref(),
             effort.as_deref(),
+            true,
         )
         .map(|reply| reply.text)
     })
@@ -270,12 +272,14 @@ fn chat(
     request_id: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    force_strict: bool,
 ) -> Result<DoubaoChatReply, String> {
     let cli = doubao_cli()?;
     let workspace = chat_workspace()?;
     // T-46：档位在开轮时快照；中途降级由 run 循环比对 epoch 后 cancel + 强杀。
     let mut policy = crate::agent_permission::policy_for_chat("doubao");
-    let mut tier = crate::agent_permission::runtime_tier(&policy)?;
+    // P1-3：公网视频评论永不继承聊天页的只读/读写档，避免元数据 Prompt Injection 触达本机文件。
+    let mut tier = crate::agent_permission::effective_chat_tier(&policy, force_strict)?;
     let mut permission_notice: Option<String> = None;
     if tier != AgentTier::Strict {
         if let Err(error) = crate::agent_audit::ensure_available() {
@@ -456,6 +460,10 @@ fn run_acp(
     let mut startup = None;
     let mut retried = false;
     loop {
+        // 2.38.4 不返回 modes；只读/读写档必须显式预研 default。
+        let attempt_startup = startup.or_else(|| {
+            crate::agent_permission::mode_requires_default(policy.tier).then_some(PermissionStartup::Default)
+        });
         match run_acp_attempt(
             cli,
             workspace,
@@ -465,7 +473,7 @@ fn run_acp(
             effort,
             app,
             request_id,
-            startup,
+            attempt_startup,
             policy,
             initial_notice.clone(),
         ) {
@@ -504,7 +512,7 @@ fn run_acp_attempt(
     initial_notice: Option<String>,
 ) -> Result<DoubaoChatReply, AttemptError> {
     let client = AcpClient::spawn(cli, workspace, startup)?;
-    let mut run = AcpRun::new(client, app, request_id, request_id, policy);
+    let mut run = AcpRun::new(client, app, request_id, request_id, policy, workspace.to_path_buf());
     if let Some(notice) = initial_notice {
         run.notices.push(notice);
     }
@@ -544,7 +552,8 @@ fn run_acp_attempt(
     run.notices.extend(session.notices.iter().cloned());
     run.permission_mode = session.mode;
     run.gate.set_session_id(Some(session.info.session_id.clone()));
-    run.gate.set_effective_mode(session.mode);
+    run.gate
+        .apply_session_mode(session.info.modes.is_some(), session.mode);
     let _ = app.emit(
         crate::agent_permission::EFFECTIVE_MODE_EVENT,
         json!({
@@ -823,7 +832,7 @@ fn open_session(
                 if crate::agent_permission::mode_requires_default(run.gate.tier) {
                     return Err(OpenSessionError::Fatal(format!(
                         "当前豆包账号只支持自动权限模式，{0}档不可用（{error}）。\
-请到设置 → Agent 权限改回严格/读写，或换企业 / 标准账号。",
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
                         run.gate.tier.label_zh()
                     )));
                 }
@@ -940,7 +949,7 @@ fn resolve_permission_mode(
             if crate::agent_permission::mode_requires_default(run.gate.tier) {
                 return Err(OpenSessionError::Fatal(format!(
                     "当前豆包账号只有 auto 权限模式，{}档要求 default，已拒绝运行。\
-请到设置 → Agent 权限改回严格/读写，或换企业 / 标准账号。",
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
                     run.gate.tier.label_zh()
                 )));
             }
@@ -975,7 +984,7 @@ fn resolve_permission_mode(
         }
         PermissionAction::RejectTierNeedsDefault => Err(OpenSessionError::Fatal(format!(
             "豆包 CLI 没有提供 default 权限模式（当前账号只支持 auto / plan）；{}档要求 default，已拒绝运行。\
-请到设置 → Agent 权限改回严格/读写，或换企业 / 标准账号。",
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
             run.gate.tier.label_zh()
         ))),
         PermissionAction::RejectBypass => Err(OpenSessionError::Fatal(

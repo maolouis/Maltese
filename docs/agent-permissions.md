@@ -44,13 +44,15 @@
 }
 ```
 
-- `version != 1`、`defaultTier != strict`、缺 `byCli[cli]`、缺 `tier`、`tier` 不在 `supportedTiers`、非严格档缺 `supportedTiers` 都回严格，并带原因码。
-- 写入使用临时文件 + `.bak` + 旧文件改名替换；失败保持旧值。`dsh` / `local` 每次写入都固定回 `strict`。
-- `readRoots` 由设置页“授权只读目录”维护；后端再次规范化并拒绝敏感目录、审计目录、权限文件本身。只读档之外不会因 `readRoots` 扩大写范围。
+- `version != 1`、`defaultTier != strict`、缺 `byCli[cli]`、缺 `tier`、`tier` 不在 `supportedTiers`、非严格档缺 `supportedTiers`、`workspace` 被改到默认工作区之外、`readRoots` 非法/敏感/受保护，都回严格并带原因码。
+- 写入使用临时文件 + `.bak` + 旧文件改名替换；失败保持旧值。未知 CLI 只 trim + lowercase，不静默映射为 `doubao`；`dsh` / `local` 等非 `doubao` CLI 固定严格，`set_tier` / `set_read_roots` 直接 fail-closed 拒绝。
+- `readRoots` 由设置页“授权只读目录”维护；后端逐条 `normalize_path`，拒绝不存在的目录、敏感目录、审计目录、权限文件本身。只读档之外不会因 `readRoots` 扩大写范围。
 
 ## 4. 路径与自保护
 
-- 拒绝 `..`、UNC、设备路径（`\\.\` / `\\?\`）、NTFS ADS、`%ENV%` 展开、尾部点/空格、相对路径。
+- 拒绝 `..`、UNC、设备/NT 命名空间路径（`\\?\` / `\\.\` / `\??\` / `\\??\`）、NTFS ADS、`%ENV%` 展开、尾部点/空格、相对路径。
+- 盘符相对路径（`C:Windows\win.ini`、`E:sub\a.txt`）按非绝对路径拒绝；`Component::Prefix` 后必须紧跟 `Component::RootDir`。
+- 外部 Agent 输入一律不剥离 `\\?\`；仅内部 `canonicalize` 结果在严格匹配 `[A-Za-z]:\` 时规范化，`GLOBALROOT` / `Volume{` / `PIPE` / UNC 绝不剥离。
 - 已存在目录用 `canonicalize` 解析 junction / symlink；不存在的目标向上找最近祖先再拼回，防止用不存在的子目录绕过。
 - 工作区豁免敏感判定；`data_root`、`%LOCALAPPDATA%\doubao_cli`、`%APPDATA%`、`.ssh` / `.aws` / `.azure` / `.config` / `.orca` / `.gnupg`、`SystemRoot`、`Program Files`、`ProgramData` 永拒。
 - `agent-audit` 与 `agent-permissions.json`（含 `.tmp` / `.bak` / `.old`）任何档位（含全部）都不得写 / 删。
@@ -72,13 +74,15 @@
 ## 6. G1–G3 基线缺口修复
 
 - **G1 迟到回执**：没有前置 `tool_call` 的 `tool_call_update`（`in_progress` / `completed` / `failed`）也过闸门，记 `late_violation` 审计并提示用户；回放阶段只拒绝、不记账。
-- **G2 模式越界**：解析 ACP `current_mode_update`；Agent 自行切到超出当前档位的模式时记 `mode_violation`，`session/cancel` + 强杀。
+- **G2 模式越界**：解析 ACP `current_mode_update`（含握手/`session/load` 阶段）；Agent 自行切到超出当前档位的模式时记 `mode_violation`，`session/cancel` + 强杀。
 - **G3 摘要脱敏**：用户可见 `ToolCallInfo` 摘要只显示标题与“涉及 N 个路径”，不展示 `rawInput` 或完整用户目录；报错文案同样占位化。
 
 ## 7. 审计日志
 
 - 路径：`<data_root>\agent-audit\audit-YYYYMMDD[-N].jsonl`，append-only JSONL。
-- 8MB 分片；保留 30 天、总量上限 200MB；`audit-head.json` 记录链头；SHA-256 哈希链（`prev` + 记录内容）用于完整性校验。
+- 8MB 分片；保留 30 天、总量上限 200MB；`audit-head.json` 记录链头（更新前保留 `audit-head.json.old`）；SHA-256 哈希链（`prev` + 记录内容）用于完整性校验。首分片首条非空记录必须 `prev == ""`，分片内 `seq` 连续。
+- 分片轮转只追加当前未满分片或新建空的下一个序号分片，绝不在旧分片尾部续写；写入成功后才推进链头 `seq`。
+- 导出文件时间统一 UTC+8；`late_violation` 若未导致拒绝，写入回复 `notice` 并在聊天页以 `warn` 事件展示。
 - 记录字段：`v / id / ts / seq / event / backend / cli_id / tier / effective_mode / mode_source / session_id / request_id / tool_call_id / tool_name / kind / locations / path_hash / args_summary / args_hash / decision / reason_code / result / duration_ms / risk_flags / old_tier / new_tier / user_confirm / prev / hash`。
 - **绝不落盘**：prompt、回复正文、文件内容、`rawInput` 原文、`sk-*` / Bearer / JWT / `password=` 等 token、完整用户路径。路径用 `<workspace>\...` / `<data>\...` / `<external>\文件名` 占位。
 - 自保护：任何档位都不能通过工具写 / 删审计目录或策略文件。

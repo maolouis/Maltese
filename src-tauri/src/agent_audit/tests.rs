@@ -28,6 +28,7 @@ fn audit_for<'a>(
         backend: "doubao",
         tier: AgentTier::ReadWrite,
         effective_mode: "default",
+        mode_source: "session_declared",
         session_id: Some("session-abcdefghijklmnop"),
         request_id: Some("req-1"),
         tool_call_id: "call-1",
@@ -191,4 +192,28 @@ fn status_counts_records_and_size() {
     assert_eq!(status.records, 1);
     assert!(status.size_bytes > 0);
     assert!(status.writable);
+}
+
+
+#[test]
+fn first_shard_first_record_with_non_empty_prev_is_broken() {
+    let dir = temp_dir("first-prev");
+    fs::create_dir_all(&dir).unwrap();
+    let writer = AuditWriter::with_limits(dir.clone(), 8 * 1024 * 1024, 30, 200 * 1024 * 1024).unwrap();
+    let mut record = writer.base_record(
+        "tool_decision",
+        "doubao",
+        "doubao",
+        AgentTier::Strict,
+        "default",
+        "assumed",
+    );
+    record.seq = 1;
+    record.prev = "bogus-prev".to_string();
+    record.hash = record.compute_hash();
+    let path = dir.join(format!("audit-{}.jsonl", today_compact()));
+    fs::write(&path, format!("{}\n", serde_json::to_string(&record).unwrap())).unwrap();
+    let report = verify_dir(&dir);
+    assert!(!report.ok);
+    assert!(report.broken_at.unwrap_or_default().contains("prev"));
 }

@@ -333,6 +333,15 @@ impl DoubaoGate {
         self.mode_source = "assumed".to_string();
     }
 
+    /// 会话声明的模式与 2.38.4 无 modes 的受控推导分开记录，审计才能区分真实来源。
+    pub fn apply_session_mode(&mut self, declared: bool, mode: PermissionMode) {
+        if declared {
+            self.set_effective_mode(mode);
+        } else {
+            self.set_assumed_mode(mode.effective());
+        }
+    }
+
     pub fn tier_notice(&self) -> &'static str {
         match self.tier {
             AgentTier::Strict => {
@@ -377,6 +386,7 @@ impl DoubaoGate {
             session_id,
             request_id,
             effective_mode,
+            mode_source,
             tier,
             ..
         } = self;
@@ -385,6 +395,7 @@ impl DoubaoGate {
             backend: "doubao",
             tier: *tier,
             effective_mode,
+            mode_source,
             session_id: session_id.as_deref(),
             request_id: request_id.as_deref(),
             tool_call_id: &tool.tool_call_id,
@@ -413,6 +424,7 @@ impl DoubaoGate {
             session_id,
             request_id,
             effective_mode,
+            mode_source,
             tier,
             ..
         } = self;
@@ -421,6 +433,7 @@ impl DoubaoGate {
             backend: "doubao",
             tier: *tier,
             effective_mode,
+            mode_source,
             session_id: session_id.as_deref(),
             request_id: request_id.as_deref(),
         };
@@ -595,15 +608,26 @@ impl ToolGate for DoubaoGate {
         };
         if allow {
             if let Some(result) = permission_allow_result(params) {
-                let _ = self.audit_tool_event(
-                    "tool_decision",
-                    &info,
-                    kind,
-                    &decision,
-                    "allow",
-                    "unknown",
-                    None,
-                );
+                if self
+                    .audit_tool_event(
+                        "tool_decision",
+                        &info,
+                        kind,
+                        &decision,
+                        "allow",
+                        "unknown",
+                        None,
+                    )
+                    .is_err()
+                {
+                    self.audit_ok = false;
+                    return PermissionDecision {
+                        allow: false,
+                        result: permission_reject_result(params),
+                        reason: "no_audit",
+                        message: Some(deny_message(self.tier, "no_audit", kind)),
+                    };
+                }
                 return PermissionDecision {
                     allow: true,
                     result,

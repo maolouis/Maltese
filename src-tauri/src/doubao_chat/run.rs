@@ -12,6 +12,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
@@ -47,6 +48,7 @@ impl<'a> AcpRun<'a> {
         request_id: Option<&'a str>,
         cancel_key: Option<&'a str>,
         policy: &ResolvedPolicy,
+        workspace: PathBuf,
     ) -> Self {
         let all_tier = policy.tier == AgentTier::All;
         let timeouts = AcpTimeouts {
@@ -67,7 +69,7 @@ impl<'a> AcpRun<'a> {
         };
         let gate = DoubaoGate::new(
             policy.tier,
-            policy.workspace.clone(),
+            workspace,
             policy.read_roots.clone(),
             crate::paths::data_root(),
             request_id.map(str::to_string),
@@ -214,6 +216,17 @@ impl<'a> AcpRun<'a> {
         }
         if let Some(tool_id) = outcome.tool_finished.as_deref() {
             self.watch.note_tool_finished(tool_id);
+        }
+        if outcome.late_violation && !self.turn.security_denied() {
+            // 未导致拒绝的迟到回执也要让用户看见，不能只写日志。
+            let detail = self
+                .turn
+                .late_tool()
+                .map(|tool| tool.summary())
+                .unwrap_or_else(|| "未知工具".to_string());
+            self.notices.push(format!(
+                "检测到没有前置调用的迟到工具回执：{detail}；已记为 late_violation。"
+            ));
         }
         if outcome.active {
             self.watch.observe();

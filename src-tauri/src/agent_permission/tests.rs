@@ -55,7 +55,10 @@ fn code_supported_tiers_fail_closed_for_dsh_and_local() {
         assert_eq!(code_supported_tiers(cli), vec![AgentTier::Strict]);
     }
     assert_eq!(normalize_cli_id("DSH"), "dsh");
-    assert_eq!(normalize_cli_id("anything"), "doubao");
+    assert_eq!(normalize_cli_id("anything"), "anything");
+    assert_eq!(normalize_cli_id("unknown"), "unknown");
+    assert_eq!(normalize_cli_id("  Future_CLI  "), "future_cli");
+    assert_eq!(normalize_cli_id(""), "doubao");
 }
 
 #[test]
@@ -136,7 +139,9 @@ fn apply_tier_persists_and_all_is_hard_locked() {
     let error = apply_tier_at("doubao", AgentTier::All, false, None, &root).unwrap_err();
     assert!(error.contains("硬锁"));
     let error = apply_tier_at("dsh", AgentTier::ReadOnly, false, None, &root).unwrap_err();
-    assert!(error.contains("只支持"));
+    assert!(error.contains("暂无工具协议"), "{error}");
+    let error = apply_tier_at("future_cli", AgentTier::Strict, false, None, &root).unwrap_err();
+    assert!(error.contains("暂无工具协议"), "{error}");
 
     let _guard = CONFIRM_LOCK.lock().unwrap();
     let error = apply_tier_at("doubao", AgentTier::All, true, None, &root).unwrap_err();
@@ -501,4 +506,107 @@ fn dangling_junction_is_rejected_but_missing_child_under_real_parent_is_allowed(
 
     let _ = fs::remove_dir(&link);
     let _ = fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn namespace_and_drive_relative_paths_are_rejected_in_every_tier() {
+    let root = temp_dir("namespace-redteam");
+    let ws = workspace(&root);
+    let payloads = [
+        r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\win.ini",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000001}\Users\a\.ssh\id_rsa",
+        r"\\?\PIPE\foo",
+        r"\??\C:\Windows\win.ini",
+        r"//?/C:/Windows/win.ini",
+        r"C:Windows\win.ini",
+    ];
+    for payload in payloads {
+        assert!(
+            normalize_path(payload, &ws).is_err(),
+            "外部 Agent 输入不得被规范化放行：{payload}"
+        );
+        for tier in [AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite] {
+            let ctx = PolicyContext {
+                tier,
+                workspace: &ws,
+                read_roots: &[],
+                data_root: &root,
+            };
+            let decision = decide_tool(&ctx, ToolKind::Read, &[payload.to_string()]);
+            assert!(
+                !decision.allowed,
+                "{tier:?} 放行了命名空间/盘符相对路径：{payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn protected_path_covers_policy_backups_and_data_root_itself() {
+    let root = temp_dir("protected-paths");
+    let policy = root.join(PERMISSIONS_FILE);
+    fs::write(&policy, "{}").unwrap();
+    fs::create_dir_all(root.join("agent-audit")).unwrap();
+    assert!(is_protected_path(&root, &root));
+    assert!(is_protected_path(&policy, &root));
+    for suffix in [".tmp", ".bak", ".old"] {
+        assert!(
+            is_protected_path(&root.join(format!("{PERMISSIONS_FILE}{suffix}")), &root),
+            "{suffix} 必须受保护"
+        );
+    }
+    assert!(is_protected_path(
+        &root.join("agent-audit").join("audit-1.jsonl"),
+        &root
+    ));
+    assert!(!is_protected_path(
+        &root.join("doubao-chat").join("a.txt"),
+        &root
+    ));
+}
+
+#[test]
+fn tampered_workspace_falls_back_to_strict_and_is_sensitive() {
+    let root = temp_dir("tampered-workspace");
+    let ws = workspace(&root);
+    write_policy(
+        &root,
+        json!({
+            "version": 1,
+            "defaultTier": "strict",
+            "byCli": {
+                "doubao": {
+                    "tier": "read_write",
+                    "supportedTiers": ["strict", "read_only", "read_write"],
+                    "workspace": "C:\\"
+                }
+            }
+        }),
+    );
+    let policy = resolve_policy_at("doubao", &root);
+    assert_eq!(policy.tier, AgentTier::Strict);
+    assert_eq!(policy.reason.as_deref(), Some("workspace_tampered"));
+    assert!(is_sensitive_path(Path::new("C:\\"), &ws, &root));
+    assert!(crate::agent_permission::is_sensitive_path(
+        Path::new("C:\\"),
+        &ws,
+        &root
+    ));
+}
+
+
+#[test]
+fn forced_strict_overrides_read_write_for_video_comments() {
+    let policy = ResolvedPolicy {
+        cli_id: "doubao".to_string(),
+        tier: AgentTier::ReadWrite,
+        supported_tiers: vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite],
+        workspace: PathBuf::from(r"C:\\Users\\a\\doubao-chat"),
+        read_roots: Vec::new(),
+        reason: None,
+        updated_at: None,
+    };
+    assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::ReadWrite);
+    assert_eq!(effective_chat_tier(&policy, true).unwrap(), AgentTier::Strict);
 }
