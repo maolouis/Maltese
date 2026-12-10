@@ -1,12 +1,13 @@
-﻿# 行为级单测载体：dot-source install-latest-lib.ps1，跑一遍校验函数并输出 JSON。
+﻿# 行为级单测载体：dot-source scripts/install-latest.ps1 -LoadOnly（同一份生产代码，
+# 只加载常量与纯校验函数），跑一遍校验函数并输出 JSON。
 # Node 测试会解析这份 JSON，所以这里只打印结果，不打印任何密钥/口令。
-param([Parameter(Mandatory)][string]$LibPath)
+param([Parameter(Mandatory)][string]$ScriptPath)
 
 $ErrorActionPreference = "Continue"
 # 结果里带中文报错文案；Windows PowerShell 5.1 默认按 OEM 代码页写管道，
 # Node 按 UTF-8 读会变乱码，所以这里显式把控制台输出编码定为 UTF-8。
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-. $LibPath
+. $ScriptPath -LoadOnly
 
 function Test-Throws {
   param([scriptblock]$Block)
@@ -55,13 +56,13 @@ $sums = @(
 $results.sumPlain = Select-Checksum -Lines $sums -Name "Maltese-2.0.10-x64-setup.exe"
 $results.sumStar = Select-Checksum -Lines $sums -Name "maltese-assistant-v2.0.10-win64.zip"
 $results.sumMissing = [string](Select-Checksum -Lines $sums -Name "missing.zip")
-$results.rejectMissingChecksum = Test-Throws { Assert-ChecksumAvailable -Expected $null -Name "missing.zip" }
+$results.rejectMissingChecksum = Test-Throws { Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -Version "v2.0.10" }
 $results.missingChecksumMessage = try {
   Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -Version "v2.0.10"
   ""
 } catch { $_.Exception.Message }
-$results.allowUnverifiedReturnsFalse = (Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -AllowUnverified) -eq $false
-$results.presentChecksumReturnsTrue = (Assert-ChecksumAvailable -Expected ("a" * 64) -Name "x.zip") -eq $true
+$results.allowUnverifiedReturnsFalse = (Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -Version "v2.0.10" -AllowUnverified) -eq $false
+$results.presentChecksumReturnsTrue = (Assert-ChecksumAvailable -Expected ("a" * 64) -Name "x.zip" -Version "v2.0.10") -eq $true
 $results.rejectMismatch = Test-Throws { Assert-ChecksumMatches -Expected ("a" * 64) -Actual ("b" * 64) -Name "x.zip" }
 $results.matchOk = (Assert-ChecksumMatches -Expected ("a" * 64) -Actual ("a" * 64) -Name "x.zip") -eq $true
 

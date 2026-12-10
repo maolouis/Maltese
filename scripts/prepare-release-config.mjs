@@ -34,15 +34,20 @@ const argv = process.argv.slice(2);
 const checkOnly = argv.includes("--check");
 const allowInsecure = argv.includes("--allow-insecure-transport") || process.env.TAURI_UPDATER_INSECURE === "1";
 const fingerprintFlag = argv.indexOf("--fingerprint");
+const fingerprintValue = fingerprintFlag >= 0 ? argv[fingerprintFlag + 1] : undefined;
 // Release builds must stay on the current key chain; the flag exists so tests
 // can exercise the script with a throwaway fixture key.
 const expectedFingerprint = (
-  fingerprintFlag >= 0 ? argv[fingerprintFlag + 1] : DEFAULT_EXPECTED_FINGERPRINT
+  fingerprintFlag >= 0 ? fingerprintValue ?? "" : DEFAULT_EXPECTED_FINGERPRINT
 ).toUpperCase();
 
 function fail(message) {
   console.error(`✗ ${message}`);
   process.exit(1);
+}
+
+if (fingerprintFlag >= 0 && (!fingerprintValue || fingerprintValue.startsWith("--"))) {
+  fail("--fingerprint needs a 16-hex key id (e.g. DC178057E83D11F9).");
 }
 
 let pubkey = "";

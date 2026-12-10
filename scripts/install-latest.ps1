@@ -19,17 +19,138 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -CheckOnly # 只下载校验，不安装
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -Portable  # 下载便携版到桌面
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -AllowUnverified  # 仅限极早期无校验和版本
+#
+# 单文件自包含（重要）：README 的门槛最低的一键命令是
+#   irm https://raw.githubusercontent.com/maolouis/Maltese/release/scripts/install-latest.ps1 | iex
+# Invoke-Expression 里没有 $PSScriptRoot，未克隆仓库的用户本机也没有同目录辅助文件，
+# 所以所有常量与纯校验函数都内联在本文件里；新增校验请不要拆回外部 .ps1。
 
 param(
   [switch]$CheckOnly,
   [switch]$Portable,
-  [switch]$AllowUnverified
+  [switch]$AllowUnverified,
+  # 单测专用：只加载常量与纯校验函数，不联网、不安装。
+  [switch]$LoadOnly
 )
+
+$script:ReleaseUrlHosts = @(
+  "github.com",
+  "api.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com"
+)
+$script:ReleaseVersionPattern = '^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$'
+$script:ReleaseInstallerPattern = '^Maltese[_-](?<ver>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)[_-]x64-setup\.exe$'
+$script:ReleaseSumsCandidates = @("SHA256SUMS-{0}.txt", "SHA256SUMS.txt")
+
+# 只接受 HTTPS + 受信任发布源；返回 [Uri] 供调用方取文件名。
+function Assert-ReleaseUrl {
+  param(
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Url,
+    [string]$Label = "下载地址"
+  )
+  $uri = $null
+  if ([string]::IsNullOrWhiteSpace($Url) -or
+      -not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) {
+    throw "$Label 不是合法的绝对 URL：$Url"
+  }
+  if ($uri.Scheme -ne "https") { throw "$Label 必须使用 HTTPS：$Url" }
+  $hostName = $uri.Host.ToLowerInvariant()
+  if ($script:ReleaseUrlHosts -notcontains $hostName) {
+    throw "$Label 的域名不在受信任范围（$($script:ReleaseUrlHosts -join '、')）：$hostName"
+  }
+  return $uri
+}
+
+# 从 URL 的最后一段取文件名，拒绝路径分隔符、空白与 NTFS ADS 冒号。
+function Get-ReleaseAssetName {
+  param([Parameter(Mandatory)][System.Uri]$Uri)
+  $segments = @($Uri.Segments)
+  if ($segments.Count -eq 0) { throw "URL 里没有文件名：$($Uri.AbsoluteUri)" }
+  $name = [System.Uri]::UnescapeDataString($segments[-1])
+  if ([string]::IsNullOrWhiteSpace($name)) { throw "URL 里没有文件名：$($Uri.AbsoluteUri)" }
+  if ($name -in @(".", "..")) { throw "资产名非法：$name" }
+  if ($name -match '[\\/:*?"<>|\s]') { throw "资产名含非法字符：$name" }
+  return $name
+}
+
+# 版本号只允许 vX.Y.Z 或 vX.Y.Z-<prerelease>，避免把远程字段拼进 URL/路径。
+function Assert-ReleaseVersion {
+  param(
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Tag,
+    [string]$Label = "版本号"
+  )
+  if ($Tag -notmatch $script:ReleaseVersionPattern) {
+    throw "$Label 不是合法版本号：$Tag"
+  }
+  return $Tag
+}
+
+function Get-ReleaseInstallerMatch {
+  param([Parameter(Mandatory)][AllowEmptyString()][string]$Name)
+  return [regex]::Match($Name, $script:ReleaseInstallerPattern)
+}
+
+# 兼容 UTF-8 BOM 的校验和文件读取：按字节读再解码，BOM 单独剥掉，
+# 避免 Windows PowerShell 5.1 在中文系统按 GBK 解读首行导致匹配失败。
+function Read-SumsLines {
+  param([Parameter(Mandatory)][string]$Path)
+  $bytes = [System.IO.File]::ReadAllBytes($Path)
+  $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+  $text = $text.TrimStart([char]0xFEFF)
+  return @($text -split "`r?`n")
+}
+
+# 校验和行格式：`<64 hex>  <name>` 或 `<64 hex> *<name>`（二进制标记）。
+function Select-Checksum {
+  param(
+    [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines,
+    [Parameter(Mandatory)][string]$Name
+  )
+  foreach ($line in $Lines) {
+    $match = [regex]::Match($line, '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$')
+    if ($match.Success -and $match.Groups[2].Value -eq $Name) {
+      return $match.Groups[1].Value.ToLowerInvariant()
+    }
+  }
+  return $null
+}
+
+# 没有任何候选文件给出目标哈希时的策略：默认 fail-closed，
+# 只有显式 -AllowUnverified 才允许跳过（返回 $false）。
+function Assert-ChecksumAvailable {
+  param(
+    [AllowNull()][string]$Expected,
+    [Parameter(Mandatory)][string]$Name,
+    # 必填：漏传会让 -f 把 {0} 原样写进用户可见报错。
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Version,
+    [switch]$AllowUnverified
+  )
+  if ($Expected) { return $true }
+  if ($AllowUnverified) { return $false }
+  $tried = @($script:ReleaseSumsCandidates | ForEach-Object {
+    if ($Version) { $_ -f $Version } else { $_ -replace '\{0\}', '<version>' }
+  })
+  throw "找不到 $Name 的 SHA-256（已尝试 $($tried -join ' 与 ')）。拒绝在未校验的情况下继续；确需跳过请显式加 -AllowUnverified。"
+}
+
+function Assert-ChecksumMatches {
+  param(
+    [Parameter(Mandatory)][string]$Expected,
+    [Parameter(Mandatory)][string]$Actual,
+    [Parameter(Mandatory)][string]$Name
+  )
+  if ($Expected -ne $Actual) {
+    throw "哈希不匹配，$Name 可能下载损坏或被替换：期望 $Expected，实际 $Actual"
+  }
+  return $true
+}
+
+# 单测钩子：只加载上面的常量与纯函数，后面的网络/安装流程一律不执行。
+if ($LoadOnly) { return }
 
 $ErrorActionPreference = "Stop"
 $repo = "maolouis/Maltese"
-
-. (Join-Path $PSScriptRoot "install-latest-lib.ps1")
 
 $installerPattern = $script:ReleaseInstallerPattern
 # 校验和文件同样有两代命名：带版本号（SHA256SUMS-v2.0.7.txt）与不带（SHA256SUMS.txt）。

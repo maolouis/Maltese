@@ -46,6 +46,11 @@ switch ($Case) {
   "ok" {
     [System.IO.File]::WriteAllText($sumsVersioned, ($installerHash + "  " + $installerName + "`r`n"), $utf8Bom)
   }
+  "iex" {
+    # 模拟 README 的 `irm .../install-latest.ps1 | iex`：同样走默认（非 -CheckOnly）流程，
+    # 校验和文件按正常路径提供；安装动作由下面的 Start-Process 桩挡掉。
+    [System.IO.File]::WriteAllText($sumsVersioned, ($installerHash + "  " + $installerName + "`r`n"), $utf8Bom)
+  }
   "bare-only" {
     # 带版本的校验和文件 404（stub 抛错），只有 SHA256SUMS.txt 有 `*` 前缀的条目。
     [System.IO.File]::WriteAllText($sumsBare, ($installerHash + " *" + $installerName + "`r`n"), $utf8Bom)
@@ -98,20 +103,67 @@ function Unblock-File {
   param([Parameter(Mandatory)][string]$LiteralPath)
 }
 
+# 下面三个桩只在 iex 用例（默认安装流程）里会被调用，用来阻止测试机真的安装/启动/杀进程。
+function Get-Process {
+  [CmdletBinding()]
+  param([string]$Name)
+  return @()
+}
+
+function Stop-Process {
+  [CmdletBinding()]
+  param([int]$Id, [switch]$Force)
+}
+
+function Wait-Process {
+  [CmdletBinding()]
+  param([int]$Id, [int]$Timeout)
+}
+
+function Start-Process {
+  [CmdletBinding()]
+  param([string]$FilePath, [string]$ArgumentList, [switch]$PassThru)
+  $fake = [pscustomobject]@{ Id = 4242; ExitCode = 0 }
+  $fake | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+  return $fake
+}
+
 $env:TEMP = $WorkDir
 $env:TMP = $WorkDir
 
 $result = [ordered]@{ Case = $Case; Ok = $false; Threw = $false; Message = ""; Output = "" }
-$switches = @{ CheckOnly = $true }
-if ($Case -eq "allow-unverified") { $switches.AllowUnverified = $true }
 
-try {
-  $stream = & { . $ScriptPath @switches } 6>&1
-  $result.Ok = $true
-  $result.Output = (($stream | Out-String) + "`n" + (($stream | ForEach-Object { [string]$_ }) -join "`n"))
-} catch {
-  $result.Threw = $true
-  $result.Message = $_.Exception.Message
+if ($Case -eq "iex") {
+  # iex 没有脚本文件路径：把 $PSScriptRoot 清空，等价于 `irm ... | iex` 的作用域。
+  $blank = Join-Path $WorkDir "blank"
+  New-Item -ItemType Directory -Force -Path $blank | Out-Null
+  $savedPSScriptRoot = $PSScriptRoot
+  $PSScriptRoot = ""
+  Push-Location $blank
+  try {
+    $stream = & { Get-Content -Raw -LiteralPath $ScriptPath | Invoke-Expression } 6>&1
+    $result.Ok = $true
+    $result.Output = ($stream | Out-String)
+    $result.PWD = (Get-Location).Path
+  } catch {
+    $result.Threw = $true
+    $result.Message = $_.Exception.Message
+  } finally {
+    Pop-Location
+    $PSScriptRoot = $savedPSScriptRoot
+  }
+} else {
+  $switches = @{ CheckOnly = $true }
+  if ($Case -eq "allow-unverified") { $switches.AllowUnverified = $true }
+
+  try {
+    $stream = & { . $ScriptPath @switches } 6>&1
+    $result.Ok = $true
+    $result.Output = ($stream | Out-String)
+  } catch {
+    $result.Threw = $true
+    $result.Message = $_.Exception.Message
+  }
 }
 
 [System.IO.File]::WriteAllText($OutJson, ($result | ConvertTo-Json -Depth 4 -Compress), $utf8NoBom)

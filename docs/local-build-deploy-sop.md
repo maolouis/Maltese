@@ -320,6 +320,8 @@ Copy-Item 'E:\Maltese2\maltese-assistant.exe.bak-<时间戳>' 'E:\Maltese2\malte
 - 2.0.8–2.0.10 用户：手动跑一次 `scripts\install-latest.ps1`（或从 Release 页装一次安装包 / 解压便携 zip 覆盖），完成桥接；
   脚本对 `latest.json` 的下载地址强制 HTTPS + 受信任域名，校验和缺失或对不上会直接报错，
   180 秒超时的便携包回退也会重新下载并校验；只有极早期没有校验和的版本才需要显式 `-AllowUnverified`；
+  脚本是单文件自包含的，README 的 `irm .../install-latest.ps1 | iex` 一键命令不依赖同目录文件
+  （`-LoadOnly` 只给单测加载纯校验函数用，不要写进对外说明）；
 - 2.0.11 及以后：应用内自动更新恢复；
 - ≤2.0.7 用户：本来就有公钥，`latest.json` 上线后可直接 OTA 到 2.0.11。
 

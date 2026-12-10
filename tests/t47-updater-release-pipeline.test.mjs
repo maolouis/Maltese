@@ -25,7 +25,7 @@ import { createFixtureKeyPair, signFixture, writeFixtureManifest } from "./fixtu
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const prepareConfig = join(repo, "scripts", "prepare-release-config.mjs");
 const verifier = join(repo, "scripts", "verify-updater-signature.mjs");
-const installLib = join(repo, "scripts", "install-latest-lib.ps1");
+const installScript = join(repo, "scripts", "install-latest.ps1");
 const installLibCases = join(repo, "tests", "fixtures", "install-latest-lib-cases.ps1");
 
 // 真实产物位置可用环境变量覆盖，方便在别的机器上跑同一套断言。
@@ -381,7 +381,7 @@ test("verify-updater-signature 用 fixture 密钥识别缺公钥、缺 .sig、�
 });
 
 test("install-latest 的 URL/版本/校验和校验真实跑 PowerShell 通过", { skip: process.platform !== "win32" && "PowerShell 只在 Windows 上可跑" }, () => {
-  const result = run("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installLibCases, "-LibPath", installLib]);
+  const result = run("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installLibCases, "-ScriptPath", installScript]);
   assert.equal(result.status, 0, result.stderr);
   const jsonLine = result.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
   const cases = JSON.parse(jsonLine);
@@ -422,7 +422,6 @@ test("install-latest 的 URL/版本/校验和校验真实跑 PowerShell 通过",
   assert.match(cases.bomHash, /^c{64}$/, "带 BOM 的 SHA256SUMS 必须能正确读出首行");
 });
 
-const installScript = join(repo, "scripts", "install-latest.ps1");
 const installScriptHarness = join(repo, "tests", "fixtures", "install-latest-script-harness.ps1");
 
 // 真正执行 install-latest.ps1：只把三个网络/外壳命令换成桩，其余校验逻辑全跑真实脚本。
@@ -489,12 +488,20 @@ test("install-latest.ps1 真实执行 -CheckOnly：下载、校验和回退与 f
   assert.equal(skipped.report.Ok, true, skipped.report.Message);
   assert.match(skipped.report.Output, /已下载但未校验（-AllowUnverified）/);
   assert.doesNotMatch(skipped.report.Output, /已下载并校验/);
+
+  // 6) README 的 `irm ... | iex`：没有 $PSScriptRoot、cwd 是空白目录，
+  //    脚本必须自包含；安装动作由 Start-Process 桩挡掉。
+  const iex = runInstallScriptCase(t, "iex");
+  assert.equal(iex.report.Ok, true, iex.report.Message);
+  assert.match(iex.report.Output, /哈希校验通过/);
+  assert.match(iex.report.Output, /静默安装/);
+  assert.doesNotMatch(iex.report.Output, /Join-Path|PSScriptRoot/);
 });
 
 function readInstallerPattern() {
-  const text = readFileSync(installLib, "utf8");
+  const text = readFileSync(installScript, "utf8");
   const match = /\$script:ReleaseInstallerPattern = '([^']+)'/.exec(text);
-  assert.ok(match, "install-latest-lib.ps1 缺少 ReleaseInstallerPattern");
+  assert.ok(match, "install-latest.ps1 缺少 ReleaseInstallerPattern");
   return new RegExp(match[1]);
 }
 
@@ -512,12 +519,25 @@ test("install-latest 的安装包正则严格限定 semver 且同时认下划线
 });
 
 test("install-latest 先找带版本号的校验和，再退回 SHA256SUMS.txt，并注明手动桥接", () => {
-  const lib = readFileSync(installLib, "utf8");
-  const script = readFileSync(join(repo, "scripts", "install-latest.ps1"), "utf8");
-  assert.match(lib, /@\("SHA256SUMS-\{0\}\.txt", "SHA256SUMS\.txt"\)/);
-  assert.ok(lib.indexOf('"SHA256SUMS-{0}.txt"') < lib.indexOf('"SHA256SUMS.txt"'));
+  const script = readFileSync(installScript, "utf8");
+  assert.match(script, /@\("SHA256SUMS-\{0\}\.txt", "SHA256SUMS\.txt"\)/);
+  assert.ok(script.indexOf('"SHA256SUMS-{0}.txt"') < script.indexOf('"SHA256SUMS.txt"'));
   assert.match(script, /2\.0\.8–2\.0\.10[\s\S]*桥接/);
   assert.match(script, /\[switch\]\$AllowUnverified/);
+});
+
+test("install-latest.ps1 单文件自包含，iex 不依赖同目录辅助脚本", () => {
+  const script = readFileSync(installScript, "utf8");
+  // P1-5：README 的 `irm ... | iex` 没有 $PSScriptRoot，绝不能 dot-source 外部文件。
+  assert.equal(existsSync(join(repo, "scripts", "install-latest-lib.ps1")), false, "辅助库必须已内联删除");
+  assert.doesNotMatch(script, /^\. \(Join-Path/m, "不允许 dot-source 外部脚本");
+  assert.doesNotMatch(script, /install-latest-lib\.ps1/);
+  // -LoadOnly 必须在 $ErrorActionPreference/网络流程之前返回。
+  assert.match(script, /\[switch\]\$LoadOnly/);
+  const loadOnlyAt = script.indexOf("if ($LoadOnly) { return }");
+  assert.ok(loadOnlyAt > 0, "缺少 -LoadOnly 早退");
+  assert.ok(loadOnlyAt < script.indexOf('$ErrorActionPreference = "Stop"'), "-LoadOnly 早退必须在主流程之前");
+  assert.ok(loadOnlyAt > script.indexOf("function Assert-ChecksumMatches"), "-LoadOnly 必须在纯函数定义之后");
 });
 
 test("latest.json 可以指向 NSIS 原名或 ASCII 暂存名，二者视为同一产物", () => {
