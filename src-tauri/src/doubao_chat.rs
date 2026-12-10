@@ -12,7 +12,9 @@
 //! - `session/load` 会把历史整段回放成 `session/update`：本轮 `session/prompt` 发出
 //!   （`begin_prompt`）之前的事件一律丢弃，历史正文不并进本轮、不推 delta、不置拒绝；
 //!   只有本轮 `pending` / `in_progress` 的 `tool_call` 才算调用。
-//! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再杀进程树。
+//! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再**单进程**
+//!   强杀本次 spawn 的 `acp serve`。绝不用 `taskkill /T` 杀整棵树：豆包 CLI 2.38.4 的
+//!   `doubao.exe --type=service` 是全机共享守护进程，杀树会连带打死其它 CLI 会话。
 //! - 错误统一给中文可操作提示，前端按错误码展示下一步；不再有静默回退 DSH 的分支。
 //!
 //! 能力边界：豆包后端只做闲聊，不提供文件/命令/技能工具；多轮会话仍按 ACP 的
@@ -30,12 +32,14 @@ use tauri::{AppHandle, Emitter};
 
 use crate::doubao_acp::{
     handle_notification, mode_unavailable, parse_acp_error, parse_session_info, permission_action,
-    set_mode_retryable, AcpClient, PermissionAction, PermissionMode, PermissionStartup, SessionModes,
-    ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
+    set_mode_retryable, AcpClient, AcpErrorInfo, PermissionAction, PermissionMode,
+    PermissionStartup, SessionModes, ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
 };
 use crate::doubao_cli_status::run_capture;
 
+mod recovery;
 mod run;
+use recovery::{chat_workspace, load_session_recoverable, STALE_SESSION_RESET_NOTICE};
 use run::AcpRun;
 
 /// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
@@ -350,15 +354,6 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// 聊天专用工作目录：数据目录下的 `doubao-chat`。**固定路径**，不接受调用方覆盖；
-/// ACP 的 `cwd`、`session/load` 和文件工具都落到这里。
-fn chat_workspace() -> Result<PathBuf, String> {
-    let directory = crate::paths::data_root().join("doubao-chat");
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("无法创建豆包聊天工作目录：{error}"))?;
-    Ok(directory)
 }
 
 /// ACP initialize 参数。
@@ -725,10 +720,17 @@ fn open_session(
         None => ("session/new", json!({ "cwd": workspace, "mcpServers": [] })),
     };
     run.client.send_request(id, method, params)?;
+    // `session/load` 自愈：旧 sessionId 失效时改开新会话，并把本地保存的旧 id 换掉。
+    let mut stale_session_reset = false;
     let result = match wait_response(run, id, deadline, "打开豆包会话") {
         Ok(value) => value,
-        Err(error) if resume.is_some() && looks_like_missing_session(&error) => {
-            // 会话被清理/换机后不要让聊天永久卡住：开新会话重试一次。
+        Err(error)
+            if resume.is_some()
+                && load_session_recoverable(&error, run.last_error.as_ref()) =>
+        {
+            // 会话被清理/换机/换工作目录后不要让聊天永久卡住：开新会话重试一次。
+            stale_session_reset = true;
+            eprintln!("DOUBAO_ACP_SESSION_RESET reason=load_failed fallback=session/new");
             let new_id = next_request_id();
             run.client.send_request(
                 new_id,
@@ -747,7 +749,9 @@ fn open_session(
             return Err(OpenSessionError::Fatal(error));
         }
     };
-    let mut info = parse_session_info(&result, resume)?;
+    // 已经回退到新会话时不能再拿旧 id 兜底。
+    let fallback_id = if stale_session_reset { None } else { resume };
+    let mut info = parse_session_info(&result, fallback_id)?;
     run.session_id = Some(info.session_id.clone());
     let mode = resolve_permission_mode(run, info.modes.as_ref(), deadline)?;
 
@@ -762,6 +766,9 @@ fn open_session(
         run_capture(cli, args)
     });
     let mut notices: Vec<String> = Vec::new();
+    if stale_session_reset {
+        notices.push(STALE_SESSION_RESET_NOTICE.to_string());
+    }
     let mut effective_model = info
         .option("model")
         .map(|option| option.current_value.trim().to_string())
@@ -1047,34 +1054,15 @@ fn cli_detail(stderr: &str) -> Option<String> {
     Some(picked.join("\n"))
 }
 
-/// `taskkill /T /F` 才能把 CLI 拉起的子进程（沙箱/工具宿主）一起收掉。
-pub(crate) fn kill_child_tree(child: &mut Child, pid: u32) {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let taskkill = system_root.join("System32").join("taskkill.exe");
-    let program = if taskkill.is_file() {
-        taskkill
-    } else {
-        PathBuf::from("taskkill.exe")
-    };
-    let mut command = Command::new(program);
-    command
-        .arg("/PID")
-        .arg(pid.to_string())
-        .arg("/T")
-        .arg("/F")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = command.status();
-    let _ = child.kill();
-    let _ = child.wait();
+/// 只强杀**这一个**直接子进程收尾，绝不按进程树杀。
+///
+/// 真实实现只有一份，在 [`crate::doubao_acp::taskkill_child`]（带 `/F /PID`、
+/// 锁定 `SystemRoot\System32\taskkill.exe`、`CREATE_NO_WINDOW`、**不带 `/T`**）。
+/// 为什么不能用 `/T`：豆包 CLI 2.38.4 的 `doubao.exe --type=service` 是**整个登录
+/// 会话共享**的守护进程，杀树会让老板正在用的其它 CLI 会话立刻报
+/// `auth_unavailable: 运行时与共享服务断开连接，任务已停止`。
+pub(crate) fn kill_child_process(child: &mut Child, pid: u32) {
+    crate::doubao_acp::taskkill_child(child, pid);
 }
 
 

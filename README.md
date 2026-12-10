@@ -68,6 +68,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 - 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
+- 收尾只回收自己拉起的那个 `acp serve`（单进程 `taskkill /F /PID`，**不带 `/T`**），绝不会连带打死豆包 CLI 全机共享的 `doubao.exe --type=service`；旧会话句柄失效（工作目录变了/被清理）会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 
 **消息提醒**
 

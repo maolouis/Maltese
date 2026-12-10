@@ -1,7 +1,7 @@
 //! `AcpRun` 的单轮状态与收口逻辑，拆出主文件以守住 `doubao_chat.rs` 的行数预算。
 
 use super::{
-    cli_detail, emit, handle_notification, is_cancelled, kill_child_tree, take_cancelled,
+    cli_detail, emit, handle_notification, is_cancelled, kill_child_process, take_cancelled,
     DoubaoChatReply, ACP_STARTUP_TIMEOUT, AUTO_PERMISSION_NOTICE, CHAT_POST_CONTENT_IDLE,
     CHAT_POST_CONTENT_IDLE_OPEN, CHAT_TOTAL_TIMEOUT, CHAT_TOOL_IDLE_TIMEOUT, FIRST_EVENT_TIMEOUT,
 };
@@ -70,13 +70,14 @@ impl<'a> AcpRun<'a> {
         self.turn.text().to_string()
     }
 
+    /// 超时 / 取消 / 拒绝工具的兜底收口：只杀本次 spawn 的直接子进程，
+    /// 不碰 CLI 全机共享的 `--type=service` 守护进程。
     pub(super) fn kill(&mut self) {
         let pid = self.client.pid();
-        self.client.terminate_job();
-        kill_child_tree(self.client.child_mut(), pid);
+        kill_child_process(self.client.child_mut(), pid);
     }
 
-    /// 统一收口：正常结束给 CLI 500ms 关闭 stdin；其余路径立即杀进程树。
+    /// 统一收口：正常结束给 CLI 500ms 关闭 stdin；其余路径立即单进程强杀。
     pub(super) fn finish_reply(
         &mut self,
         text: String,
