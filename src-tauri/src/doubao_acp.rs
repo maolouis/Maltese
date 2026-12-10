@@ -1351,6 +1351,10 @@ impl Drop for AcpClient {
 /// （对方立刻报 `auth_unavailable: 运行时与共享服务断开连接，任务已停止`）。
 /// 共享服务交给 CLI 自己在最后一个运行时退出后回收。
 pub(crate) fn taskkill_child(child: &mut Child, pid: u32) {
+    // 幂等守卫：调用方可能已观察到子进程退出（try_wait = Some），不再重复 taskkill。
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(windows)]
     {
         let system_root = std::env::var_os("SystemRoot")

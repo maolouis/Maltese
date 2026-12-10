@@ -34,9 +34,15 @@ export function AgentAuditLog() {
   const [clearArmed, setClearArmed] = useState(false);
 
   const load = useCallback(() => {
-    void loadAgentAuditStatus().then(setStatus).catch(() => undefined);
-    void queryAgentAudit({ limit: 100, tier, decision, date })
-      .then(setRecords)
+    // 状态计数与列表必须同一次 Promise.all 后一起 setState，避免顶部数字短暂滞后。
+    void Promise.all([
+      loadAgentAuditStatus(),
+      queryAgentAudit({ limit: 100, tier, decision, date }),
+    ])
+      .then(([nextStatus, nextRecords]) => {
+        setStatus(nextStatus);
+        setRecords(nextRecords);
+      })
       .catch((reason) => setError(String(reason)));
   }, [tier, decision, date]);
 

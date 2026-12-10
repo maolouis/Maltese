@@ -37,6 +37,7 @@ directory`（工作目录大小写不一致触发严格比较），这条不在 
   `SystemRoot\System32\taskkill.exe` 绝对路径、`Stdio::null()` 与
   `CREATE_NO_WINDOW 0x0800_0000`（避免 GUI 下闪黑窗）。
 - 优雅收尾优先：`Drop` 先关 stdin；子进程已退出（`try_wait` 有值）就不再 taskkill。
+- `taskkill_child` 入口自身也有 `try_wait` 幂等守卫；`finish_reply` 观察到子进程已退出时跳过 `kill()`，`initialize` 发送失败分支不再重复 `kill()`（交给 `AcpRun`/`AcpClient` 的 Drop 收口）。
 - 实现只有一份：`doubao_acp::taskkill_child`（`pub(crate)`），
   `doubao_chat::kill_child_process` 只做委托，不再各自维护参数。
 - 单测 `drop_kills_only_direct_child_and_spares_grandchild`：父进程（直接子进程）

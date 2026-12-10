@@ -445,6 +445,15 @@ export type Translations = {
     probe: string;
     probing: string;
     probeModes: (current: string, available: string) => string;
+    cliTabsLabel: string;
+    cliDoubao: string;
+    cliDsh: string;
+    cliLocal: string;
+    fixedStrict: string;
+    fixedStrictHint: string;
+    autoOnlyShort: string;
+    autoOnlyNotice: string;
+    auditUnwritableHint: string;
     auditTitle: string;
     auditHint: string;
     auditRefresh: string;

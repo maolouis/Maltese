@@ -400,3 +400,105 @@ fn read_roots_accept_existing_folders_and_reject_traversal() {
     let _ = fs::remove_dir_all(&allowed);
     let _ = fs::remove_dir_all(&root);
 }
+
+
+fn status_policy(tier: AgentTier, supported_tiers: Vec<AgentTier>) -> ResolvedPolicy {
+    let ws = PathBuf::from(r"C:\data\doubao-chat");
+    ResolvedPolicy {
+        cli_id: "doubao".to_string(),
+        tier,
+        supported_tiers,
+        workspace: ws,
+        read_roots: Vec::new(),
+        reason: None,
+        updated_at: None,
+    }
+}
+
+#[test]
+fn status_auto_only_converges_to_strict_and_marks_reason() {
+    let policy = status_policy(
+        AgentTier::ReadOnly,
+        vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite],
+    );
+    let probe = ProbeView {
+        current_mode: "auto".to_string(),
+        available_modes: vec!["auto".to_string()],
+        probed_at: "2026-12-10T00:00:00Z".to_string(),
+    };
+    let status = status_from_policy(policy, Some(probe.clone()), true);
+    assert_eq!(status.tier, AgentTier::Strict);
+    assert_eq!(status.supported_tiers, vec![AgentTier::Strict]);
+    assert_eq!(status.reason.as_deref(), Some("auto_only"));
+    assert_eq!(status.probe.as_ref().map(|view| view.current_mode.as_str()), Some("auto"));
+    assert!(probe.auto_only());
+
+    let default_probe = ProbeView {
+        current_mode: "default".to_string(),
+        available_modes: vec!["default".to_string(), "auto".to_string()],
+        probed_at: "2026-12-10T00:00:00Z".to_string(),
+    };
+    let policy = status_policy(
+        AgentTier::ReadOnly,
+        vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite],
+    );
+    let status = status_from_policy(policy, Some(default_probe), true);
+    assert_eq!(status.tier, AgentTier::ReadOnly);
+    assert_eq!(
+        status.supported_tiers,
+        vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite]
+    );
+    assert_eq!(status.reason, None);
+}
+
+#[test]
+fn status_audit_unwritable_forces_strict() {
+    let policy = status_policy(
+        AgentTier::ReadWrite,
+        vec![AgentTier::Strict, AgentTier::ReadOnly, AgentTier::ReadWrite],
+    );
+    let status = status_from_policy(policy, None, false);
+    assert_eq!(status.tier, AgentTier::Strict);
+    assert_eq!(status.supported_tiers, vec![AgentTier::Strict]);
+    assert_eq!(status.reason.as_deref(), Some("audit_unwritable"));
+
+    let policy = status_policy(AgentTier::ReadOnly, vec![AgentTier::Strict, AgentTier::ReadOnly]);
+    let status = status_from_policy(policy, None, true);
+    assert_eq!(status.tier, AgentTier::ReadOnly);
+}
+
+
+#[cfg(windows)]
+#[test]
+fn dangling_junction_is_rejected_but_missing_child_under_real_parent_is_allowed() {
+    let root = temp_dir("junction");
+    let target = root.join("missing-target");
+    let link = root.join("dangling");
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("run mklink");
+    assert!(
+        output.status.success(),
+        "mklink failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!target.exists(), "target must stay missing");
+    assert!(fs::symlink_metadata(&link).is_ok());
+
+    let dangling_file = link.join("escape.txt");
+    assert_eq!(
+        normalize_path(&dangling_file.to_string_lossy(), &root),
+        Err(PathIssue::ParentMissing)
+    );
+    assert!(!path_within(&root, &dangling_file));
+
+    let normal_file = root.join("new-dir").join("nested").join("file.txt");
+    assert!(normalize_path(&normal_file.to_string_lossy(), &root).is_ok());
+    assert!(path_within(&root, &normal_file));
+
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_dir_all(&root);
+}

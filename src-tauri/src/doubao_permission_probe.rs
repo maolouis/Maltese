@@ -172,11 +172,23 @@ fn wait_for_id(
 }
 
 #[tauri::command]
-pub async fn agent_permission_probe(force: Option<bool>) -> Result<ProbeSnapshot, String> {
+pub async fn agent_permission_probe(
+    app: tauri::AppHandle,
+    cli_id: Option<String>,
+    force: Option<bool>,
+) -> Result<crate::agent_permission::AgentPermissionStatus, String> {
+    use tauri::Emitter;
+    let cli_id = crate::agent_permission::normalize_cli_id(cli_id.as_deref().unwrap_or("doubao"));
+    if cli_id != "doubao" {
+        return Ok(crate::agent_permission::status_for(&cli_id));
+    }
     let force = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || probe(force))
         .await
-        .map_err(|error| format!("权限模式探测线程失败：{error}"))?
+        .map_err(|error| format!("权限模式探测线程失败：{error}"))??;
+    let status = crate::agent_permission::status_for(&cli_id);
+    let _ = app.emit(crate::agent_permission::PERMISSIONS_EVENT, &status);
+    Ok(status)
 }
 
 /// 设置页切换档位。读策略/写策略/审计都在 Rust；前端传参只是“期望值”。

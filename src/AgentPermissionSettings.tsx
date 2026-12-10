@@ -14,9 +14,12 @@ import {
   loadAgentAuditStatus,
   loadAgentPermissionStatus,
   probeAgentPermission,
+  probeIsAutoOnly,
   requestAllTierConfirm,
   setAgentReadRoots,
   setAgentTier,
+  tierSupported,
+  applyProbeResult,
   type AgentAuditStatus,
   type AgentPermissionStatus,
   type AgentTier,
@@ -24,6 +27,15 @@ import {
 } from "./agentPermission";
 import { AgentAuditLog } from "./AgentAuditLog";
 import "./AgentPermissionSettings.css";
+
+const CLI_IDS = ["doubao", "dsh", "local"] as const;
+type CliId = (typeof CLI_IDS)[number];
+
+function cliLabel(copy: Translations["agentPermission"], cliId: CliId): string {
+  if (cliId === "doubao") return copy.cliDoubao;
+  if (cliId === "dsh") return copy.cliDsh;
+  return copy.cliLocal;
+}
 
 function tierLabel(t: Translations, tier: AgentTier): string {
   const copy = t.agentPermission;
@@ -44,6 +56,7 @@ function tierHint(t: Translations, tier: AgentTier): string {
 export function AgentPermissionSettings() {
   const t = useTranslation();
   const copy = t.agentPermission;
+  const [cliId, setCliId] = useState<CliId>("doubao");
   const [status, setStatus] = useState<AgentPermissionStatus | null>(null);
   const [audit, setAudit] = useState<AgentAuditStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -56,7 +69,7 @@ export function AgentPermissionSettings() {
   const [rootBusy, setRootBusy] = useState(false);
 
   const refresh = () => {
-    void loadAgentPermissionStatus("doubao")
+    void loadAgentPermissionStatus(cliId)
       .then(setStatus)
       .catch((reason) => setError(String(reason)));
     void loadAgentAuditStatus()
@@ -74,7 +87,7 @@ export function AgentPermissionSettings() {
       window.clearInterval(timer);
       void unlisten.then((off) => off()).catch(() => undefined);
     };
-  }, []);
+  }, [cliId]);
 
   useEffect(() => {
     if (!confirm) return;
@@ -87,16 +100,24 @@ export function AgentPermissionSettings() {
 
   const tierCopy = useMemo(() => {
     if (!status) return copy.tierStrictHint;
-    if (!status.supportedTiers.length) return copy.unsupported;
+    if (!status.supportedTiers?.length) return copy.unsupported;
+    if (cliId !== "doubao") return copy.fixedStrictHint;
+    if (status.reason === "auto_only") return copy.autoOnlyNotice;
+    if (status.reason === "audit_unwritable") return copy.auditUnwritableHint;
     if (status.reason) return `${copy.reason}: ${status.reason}`;
+    if (probeIsAutoOnly(status.probe)) return copy.autoOnlyNotice;
     return copy.hint;
-  }, [status, copy]);
+  }, [status, copy, cliId]);
 
   const applyTier = async (tier: AgentTier, token?: string | null) => {
     setBusy(true);
     setError(null);
     try {
-      const next = await setAgentTier("doubao", tier, {
+      if (cliId !== "doubao") {
+        setError(copy.fixedStrictHint);
+        return;
+      }
+      const next = await setAgentTier(cliId, tier, {
         allowAll: tier === "all",
         confirmToken: token ?? null,
       });
@@ -106,12 +127,15 @@ export function AgentPermissionSettings() {
       setPhrase("");
     } catch (reason) {
       setError(String(reason));
+      // 失败时不能用旧状态继续高亮未生效档位；回读后端权威状态。
+      refresh();
     } finally {
       setBusy(false);
     }
   };
 
   const saveRoots = async (paths: string[]) => {
+    if (cliId !== "doubao") return;
     setRootBusy(true);
     setError(null);
     try {
@@ -128,17 +152,17 @@ export function AgentPermissionSettings() {
   const addRoot = () => {
     const value = rootInput.trim();
     if (!value || !status || rootBusy) return;
-    const exists = status.readRoots.some((item) => item.toLowerCase() === value.toLowerCase());
+    const exists = (status.readRoots ?? []).some((item) => item.toLowerCase() === value.toLowerCase());
     if (exists) {
       setError(copy.readRootsDuplicate);
       return;
     }
-    void saveRoots([...status.readRoots, value]);
+    void saveRoots([...(status.readRoots ?? []), value]);
   };
 
   const chooseTier = (tier: AgentTier) => {
-    if (!status || busy) return;
-    if (!status.supportedTiers.includes(tier)) {
+    if (!status || busy || cliId !== "doubao") return;
+    if (!tierSupported(status, tier)) {
       setError(copy.unsupported);
       return;
     }
@@ -168,8 +192,37 @@ export function AgentPermissionSettings() {
     void applyTier("all", confirm.token);
   };
 
+  const probeView = status?.probe && Array.isArray(status.probe.availableModes) ? status.probe : null;
+  const autoOnly = probeIsAutoOnly(probeView) || status?.reason === "auto_only";
+  const fixedCli = cliId !== "doubao";
+  const switchCli = (next: CliId) => {
+    if (next === cliId) return;
+    setStatus(null);
+    setError(null);
+    setConfirm(null);
+    setChecked(false);
+    setPhrase("");
+    setCliId(next);
+  };
+
   return (
     <div className="agent-permission">
+      <div className="agent-permission__cli-tabs" role="tablist" aria-label={copy.cliTabsLabel}>
+        {CLI_IDS.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={cliId === id}
+            className={`agent-permission__cli-tab${cliId === id ? " is-active" : ""}${id !== "doubao" ? " is-fixed" : ""}`}
+            onClick={() => switchCli(id)}
+          >
+            {cliLabel(copy, id)}
+            {id !== "doubao" && <em>{copy.fixedStrict}</em>}
+          </button>
+        ))}
+      </div>
+
       <div className="agent-permission__intro">
         <div>
           <strong>{copy.title}</strong>
@@ -184,22 +237,25 @@ export function AgentPermissionSettings() {
 
       <div className="agent-permission__tiers" role="radiogroup" aria-label={copy.title}>
         {AGENT_TIERS.map((tier) => {
-          const supported = status?.supportedTiers.includes(tier) ?? tier === "strict";
+          const supported = status ? tierSupported(status, tier) : tier === "strict";
           const locked = tier === "all" && !(status?.allTierEnabled ?? false);
           const active = status?.tier === tier;
+          const autoDisabled = autoOnly && tier !== "strict";
           return (
             <button
               key={tier}
               type="button"
               role="radio"
               aria-checked={active}
-              className={`agent-permission__tier${active ? " is-active" : ""}${locked ? " is-locked" : ""}`}
-              disabled={busy || !supported || locked}
+              aria-disabled={autoDisabled || fixedCli}
+              className={`agent-permission__tier${active ? " is-active" : ""}${locked ? " is-locked" : ""}${autoDisabled ? " is-auto-disabled" : ""}`}
+              disabled={busy || fixedCli || !supported || locked}
               onClick={() => chooseTier(tier)}
             >
               <span className="agent-permission__tier-label">
                 {tierLabel(t, tier)}
                 {locked && <em>{copy.allLockedShort}</em>}
+                {autoDisabled && <em>{copy.autoOnlyShort}</em>}
               </span>
               <span className="agent-permission__tier-hint">{tierHint(t, tier)}</span>
             </button>
@@ -214,21 +270,24 @@ export function AgentPermissionSettings() {
         {status?.updatedAt && <span>{copy.updatedAt}: {status.updatedAt}</span>}
       </div>
 
+      {fixedCli ? (
+        <p className="agent-permission__fixed-strict">{copy.fixedStrictHint}</p>
+      ) : (
       <div className="agent-permission__roots">
         <div>
           <strong>{copy.readRoots}</strong>
           <p>{copy.readRootsHint}</p>
         </div>
-        {status?.readRoots.length ? (
+        {(status?.readRoots ?? []).length ? (
           <ul>
-            {status.readRoots.map((root) => (
+            {(status?.readRoots ?? []).map((root) => (
               <li key={root}>
                 <code>{root}</code>
                 <button
                   type="button"
                   className="sw-secondary"
                   disabled={rootBusy}
-                  onClick={() => void saveRoots(status.readRoots.filter((item) => item !== root))}
+                  onClick={() => void saveRoots((status?.readRoots ?? []).filter((item) => item !== root))}
                 >
                   {copy.readRootsRemove}
                 </button>
@@ -253,31 +312,33 @@ export function AgentPermissionSettings() {
           </button>
         </div>
       </div>
+      )}
 
       <div className="agent-permission__actions">
         <button
           type="button"
           className="sw-secondary"
-          disabled={busy}
+          disabled={busy || fixedCli}
           onClick={() => {
             setBusy(true);
             setError(null);
-            void probeAgentPermission(true)
-              .then(setStatus)
+            void probeAgentPermission(true, cliId)
+              .then((next) => setStatus((current) => applyProbeResult(current, next)))
               .catch((reason) => setError(String(reason)))
               .finally(() => setBusy(false));
           }}
         >
           {busy ? copy.probing : copy.probe}
         </button>
-        {status?.probe && (
+        {probeView && (
           <span className="agent-permission__probe">
-            {copy.probeModes(status.probe.currentMode, status.probe.availableModes.join(" / ") || "—")}
+            {copy.probeModes(probeView.currentMode, probeView.availableModes.join(" / ") || "—")}
           </span>
         )}
       </div>
 
-      <p className="agent-permission__unsupported">{copy.unsupportedHint}</p>
+      {autoOnly && <p className="agent-permission__auto-only">⚠ {copy.autoOnlyNotice}</p>}
+      <p className="agent-permission__unsupported">{fixedCli ? copy.fixedStrictHint : copy.unsupportedHint}</p>
       {error && <p className="agent-permission__error">{error}</p>}
 
       {audit && (
@@ -285,6 +346,7 @@ export function AgentPermissionSettings() {
           <span>{copy.auditFiles(audit.files, audit.records)}</span>
           <span>{copy.auditSize(formatBytes(audit.sizeBytes))}</span>
           <span>{audit.writable ? copy.auditWritable : copy.auditUnwritable}</span>
+          {!audit.writable && <span className="agent-permission__audit-hint">{copy.auditUnwritableHint}</span>}
           <span>{audit.headOk ? copy.auditHeadOk : copy.auditHeadBroken}</span>
         </div>
       )}

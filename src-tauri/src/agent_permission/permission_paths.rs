@@ -3,6 +3,7 @@
 //! 规则全部 fail-closed：无法规范化、无法确认边界、命中敏感目录都返回拒绝。
 
 use std::{
+    fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -109,67 +110,65 @@ pub fn normalize_path(raw: &str, workspace: &Path) -> Result<PathBuf, PathIssue>
     for name in names {
         out.push(name);
     }
-    let canonical = if out.exists() {
-        out.canonicalize().map_err(|_| PathIssue::ParentMissing)?
-    } else {
-        // 允许写入尚不存在的多级子目录：向上找到最近的已存在祖先，
-        // canonicalize 它（解析 junction/symlink），再把剩余相对段拼回去。
-        let mut suffix = Vec::new();
-        let mut cursor = out.parent();
-        let mut base = None;
-        while let Some(dir) = cursor {
-            if dir.exists() {
-                base = Some(
-                    dir.canonicalize()
-                        .map_err(|_| PathIssue::ParentMissing)?,
-                );
-                break;
-            }
-            let name = dir.file_name().ok_or(PathIssue::NotAbsolute)?;
-            suffix.push(name.to_os_string());
-            cursor = dir.parent();
-        }
-        let mut base = base.ok_or(PathIssue::ParentMissing)?;
-        for name in suffix.into_iter().rev() {
-            base.push(name);
-        }
-        base.push(out.file_name().ok_or(PathIssue::NotAbsolute)?);
-        base
-    };
+    let canonical = canonicalize_with_missing_tail(&out).map_err(|_| PathIssue::ParentMissing)?;
     Ok(PathBuf::from(strip_verbatim(&canonical.to_string_lossy())))
 }
 
-/// 大小写不敏感地判断 `path` 是否位于 `root` 内（含根本身）。
-fn canonicalize_lenient(path: &Path) -> PathBuf {
-    if let Ok(value) = path.canonicalize() {
-        return PathBuf::from(strip_verbatim(&value.to_string_lossy()));
+/// 规范化“已存在路径”或“尚不存在的目标”。
+///
+/// 安全红线：任何存在的 reparse point / junction 只要 canonicalize 失败，
+/// 就 fail-closed；不能因为 `Path::exists()` 返回 false（悬空链接）就把它
+/// 当作普通不存在目录，仅凭词法路径放行。只有真正的 NotFound 才允许继续向上找祖先。
+fn canonicalize_with_missing_tail(path: &Path) -> Result<PathBuf, ()> {
+    if path.exists() {
+        return path.canonicalize().map_err(|_| ());
     }
-    let mut suffix = Vec::new();
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(()),
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path.parent();
     while let Some(dir) = cursor {
-        if let Ok(value) = dir.canonicalize() {
-            let mut base = PathBuf::from(strip_verbatim(&value.to_string_lossy()));
-            for name in suffix.into_iter().rev() {
-                base.push(name);
+        match dir.canonicalize() {
+            Ok(value) => {
+                let mut base = PathBuf::from(strip_verbatim(&value.to_string_lossy()));
+                for name in suffix.into_iter().rev() {
+                    base.push(name);
+                }
+                if let Some(name) = path.file_name() {
+                    base.push(name);
+                }
+                return Ok(base);
             }
-            if let Some(name) = path.file_name() {
-                base.push(name);
-            }
-            return base;
+            Err(_) => match fs::symlink_metadata(dir) {
+                // 目录存在但无法解析（悬空 junction / reparse point / 权限不足）→ 拒绝。
+                Ok(_) => return Err(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(()),
+            },
         }
         if let Some(name) = dir.file_name() {
             suffix.push(name.to_os_string());
         }
         cursor = dir.parent();
     }
-    path.to_path_buf()
+    Err(())
 }
 
+/// 大小写不敏感地判断 `path` 是否位于 `root` 内（含根本身）。
 pub fn path_within(root: &Path, path: &Path) -> bool {
     // 临时目录可能同时出现 8.3 短路径与长路径；比较前尽量 canonicalize，
     // 否则同一目录会被误判成“不在工作区”。不存在的子路径向上找祖先再拼回。
-    let root = canonicalize_lenient(root);
-    let path = canonicalize_lenient(path);
+    // 任一路径无法安全解析（尤其是悬空 junction）都直接判为不在范围内。
+    let Ok(root) = canonicalize_with_missing_tail(root) else {
+        return false;
+    };
+    let Ok(path) = canonicalize_with_missing_tail(path) else {
+        return false;
+    };
     let root = strip_verbatim(&root.to_string_lossy())
         .replace('/', "\\")
         .trim_end_matches('\\')
@@ -228,12 +227,15 @@ pub fn is_protected_path(path: &Path, data_root: &Path) -> bool {
     if path_within(&audit, path) {
         return true;
     }
-    let permissions = canonicalize_lenient(&data_root.join(PERMISSIONS_FILE))
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let candidate = canonicalize_lenient(path)
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    // 解析失败（悬空 junction / 权限不足）按“受保护”处理，绝不退回词法比较放行。
+    let Ok(permissions) = canonicalize_with_missing_tail(&data_root.join(PERMISSIONS_FILE)) else {
+        return true;
+    };
+    let Ok(candidate) = canonicalize_with_missing_tail(path) else {
+        return true;
+    };
+    let permissions = permissions.to_string_lossy().to_ascii_lowercase();
+    let candidate = candidate.to_string_lossy().to_ascii_lowercase();
     candidate == permissions
         || candidate == format!("{permissions}.tmp")
         || candidate == format!("{permissions}.bak")

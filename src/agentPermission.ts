@@ -5,6 +5,14 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+export {
+  applyProbeResult,
+  isAgentPermissionStatus,
+  isAgentProbeView,
+  probeIsAutoOnly,
+  tierSupported,
+} from "./agentPermissionProbe";
+
 export const AGENT_PERMISSION_EVENT = "maltese-agent-permissions";
 export const AGENT_EFFECTIVE_MODE_EVENT = "maltese-agent-effective-mode";
 export const AGENT_PERMISSION_CONFIRM_PHRASE = "全部权限";
@@ -98,8 +106,13 @@ export async function loadAgentPermissionStatus(cliId = "doubao"): Promise<Agent
   return invoke<AgentPermissionStatus>("agent_permission_status", { cliId });
 }
 
-export async function probeAgentPermission(force = false): Promise<AgentPermissionStatus> {
-  return invoke<AgentPermissionStatus>("agent_permission_probe", { force });
+export async function probeAgentPermission(
+  force = false,
+  cliId = "doubao",
+): Promise<AgentPermissionStatus | AgentProbeView> {
+  // 后端应返回完整状态；保留 ProbeSnapshot 联合类型，调用方必须先经
+  // applyProbeResult，绝不能直接 setStatus。
+  return invoke<AgentPermissionStatus | AgentProbeView>("agent_permission_probe", { cliId, force });
 }
 
 export async function setAgentTier(
@@ -153,13 +166,6 @@ export async function clearAgentAudit(): Promise<void> {
 
 /** 档位展示顺序固定：严格 → 只读 → 读写 → 全部。 */
 export const AGENT_TIERS: AgentTier[] = ["strict", "read_only", "read_write", "all"];
-
-export function tierSupported(status: AgentPermissionStatus | null, tier: AgentTier): boolean {
-  if (!status) return tier === "strict";
-  if (!status.supportedTiers.includes(tier)) return false;
-  if (tier === "all" && !status.allTierEnabled) return false;
-  return true;
-}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";

@@ -726,6 +726,17 @@ pub struct ProbeView {
     pub probed_at: String,
 }
 
+impl ProbeView {
+    /// 只有 `auto` 没有 `default`：只读/读写档无法逐步确认，必须收敛到 strict。
+    pub fn auto_only(&self) -> bool {
+        !self.available_modes.is_empty()
+            && !self
+                .available_modes
+                .iter()
+                .any(|mode| mode.eq_ignore_ascii_case("default"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPermissionStatus {
@@ -740,12 +751,68 @@ pub struct AgentPermissionStatus {
     pub probe: Option<ProbeView>,
 }
 
+fn cached_probe() -> Option<ProbeView> {
+    #[cfg(not(test))]
+    {
+        crate::doubao_permission_probe::cached().map(|snapshot| ProbeView {
+            current_mode: snapshot.current_mode,
+            available_modes: snapshot.available_modes,
+            probed_at: snapshot.probed_at,
+        })
+    }
+    #[cfg(test)]
+    {
+        // 单元/集成测试直接编译本模块时没有 probe 子模块，纯状态映射由
+        // status_from_policy 覆盖，避免测试桩依赖 Tauri 命令层。
+        None
+    }
+}
+
 pub fn status_for(cli_id: &str) -> AgentPermissionStatus {
     let policy = resolve_policy(cli_id);
+    let probe = if policy.cli_id == "doubao" {
+        cached_probe()
+    } else {
+        None
+    };
+    let audit_writable = if policy.tier != AgentTier::Strict {
+        crate::agent_audit::status_for_dir(&audit_dir()).writable
+    } else {
+        true
+    };
+    status_from_policy(policy, probe, audit_writable)
+}
+
+/// 把持久化策略、最近一次探针与审计可写性合并成 UI 的有效状态。
+///
+/// 这里不修改磁盘上的用户配置：auto-only / 审计不可写时只降低“有效档位”，
+/// 下次账号或审计恢复后仍可按原配置重新启用。
+pub fn status_from_policy(
+    policy: ResolvedPolicy,
+    probe: Option<ProbeView>,
+    audit_writable: bool,
+) -> AgentPermissionStatus {
+    let mut tier = policy.tier;
+    let mut supported_tiers = policy.supported_tiers.clone();
+    let mut reason = policy.reason.clone();
+    if policy.cli_id == "doubao" {
+        if probe.as_ref().is_some_and(|snapshot| snapshot.auto_only()) {
+            supported_tiers = vec![AgentTier::Strict];
+            if tier != AgentTier::Strict {
+                tier = AgentTier::Strict;
+                reason = Some("auto_only".to_string());
+            }
+        }
+    }
+    if tier != AgentTier::Strict && !audit_writable {
+        tier = AgentTier::Strict;
+        supported_tiers = vec![AgentTier::Strict];
+        reason = Some("audit_unwritable".to_string());
+    }
     AgentPermissionStatus {
         cli_id: policy.cli_id,
-        tier: policy.tier,
-        supported_tiers: policy.supported_tiers,
+        tier,
+        supported_tiers,
         all_tier_enabled: all_tier_enabled(),
         workspace: policy.workspace.to_string_lossy().to_string(),
         read_roots: policy
@@ -753,9 +820,9 @@ pub fn status_for(cli_id: &str) -> AgentPermissionStatus {
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect(),
-        reason: policy.reason,
+        reason,
         updated_at: policy.updated_at,
-        probe: None,
+        probe,
     }
 }
 

@@ -16,6 +16,7 @@ const lib = read("src-tauri/src/lib.rs");
 const api = read("src/agentPermission.ts");
 const settings = read("src/AgentPermissionSettings.tsx");
 const auditUi = read("src/AgentAuditLog.tsx");
+const run = read("src-tauri/src/doubao_chat/run.rs");
 const types = read("src/i18n/types.ts");
 const zh = read("src/i18n/locales/zh-CN.ts");
 const en = read("src/i18n/locales/en.ts");
@@ -180,4 +181,23 @@ test("T-46 i18n：agentPermission 命名空间三处同步", () => {
     assert.match(zh, new RegExp(`${key}:`), `zh-CN 缺少 ${key}`);
     assert.match(en, new RegExp(`${key}:`), `en 缺少 ${key}`);
   }
+});
+
+test("QA P1/P2: probe merge, auto-only convergence, audit unwritable, idempotent kill", () => {
+  assert.match(perm, /fn cached_probe/);
+  assert.match(perm, /pub fn status_from_policy/);
+  assert.match(perm, /"auto_only"/);
+  assert.match(perm, /"audit_unwritable"/);
+  assert.match(perm, /is_some_and\(\|snapshot\| snapshot\.auto_only\(\)\)/);
+  assert.match(api, /applyProbeResult/);
+  assert.match(api, /isAgentPermissionStatus/);
+  assert.match(probe, /agent_permission_probe[\s\S]{0,500}AgentPermissionStatus/);
+  assert.match(api, /probeAgentPermission[\s\S]{0,160}cliId/);
+  assert.match(settings, /CLI_IDS/);
+  assert.match(settings, /applyProbeResult/);
+  assert.match(settings, /probeIsAutoOnly/);
+  assert.match(settings, /readRoots \?\? \[\]/);
+  assert.match(auditUi, /Promise\.all/);
+  assert.match(acp, /matches!\(child\.try_wait\(\), Ok\(Some\(_\)\)\)/);
+  assert.match(run, /finish_reply[\s\S]{0,900}try_wait/);
 });

@@ -100,7 +100,7 @@
 ## 9. 命令
 
 - `agent_permission_status(cliId?)`
-- `agent_permission_probe(force?)`
+- `agent_permission_probe(cliId?, force?)`：返回**完整 `AgentPermissionStatus`**（含 `probe`），前端先经 `applyProbeResult` 合并，绝不把 `ProbeSnapshot` 直接 `setStatus`
 - `agent_permission_set_tier(cliId, tier, confirmToken?)`
 - `agent_permission_set_read_roots(cliId?, paths[])`
 - `agent_permission_request_all_confirm()`
@@ -116,5 +116,8 @@
 
 - Rust：`agent_permission`（策略 / 路径穿越 / 红队 / 确认 token）、`agent_audit`（脱敏 / 轮转 / 哈希链 / 不可写降级）、`doubao_permission`（四档 gate / fake ACP stdio 契约）、`doubao_acp`（G1/G2/G3、单进程收尾，不含 Job Object）。
 - Node：`tests/agent-permission-contract.test.mjs` 检查命令、常量、字段、前端 API 与 i18n 三处同步。
-- 已知限制：`ProbeView` 目前只在手动探测后返回，状态接口不填缓存探针；`mode_source_label` 为保留辅助函数；`agent_permission_set_tier` 探针失败时仍允许保存，下一轮聊天运行时 fail-closed 再判定。
+- 状态映射：`status_for` 会把 10 分钟内存缓存里的最近一次探针映射到 `probe`；账号 `availableModes` 非空且不含 `default` 时 `supportedTiers` 收敛为 `["strict"]`，原配置为只读/读写则在有效状态上回落 `strict` 且 `reason=auto_only`。审计目录不可写时同样收敛为 `strict`，`reason=audit_unwritable`，前端据此禁用非严格档。
+- 前端守卫：`probeAgentPermission` 返回 `AgentPermissionStatus | AgentProbeView` 联合类型；`applyProbeResult` 只在拿到完整状态时替换，只有快照时仅合并 `probe`，设置页对 `readRoots/supportedTiers/probe` 全部做空值防护并新增 `tests/agent-permission-probe-ui.test.mjs`。
+- CLI 分栏：设置页可切换 `doubao` / `dsh` / `local`；`dsh`/`local` 展示为固定严格档并禁用只读/读写，后端仍按 `byCli` 隔离。
+- `mode_source_label` 为保留辅助函数；`agent_permission_set_tier` 探针失败时仍允许保存，下一轮聊天运行时 fail-closed 再判定。
 - **生产不测试 `bypass`**：探针与单测只在临时数据和 fake ACP server 上验证，不在宿主机真实账号上尝试 `bypass_permissions`。

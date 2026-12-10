@@ -514,10 +514,7 @@ fn run_acp_attempt(
     let init_id = 1;
     run.client
         .send_request(init_id, "initialize", initialize_params())
-        .map_err(|error| {
-            run.kill();
-            error
-        })?;
+        .map_err(AttemptError::Fatal)?;
     wait_response(&mut run, init_id, startup_deadline, "启动豆包 CLI").map_err(|error| {
         run.kill();
         error

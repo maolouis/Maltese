@@ -124,7 +124,11 @@ impl<'a> AcpRun<'a> {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        self.kill();
+        // 正常优雅退出已在上面观察到子进程结束，这里不再重复 taskkill；
+        // 超时/异常路径仍由 kill() 单进程强杀兜底。
+        if !matches!(self.client.child_mut().try_wait(), Ok(Some(_))) {
+            self.kill();
+        }
         let mut notices = self.notices.clone();
         if let Some(extra) = extra_notice.map(str::trim).filter(|value| !value.is_empty()) {
             notices.push(extra.to_string());
