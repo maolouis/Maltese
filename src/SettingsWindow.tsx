@@ -5,6 +5,7 @@ import { useTranslation } from "./i18n";
 import { loadWakeShortcut, saveWakeShortcut } from "./wakeShortcut";
 import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { describeProactivePlan, proactivePlan, saveProactiveLevel } from "./proactiveChat";
+import { normalizeProactiveChatLogSettings } from "./proactiveChatRecord";
 import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale } from "./i18n";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
@@ -76,6 +77,10 @@ type PetSettings = {
   autoRotateExpressions: boolean;
   proactiveBubbles: boolean;
   proactiveChat: boolean;
+  /** T-48：主动说话是否写入聊天框历史，默认开。 */
+  proactiveLogToChat: boolean;
+  /** T-48：主动说话是否写入小狗日记，默认关。 */
+  proactiveLogToDiary: boolean;
   proactiveChatMinutes: number;
   proactiveChatMode: "interval" | "state";
   /** 主动程度 0–100 */
@@ -135,6 +140,8 @@ const DEFAULTS: PetSettings = {
   autoRotateExpressions: true,
   proactiveBubbles: true,
   proactiveChat: false,
+  proactiveLogToChat: true,
+  proactiveLogToDiary: false,
   proactiveChatMinutes: 30,
   proactiveChatMode: "interval",
   proactiveLevel: 50,
@@ -160,7 +167,14 @@ function load(): PetSettings {
       return DEFAULTS;
     }
     const parsed = JSON.parse(raw) as Partial<PetSettings>;
-    return { ...DEFAULTS, ...parsed };
+    // T-48：旧配置缺键时回退到聊天框=true / 小狗日记=false。
+    const log = normalizeProactiveChatLogSettings(parsed);
+    return {
+      ...DEFAULTS,
+      ...parsed,
+      proactiveLogToChat: log.recordToChat,
+      proactiveLogToDiary: log.recordToDiary,
+    };
   } catch {
     return DEFAULTS;
   }
@@ -654,9 +668,20 @@ export default function SettingsWindow() {
         <Switch label="听歌互动" hint="切歌时说一句正在听的歌" checked={settings.musicChat} onChange={(value) => update("musicChat", value)} />
         <Switch label="自动切换表情" hint="关闭后小狗保持在当前那一张 GIF" checked={settings.autoRotateExpressions} onChange={(value) => update("autoRotateExpressions", value)} />
         <Switch label="根据行为弹出气泡" hint="前台程序 / 时间 / 音乐 / 剪贴板 / 整点问候" checked={settings.proactiveBubbles} onChange={(value) => update("proactiveBubbles", value)} />
-        <Switch label="让模型主动找你聊天" hint="按间隔读取本机状态，主动说一句并写入聊天" checked={settings.proactiveChat} onChange={(value) => update("proactiveChat", value)} />
+        <Switch label="让模型主动找你聊天" hint="按间隔读取本机状态，主动说一句" checked={settings.proactiveChat} onChange={(value) => update("proactiveChat", value)} />
         {settings.proactiveChat && (
           <>
+            <Switch
+              label={t.settings.proactiveChat.recordToChat}
+              checked={settings.proactiveLogToChat}
+              onChange={(value) => update("proactiveLogToChat", value)}
+            />
+            <Switch
+              label={t.settings.proactiveChat.recordToDiary}
+              checked={settings.proactiveLogToDiary}
+              onChange={(value) => update("proactiveLogToDiary", value)}
+            />
+            <p className="sw-hint">{t.settings.proactiveChat.recordHint}</p>
             <Segments
               label="主动聊天方式"
               value={settings.proactiveChatMode}

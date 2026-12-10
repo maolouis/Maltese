@@ -805,6 +805,12 @@ const en: Translations = {
       maxItems: "Max entries",
     },
 
+    proactiveChat: {
+      recordToChat: "Record to chat",
+      recordToDiary: "Record to puppy diary",
+      recordHint: "Only changes where it is saved; bubbles still show.",
+    },
+
     colors: {
       title: "Colors",
       taskText: "Task text",

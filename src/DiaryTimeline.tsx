@@ -7,6 +7,8 @@ export type DiaryEvent = {
   at: number;
   kind: "pet" | "todo";
   text: string;
+  /** T-48：主动聊天写入的日记条目，构造主动上下文时跳过，避免自反馈。 */
+  source?: "proactive";
 };
 
 type Props = {
