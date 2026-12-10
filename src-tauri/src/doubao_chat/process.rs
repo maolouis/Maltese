@@ -1,40 +1,14 @@
-//! 豆包 CLI 子进程与错误文本工具：杀进程树、错误映射、stderr 清洗。
+//! 豆包 CLI 错误文本与单进程收尾工具。
 //!
 //! 这些函数不持有会话状态，从 `doubao_chat.rs` 外迁以控制主文件行数。
+//! **不杀进程树**：豆包 CLI 2.38.4 的 `doubao.exe --type=service` 是全机共享守护进程。
 
-use std::{
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-};
+use std::process::Child;
 
-/// `taskkill /T /F` 才能把 CLI 拉起的子进程（沙箱/工具宿主）一起收掉。
-pub(crate) fn kill_child_tree(child: &mut Child, pid: u32) {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let taskkill = system_root.join("System32").join("taskkill.exe");
-    let program = if taskkill.is_file() {
-        taskkill
-    } else {
-        PathBuf::from("taskkill.exe")
-    };
-    let mut command = Command::new(program);
-    command
-        .arg("/PID")
-        .arg(pid.to_string())
-        .arg("/T")
-        .arg("/F")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = command.status();
-    let _ = child.kill();
-    let _ = child.wait();
+/// 只强杀当前这一个直接子进程；真实实现在 `doubao_acp::taskkill_child`
+/// （`taskkill /F /PID`，不带 `/T`），绝不误杀共享守护进程。
+pub(crate) fn kill_child_process(child: &mut Child, pid: u32) {
+    crate::doubao_acp::taskkill_child(child, pid);
 }
 
 /// 中文错误映射：CLI 的 `errors[]` 本身是中文，但需要补一句「下一步怎么做」。

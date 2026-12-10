@@ -114,7 +114,7 @@
 
 ## 10. 测试与已知限制
 
-- Rust：`agent_permission`（策略 / 路径穿越 / 红队 / 确认 token）、`agent_audit`（脱敏 / 轮转 / 哈希链 / 不可写降级）、`doubao_permission`（四档 gate / fake ACP stdio 契约）、`doubao_acp`（G1/G2/G3、Job Object）。
+- Rust：`agent_permission`（策略 / 路径穿越 / 红队 / 确认 token）、`agent_audit`（脱敏 / 轮转 / 哈希链 / 不可写降级）、`doubao_permission`（四档 gate / fake ACP stdio 契约）、`doubao_acp`（G1/G2/G3、单进程收尾，不含 Job Object）。
 - Node：`tests/agent-permission-contract.test.mjs` 检查命令、常量、字段、前端 API 与 i18n 三处同步。
 - 已知限制：`ProbeView` 目前只在手动探测后返回，状态接口不填缓存探针；`mode_source_label` 为保留辅助函数；`agent_permission_set_tier` 探针失败时仍允许保存，下一轮聊天运行时 fail-closed 再判定。
 - **生产不测试 `bypass`**：探针与单测只在临时数据和 fake ACP server 上验证，不在宿主机真实账号上尝试 `bypass_permissions`。

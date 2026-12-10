@@ -32,7 +32,7 @@ use crate::doubao_auth_diag::{
     auth_error_token, login_dir_exists, login_fix_command, redact_user_path,
     stderr_first_line_redacted,
 };
-use crate::doubao_chat::{doubao_cli, kill_child_tree};
+use crate::doubao_chat::{doubao_cli, kill_child_process};
 
 /// `--version` / `auth status` / `model list` 这类只读探测命令的上限。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -635,7 +635,7 @@ fn run_capture_outcome_with_timeout(
                 thread::sleep(Duration::from_millis(40));
             }
             Ok(None) => {
-                kill_child_tree(&mut child, pid);
+                kill_child_process(&mut child, pid);
                 timed_out = true;
                 break;
             }

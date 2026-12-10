@@ -401,7 +401,7 @@ fn stdio_denied_tool_call_sends_session_cancel() {
         "拒绝工具后必须真实写出 session/cancel"
     );
     assert!(events.iter().any(|(kind, _)| kind == "tool"));
-    client.terminate_job();
+    drop(client);
 }
 
 #[test]
@@ -437,7 +437,7 @@ fn stdio_mode_violation_sends_session_cancel() {
         wait_for_log(&log, "session/cancel", Duration::from_secs(3)),
         "模式违规后必须真实写出 session/cancel"
     );
-    client.terminate_job();
+    drop(client);
 }
 
 #[test]
@@ -483,5 +483,5 @@ fn stdio_permission_request_returns_allow_once() {
         "允许响应必须带 allow_once"
     );
     assert!(!fs::read_to_string(&log).unwrap_or_default().contains("session/cancel"));
-    client.terminate_job();
+    drop(client);
 }

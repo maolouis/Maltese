@@ -30,22 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-
-#[cfg(windows)]
-use windows::{
-    core::PCWSTR,
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        },
-    },
-};
-
 /// ACP 协议版本（CLI 2.38.4 实测支持 1）。
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
@@ -1047,26 +1031,19 @@ pub enum RecvResult {
     Closed,
 }
 
-#[cfg(windows)]
-struct JobHandle(HANDLE);
-
-#[cfg(windows)]
-impl Drop for JobHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
 
 /// ACP stdio 客户端：一个子进程 + 一个读线程；写是同步的（每条消息一行 JSON）。
+///
+/// 2.0.11 / P0-1：**不再**把子进程放进 `KILL_ON_JOB_CLOSE` 的 Job Object。
+/// 豆包 CLI 2.38.4 一个登录会话里只有一个共享守护进程 `doubao.exe --type=service`，
+/// 由第一个 `acp serve` 拉起、其余运行时共享；Job 会被子进程继承，句柄一关就把
+/// 别人的共享服务一起杀掉，导致全机 CLI 报
+/// `auth_unavailable: 运行时与共享服务断开连接`。这里只对直接子进程做单进程收尾。
 pub struct AcpClient {
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
     stderr: Arc<Mutex<String>>,
-    #[cfg(windows)]
-    job: Option<JobHandle>,
     _reader: thread::JoinHandle<()>,
     _stderr: thread::JoinHandle<()>,
 }
@@ -1103,8 +1080,6 @@ impl AcpClient {
         let mut child = command
             .spawn()
             .map_err(|error| format!("无法启动豆包 CLI ACP 服务（{program}）：{error}"))?;
-        #[cfg(windows)]
-        let job = attach_kill_on_close_job(&child);
         let stdout = child
             .stdout
             .take()
@@ -1171,8 +1146,6 @@ impl AcpClient {
             stdin: Some(stdin),
             rx,
             stderr: stderr_text,
-            #[cfg(windows)]
-            job,
             _reader: reader,
             _stderr: stderr_reader,
         })
@@ -1222,62 +1195,9 @@ impl AcpClient {
         }
     }
 
-    /// 内核级强杀整个 Job：即使子进程已经脱离父进程，也能被一起收掉。
-    pub fn terminate_job(&self) {
-        #[cfg(windows)]
-        if let Some(job) = self.job.as_ref() {
-            unsafe {
-                let _ = TerminateJobObject(job.0, 1);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn job_attached(&self) -> bool {
-        self.job.is_some()
-    }
-
     /// 关闭 stdin，让 CLI 有机会正常退出（会话在不被 kill 的情况下也会持久化）。
     pub fn close_stdin(&mut self) {
         self.stdin.take();
-    }
-}
-
-#[cfg(windows)]
-fn attach_kill_on_close_job(child: &Child) -> Option<JobHandle> {
-    use std::mem::size_of;
-    use windows::Win32::Foundation::HANDLE;
-
-    unsafe {
-        let job = match CreateJobObjectW(None, PCWSTR::null()) {
-            Ok(handle) => handle,
-            Err(error) => {
-                eprintln!("DOUBAO_ACP_JOB_WARN stage=create error={error:?}");
-                return None;
-            }
-        };
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if let Err(error) = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const core::ffi::c_void,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) {
-            eprintln!("DOUBAO_ACP_JOB_WARN stage=limit error={error:?}");
-            let _ = CloseHandle(job);
-            return None;
-        }
-        let process = HANDLE(child.as_raw_handle() as *mut core::ffi::c_void);
-        if let Err(error) = AssignProcessToJobObject(job, process) {
-            eprintln!(
-                "DOUBAO_ACP_JOB_WARN stage=assign pid={} error={error:?}; fallback=taskkill",
-                child.id()
-            );
-            let _ = CloseHandle(job);
-            return None;
-        }
-        Some(JobHandle(job))
     }
 }
 
@@ -1412,22 +1332,25 @@ pub fn handle_notification(
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
+        // 先关 stdin：CLI 收到 EOF 会自己收尾，不必靠强杀。
         self.stdin.take();
-        #[cfg(windows)]
-        let had_job = self.job.take().is_some();
-        #[cfg(not(windows))]
-        let had_job = false;
-        // Job 已关闭且子进程已正常退出时不再拉起 taskkill，避免 GUI 下多余的黑窗/进程。
-        if had_job && matches!(self.child.try_wait(), Ok(Some(_))) {
+        // 已经正常退出的子进程不再拉起 taskkill，避免 GUI 下多余的黑窗/进程。
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
         let pid = self.child.id();
-        taskkill_tree(&mut self.child, pid);
+        taskkill_child(&mut self.child, pid);
     }
 }
 
-/// Drop 兜底：即使 Job 分配失败，也按 PID 杀整棵进程树。
-fn taskkill_tree(child: &mut Child, pid: u32) {
+/// Drop 兜底：只强杀**这一个**直接子进程（`taskkill /F /PID <pid>`，**不带 `/T`**）。
+///
+/// 为什么不能用 `/T`：`/T` 会连整棵子进程树一起收掉，而豆包 CLI 2.38.4 的
+/// `doubao.exe --type=service` 是**整个登录会话共享**的守护进程，会作为某个
+/// `acp serve` 的子进程出现。杀树会把老板正在用的其它 CLI 会话一起打死
+/// （对方立刻报 `auth_unavailable: 运行时与共享服务断开连接，任务已停止`）。
+/// 共享服务交给 CLI 自己在最后一个运行时退出后回收。
+pub(crate) fn taskkill_child(child: &mut Child, pid: u32) {
     #[cfg(windows)]
     {
         let system_root = std::env::var_os("SystemRoot")
@@ -1441,7 +1364,7 @@ fn taskkill_tree(child: &mut Child, pid: u32) {
         };
         let mut command = Command::new(program);
         command
-            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .args(["/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1560,7 +1483,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn job_object_drop_kills_parent_and_grandchild() {
+    fn drop_kills_only_direct_child_and_spares_grandchild() {
         use std::fs;
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1586,8 +1509,17 @@ mod tests {
             !process_alive(pid)
         }
 
+        /// 测试自建的旁路进程由测试自己收尾（不带 `/T`，只杀这一个）。
+        fn cleanup(pid: u32) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
         let root = std::env::temp_dir().join(format!(
-            "maltese-job-test-{}-{}",
+            "maltese-kill-scope-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1597,13 +1529,14 @@ mod tests {
         let _ = fs::create_dir_all(&root);
         let pid_file = root.join("grandchild.pid");
         let script = root.join("spawn-grandchild.ps1");
+        // 父进程（= 直接子进程）自己 sleep，再拉一个"旁路/共享守护进程"替身当孙进程。
         fs::write(
             &script,
             format!(
                 "Start-Sleep -Milliseconds 800\r\n\
-                 $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru\r\n\
+                 $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120' -PassThru\r\n\
                  Set-Content -LiteralPath '{}' -Value $p.Id\r\n\
-                 Start-Sleep -Seconds 60\r\n",
+                 Start-Sleep -Seconds 120\r\n",
                 pid_file.display()
             ),
         )
@@ -1617,13 +1550,9 @@ mod tests {
             "-File",
             script.to_str().unwrap(),
         ]);
-        let mut client = AcpClient::spawn_command(command, &root).expect("spawn job test process");
+        let mut client = AcpClient::spawn_command(command, &root).expect("spawn kill-scope process");
         let parent_pid = client.pid();
-        if !client.job_attached() {
-            eprintln!("DOUBAO_ACP_JOB_WARN test=skip reason=assign_failed_outside_nested_job");
-            return;
-        }
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < until && !pid_file.exists() {
             thread::sleep(Duration::from_millis(100));
         }
@@ -1639,12 +1568,16 @@ mod tests {
 
         assert!(
             wait_dead(parent_pid, Duration::from_secs(8)),
-            "CloseHandle/Job Object 后父进程必须退出"
+            "Drop 后直接子进程必须退出"
         );
+        // P0-1 核心契约：单进程 kill 不能连带杀死孙进程（= CLI 全机共享的 --type=service 替身）。
+        thread::sleep(Duration::from_secs(2));
         assert!(
-            wait_dead(grandchild_pid, Duration::from_secs(8)),
-            "CloseHandle/Job Object 后孙进程必须退出，不能只杀父进程"
+            process_alive(grandchild_pid),
+            "Drop 只能杀直接子进程；孙进程（共享守护进程替身）必须存活"
         );
+
+        cleanup(grandchild_pid);
         let _ = fs::remove_dir_all(&root);
     }
 

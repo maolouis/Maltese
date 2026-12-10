@@ -69,7 +69,7 @@ pub fn probe_with(cli: &Path, workspace: &Path, timeout: Duration) -> Result<Pro
     let mut client = AcpClient::spawn(cli, workspace, None)?;
     let deadline = Instant::now() + timeout;
     let result = probe_handshake(&mut client, workspace, deadline);
-    client.terminate_job();
+    drop(client);
     result
 }
 
@@ -82,7 +82,7 @@ pub fn probe_with_command(
     let mut client = AcpClient::spawn_command(command, workspace)?;
     let deadline = Instant::now() + timeout;
     let result = probe_handshake(&mut client, workspace, deadline);
-    client.terminate_job();
+    drop(client);
     result
 }
 
