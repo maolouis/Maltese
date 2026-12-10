@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { loadSigningEnvironment, resolveLocalSigning, resolveUpdaterPublicKey } from "../scripts/release-signing.mjs";
+
+// 每个用例都造临时密钥目录，跑完统一清掉。
+after(() => {
+  for (const entry of readdirSync(tmpdir())) {
+    if (entry.startsWith("focusd-signing-")) {
+      rmSync(join(tmpdir(), entry), { recursive: true, force: true });
+    }
+  }
+});
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "focusd-signing-test-"));

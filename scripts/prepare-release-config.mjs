@@ -25,7 +25,7 @@
 //                            carry it.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolveUpdaterPublicKey } from "./release-signing.mjs";
-import { decodePublicKey } from "./verify-updater-signature.mjs";
+import { decodePublicKey, DEFAULT_EXPECTED_FINGERPRINT } from "./verify-updater-signature.mjs";
 
 const TARGET = "src-tauri/tauri.release.conf.json";
 const CONFIG = "src-tauri/tauri.conf.json";
@@ -33,6 +33,12 @@ const CONFIG = "src-tauri/tauri.conf.json";
 const argv = process.argv.slice(2);
 const checkOnly = argv.includes("--check");
 const allowInsecure = argv.includes("--allow-insecure-transport") || process.env.TAURI_UPDATER_INSECURE === "1";
+const fingerprintFlag = argv.indexOf("--fingerprint");
+// Release builds must stay on the current key chain; the flag exists so tests
+// can exercise the script with a throwaway fixture key.
+const expectedFingerprint = (
+  fingerprintFlag >= 0 ? argv[fingerprintFlag + 1] : DEFAULT_EXPECTED_FINGERPRINT
+).toUpperCase();
 
 function fail(message) {
   console.error(`✗ ${message}`);
@@ -51,6 +57,12 @@ try {
   decoded = decodePublicKey(pubkey, "updater public key");
 } catch (error) {
   fail(`${error.message}\nRefusing to write a release overlay with an unusable public key.`);
+}
+if (decoded.fingerprint !== expectedFingerprint) {
+  fail(
+    `The updater public key fingerprint is ${decoded.fingerprint}, expected ${expectedFingerprint}.\n` +
+      "Release builds must keep the current key chain; rotating the key breaks every installed client.",
+  );
 }
 
 // The overlay must use the same key the local private key signs with. A
@@ -76,6 +88,26 @@ if (checkOnly) {
   if (overlay.plugins?.updater?.dangerousInsecureTransportProtocol === true) {
     problems.push("dangerousInsecureTransportProtocol is enabled (test-only flag leaked into a release overlay)");
   }
+  const endpoints = overlay.plugins?.updater?.endpoints;
+  if (endpoints !== undefined) {
+    if (!Array.isArray(endpoints) || endpoints.length === 0) {
+      problems.push("endpoints must be a non-empty array");
+    } else {
+      for (const entry of endpoints) {
+        let parsed;
+        try {
+          parsed = typeof entry === "string" ? new URL(entry) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || parsed.protocol !== "https:") problems.push(`endpoint is not a valid https URL: ${entry}`);
+      }
+    }
+  }
+  const expectedVersion = process.env.TAURI_RELEASE_VERSION?.trim();
+  if (overlay.version !== undefined && overlay.version !== expectedVersion) {
+    problems.push(`overlay.version "${overlay.version}" is an unexpected test override (TAURI_RELEASE_VERSION is ${expectedVersion ?? "unset"})`);
+  }
   if (problems.length) fail(`${TARGET} is not release-ready:\n  - ${problems.join("\n  - ")}`);
   console.log(`✓ ${TARGET} matches ${decoded.fingerprint} and enables updater artifacts.`);
   process.exit(0);
@@ -100,7 +132,13 @@ const endpoints = (process.env.TAURI_UPDATER_ENDPOINTS ?? "")
 if (endpoints.length > 0) {
   // tauri-plugin-updater refuses to start on a non-https endpoint, so catch it
   // here instead of shipping a build that panics on launch.
-  const insecure = endpoints.filter((entry) => !entry.startsWith("https://"));
+  const insecure = endpoints.filter((entry) => {
+    try {
+      return new URL(entry).protocol !== "https:";
+    } catch {
+      return true;
+    }
+  });
   if (insecure.length > 0) {
     if (!allowInsecure) {
       fail(`Updater endpoints must use https:\n  ${insecure.join("\n  ")}\nLocal mock testing needs an explicit --allow-insecure-transport.`);

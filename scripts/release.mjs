@@ -32,6 +32,10 @@ const args = process.argv.slice(2);
 const baseFlag = args.indexOf("--base-url");
 const outputFlag = args.indexOf("--output-dir");
 const baseUrl = baseFlag >= 0 ? args[baseFlag + 1] : "";
+if (outputFlag >= 0 && (!args[outputFlag + 1] || args[outputFlag + 1].startsWith("--"))) {
+  console.error("\n✗ --output-dir needs a directory path.");
+  process.exit(1);
+}
 const outputDir = outputFlag >= 0 ? resolve(args[outputFlag + 1]) : "";
 const dryRun = args.includes("--dry-run");
 const upload = !dryRun && !args.includes("--no-upload");
@@ -39,11 +43,20 @@ const upload = !dryRun && !args.includes("--no-upload");
 if (baseFlag >= 0 && (!baseUrl || !URL.canParse(baseUrl) || new URL(baseUrl).protocol !== "https:")) {
   fail("--base-url requires a valid HTTPS URL.");
 }
+
+// The private key and its password stay in this process and reach exactly one
+// child: the signed `tauri build`. Every other child (git, gh, node helpers,
+// PowerShell, Defender) gets `safeEnv`, which only carries the public key.
+let signingEnv;
 try {
-  Object.assign(process.env, loadSigningEnvironment());
+  signingEnv = loadSigningEnvironment();
 } catch (error) {
   fail(error.message);
 }
+const SECRET_ENV_KEYS = ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"];
+const safeEnv = { ...process.env };
+for (const key of SECRET_ENV_KEYS) delete safeEnv[key];
+safeEnv.TAURI_UPDATER_PUBKEY = signingEnv.TAURI_UPDATER_PUBKEY;
 
 function fail(message) {
   console.error(`\n✗ ${message}`);
@@ -58,7 +71,10 @@ function run(command, commandArgs, options = {}) {
   const result = spawnSync(command, commandArgs, {
     stdio: options.capture ? "pipe" : "inherit",
     encoding: "utf8",
-    shell: process.platform === "win32",
+    // Only the `pnpm` shim is a `.cmd` on Windows and needs cmd.exe. Everything
+    // else is a real executable: shell:false keeps `&`/spaces in paths intact.
+    shell: options.shell === true,
+    env: options.env ?? safeEnv,
     windowsHide: true,
   });
   if (result.error) fail(`${command} failed: ${result.error.message}`);
@@ -88,7 +104,7 @@ function createZip(stagePath, zipPath) {
     ],
     {
       stdio: "inherit",
-      env: { ...process.env, MALTESE_ZIP_SOURCE: stagePath, MALTESE_ZIP_TARGET: zipPath },
+      env: { ...safeEnv, MALTESE_ZIP_SOURCE: stagePath, MALTESE_ZIP_TARGET: zipPath },
       windowsHide: true,
     },
   );
@@ -111,13 +127,13 @@ const tag = `v${version}`;
 const notesFile = join(layout.releaseNotesDir, `${tag}.md`);
 if (!existsSync(notesFile)) fail(`Missing release notes: ${notesFile}`);
 
-if (!process.env.TAURI_UPDATER_PUBKEY?.trim()) {
+if (!signingEnv.TAURI_UPDATER_PUBKEY?.trim()) {
   fail("TAURI_UPDATER_PUBKEY is not set; the built app would reject every update.");
 }
-if (!process.env.TAURI_SIGNING_PRIVATE_KEY?.trim()) {
+if (!signingEnv.TAURI_SIGNING_PRIVATE_KEY?.trim()) {
   fail("TAURI_SIGNING_PRIVATE_KEY is not set; cannot sign the updater artifacts.");
 }
-if (process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
+if (signingEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
   fail(
     "TAURI_SIGNING_PRIVATE_KEY_PASSWORD is not set. Use an empty string for keys without a password,\n" +
       'otherwise the build waits for interactive input: $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""',
@@ -126,7 +142,7 @@ if (process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
 
 let publicKey;
 try {
-  publicKey = decodePublicKey(process.env.TAURI_UPDATER_PUBKEY, "TAURI_UPDATER_PUBKEY");
+  publicKey = decodePublicKey(signingEnv.TAURI_UPDATER_PUBKEY, "TAURI_UPDATER_PUBKEY");
 } catch (error) {
   fail(error.message);
 }
@@ -165,7 +181,11 @@ console.log(`Overlay ready: public key + createUpdaterArtifacts, endpoints ${
 }`);
 
 step("2/7 Signed NSIS build");
-run("pnpm", ["tauri", "build", "--ci", "--config", "src-tauri/tauri.release.conf.json", "--bundles", "nsis"]);
+// The only child that may see the private key and password.
+run("pnpm", ["tauri", "build", "--ci", "--config", "src-tauri/tauri.release.conf.json", "--bundles", "nsis"], {
+  shell: true,
+  env: signingEnv,
+});
 
 const rawInstaller = join(layout.nsisDir, `Maltese_${version}_x64-setup.exe`);
 if (!existsSync(rawInstaller)) fail(`Missing NSIS installer ${rawInstaller}.`);
@@ -179,7 +199,7 @@ if (!existsSync(`${rawInstaller}.sig`)) {
 step("3/7 Signature gate (installer + embedded public key)");
 run("node", ["scripts/verify-updater-signature.mjs", "--no-manifest", "--installer", rawInstaller, "--sig", `${rawInstaller}.sig`]);
 
-const latestArgs = ["scripts/make-latest-json.mjs", "--notes-file", notesFile];
+const latestArgs = ["scripts/make-latest-json.mjs", "--notes-file", notesFile, "--no-msi"];
 if (baseUrl) latestArgs.push("--base-url", baseUrl);
 step("4/7 latest.json (verified against the .sig)");
 run("node", latestArgs);
@@ -229,7 +249,8 @@ run("powershell", [
 ]);
 const pluginZips = readdirSync(pluginDir).filter((entry) => entry.endsWith(".zip")).sort();
 for (const excluded of RELEASE_EXCLUDED_PLUGINS) {
-  if (pluginZips.includes(`${excluded}.zip`)) {
+  const blocked = `${excluded}.zip`.toLowerCase();
+  if (pluginZips.some((name) => name.toLowerCase() === blocked)) {
     fail(`${excluded}.zip must not ship with ${tag} (Item #138); delete it before packaging.`);
   }
 }

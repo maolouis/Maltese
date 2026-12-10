@@ -29,6 +29,13 @@ if ($skip.Count -gt 0) {
 
 Get-ChildItem -LiteralPath $sourceRoot -Directory | ForEach-Object {
     if ($skip -contains $_.Name.ToLowerInvariant()) {
+        # 复用同一个输出目录时，上一轮（-IncludeExcluded 或旧版本）留下的 zip
+        # 不能被当成本次产物，否则发版目录里会继续混进被排除的插件。
+        $stale = Join-Path $out ($_.Name + ".zip")
+        if (Test-Path -LiteralPath $stale) {
+            Remove-Item -LiteralPath $stale -Force
+            Write-Output "清理旧包 $($_.Name).zip（该插件已被排除）"
+        }
         return
     }
     $manifest = Join-Path $_.FullName "plugin.json"

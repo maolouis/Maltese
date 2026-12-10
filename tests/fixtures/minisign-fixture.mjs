@@ -36,13 +36,14 @@ export function signFixture({ keyPair, data, trustedComment = "timestamp:fixture
   const signature = sign(null, prehash, keyPair.privateKey);
   const primary = Buffer.concat([Buffer.from("ED", "latin1"), keyPair.keyId, signature]);
   const trustedLine = `trusted comment: ${trustedComment}`;
-  const global = sign(null, Buffer.from(trustedLine, "utf8"), keyPair.privateKey);
-  const globalPayload = Buffer.concat([Buffer.from("ED", "latin1"), keyPair.keyId, global]);
+  // minisign signs `signature || trusted_comment_body` with Ed25519 and stores
+  // the raw 64-byte result (no algorithm byte, no key id).
+  const global = sign(null, Buffer.concat([signature, Buffer.from(trustedComment, "utf8")]), keyPair.privateKey);
   const sigFile = [
     "untrusted comment: signature from minisign secret key",
     primary.toString("base64"),
     trustedLine,
-    globalPayload.toString("base64"),
+    global.toString("base64"),
     "",
   ].join("\n");
   // Tauri's `.sig` artifact is base64 of that four-line file; latest.json copies

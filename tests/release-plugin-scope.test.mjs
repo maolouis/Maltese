@@ -33,13 +33,14 @@ test("pack-plugins.ps1 默认排除 billiards/hello-world，可用 -IncludeExclu
   // -File 模式把 "a,b" 当整串传进来，脚本内部必须再拆一次。
   assert.match(packScript, /\$_ -split ','/);
   assert.match(packScript, /if \(-not \$IncludeExcluded\)/);
-  assert.match(packScript, /\$skip -contains \$_\$?\.Name\.ToLowerInvariant\(\)|\.Name\.ToLowerInvariant\(\)/);
+  assert.match(packScript, /\$skip -contains \$_\.Name\.ToLowerInvariant\(\)/);
 });
 
-test("release.mjs 显式传排除清单，并在打包后断言没有残留", () => {
+test("release.mjs 显式传排除清单，并在打包后大小写不敏感地断言没有残留", () => {
   assert.match(releaseScript, /RELEASE_EXCLUDED_PLUGINS/);
   assert.match(releaseScript, /"-Exclude",\s*\n\s*RELEASE_EXCLUDED_PLUGINS\.join\(","\),/);
-  assert.match(releaseScript, /pluginZips\.includes\(`\$\{excluded\}\.zip`\)/);
+  assert.match(releaseScript, /const blocked = `\$\{excluded\}\.zip`\.toLowerCase\(\)/);
+  assert.match(releaseScript, /pluginZips\.some\(\(name\) => name\.toLowerCase\(\) === blocked\)/);
   assert.match(releaseScript, /must not ship with \$\{tag\} \(Item #138\)/);
   assert.match(releaseScript, /No plugin zips were produced/);
 });
@@ -84,6 +85,13 @@ test(
       assert.ok(allZips.includes("billiards.zip"), "本地全量打包仍应能打出 billiards.zip");
       assert.ok(allZips.includes("hello-world.zip"), "本地全量打包仍应能打出 hello-world.zip");
       assert.equal(allZips.length, scopedZips.length + 2);
+
+      // release.mjs 走的正是 `-File ... -Exclude billiards,hello-world` 这条逗号串路径；
+      // 复用同一个目录时旧 zip 必须被清理掉。
+      const reuse = runPack(all, ["-Exclude", "billiards,hello-world"]);
+      assert.equal(reuse.status, 0, reuse.stderr);
+      const reuseZips = readdirSync(all).filter((name) => name.endsWith(".zip")).sort();
+      assert.deepEqual(reuseZips, scopedZips);
     } finally {
       rmSync(out, { recursive: true, force: true });
       rmSync(all, { recursive: true, force: true });

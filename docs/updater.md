@@ -127,7 +127,8 @@ pnpm tauri signer generate -w $env:USERPROFILE\.tauri\maltese\updater.key
    - 生成 `src-tauri/tauri.release.conf.json`（公钥 + `createUpdaterArtifacts`，该文件已被 git 忽略），
      再用 `--check` 确认覆盖层带真实公钥、打开签名产物、且没有 `dangerousInsecureTransportProtocol`；
    - `tauri build --config src-tauri/tauri.release.conf.json` 出带签名的 NSIS 安装包与 `.sig`；
-   - 跑 `scripts/verify-updater-signature.mjs`：安装包验签 true、单字节篡改 false、exe 里含公钥特征串；
+   - 跑 `scripts/verify-updater-signature.mjs`：安装包验签 true、单字节篡改 false、trusted comment 的
+     64 字节全局签名覆盖校验通过（`minisign-verify` 会验它，所以门禁也硬验）、exe 里含公钥特征串；
    - 生成 `latest.json`（生成前先校验，失败不会留下清单）；
    - 出便携 exe、便携 zip（从 `assets/pets` 打包资源）、插件 zip 与 `SHA256SUMS-vX.Y.Z.txt`；
    - Defender 扫描 + 再跑一次带 `latest.json` 的验签门禁；

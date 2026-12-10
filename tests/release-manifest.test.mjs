@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { after } from "node:test";
 import { createFixtureKeyPair, signFixture } from "./fixtures/minisign-fixture.mjs";
 
 const script = fileURLToPath(new URL("../scripts/make-latest-json.mjs", import.meta.url));
 const VERSION = "0.2.12";
+
+// 每个用例都会造一个临时仓库；跑完统一清掉，不留残留。
+after(() => {
+  for (const entry of readdirSync(tmpdir())) {
+    if (entry.startsWith("focusd-manifest-test-")) {
+      rmSync(join(tmpdir(), entry), { recursive: true, force: true });
+    }
+  }
+});
 
 // The manifest gate verifies a real minisign signature, so the fixture signs
 // the fake installers with a throwaway Ed25519 key pair.
@@ -100,4 +109,13 @@ test("an exe without the embedded public key blocks latest.json", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /does not contain the public key/);
   assert.equal(existsSync(manifest), false);
+});
+
+test("--no-msi keeps a leftover MSI out of latest.json", () => {
+  const { root, manifest, pubkeyPath, fingerprint } = fixture();
+  const result = runManifest(root, ["--no-msi", "--pubkey-file", pubkeyPath, "--fingerprint", fingerprint]);
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(readFileSync(manifest, "utf8"));
+  assert.equal(output.platforms["windows-x86_64-msi"], undefined);
+  assert.ok(output.platforms["windows-x86_64-nsis"]);
 });

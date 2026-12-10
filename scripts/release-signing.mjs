@@ -86,7 +86,16 @@ try {
       `Cannot unlock the local signing password at ${passwordFile}. Run as the Windows user who configured it, or supply the TAURI signing variables.`,
     );
   }
-  const { password } = JSON.parse(result.stdout.replace(/^\uFEFF/, ""));
+  // Never echo the child's stdout: a parse error message would quote its first
+  // bytes, which may be key material.
+  let password;
+  try {
+    ({ password } = JSON.parse(result.stdout.replace(/^\uFEFF/, "")));
+  } catch {
+    throw new SigningConfigurationError(
+      `The local signing password at ${passwordFile} could not be decoded. Run as the Windows user who configured it, or supply the TAURI signing variables.`,
+    );
+  }
   if (typeof password !== "string") throw new SigningConfigurationError("Invalid local signing password response.");
   return password;
 }
@@ -186,7 +195,8 @@ export function resolveLocalSigning(env = process.env, options = {}) {
       `  environment: TAURI_UPDATER_PUBKEY / TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD`,
       `  configuration: ${releaseJson}`,
       `  key pair: ${publicKeyPath} + ${privateKeyPath}`,
-      "Supply the three TAURI signing variables, or run `pnpm tauri signer generate -w <dir>/updater.key` on the release machine.",
+      "Supply the three TAURI signing variables, or restore the DC178057E83D11F9 key pair",
+      "from the offline encrypted backup. Never regenerate it: a new key breaks every installed client.",
     ].join("\n"),
   );
 }

@@ -23,6 +23,9 @@ const baseFlag = args.indexOf("--base-url");
 const pubkeyFlag = args.indexOf("--pubkey-file");
 const fingerprintFlag = args.indexOf("--fingerprint");
 const skipAppExe = args.includes("--allow-missing-app-exe");
+// Only NSIS ships, so a stale `.msi` left in a reused CARGO_TARGET_DIR must never
+// leak into latest.json as a URL that would 404.
+const skipMsi = args.includes("--no-msi");
 
 const version = readAppVersion(layout);
 const baseUrl = baseFlag >= 0
@@ -74,7 +77,10 @@ const platforms = {
 };
 
 // MSI 是可选的：只出 NSIS 时 Tauri 在 Windows 上仍然可以正常更新。
-const msi = existsSync(layout.msiDir) && readdirSync(layout.msiDir).find((name) => name.endsWith(`_${version}_x64_en-US.msi`));
+// --no-msi 明确表示本次不发布 MSI（release.mjs 只打包 NSIS 时必传）。
+const msi = skipMsi
+  ? null
+  : existsSync(layout.msiDir) && readdirSync(layout.msiDir).find((name) => name.endsWith(`_${version}_x64_en-US.msi`));
 const msiSignaturePath = msi && join(layout.msiDir, `${msi}.sig`);
 if (msi) {
   if (!msiSignaturePath || !existsSync(msiSignaturePath)) {

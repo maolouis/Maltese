@@ -8,29 +8,36 @@
 # 必须先手动跑一次 2.0.11（本脚本或安装包）做桥接；从 2.0.11 起恢复应用内自动更新，
 # 之后无需再手动执行本脚本。
 #
+# 安全约定（fail-closed）：
+#   - 只接受 HTTPS + 受信任发布源（github.com / objects.githubusercontent.com 等）；
+#   - 版本号、资产名严格按 semver 校验，URL 里的文件名用 [Uri] 解析，拒绝路径分隔符与 ADS 冒号；
+#   - 校验和缺失或全部候选文件都没有目标条目时直接报错，只有显式 -AllowUnverified 才跳过；
+#   - 超时回退便携包也会重新下载并校验，绝不复用旧临时目录。
+#
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1            # 下载并静默安装
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -CheckOnly # 只下载校验，不安装
 #   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -Portable  # 下载便携版到桌面
+#   powershell -ExecutionPolicy Bypass -File scripts\install-latest.ps1 -AllowUnverified  # 仅限极早期无校验和版本
 
 param(
   [switch]$CheckOnly,
-  [switch]$Portable
+  [switch]$Portable,
+  [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = "Stop"
 $repo = "maolouis/Maltese"
 
-# 资产命名有两代：2.0.7 及以前是 ASCII 连字符名（Maltese-2.0.7-x64-setup.exe），
-# 2.0.9 起直接上传 NSIS 原生名（Maltese_2.0.10_x64-setup.exe）。兜底匹配必须两者都认，
-# 否则 latest.json 缺失时（2.0.9/2.0.10）会报「没有找到安装包」。
-$installerPattern = '^Maltese[_-](?<ver>.+?)[_-]x64-setup\.exe$'
+. (Join-Path $PSScriptRoot "install-latest-lib.ps1")
+
+$installerPattern = $script:ReleaseInstallerPattern
 # 校验和文件同样有两代命名：带版本号（SHA256SUMS-v2.0.7.txt）与不带（SHA256SUMS.txt）。
-$sumsCandidates = @("SHA256SUMS-{0}.txt", "SHA256SUMS.txt")
-$utf8 = New-Object System.Text.UTF8Encoding($false)
+$sumsCandidates = $script:ReleaseSumsCandidates
 
 function Download([string]$url, [string]$path) {
-  Write-Host ("下载 {0} …" -f (Split-Path $path -Leaf))
+  Assert-ReleaseUrl $url "下载地址" | Out-Null
+  Write-Host ("下载 {0} …" -f (Split-Path -LiteralPath $path -Leaf))
   Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
   Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
 }
@@ -46,22 +53,28 @@ try {
 }
 
 if ($manifest) {
-  $version = "v" + $manifest.version
-  $installerUrl = $manifest.platforms.'windows-x86_64'.url
-  if (-not $installerUrl) { throw "latest.json 里没有 windows-x86_64 的下载地址。" }
-  $assetName = Split-Path $installerUrl -Leaf
-  if (-not ($assetName -match $installerPattern)) { throw "latest.json 里的安装包名无法识别：$assetName" }
-  $zipUrl = "https://github.com/$repo/releases/download/$version/maltese-assistant-v$($manifest.version)-win64.zip"
+  $manifestVersion = Assert-ReleaseVersion ([string]$manifest.version).TrimStart("v") "latest.json 里的版本号"
+  $version = "v" + $manifestVersion
+  $installerUri = Assert-ReleaseUrl $manifest.platforms.'windows-x86_64'.url "latest.json 安装包地址"
+  $assetName = Get-ReleaseAssetName $installerUri
+  $named = Get-ReleaseInstallerMatch $assetName
+  if (-not $named.Success) { throw "latest.json 里的安装包名无法识别：$assetName" }
+  if ($named.Groups["ver"].Value -ne $manifestVersion) {
+    throw "安装包版本 $($named.Groups['ver'].Value) 与 latest.json 的 $manifestVersion 不一致。"
+  }
+  $installerUrl = $installerUri.AbsoluteUri
+  $zipUrl = "https://github.com/$repo/releases/download/$version/maltese-assistant-v$manifestVersion-win64.zip"
 } else {
   $headers = @{ "User-Agent" = "maltese-install-script"; "Accept" = "application/vnd.github+json" }
   $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers
-  $version = $release.tag_name
+  $version = Assert-ReleaseVersion ([string]$release.tag_name) "GitHub Release tag"
   $asset = $release.assets |
     ForEach-Object {
       # $Matches 只在当前作用域有效，所以匹配要写在 ForEach-Object 里面。
-      if ($_.name -match $installerPattern) {
+      $named = Get-ReleaseInstallerMatch $_.name
+      if ($named.Success) {
         $parsed = $null
-        [void][version]::TryParse($Matches['ver'], [ref]$parsed)
+        [void][version]::TryParse($named.Groups["ver"].Value, [ref]$parsed)
         [pscustomobject]@{
           Name = $_.name
           Url = $_.browser_download_url
@@ -72,70 +85,82 @@ if ($manifest) {
     Sort-Object -Property Version -Descending |
     Select-Object -First 1
   if (-not $asset) { throw "没有找到安装包（已同时匹配下划线与连字符命名）。" }
-  $installerUrl = $asset.Url
-  $assetName = $asset.Name
+  $installerUri = Assert-ReleaseUrl $asset.Url "Release 安装包地址"
+  $assetName = Get-ReleaseAssetName $installerUri
+  $installerUrl = $installerUri.AbsoluteUri
   $zipUrl = "https://github.com/$repo/releases/download/$version/maltese-assistant-$version-win64.zip"
 }
+
+Assert-ReleaseUrl $zipUrl "便携包地址" | Out-Null
 
 Write-Host ("最新版本：{0}" -f $version)
 $work = Join-Path $env:TEMP "maltese-install"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
-# 找校验和：先试带版本号的命名，再退回不带版本号的那份；两份都不在就跳过（只提示）。
+# 找校验和：先试带版本号的命名，再退回不带版本号的那份；某个候选里没有目标条目时
+# 继续尝试下一份，全部没有才返回 $null（是否放行交给 Test-Checksum 决定）。
 function Get-Checksum([string]$name) {
-  $sumsPath = Join-Path $work "SHA256SUMS.txt"
   foreach ($template in $sumsCandidates) {
     $candidate = $template -f $version
+    $sumsPath = Join-Path $work $candidate
+    if (Test-Path -LiteralPath $sumsPath) { Remove-Item -LiteralPath $sumsPath -Force }
     try {
-      Invoke-WebRequest -Uri "https://github.com/$repo/releases/download/$version/$candidate" -OutFile $sumsPath -UseBasicParsing
-      foreach ($line in Get-Content -LiteralPath $sumsPath) {
-        if ($line -match "^\s*([0-9a-fA-F]{64})\s+\*?(.+)$" -and $Matches[2].Trim() -eq $name) {
-          return $Matches[1].ToLower()
-        }
-      }
-      Write-Host ("校验文件 {0} 里没有 {1}。" -f $candidate, $name) -ForegroundColor Yellow
-      return $null
+      Download "https://github.com/$repo/releases/download/$version/$candidate" $sumsPath
     } catch {
       continue
     }
+    $hash = Select-Checksum -Lines (Read-SumsLines $sumsPath) -Name $name
+    if ($hash) { return $hash }
+    Write-Host ("校验文件 {0} 里没有 {1}，继续尝试下一份…" -f $candidate, $name) -ForegroundColor Yellow
   }
   return $null
 }
 
+# 返回 $true 表示实际比对通过；$false 只可能来自显式 -AllowUnverified。
 function Test-Checksum([string]$path, [string]$name) {
   $expected = Get-Checksum $name
-  $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
-  if (-not $expected) {
-    Write-Host ("没有可用的校验和，跳过比对（实际 {0}）。" -f $actual) -ForegroundColor Yellow
-    return
+  $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+  if (-not (Assert-ChecksumAvailable -Expected $expected -Name $name -AllowUnverified:$AllowUnverified)) {
+    Write-Host ("没有可用校验和，按 -AllowUnverified 跳过比对（实际 {0}）。" -f $actual) -ForegroundColor Yellow
+    return $false
   }
-  if ($expected -ne $actual) { throw "哈希不匹配，文件可能下载损坏：期望 $expected，实际 $actual" }
+  Assert-ChecksumMatches -Expected $expected -Actual $actual -Name $name | Out-Null
   Write-Host "哈希校验通过。" -ForegroundColor Green
+  return $true
 }
 
 if ($Portable) {
-  $zipName = Split-Path $zipUrl -Leaf
+  $zipUri = Assert-ReleaseUrl $zipUrl "便携包地址"
+  $zipName = Get-ReleaseAssetName $zipUri
   $zipPath = Join-Path $work $zipName
   Download $zipUrl $zipPath
-  Test-Checksum $zipPath $zipName
+  $verified = Test-Checksum $zipPath $zipName
   $dest = Join-Path ([Environment]::GetFolderPath("Desktop")) "Maltese"
   New-Item -ItemType Directory -Force -Path $dest | Out-Null
   Write-Host ("解压到 {0} …" -f $dest)
   Expand-Archive -LiteralPath $zipPath -DestinationPath $dest -Force
-  Get-ChildItem $dest -Filter *.exe | ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+  Get-ChildItem -LiteralPath $dest -Filter *.exe | ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
   $exe = Join-Path $dest "Maltese-assistant.exe"
   if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $dest "maltese-assistant.exe" }
   if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }
-  Write-Host ("完成：{0}" -f $dest) -ForegroundColor Green
+  if ($verified) {
+    Write-Host ("完成（已校验）：{0}" -f $dest) -ForegroundColor Green
+  } else {
+    Write-Host ("完成（未校验，-AllowUnverified）：{0}" -f $dest) -ForegroundColor Yellow
+  }
   return
 }
 
 $target = Join-Path $work $assetName
 Download $installerUrl $target
-Test-Checksum $target $assetName
+$verified = Test-Checksum $target $assetName
 
 if ($CheckOnly) {
-  Write-Host ("已下载并校验：{0}" -f $target) -ForegroundColor Green
+  if ($verified) {
+    Write-Host ("已下载并校验：{0}" -f $target) -ForegroundColor Green
+  } else {
+    Write-Host ("已下载但未校验（-AllowUnverified）：{0}" -f $target) -ForegroundColor Yellow
+  }
   return
 }
 
@@ -169,15 +194,25 @@ if (-not $finished) {
   if ($installLocation -and (Test-Path -LiteralPath $installLocation.Trim('"'))) {
     $dir = $installLocation.Trim('"')
     $portableDir = Join-Path $work "portable"
-    if (-not (Test-Path -LiteralPath $portableDir)) {
-      Download $zipUrl (Join-Path $work "portable.zip")
-      Expand-Archive -LiteralPath (Join-Path $work "portable.zip") -DestinationPath $portableDir -Force
-    }
-    $newExe = Get-ChildItem $portableDir -Filter *.exe | Select-Object -First 1
+    # 每次回退都从干净目录开始，绝不复用上一轮留下的 exe。
+    if (Test-Path -LiteralPath $portableDir) { Remove-Item -LiteralPath $portableDir -Recurse -Force }
+    $portableZip = Join-Path $work "portable.zip"
+    if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+    $zipUri = Assert-ReleaseUrl $zipUrl "便携包地址"
+    $zipName = Get-ReleaseAssetName $zipUri
+    Download $zipUrl $portableZip
+    Test-Checksum $portableZip $zipName | Out-Null
+    Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir -Force
+    $newExe = Get-ChildItem -LiteralPath $portableDir -Filter *.exe | Select-Object -First 1
     if ($newExe) {
-      Copy-Item $newExe.FullName (Join-Path $dir "maltese-assistant.exe") -Force
+      Copy-Item -LiteralPath $newExe.FullName -Destination (Join-Path $dir "maltese-assistant.exe") -Force
       Write-Host ("已用便携版覆盖：{0}" -f (Join-Path $dir "maltese-assistant.exe")) -ForegroundColor Green
     }
+  }
+} else {
+  $installer.Refresh()
+  if ($installer.ExitCode -ne 0) {
+    throw "安装程序退出码 $($installer.ExitCode)，安装没有成功完成。"
   }
 }
 

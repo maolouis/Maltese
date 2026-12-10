@@ -122,18 +122,35 @@ export function decodeSignature(text, source = "signature") {
   const keyId = primary.subarray(2, 10);
   const signature = primary.subarray(10, 74);
 
-  const trustedIndex = nonEmpty.findIndex((line) => line.startsWith("trusted comment: "));
-  const trustedCommentLine = trustedIndex >= 0 ? nonEmpty[trustedIndex] : null;
-  const globalLine = trustedIndex >= 0 ? nonEmpty[trustedIndex + 1] : null;
-  const global = globalLine ? Buffer.from(globalLine.trim(), "base64") : null;
+  // minisign's signature file always carries a trusted comment plus a global
+  // signature over `signature || trusted_comment_body`. tauri-plugin-updater
+  // (minisign-verify 0.2.5) rejects a file where that global signature does
+  // not verify, so a gate that skips it would pass files the client refuses.
+  const trustedLine = nonEmpty[2];
+  if (!trustedLine || !trustedLine.startsWith("trusted comment: ")) {
+    throw new UpdaterVerificationError(
+      `The ${source} has no "trusted comment:" line; minisign files always carry one and the updater verifies it.`,
+    );
+  }
+  const globalLine = nonEmpty[3];
+  if (!globalLine) {
+    throw new UpdaterVerificationError(`The ${source} has no global signature line; the updater would reject it.`);
+  }
+  const global = Buffer.from(globalLine.trim(), "base64");
+  if (global.length !== 64) {
+    throw new UpdaterVerificationError(
+      `The ${source} global signature must be 64 bytes, got ${global.length}.`,
+    );
+  }
 
   return {
     algorithm,
     keyId,
     keyIdHex: Buffer.from(keyId).reverse().toString("hex").toUpperCase(),
     signature,
-    trustedCommentLine,
-    globalSignature: global && global.length === 74 ? global.subarray(10, 74) : null,
+    trustedCommentLine: trustedLine,
+    trustedCommentBody: trustedLine.slice("trusted comment: ".length),
+    globalSignature: global,
   };
 }
 
@@ -193,17 +210,26 @@ export function verifyInstallerSignature({ installerPath, signaturePath, publicK
   }
 
   let trustedCommentValid = null;
-  if (signature.trustedCommentLine && signature.globalSignature) {
+  if (signature.trustedCommentBody !== undefined && signature.globalSignature) {
+    const globalPayload = Buffer.concat([
+      signature.signature,
+      Buffer.from(signature.trustedCommentBody, "utf8"),
+    ]);
     try {
-      trustedCommentValid = verifySignature(
-        null,
-        Buffer.from(signature.trustedCommentLine, "utf8"),
-        publicKey.keyObject,
-        signature.globalSignature,
-      );
+      trustedCommentValid = verifySignature(null, globalPayload, publicKey.keyObject, signature.globalSignature);
     } catch {
       trustedCommentValid = false;
     }
+    if (!trustedCommentValid) {
+      throw new UpdaterVerificationError(
+        `The trusted comment in ${signaturePath} is not covered by a valid global signature. ` +
+          "tauri-plugin-updater verifies it and would reject this file.",
+      );
+    }
+  } else {
+    throw new UpdaterVerificationError(
+      `${signaturePath} has no trusted comment / global signature; minisign files always carry both.`,
+    );
   }
   return {
     signaturePath,
@@ -376,8 +402,7 @@ export function verifyUpdaterArtifacts(options = {}) {
   });
   const signatureText = installer.signatureText;
   checks.push(
-    `signature ${basename(signaturePath)}: verify=true, tamper=${installer.tampered === false ? "false" : "checked"}` +
-      (installer.trustedCommentValid === false ? " (trusted comment signature invalid)" : ""),
+    `signature ${basename(signaturePath)}: verify=true, tamper=${installer.tampered === false ? "false" : "checked"}, trusted comment covered`,
   );
 
   let appExe = null;
@@ -478,9 +503,6 @@ function main() {
     const report = verifyUpdaterArtifacts(options);
     console.log("[verify-updater] updater chain verified:");
     for (const check of report.checks) console.log(`  ✓ ${check}`);
-    if (report.installer.trustedCommentValid === false) {
-      console.log("  ! trusted comment signature did not verify (Tauri ignores it; the file signature is authoritative)");
-    }
     console.log("[verify-updater] PASS");
   } catch (error) {
     console.error(`[verify-updater] FAIL: ${error.message}`);

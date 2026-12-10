@@ -83,6 +83,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
 
     - 公钥 fingerprint 为现役 `DC178057E83D11F9`，注释头与 key id 一致；
     - 安装包 `.sig` 验签 true、单字节篡改后 false；
+    - `.sig` 第 3/4 行的 trusted comment 与 64 字节全局签名必须通过覆盖校验
+      （`minisign-verify` 会验它，篡改 comment 或 global signature 直接判失败）；
     - 便携 exe 二进制里含真实公钥特征串（空公钥发版的 2.0.8–2.0.10 就是在这里被拦住）；
     - `latest.json` 的 `windows-x86_64` 与 `windows-x86_64-nsis` 签名与 `.sig` 逐字符一致，
       URL 为 HTTPS 且指向 `Maltese-<ver>-x64-setup.exe`；

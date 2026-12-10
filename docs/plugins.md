@@ -183,8 +183,13 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 ## 最小示例
 
-仓库里的 `examples/plugins/hello-world/` 是最小示例，可用 `scripts/pack-plugins.ps1`
-打成 `hello-world.zip`：
+仓库里的 `examples/plugins/hello-world/` 是最小示例。它**不在默认打包范围**内
+（Item #138：示例插件不跟随发版），要打成 `hello-world.zip` 必须显式加
+`-IncludeExcluded`：
+
+```powershell
+powershell -File scripts/pack-plugins.ps1 -OutputDir dist-plugins -IncludeExcluded
+```
 
 1. 在插件中心把 zip 路径粘进去点「安装插件」；
 2. 装好后点「打开」，会看到插件自带的 `index.html` 页面；
