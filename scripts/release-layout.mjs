@@ -6,6 +6,12 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+// Plugins that ship in the plugin centre but are held back from release
+// assets. Item #138: billiards is still broken and hello-world is only the
+// sample plugin, so 2.0.11 must not publish either one. The sources stay in
+// examples/plugins; only the ZIP set uploaded with a release is filtered.
+export const RELEASE_EXCLUDED_PLUGINS = ["billiards", "hello-world"];
+
 export function resolveReleaseLayout({ root = process.cwd(), env = process.env } = {}) {
   const cargoTarget = env.CARGO_TARGET_DIR?.trim();
   const targetRoot = cargoTarget ? resolve(cargoTarget) : join(root, "src-tauri", "target");

@@ -146,6 +146,12 @@ node scripts\release.mjs --dry-run --output-dir E:\temp\maltese-xxx-dist-check
 `maltese-assistant-v<ver>-win64.zip`、`Maltese-assistant.exe`、插件 zip、
 `SHA256SUMS-v<ver>.txt`。
 
+**插件发版范围（Item #138）**：`billiards` 与 `hello-world` 不跟随上线，`pack-plugins.ps1`
+默认就把这两个排除，`release.mjs` 还会在打包后再断言一次（残留即 fail-closed 中止）。
+源码仍留在 `examples/plugins/`，本机想打全量自用 zip 时加 `-IncludeExcluded`。
+所以 `2.0.11` 正式资产里的插件 zip 只有 5 个：`douyin-open-cli` / `orca-monitor` /
+`relation` / `relationship` / `video-automation`。
+
 ### 4.2 手工兜底
 
 ```powershell

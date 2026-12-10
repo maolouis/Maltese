@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { loadSigningEnvironment } from "./release-signing.mjs";
-import { readAppVersion, readOverlay, resolveReleaseLayout } from "./release-layout.mjs";
+import { readAppVersion, readOverlay, resolveReleaseLayout, RELEASE_EXCLUDED_PLUGINS } from "./release-layout.mjs";
 import { decodePublicKey, DEFAULT_EXPECTED_FINGERPRINT } from "./verify-updater-signature.mjs";
 
 const REPO = "maolouis/Maltese";
@@ -215,8 +215,26 @@ assets.push(portableZip);
 
 const pluginDir = join(stageDir, "plugins");
 mkdirSync(pluginDir, { recursive: true });
-run("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/pack-plugins.ps1", "-OutputDir", pluginDir]);
-for (const name of readdirSync(pluginDir).filter((entry) => entry.endsWith(".zip")).sort()) {
+// Item #138: billiards and hello-world stay in the repo but never ship.
+run("powershell", [
+  "-NoProfile",
+  "-ExecutionPolicy",
+  "Bypass",
+  "-File",
+  "scripts/pack-plugins.ps1",
+  "-OutputDir",
+  pluginDir,
+  "-Exclude",
+  RELEASE_EXCLUDED_PLUGINS.join(","),
+]);
+const pluginZips = readdirSync(pluginDir).filter((entry) => entry.endsWith(".zip")).sort();
+for (const excluded of RELEASE_EXCLUDED_PLUGINS) {
+  if (pluginZips.includes(`${excluded}.zip`)) {
+    fail(`${excluded}.zip must not ship with ${tag} (Item #138); delete it before packaging.`);
+  }
+}
+if (pluginZips.length === 0) fail("No plugin zips were produced; the plugin centre would ship empty.");
+for (const name of pluginZips) {
   assets.push(join(pluginDir, name));
 }
 rmSync(portableStage, { recursive: true, force: true });
