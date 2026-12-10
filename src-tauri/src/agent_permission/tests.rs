@@ -1,0 +1,402 @@
+use super::*;
+use serde_json::json;
+use std::sync::Mutex;
+
+static CONFIRM_LOCK: Mutex<()> = Mutex::new(());
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "maltese-t46-agent-{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_policy(root: &Path, value: Value) {
+    fs::write(
+        root.join(PERMISSIONS_FILE),
+        serde_json::to_string_pretty(&value).unwrap(),
+    )
+    .unwrap();
+}
+
+fn workspace(root: &Path) -> PathBuf {
+    let workspace = root.join("doubao-chat");
+    fs::create_dir_all(&workspace).unwrap();
+    workspace
+}
+
+#[test]
+fn tier_parse_and_serialize_are_stable() {
+    assert_eq!(AgentTier::parse("strict"), Some(AgentTier::Strict));
+    assert_eq!(AgentTier::parse("read_only"), Some(AgentTier::ReadOnly));
+    assert_eq!(AgentTier::parse("READ-WRITE"), Some(AgentTier::ReadWrite));
+    assert_eq!(AgentTier::parse("all"), Some(AgentTier::All));
+    assert_eq!(AgentTier::parse("bypass_permissions"), None);
+    assert_eq!(serde_json::to_string(&AgentTier::ReadOnly).unwrap(), "\"read_only\"");
+    assert!(AgentTier::ReadWrite.broader_than(AgentTier::ReadOnly));
+    assert!(!AgentTier::ReadOnly.broader_than(AgentTier::ReadWrite));
+}
+
+#[test]
+fn code_supported_tiers_fail_closed_for_dsh_and_local() {
+    let doubao = code_supported_tiers("doubao");
+    assert!(doubao.contains(&AgentTier::Strict));
+    assert!(doubao.contains(&AgentTier::ReadOnly));
+    assert!(doubao.contains(&AgentTier::ReadWrite));
+    assert!(!doubao.contains(&AgentTier::All), "生产默认硬锁全部档");
+    for cli in ["dsh", "local"] {
+        assert_eq!(code_supported_tiers(cli), vec![AgentTier::Strict]);
+    }
+    assert_eq!(normalize_cli_id("DSH"), "dsh");
+    assert_eq!(normalize_cli_id("anything"), "doubao");
+}
+
+#[test]
+fn resolve_policy_falls_back_to_strict_on_every_bad_input() {
+    let root = temp_dir("resolve");
+    let ws = workspace(&root);
+    let ws_text = ws.to_string_lossy().to_string();
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("default_strict")
+    );
+
+    fs::write(root.join(PERMISSIONS_FILE), "{not json").unwrap();
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("file_corrupt")
+    );
+
+    write_policy(&root, json!({ "version": 2, "defaultTier": "strict", "byCli": {} }));
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("version_unknown")
+    );
+
+    write_policy(&root, json!({ "version": 1, "byCli": {} }));
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("default_tier_invalid")
+    );
+
+    write_policy(
+        &root,
+        json!({ "version": 1, "defaultTier": "strict", "byCli": {} }),
+    );
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("cli_not_configured")
+    );
+
+    write_policy(
+        &root,
+        json!({ "version": 1, "defaultTier": "strict", "byCli": { "doubao": { "tier": "read_only", "supportedTiers": [] } } }),
+    );
+    assert_eq!(
+        resolve_policy_at("doubao", &root).reason.as_deref(),
+        Some("supported_tiers_missing")
+    );
+
+    write_policy(
+        &root,
+        json!({ "version": 1, "defaultTier": "strict", "byCli": { "doubao": { "tier": "read_only", "supportedTiers": ["strict", "read_only"], "workspace": ws_text } } }),
+    );
+    let policy = resolve_policy_at("doubao", &root);
+    assert_eq!(policy.tier, AgentTier::ReadOnly);
+    assert_eq!(policy.workspace, ws);
+
+    write_policy(
+        &root,
+        json!({ "version": 1, "defaultTier": "strict", "byCli": { "dsh": { "tier": "read_only", "supportedTiers": ["strict", "read_only"] } } }),
+    );
+    assert_eq!(resolve_policy_at("dsh", &root).tier, AgentTier::Strict);
+    assert_eq!(
+        resolve_policy_at("dsh", &root).reason.as_deref(),
+        Some("tier_invalid")
+    );
+}
+
+#[test]
+fn apply_tier_persists_and_all_is_hard_locked() {
+    let root = temp_dir("apply");
+    let policy = apply_tier_at("doubao", AgentTier::ReadWrite, false, None, &root).unwrap();
+    assert_eq!(policy.tier, AgentTier::ReadWrite);
+    assert!(root.join(PERMISSIONS_FILE).is_file());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::ReadWrite);
+
+    let error = apply_tier_at("doubao", AgentTier::All, false, None, &root).unwrap_err();
+    assert!(error.contains("硬锁"));
+    let error = apply_tier_at("dsh", AgentTier::ReadOnly, false, None, &root).unwrap_err();
+    assert!(error.contains("只支持"));
+
+    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let error = apply_tier_at("doubao", AgentTier::All, true, None, &root).unwrap_err();
+    assert!(error.contains("一次性确认令牌"));
+    let (token, _) = issue_all_confirm_with_ttl(Duration::from_secs(30));
+    let policy = apply_tier_at("doubao", AgentTier::All, true, Some(&token), &root).unwrap();
+    assert_eq!(policy.tier, AgentTier::All);
+    // 文件里记了 all，但生产 code_supported 不含 all → 解析必然回落 strict。
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+}
+
+#[test]
+fn confirm_token_is_single_use_and_expires() {
+    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let (token, _) = issue_all_confirm_with_ttl(Duration::from_secs(30));
+    assert!(consume_all_confirm(&token));
+    assert!(!consume_all_confirm(&token), "同一 token 不能用两次");
+
+    let (token, _) = issue_all_confirm_with_ttl(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(!consume_all_confirm(&token), "过期 token 必须拒绝");
+    assert!(!consume_all_confirm("not-a-token"));
+}
+
+#[test]
+fn runtime_all_tier_without_safety_review_is_strict() {
+    let policy = ResolvedPolicy {
+        cli_id: "doubao".to_string(),
+        tier: AgentTier::All,
+        supported_tiers: vec![AgentTier::All],
+        workspace: PathBuf::from("E:\\temp\\ws"),
+        read_roots: Vec::new(),
+        reason: None,
+        updated_at: None,
+    };
+    assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::Strict);
+}
+
+#[test]
+fn path_normalization_blocks_traversal_unc_device_ads_and_trailing() {
+    let root = temp_dir("paths");
+    let ws = workspace(&root);
+    let ws_text = ws.to_string_lossy().to_string();
+    let outside = root.join("outside.txt");
+
+    assert!(matches!(
+        normalize_path(&format!("{ws_text}\\..\\outside.txt"), &ws),
+        Err(PathIssue::Traversal)
+    ));
+    assert!(matches!(
+        normalize_path("\\\\server\\share\\secret.txt", &ws),
+        Err(PathIssue::Unc)
+    ));
+    assert!(matches!(
+        normalize_path("\\\\.\\C:\\Windows\\win.ini", &ws),
+        Err(PathIssue::Device)
+    ));
+    assert!(matches!(
+        normalize_path(&format!("{ws_text}\\a.txt:evil"), &ws),
+        Err(PathIssue::AlternateDataStream)
+    ));
+    assert!(matches!(
+        normalize_path(&format!("{ws_text}\\a."), &ws),
+        Err(PathIssue::TrailingDotOrSpace)
+    ));
+    assert!(matches!(
+        normalize_path("%TEMP%\\x.txt", &ws),
+        Err(PathIssue::EnvExpansion)
+    ));
+
+    let resolved = normalize_path(&format!("{ws_text}\\nested\\new.txt"), &ws).unwrap();
+    assert!(path_within(&ws, &resolved));
+    assert!(!path_within(&ws, &outside));
+    // 大小写不敏感
+    assert!(path_within(
+        &PathBuf::from(ws_text.to_uppercase()),
+        &resolved
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_escape_is_resolved_before_containment_check() {
+    let root = temp_dir("junction");
+    let ws = workspace(&root);
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let link = ws.join("link");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .status();
+    let Ok(status) = status else { return };
+    if !status.success() || !link.exists() {
+        eprintln!("跳过 junction 测试：当前账户无法创建 junction");
+        return;
+    }
+    let resolved = normalize_path(&format!("{}\\secret.txt", link.display()), &ws).unwrap();
+    let decision = decide_tool(
+        &PolicyContext {
+            tier: AgentTier::ReadOnly,
+            workspace: &ws,
+            read_roots: &[],
+            data_root: &root,
+        },
+        ToolKind::Read,
+        &[format!("{}\\secret.txt", link.display())],
+    );
+    assert!(path_within(&outside, &resolved));
+    assert!(!decision.allowed);
+    // outside 位于 data_root 下，按敏感目录优先归类；仍是 fail-closed。
+    assert_eq!(decision.reason, "sensitive_path");
+}
+
+#[test]
+fn four_tier_tool_matrix_is_fail_closed() {
+    let root = temp_dir("matrix");
+    let ws = workspace(&root);
+    let inside = format!("{}\\note.txt", ws.display());
+    let outside = format!("{}\\outside.txt", root.display());
+    let audit_target = format!("{}\\agent-audit\\audit.jsonl", root.display());
+    let ctx = |tier| PolicyContext {
+        tier,
+        workspace: &ws,
+        read_roots: &[],
+        data_root: &root,
+    };
+
+    assert!(!decide_tool(&ctx(AgentTier::Strict), ToolKind::Read, &[inside.clone()]).allowed);
+
+    let read = decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Read, &[inside.clone()]);
+    assert!(read.allowed);
+    assert_eq!(read.reason, "readonly_whitelist");
+    assert!(!decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Read, &[outside.clone()]).allowed);
+    assert!(!decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Read, &[]).allowed);
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Edit, &[inside.clone()]).reason,
+        "write_denied"
+    );
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Execute, &[]).reason,
+        "execute_denied"
+    );
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadOnly), ToolKind::Other, &[]).reason,
+        "unknown_kind"
+    );
+
+    assert!(decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Edit, &[inside.clone()]).allowed);
+    assert!(!decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Edit, &[outside.clone()]).allowed);
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Edit, &[audit_target.clone()]).reason,
+        "self_protected"
+    );
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Delete, &[inside.clone()]).reason,
+        "delete_denied"
+    );
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Move, &[inside.clone()]).reason,
+        "move_denied"
+    );
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::ReadWrite), ToolKind::Fetch, &[]).reason,
+        "fetch_denied"
+    );
+
+    assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Execute, &[]).allowed);
+    assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &[inside.clone()]).allowed);
+    assert_eq!(
+        decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &[audit_target]).reason,
+        "self_protected"
+    );
+    // 全部档也不允许解析不了的路径（无法确认是否命中受保护目录）。
+    assert!(!decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &["%TEMP%\\x".into()]).allowed);
+}
+
+#[test]
+fn sensitive_paths_are_denied_even_for_readonly() {
+    let root = temp_dir("sensitive");
+    let ws = workspace(&root);
+    let ctx = PolicyContext {
+        tier: AgentTier::ReadOnly,
+        workspace: &ws,
+        read_roots: &[],
+        data_root: &root,
+    };
+    let decision = decide_tool(
+        &ctx,
+        ToolKind::Read,
+        &[format!("{}\\agent-permissions.json", root.display())],
+    );
+    assert!(!decision.allowed);
+    assert_eq!(decision.reason, "sensitive_path");
+}
+
+#[test]
+fn mode_matrix_matches_tier_scope() {
+    assert!(mode_allowed(AgentTier::Strict, "default"));
+    assert!(mode_allowed(AgentTier::Strict, "auto"));
+    assert!(!mode_allowed(AgentTier::Strict, "plan"));
+    assert!(!mode_allowed(AgentTier::Strict, "bypass_permissions"));
+    assert!(mode_allowed(AgentTier::ReadOnly, "default"));
+    assert!(!mode_allowed(AgentTier::ReadOnly, "auto"));
+    assert!(mode_allowed(AgentTier::ReadWrite, "default"));
+    assert!(!mode_allowed(AgentTier::ReadWrite, "auto"));
+    assert!(mode_allowed(AgentTier::All, "default"));
+    assert!(mode_allowed(AgentTier::All, "auto"));
+    assert!(!mode_allowed(AgentTier::All, "bypass_permissions"));
+    assert!(mode_requires_default(AgentTier::ReadOnly));
+    assert!(!mode_requires_default(AgentTier::All));
+}
+
+#[test]
+fn protected_paths_cover_audit_and_policy_files() {
+    let root = temp_dir("protected");
+    assert!(is_protected_path(
+        &root.join("agent-audit").join("audit-1.jsonl"),
+        &root
+    ));
+    assert!(is_protected_path(&root.join(PERMISSIONS_FILE), &root));
+    assert!(is_protected_path(
+        &root.join(format!("{PERMISSIONS_FILE}.bak")),
+        &root
+    ));
+    assert!(!is_protected_path(&root.join("doubao-chat").join("a.txt"), &root));
+}
+
+#[test]
+fn tier_epoch_bumps_on_write() {
+    let root = temp_dir("epoch");
+    let before = tier_epoch();
+    apply_tier_at("doubao", AgentTier::Strict, false, None, &root).unwrap();
+    assert!(tier_epoch() > before);
+}
+
+#[test]
+fn read_roots_accept_existing_folders_and_reject_traversal() {
+    let root = temp_dir("roots");
+    workspace(&root);
+    let allowed = std::env::temp_dir().join(format!(
+        "maltese-t46-readonly-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&allowed).unwrap();
+    let policy = set_read_roots_at(
+        "doubao",
+        &[allowed.to_string_lossy().to_string()],
+        &root,
+    )
+    .unwrap();
+    assert_eq!(policy.read_roots.len(), 1);
+    assert!(set_read_roots_at("doubao", &["..\\secret".to_string()], &root).is_err());
+    assert!(set_read_roots_at("dsh", &[allowed.to_string_lossy().to_string()], &root).is_err());
+    let _ = fs::remove_dir_all(&allowed);
+    let _ = fs::remove_dir_all(&root);
+}

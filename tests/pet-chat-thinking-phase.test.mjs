@@ -88,14 +88,15 @@ test("加载、排队、首正文三种忙碌分支保持既有优先级", () =>
 test("前端接线：Auto 风险横幅、StateBar 共用文案、delta 时钟已落位", () => {
   const view = read("src/PetChatView.tsx");
   const petChat = read("src/PetChat.tsx");
+  const doubaoFlow = read("src/petChatDoubao.ts");
   const stateBar = read("src/PetStateBar.tsx");
-  assert.match(view, /pet-chat__permission-warn/);
-  assert.match(view, /t\.chat\.doubaoAutoPermissionNotice/);
+  assert.match(view, /<AgentPermissionBanner backend=\{chatConfig\.backend\} \/>/);
+  assert.match(view, /import \{ AgentPermissionBanner \} from "\.\/AgentPermissionBanner"/);
   assert.match(view, /<PetStateBar busy=\{busy\} busyText=\{thinkingText\}/);
   assert.match(view, /locale: t\.localeTag/);
   assert.match(stateBar, /busyText \|\| busyStateText/);
   assert.match(petChat, /streamClockRef\.current\.lastDeltaAt = Date\.now\(\)/);
-  assert.match(petChat, /kind === "phase"/);
+  assert.match(doubaoFlow, /kind === "phase"/);
   assert.match(petChat, /permissionMode: doubaoPermissionMode/);
 });
 

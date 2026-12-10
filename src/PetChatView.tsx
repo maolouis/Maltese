@@ -14,7 +14,6 @@ import {
   RotateCcw,
   Send,
   Settings2,
-  ShieldAlert,
   Square,
   Trash2,
   Wrench,
@@ -22,6 +21,7 @@ import {
 } from "lucide-react";
 import { ChatReasoning } from "./ChatReasoning";
 import { ChatText } from "./ChatText";
+import { AgentPermissionBanner } from "./AgentPermissionBanner";
 import { LocalChatSettings } from "./LocalChatSettings";
 import { PetSkillsSettings } from "./PetSkillsSettings";
 import { PetModelControls } from "./petChatModelControls";
@@ -275,8 +275,6 @@ export function PetChatView({
     thinkingFallback: t.chat.thinking,
     locale: t.localeTag,
   });
-  const latestPermission = [...messages].reverse().find((item) => item.permissionMode)?.permissionMode;
-  const showAutoPermission = chatConfig.backend === "doubao" && latestPermission === "Auto";
 
   return (
 
@@ -365,12 +363,7 @@ export function PetChatView({
       {/* 小狗状态条：一行紧凑显示体力/情绪/亲密/专注；无数据时整行不渲染。 */}
       <PetStateBar busy={busy} busyText={thinkingText} />
 
-      {showAutoPermission && (
-        <div className="pet-chat__permission-warn" role="alert">
-          <ShieldAlert size={15} strokeWidth={2} />
-          <span>{t.chat.doubaoAutoPermissionNotice}</span>
-        </div>
-      )}
+      <AgentPermissionBanner backend={chatConfig.backend} />
 
       {showModelSettings && (
         <LocalChatSettings onClose={() => setShowModelSettings(false)} />

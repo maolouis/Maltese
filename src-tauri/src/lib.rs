@@ -16,6 +16,11 @@ mod dsh_diag;
 mod dsh_launcher;
 mod dsh_redact;
 mod doubao_acp;
+mod agent_audit;
+mod agent_permission;
+mod agent_tools;
+mod doubao_permission;
+mod doubao_permission_probe;
 mod doubao_auth_diag;
 mod doubao_chat;
 mod doubao_cli_status;
@@ -8334,6 +8339,16 @@ pub fn run() {
             doubao_cli_status::doubao_cli_login,
             doubao_chat::doubao_models,
             doubao_chat::doubao_model_catalog,
+            agent_permission::agent_permission_status,
+            agent_permission::agent_permission_request_all_confirm,
+            doubao_permission_probe::agent_permission_set_tier,
+            doubao_permission_probe::agent_permission_set_read_roots,
+            doubao_permission_probe::agent_permission_probe,
+            agent_audit::agent_audit_status,
+            agent_audit::agent_audit_query,
+            agent_audit::agent_audit_verify,
+            agent_audit::agent_audit_export,
+            agent_audit::agent_audit_clear,
             local_chat::local_chat,
             local_chat::local_chat_stream,
             local_chat::local_chat_cancel,

@@ -39,6 +39,7 @@ import {
   type ChatErrorAction,
 } from "./chatGuard";
 import { doubaoAuthState, doubaoCliSnapshot, refreshDoubaoCliStatus, useDoubaoCliStatus } from "./doubaoCliStatus";
+import { newDoubaoRequestId, requestDoubaoChat, streamDoubaoChat } from "./petChatDoubao";
 import { buildChatVitalsContext, loadVitalsSummary } from "./petContext";
 import { RECENT_TURNS, buildMemoryContext, loadMemory, loadMemoryDepth } from "./petMemory";
 import {
@@ -48,7 +49,7 @@ import {
   stripStickerMarkup,
 } from "./chatSticker";
 import { pickStickerForVitals } from "./petVitals";
-import type { ChatMessage, DoubaoChatReply, DoubaoStreamEvent, DshChatReply, LocalChatStreamEvent } from "./petChatTypes";
+import type { ChatMessage, DoubaoChatReply, DshChatReply, LocalChatStreamEvent } from "./petChatTypes";
 import { PetChatView } from "./PetChatView";
 import {
   createId, fileToDataUrl, loadMessages, MAX_IMAGES, MAX_MESSAGES,
@@ -310,7 +311,7 @@ export function PetChat() {
       }
       // 豆包 CLI：一次任务一次回答，走同一套 `doubao_chat` 命令（requestId 为空 = 不推流）。
       if (chatConfig.backend === "doubao") {
-        const reply = await invoke<DoubaoChatReply>("doubao_chat", {
+        const reply = await requestDoubaoChat({
           message,
           sessionId: doubaoSessionId,
           character: promptCharacter,
@@ -828,58 +829,34 @@ export function PetChat() {
         replyText = await streamLocalReply(modelPrompt, messages, sendImages);
       } else if (chatConfig.backend === "doubao") {
         // 豆包 CLI 走 ACP：Rust 把 `agent_message_chunk` 的正文增量推回来。
-        // 工具调用在 ACP 里会先收到 `tool_call`，Rust 立即 `session/cancel` 并拒绝，
-        // 所以正常聊天不应出现工具；一旦出现，这一轮会以安全错误结束，部分正文保留。
-        const requestId = `doubao-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        // 工具调用在 ACP 里会先收到 `tool_call`，Rust 按当前档位放行或立即
+        // `session/cancel`；安全错误会保留已经生成的部分正文。
+        const requestId = newDoubaoRequestId();
         doubaoRequestRef.current = requestId;
-        let streamed = "";
-        const toolNotes: string[] = [];
-        const unlisten = await listen<DoubaoStreamEvent>("doubao-chat-stream", (event) => {
-          if (event.payload.requestId !== requestId) return;
-          if (event.payload.kind === "delta") {
-            streamed += event.payload.text;
-            partialDoubao = streamed;
-            setStreamingReply(stripStickerMarkup(streamed));
-            streamClockRef.current.lastDeltaAt = Date.now();
-          } else if (event.payload.kind === "tool") {
-            // 只留痕；真正的阻断在 Rust 的 ACP 取消逻辑里。
-            toolNotes.push(event.payload.text);
-            streamClockRef.current.toolActive = true;
-          } else if (event.payload.kind === "phase") {
-            streamClockRef.current.toolActive = false;
-          } else if (event.payload.kind === "error") {
-            setError(event.payload.text);
-          }
-        });
-        /** 前端总时长守卫的定时器：正常返回要清掉，避免误发 cancel。 */
-        let guardTimer: number | null = null;
         try {
-          // 前端也压一层总时长，避免 Rust 那侧线程异常时永远 busy。
-          const doubaoGuard = new Promise<never>((_, reject) => {
-            guardTimer = window.setTimeout(
-              () => {
-                // 超时和「停止生成」走同一条收尾：通知 Rust 发 session/cancel 并回收进程树，
-                // 否则前端已经报停、后台 ACP 进程还在跑，会话状态和下一次续聊对不上。
-                void invoke("doubao_chat_cancel", { requestId }).catch(() => undefined);
-                reject(new Error("模型没响应，已停止。"));
-              },
-              chatTimeouts(chatConfig.thinkingDepth).totalMs,
-            );
+          const { reply, toolNotes } = await streamDoubaoChat({
+            requestId,
+            message: text,
+            sessionId: doubaoSessionId,
+            character: promptCharacter,
+            sticker: true,
+            memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), text),
+            model: chatConfig.doubaoModel.trim() || null,
+            effort: chatConfig.doubaoEffort || null,
+            totalMs: chatTimeouts(chatConfig.thinkingDepth).totalMs,
+            onDelta: (streamed) => {
+              partialDoubao = streamed;
+              setStreamingReply(stripStickerMarkup(streamed));
+              streamClockRef.current.lastDeltaAt = Date.now();
+            },
+            onTool: () => {
+              streamClockRef.current.toolActive = true;
+            },
+            onPhase: () => {
+              streamClockRef.current.toolActive = false;
+            },
+            onError: (messageText) => setError(messageText),
           });
-          const reply = await Promise.race([
-            invoke<DoubaoChatReply>("doubao_chat", {
-              message: text,
-              sessionId: doubaoSessionId,
-              character: promptCharacter,
-              sticker: true,
-              memoryContext: buildMemoryContext(loadMemory(), loadMemoryDepth(), Date.now(), text),
-              source: "chat",
-              requestId,
-              model: chatConfig.doubaoModel.trim() || null,
-              effort: chatConfig.doubaoEffort || null,
-            }),
-            doubaoGuard,
-          ]);
           if (reply.sessionId) {
             setDoubaoSessionId(reply.sessionId);
             window.localStorage.setItem(DOUBAO_SESSION_KEY, reply.sessionId);
@@ -888,8 +865,6 @@ export function PetChat() {
           doubaoPermissionMode = reply.permissionMode === "Auto" ? "Auto" : "Default";
           doubaoNote = [toolNotes.join("；"), reply.notice ?? ""].filter((part) => part.trim()).join("；") || undefined;
         } finally {
-          if (guardTimer !== null) window.clearTimeout(guardTimer);
-          unlisten();
           doubaoRequestRef.current = null;
         }
       } else {

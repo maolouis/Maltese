@@ -1,0 +1,74 @@
+.agent-permission-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(38, 48, 44, 0.12);
+  border-radius: 10px;
+  background: rgba(248, 250, 247, 0.96);
+  color: #38423d;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.agent-permission-banner__dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #8b9a90;
+}
+
+.agent-permission-banner__copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.agent-permission-banner__copy strong {
+  font-weight: 650;
+}
+
+.agent-permission-banner__restart {
+  color: #a33b2f;
+  font-weight: 600;
+}
+
+.agent-permission-banner__link {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #2f6f4e;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.agent-permission-banner--safe {
+  border-color: rgba(47, 111, 78, 0.2);
+  background: rgba(238, 248, 241, 0.96);
+}
+
+.agent-permission-banner--safe .agent-permission-banner__dot {
+  background: #3d9a63;
+}
+
+.agent-permission-banner--strict .agent-permission-banner__dot {
+  background: #6b7a72;
+}
+
+.agent-permission-banner--all {
+  border-color: rgba(179, 47, 38, 0.35);
+  background: rgba(255, 241, 238, 0.98);
+  color: #7d2c24;
+}
+
+.agent-permission-banner--all .agent-permission-banner__dot {
+  background: #d04435;
+  box-shadow: 0 0 0 3px rgba(208, 68, 53, 0.16);
+}

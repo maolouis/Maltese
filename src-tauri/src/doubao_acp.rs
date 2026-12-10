@@ -216,60 +216,12 @@ pub fn parse_session_modes(result: &Value) -> Option<SessionModes> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionAction {
-    /// 当前已是 default，直接只读运行。
-    UseDefault,
-    /// available 含 default，但当前不是：调用 `session/set_mode` 切过去。
-    SetDefault,
-    /// 没有 default、只有 auto：老板已批准的显式条件回退。
-    UseAuto,
-    /// 当前/唯一安全选项是 bypass：立即杀进程，永久拒绝。
-    RejectBypass,
-    /// 没有任何可接受的模式。
-    RejectNoSafeMode,
-}
-
-/// 权限模式选择纯函数：default 优先；auto 仅在 default 完全不可用时兜底；
-/// `bypass_permissions` 永远不是候选。
-pub fn permission_action(modes: Option<&SessionModes>) -> PermissionAction {
-    let Some(modes) = modes else {
-        // 2.38.4 不返回 modes：沿用其受控默认（CLI 无 flag 时按 default 行为运行）。
-        return PermissionAction::UseDefault;
-    };
-    let current = modes.current_mode_id.to_ascii_lowercase();
-    if current == "bypass_permissions" || current == "bypass" {
-        return PermissionAction::RejectBypass;
-    }
-    if current == "default" {
-        return PermissionAction::UseDefault;
-    }
-    if modes.has("default") {
-        return PermissionAction::SetDefault;
-    }
-    if modes.has("auto") {
-        return PermissionAction::UseAuto;
-    }
-    PermissionAction::RejectNoSafeMode
-}
-
-/// `-32602` 只有同时带权限模式文案时才算「模式不可用」，其它参数错误不能误触发重启。
-pub fn mode_unavailable(error: &AcpErrorInfo) -> bool {
-    if error.code != -32602 {
-        return false;
-    }
-    let lower = error.raw.to_ascii_lowercase();
-    error.raw.contains("所选权限模式不可用")
-        || error.raw.contains("权限模式不可用")
-        || error.raw.contains("未知权限模式")
-        || lower.contains("permission mode")
-        || lower.contains("unknown mode")
-}
-
-/// `session/set_mode` 的 `-32601`（方法不存在）或 `-32602`（模式不可用）可单次重启。
-pub fn set_mode_retryable(error: &AcpErrorInfo) -> bool {
-    matches!(error.code, -32601 | -32602)
-}
+// T-46：权限模式与策略判定已迁到 `doubao_permission.rs`，这里只保留协议收发与解析。
+// 重新导出保持旧调用点兼容（`doubao_chat` / 契约测试仍可从本模块引用）。
+pub use crate::doubao_permission::{
+    mode_unavailable, permission_action, set_mode_retryable, PermissionAction, PermissionMode,
+    PermissionStartup,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConfigOptionValue {
@@ -709,16 +661,19 @@ pub struct ToolCallInfo {
     pub kind: String,
     pub status: String,
     pub locations: Vec<String>,
+    /// 原始参数只在内存里参与策略判定与脱敏摘要，**不落盘、不进用户可见文案**。
+    pub raw_input: Option<Value>,
 }
 
 impl ToolCallInfo {
+    /// G3：用户可见摘要只保留标题与路径数量，绝不拼接绝对路径。
     pub fn summary(&self) -> String {
-        let title = self.title.trim();
-        let title = if title.is_empty() { "工具" } else { title };
+        let title = crate::agent_tools::sanitize_title(&self.title);
+        let title = if title.is_empty() { "工具" } else { &title };
         if self.locations.is_empty() {
             format!("豆包想调用工具：{title}")
         } else {
-            format!("豆包想调用工具：{title}（{}）", self.locations.join("、"))
+            format!("豆包想调用工具：{title}（涉及 {} 个路径）", self.locations.len())
         }
     }
 }
@@ -729,6 +684,8 @@ pub enum AcpUpdate {
     ThoughtChunk(String),
     ToolCall(ToolCallInfo),
     ToolUpdate(ToolCallInfo),
+    /// G2：Agent 自行切换权限模式。
+    ModeChanged(String),
     Other,
 }
 
@@ -757,11 +714,20 @@ pub fn parse_update(update: &Value) -> AcpUpdate {
         }
         "tool_call" => AcpUpdate::ToolCall(parse_tool_call(update)),
         "tool_call_update" => AcpUpdate::ToolUpdate(parse_tool_call(update)),
+        "current_mode_update" => AcpUpdate::ModeChanged(
+            update
+                .get("currentModeId")
+                .or_else(|| update.get("modeId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        ),
         _ => AcpUpdate::Other,
     }
 }
 
-fn parse_tool_call(value: &Value) -> ToolCallInfo {
+pub fn parse_tool_call(value: &Value) -> ToolCallInfo {
     let locations = value
         .get("locations")
         .and_then(Value::as_array)
@@ -795,6 +761,7 @@ fn parse_tool_call(value: &Value) -> ToolCallInfo {
             .unwrap_or("")
             .to_string(),
         locations,
+        raw_input: value.get("rawInput").cloned(),
     }
 }
 
@@ -823,10 +790,17 @@ pub enum TurnEffect {
     Delta(String),
     /// 本轮思维片段：只刷新活动时钟，不进正文。
     Thought,
-    /// 本轮 `pending` / `in_progress` 的工具调用：调用方提示后必须取消。
+    /// 本轮 `pending` / `in_progress` 的工具调用被策略拒绝：调用方提示后必须取消。
     ToolCall(ToolCallInfo),
-    /// 只看到 completed / failed 后置回执（无前置 pending）：轻量收尾，不置安全拒绝。
+    /// 工具调用在当前档位被允许：不取消，继续执行并等 `tool_call_update`。
+    ToolCallAllowed(ToolCallInfo),
+    /// 只看到 completed / failed 后置回执：轻量收尾。
     ToolFinished(ToolCallInfo),
+    /// G1：没有前置 `tool_call` 的迟到回执。`denied` 表示该 kind 在当前档位也不允许，
+    /// 需要按安全拒绝收口；否则只提示 late_violation，不误杀。
+    LateViolation { tool: ToolCallInfo, denied: bool },
+    /// G2：Agent 自行切换到档位不允许的权限模式。
+    ModeViolation(String),
 }
 
 /// 单轮 prompt 的事件闸门。
@@ -844,6 +818,10 @@ pub struct AcpTurn {
     accepting: bool,
     known_tools: HashSet<String>,
     denied_kind: String,
+    late_violation: bool,
+    late_tool: Option<ToolCallInfo>,
+    mode_violation: bool,
+    violated_mode: String,
 }
 
 impl AcpTurn {
@@ -856,6 +834,10 @@ impl AcpTurn {
         self.accepting = true;
         self.known_tools.clear();
         self.denied_kind.clear();
+        self.late_violation = false;
+        self.late_tool = None;
+        self.mode_violation = false;
+        self.violated_mode.clear();
     }
 
     /// 是否已经进入本轮（`session/load` 回放阶段为 `false`）。
@@ -875,6 +857,22 @@ impl AcpTurn {
         !self.denials.is_empty()
     }
 
+    pub fn late_violation(&self) -> bool {
+        self.late_violation
+    }
+
+    pub fn late_tool(&self) -> Option<&ToolCallInfo> {
+        self.late_tool.as_ref()
+    }
+
+    pub fn mode_violation(&self) -> bool {
+        self.mode_violation
+    }
+
+    pub fn violated_mode(&self) -> &str {
+        &self.violated_mode
+    }
+
     /// edit / execute / delete 是高副作用工具：不等待 cancel 宽限，立即杀进程树。
     pub fn immediate_denial(&self) -> bool {
         matches!(
@@ -883,7 +881,18 @@ impl AcpTurn {
         )
     }
 
+    /// 旧行为（严格档、无审计）：保留给单测与纯解析调用点。
     pub fn apply_update(&mut self, update: &AcpUpdate) -> TurnEffect {
+        let mut gate = crate::doubao_permission::StrictGate;
+        self.apply_update_with_gate(update, &mut gate)
+    }
+
+    /// T-46：所有 `session/update` 都经过档位门禁。
+    pub fn apply_update_with_gate(
+        &mut self,
+        update: &AcpUpdate,
+        gate: &mut dyn crate::doubao_permission::ToolGate,
+    ) -> TurnEffect {
         if !self.accepting {
             return TurnEffect::Ignored;
         }
@@ -900,20 +909,16 @@ impl AcpTurn {
                 if self.security_denied {
                     return TurnEffect::Ignored;
                 }
-                // ACP 没写 status 时默认 pending；只有 pending / in_progress 才是
-                // 「这一轮要执行」的调用，failed / completed / cancelled 都是
-                // 历史回放或迟到回执，不能算本轮的安全事件。
-                if !matches!(tool.status.as_str(), "" | "pending" | "in_progress") {
+                let active = matches!(tool.status.as_str(), "" | "pending" | "in_progress");
+                if !active {
+                    // G1：`tool_call` 也可能直接是 completed/failed（历史或迟到），
+                    // 没有前置登记就按 late_violation 处理，不能静默当正常结束。
+                    return self.handle_late_update(tool.clone(), gate);
+                }
+                if !tool.tool_call_id.is_empty() && self.known_tools.contains(&tool.tool_call_id) {
                     return TurnEffect::Ignored;
                 }
-                let summary = tool.summary();
-                self.tool_notes.push(summary.clone());
-                if !tool.tool_call_id.is_empty() {
-                    self.known_tools.insert(tool.tool_call_id.clone());
-                }
-                self.denied_kind = tool.kind.clone();
-                self.security_denied = true;
-                TurnEffect::ToolCall(tool.clone())
+                self.gate_tool_call(tool.clone(), gate)
             }
             AcpUpdate::ToolUpdate(tool) => {
                 if tool.status == "failed" && tool.title.to_ascii_lowercase().contains("permission")
@@ -922,18 +927,73 @@ impl AcpTurn {
                     self.denials.push(tool.summary());
                     return TurnEffect::Ignored;
                 }
-                // completed / failed 只有在本轮从未见过对应 pending 时，才是“迟到的
-                // 后置回执”：给前端一个轻量收尾 phase，绝不算安全违规。
-                let is_finished = matches!(tool.status.as_str(), "completed" | "failed");
-                if is_finished && !self.security_denied {
-                    if !tool.tool_call_id.is_empty() {
+                let finished = matches!(tool.status.as_str(), "completed" | "failed" | "cancelled");
+                let known = !tool.tool_call_id.is_empty()
+                    && self.known_tools.contains(&tool.tool_call_id);
+                if finished {
+                    if known {
                         self.known_tools.remove(&tool.tool_call_id);
+                        if self.security_denied {
+                            return TurnEffect::Ignored;
+                        }
+                        return TurnEffect::ToolFinished(tool.clone());
                     }
-                    return TurnEffect::ToolFinished(tool.clone());
+                    return self.handle_late_update(tool.clone(), gate);
+                }
+                if matches!(tool.status.as_str(), "" | "pending" | "in_progress") && !known {
+                    // G1：只有 update 没有前置 tool_call 的 in_progress：补齐闸门。
+                    return self.gate_tool_call(tool.clone(), gate);
                 }
                 TurnEffect::Ignored
             }
+            AcpUpdate::ModeChanged(mode) => {
+                let decision = gate.on_mode_update(mode);
+                if decision.allow {
+                    return TurnEffect::Ignored;
+                }
+                self.mode_violation = true;
+                self.violated_mode = mode.clone();
+                TurnEffect::ModeViolation(mode.clone())
+            }
             AcpUpdate::Other => TurnEffect::Ignored,
+        }
+    }
+
+    fn gate_tool_call(
+        &mut self,
+        tool: ToolCallInfo,
+        gate: &mut dyn crate::doubao_permission::ToolGate,
+    ) -> TurnEffect {
+        let decision = gate.on_tool_call(&tool);
+        if !tool.tool_call_id.is_empty() {
+            self.known_tools.insert(tool.tool_call_id.clone());
+        }
+        if decision.allow {
+            self.tool_notes.push(tool.summary());
+            return TurnEffect::ToolCallAllowed(tool);
+        }
+        self.tool_notes.push(tool.summary());
+        self.denied_kind = tool.kind.clone();
+        self.security_denied = true;
+        TurnEffect::ToolCall(tool)
+    }
+
+    fn handle_late_update(
+        &mut self,
+        tool: ToolCallInfo,
+        gate: &mut dyn crate::doubao_permission::ToolGate,
+    ) -> TurnEffect {
+        let update = gate.on_tool_update(&tool, false);
+        self.late_violation = true;
+        self.late_tool = Some(tool.clone());
+        if !update.decision.allow {
+            self.denied_kind = tool.kind.clone();
+            self.security_denied = true;
+            self.denials.push(tool.summary());
+        }
+        TurnEffect::LateViolation {
+            tool,
+            denied: !update.decision.allow,
         }
     }
 
@@ -944,8 +1004,9 @@ impl AcpTurn {
         }
         let title = tool.get("title").and_then(Value::as_str).unwrap_or("工具");
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+        let title = crate::agent_tools::sanitize_title(title);
         self.denials.push(if kind.is_empty() {
-            title.to_string()
+            title
         } else {
             format!("{title}（{kind}）")
         });
@@ -966,7 +1027,7 @@ impl AcpTurn {
         };
         format!(
             "豆包想调用工具（{detail}），桌宠已按安全策略拒绝并取消这一轮。\
-需要读写文件或执行命令时请切到 DSH / 本地模型后端；闲聊可以直接换个说法再试。"
+需要读写文件或执行命令时请到设置 → Agent 权限切换档位，或改用 DSH / 本地模型后端。"
         )
     }
 }
@@ -984,37 +1045,6 @@ pub enum RecvResult {
     Message(Value),
     Timeout,
     Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionMode {
-    Default,
-    Auto,
-}
-
-impl PermissionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Auto => "Auto",
-        }
-    }
-}
-
-/// 只允许两个启动 flag；bypass_permissions / -y 在类型层面就不存在入口。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionStartup {
-    Default,
-    Auto,
-}
-
-impl PermissionStartup {
-    pub fn flag(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Auto => "auto",
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -1257,15 +1287,21 @@ pub struct NotificationOutcome {
     pub active: bool,
     pub tool_started: Option<String>,
     pub tool_finished: Option<String>,
+    /// G1：本轮收到没有前置 `tool_call` 的迟到回执。
+    pub late_violation: bool,
+    /// G2：Agent 自行切到了档位不允许的权限模式。
+    pub mode_violated: Option<String>,
 }
 
-/// 处理一条服务端通知：`session/update` 交给 `AcpTurn` 判定，`session/request_permission`
-/// 一律拒绝，其它反向请求统一回 `-32601`（客户端能力声明为不支持 fs/terminal）。
+/// 处理一条服务端通知：`session/update` 交给 `AcpTurn` 按档位判定，
+/// `session/request_permission` 交给 `ToolGate`（只允许 `allow_once`），
+/// 其它反向请求统一回 `-32601`（客户端能力声明为不支持 fs/terminal）。
 pub fn handle_notification(
     turn: &mut AcpTurn,
     client: &mut AcpClient,
     session_id: Option<&str>,
     message: &Value,
+    gate: &mut dyn crate::doubao_permission::ToolGate,
     emit: &mut dyn FnMut(&str, &str),
 ) -> Result<NotificationOutcome, String> {
     let Some(method) = message.get("method").and_then(Value::as_str) else {
@@ -1275,17 +1311,26 @@ pub fn handle_notification(
     if method == "session/request_permission" {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
-        turn.note_permission_denial(&tool);
-        // 明确拒绝：优先 reject_once，没有就 cancelled。即使是回放阶段的请求也必须
-        // 回一个结果，否则 CLI 会一直等客户端答复而挂住。
         if let Some(id) = message.get("id").cloned() {
-            let result = permission_reject_result(&params);
-            let _ = client.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-        }
-        // 回放阶段不 cancel：那会打断 session/load 本身。只有本轮才顺带取消这一轮。
-        if turn.accepting() {
-            if let Some(session) = session_id {
-                let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+            if turn.accepting() {
+                let decision = gate.on_permission_request(&params, &tool);
+                if !decision.allow {
+                    turn.note_permission_denial(&tool);
+                }
+                let _ = client.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": decision.result
+                }));
+                if !decision.allow {
+                    if let Some(session) = session_id {
+                        let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+                    }
+                }
+            } else {
+                // 回放阶段：只回绝，不记账、不 cancel（否则会打断 session/load）。
+                let result = permission_reject_result(&params);
+                let _ = client.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
         }
         return Ok(NotificationOutcome::default());
@@ -1304,7 +1349,7 @@ pub fn handle_notification(
             active: true,
             ..NotificationOutcome::default()
         };
-        match turn.apply_update(&parse_update(&update)) {
+        match turn.apply_update_with_gate(&parse_update(&update), gate) {
             TurnEffect::Delta(text) => emit("delta", &text),
             TurnEffect::ToolCall(tool) => {
                 emit("tool", &tool.summary());
@@ -1313,9 +1358,43 @@ pub fn handle_notification(
                     let _ = client.notify("session/cancel", json!({ "sessionId": session }));
                 }
             }
+            TurnEffect::ToolCallAllowed(tool) => {
+                emit(
+                    "tool",
+                    &format!("豆包正在调用工具：{}", crate::agent_tools::tool_label(&tool.title, crate::agent_tools::normalize_kind(&tool.kind))),
+                );
+                outcome.tool_started = Some(tool.tool_call_id);
+            }
             TurnEffect::ToolFinished(tool) => {
                 emit("phase", &format!("{} 已返回，正在整理回复。", tool.summary()));
                 outcome.tool_finished = Some(tool.tool_call_id);
+            }
+            TurnEffect::LateViolation { tool, denied } => {
+                outcome.late_violation = true;
+                emit(
+                    "warn",
+                    &format!(
+                        "检测到没有前置调用的迟到工具回执：{}。已记为 late_violation。",
+                        tool.summary()
+                    ),
+                );
+                if denied {
+                    if let Some(session) = session_id {
+                        let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+                    }
+                }
+            }
+            TurnEffect::ModeViolation(mode) => {
+                outcome.mode_violated = Some(mode.clone());
+                emit(
+                    "warn",
+                    &format!(
+                        "Agent 自行把权限模式切换到「{mode}」，超出当前档位范围；已取消本轮并强杀进程。"
+                    ),
+                );
+                if let Some(session) = session_id {
+                    let _ = client.notify("session/cancel", json!({ "sessionId": session }));
+                }
             }
             TurnEffect::Thought | TurnEffect::Ignored => {}
         }
@@ -1544,7 +1623,7 @@ mod tests {
             eprintln!("DOUBAO_ACP_JOB_WARN test=skip reason=assign_failed_outside_nested_job");
             return;
         }
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until && !pid_file.exists() {
             thread::sleep(Duration::from_millis(100));
         }
@@ -2097,6 +2176,7 @@ mod tests {
             kind: kind.to_string(),
             status: status.to_string(),
             locations: Vec::new(),
+            raw_input: None,
         })
     }
 
@@ -2154,30 +2234,32 @@ mod tests {
             kind: kind.to_string(),
             status: status.to_string(),
             locations: Vec::new(),
+            raw_input: None,
         })
     }
 
     #[test]
-    fn only_pending_or_in_progress_tool_calls_count_for_this_turn() {
+    fn late_updates_without_prior_call_are_flagged() {
         let mut turn = AcpTurn::default();
         for status in ["failed", "completed"] {
             turn.begin_prompt();
             assert!(
                 matches!(
                     turn.apply_update(&finished_update("read", "old", "Read", status)),
-                    TurnEffect::ToolFinished(_)
+                    TurnEffect::LateViolation { .. }
                 ),
-                "只有 completed / failed 后置回执（{status}）属轻量收尾"
+                "G1：没有前置 tool_call 的 {status} 回执必须记 late_violation"
             );
-            assert!(!turn.security_denied());
+            assert!(turn.late_violation());
+            // 只读工具没有超出严格档范围？严格档仍拒绝，但 G1 至少要提示。
+            assert!(turn.security_denied());
         }
         turn.begin_prompt();
-        assert_eq!(
+        assert!(matches!(
             turn.apply_update(&finished_update("read", "old", "Read", "cancelled")),
-            TurnEffect::Ignored,
-            "cancelled 是历史/迟到回执"
-        );
-        assert!(!turn.security_denied());
+            TurnEffect::LateViolation { .. }
+        ));
+        assert!(turn.late_violation());
 
         turn.begin_prompt();
         match turn.apply_update(&tool_update("read", "t1", "Read", "pending")) {

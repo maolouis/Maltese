@@ -5,8 +5,10 @@ use super::{
     DoubaoChatReply, ACP_STARTUP_TIMEOUT, AUTO_PERMISSION_NOTICE, CHAT_POST_CONTENT_IDLE,
     CHAT_POST_CONTENT_IDLE_OPEN, CHAT_TOTAL_TIMEOUT, CHAT_TOOL_IDLE_TIMEOUT, FIRST_EVENT_TIMEOUT,
 };
-use crate::doubao_acp::{
-    AcpClient, AcpErrorInfo, AcpTimeouts, AcpTurn, PermissionMode, PromptWatch,
+use crate::{
+    agent_permission::{tier_epoch, AgentTier, ResolvedPolicy},
+    doubao_acp::{AcpClient, AcpErrorInfo, AcpTimeouts, AcpTurn, PermissionMode, PromptWatch},
+    doubao_permission::DoubaoGate,
 };
 use serde_json::{json, Value};
 use std::{
@@ -14,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::AppHandle;
+
+/// 「全部」档只对 execute 放宽：总 600s、工具空窗 300s。
+const ALL_TIER_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+const ALL_TIER_TOOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) struct AcpRun<'a> {
     pub(super) client: AcpClient,
@@ -23,6 +29,10 @@ pub(super) struct AcpRun<'a> {
     pub(super) watch: PromptWatch,
     /// 本轮事件闸门：`begin_prompt` 之前是 `session/load` 的历史回放，全部丢弃。
     pub(super) turn: AcpTurn,
+    /// T-46：四档策略门禁（工具调用/权限请求/模式变更都经过它）。
+    pub(super) gate: DoubaoGate,
+    /// 开轮时的档位 epoch：设置页切换后本轮立即中断。
+    pub(super) tier_epoch: u64,
     user_cancelled: bool,
     pub(super) session_id: Option<String>,
     pub(super) permission_mode: PermissionMode,
@@ -36,15 +46,32 @@ impl<'a> AcpRun<'a> {
         app: &'a AppHandle,
         request_id: Option<&'a str>,
         cancel_key: Option<&'a str>,
+        policy: &ResolvedPolicy,
     ) -> Self {
+        let all_tier = policy.tier == AgentTier::All;
         let timeouts = AcpTimeouts {
             startup: ACP_STARTUP_TIMEOUT,
             first_event: FIRST_EVENT_TIMEOUT,
-            tool_idle: CHAT_TOOL_IDLE_TIMEOUT,
+            tool_idle: if all_tier {
+                ALL_TIER_TOOL_IDLE_TIMEOUT
+            } else {
+                CHAT_TOOL_IDLE_TIMEOUT
+            },
             post_content_idle: CHAT_POST_CONTENT_IDLE,
             post_content_idle_open: CHAT_POST_CONTENT_IDLE_OPEN,
-            total: CHAT_TOTAL_TIMEOUT,
+            total: if all_tier {
+                ALL_TIER_TOTAL_TIMEOUT
+            } else {
+                CHAT_TOTAL_TIMEOUT
+            },
         };
+        let gate = DoubaoGate::new(
+            policy.tier,
+            policy.workspace.clone(),
+            policy.read_roots.clone(),
+            crate::paths::data_root(),
+            request_id.map(str::to_string),
+        );
         Self {
             client,
             app,
@@ -52,6 +79,8 @@ impl<'a> AcpRun<'a> {
             cancel_key,
             watch: PromptWatch::new(timeouts),
             turn: AcpTurn::default(),
+            gate,
+            tier_epoch: tier_epoch(),
             user_cancelled: false,
             session_id: None,
             permission_mode: PermissionMode::Default,
@@ -109,6 +138,9 @@ impl<'a> AcpRun<'a> {
             session_id: self.session_id.clone(),
             notice,
             permission_mode: Some(self.permission_mode.as_str().to_string()),
+            permission_tier: Some(self.gate.tier.as_str().to_string()),
+            effective_mode: Some(self.gate.effective_mode.clone()),
+            mode_source: Some(self.gate.mode_source.clone()),
             security_denied,
         }
     }
@@ -169,6 +201,7 @@ impl<'a> AcpRun<'a> {
             &mut self.client,
             self.session_id.as_deref(),
             message,
+            &mut self.gate,
             &mut |kind, text| emit(Some(app), request_id, kind, text),
         )?;
         if let Some(tool_id) = outcome.tool_started.as_deref() {
@@ -188,7 +221,9 @@ impl<'a> AcpRun<'a> {
     }
 
     pub(super) fn tool_denied_error(&self) -> String {
-        self.turn.tool_denied_error()
+        let mut error = self.turn.tool_denied_error();
+        error.push_str(&format!("\n{}", self.gate.tier_notice()));
+        error
     }
 
     pub(super) fn security_error(&self) -> String {

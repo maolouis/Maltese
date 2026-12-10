@@ -7,6 +7,7 @@ function read(relative) {
 }
 
 const acp = read("src-tauri/src/doubao_acp.rs");
+const perm = read("src-tauri/src/doubao_permission.rs");
 const chat =
   read("src-tauri/src/doubao_chat.rs") + "\n" + read("src-tauri/src/doubao_chat/run.rs");
 const cargo = read("src-tauri/Cargo.toml");
@@ -16,12 +17,12 @@ test("ACP 权限发现：无 flag 启动、default 优先、auto 单次回退、
   assert.match(acp, /if let Some\(mode\) = startup \{/);
   assert.match(acp, /command\.arg\("--permission-mode"\)\.arg\(mode\.flag\(\)\)/);
   assert.doesNotMatch(acp, /arg\("-y"\)|arg\("\-\-dangerously/);
-  assert.match(acp, /Self::Default\s*=>\s*"default"/);
-  assert.match(acp, /Self::Auto\s*=>\s*"auto"/);
-  assert.match(acp, /pub fn permission_action/);
-  assert.match(acp, /RejectBypass/);
-  assert.match(acp, /当前已是 default/);
-  assert.match(acp, /没有 default、只有 auto/);
+  assert.match(perm, /Self::Default\s*=>\s*"default"/);
+  assert.match(perm, /Self::Auto\s*=>\s*"auto"/);
+  assert.match(perm, /pub fn permission_action/);
+  assert.match(perm, /RejectBypass/);
+  assert.match(perm, /当前已是 default/);
+  assert.match(perm, /没有 default、只有 auto/);
 });
 
 test("session/new / load 参数精确且不注入 mode", () => {
