@@ -2,44 +2,52 @@
 // https://github.com/maolouis/Maltese/releases/latest/download/latest.json
 //
 // Usage: node scripts/make-latest-json.mjs [--notes-file docs/releases/vX.Y.Z.md]
-import { copyFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+//        [--base-url https://...] [--pubkey-file path] [--allow-missing-app-exe]
+//
+// The manifest is verified before the script reports success: the signature
+// copied into latest.json must match the `.sig` byte for byte, both platform
+// keys must point at an HTTPS installer, and (unless the app exe is skipped)
+// the shipped exe must physically embed the public key. A manifest that fails
+// any of these never reaches a Release.
+import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readAppVersion, resolveReleaseLayout } from "./release-layout.mjs";
+import { verifyUpdaterArtifacts } from "./verify-updater-signature.mjs";
 
 const REPO = "maolouis/Maltese";
-const CONFIG = "src-tauri/tauri.conf.json";
-const BUNDLE_DIR = "src-tauri/target/release/bundle/nsis";
-const MSI_DIR = "src-tauri/target/release/bundle/msi";
+const layout = resolveReleaseLayout();
 
 const args = process.argv.slice(2);
 const notesFlag = args.indexOf("--notes-file");
 const baseFlag = args.indexOf("--base-url");
-const baseUrl = baseFlag >= 0 ? args[baseFlag + 1]?.replace(/\/$/, "") : `https://github.com/${REPO}/releases/download/v${readVersion()}`;
+const pubkeyFlag = args.indexOf("--pubkey-file");
+const fingerprintFlag = args.indexOf("--fingerprint");
+const skipAppExe = args.includes("--allow-missing-app-exe");
+
+const version = readAppVersion(layout);
+const baseUrl = baseFlag >= 0
+  ? args[baseFlag + 1]?.replace(/\/$/, "")
+  : `https://github.com/${REPO}/releases/download/v${version}`;
 if (!baseUrl || !URL.canParse(baseUrl) || new URL(baseUrl).protocol !== "https:") {
   console.error("--base-url requires a valid HTTPS URL.");
   process.exit(1);
 }
-const notesFile = notesFlag >= 0 ? args[notesFlag + 1] : `docs/releases/v${readVersion()}.md`;
+const notesFile = notesFlag >= 0 ? args[notesFlag + 1] : join("docs", "releases", `v${version}.md`);
 
-function readVersion() {
-  return JSON.parse(readFileSync(CONFIG, "utf8")).version;
-}
-
-const version = readVersion();
-
-if (!existsSync(BUNDLE_DIR)) {
-  console.error(`Missing ${BUNDLE_DIR}. Run "pnpm tauri build" first.`);
+if (!existsSync(layout.nsisDir)) {
+  console.error(`Missing ${layout.nsisDir}. Run "pnpm tauri build" first.`);
   process.exit(1);
 }
 
 const suffix = `_${version}_x64-setup.exe`;
-const installer = readdirSync(BUNDLE_DIR).find((name) => name.endsWith(suffix));
+const installer = readdirSync(layout.nsisDir).find((name) => name.endsWith(suffix));
 
 if (!installer) {
-  console.error(`Missing NSIS installer ending with ${suffix} in ${BUNDLE_DIR}.`);
+  console.error(`Missing NSIS installer ending with ${suffix} in ${layout.nsisDir}.`);
   process.exit(1);
 }
 
-const signaturePath = join(BUNDLE_DIR, `${installer}.sig`);
+const signaturePath = join(layout.nsisDir, `${installer}.sig`);
 if (!existsSync(signaturePath)) {
   console.error(`Missing ${signaturePath}. Build with TAURI_SIGNING_PRIVATE_KEY set so updater artifacts are signed.`);
   process.exit(1);
@@ -51,9 +59,9 @@ const notes = notesFile && existsSync(notesFile) ? readFileSync(notesFile, "utf8
 // Stage a copy under that name; content and signature are unchanged.
 const assetBase = `Maltese-${version}-x64`;
 const nsisAsset = `${assetBase}-setup.exe`;
-const stagedInstaller = join(BUNDLE_DIR, nsisAsset);
+const stagedInstaller = join(layout.nsisDir, nsisAsset);
 const stagedSignature = `${stagedInstaller}.sig`;
-copyFileSync(join(BUNDLE_DIR, installer), stagedInstaller);
+copyFileSync(join(layout.nsisDir, installer), stagedInstaller);
 copyFileSync(signaturePath, stagedSignature);
 const nsisTarget = {
   signature: readFileSync(stagedSignature, "utf8").trim(),
@@ -66,17 +74,17 @@ const platforms = {
 };
 
 // MSI 是可选的：只出 NSIS 时 Tauri 在 Windows 上仍然可以正常更新。
-const msi = existsSync(MSI_DIR) && readdirSync(MSI_DIR).find((name) => name.endsWith(`_${version}_x64_en-US.msi`));
-const msiSignaturePath = msi && join(MSI_DIR, `${msi}.sig`);
+const msi = existsSync(layout.msiDir) && readdirSync(layout.msiDir).find((name) => name.endsWith(`_${version}_x64_en-US.msi`));
+const msiSignaturePath = msi && join(layout.msiDir, `${msi}.sig`);
 if (msi) {
   if (!msiSignaturePath || !existsSync(msiSignaturePath)) {
     console.error(`Missing signed MSI: ${msiSignaturePath}. An MSI present in the bundle must be signed; remove it or sign it before generating latest.json.`);
     process.exit(1);
   }
   const msiAsset = `${assetBase}.msi`;
-  const stagedMsi = join(MSI_DIR, msiAsset);
+  const stagedMsi = join(layout.msiDir, msiAsset);
   const stagedMsiSignature = `${stagedMsi}.sig`;
-  copyFileSync(join(MSI_DIR, msi), stagedMsi);
+  copyFileSync(join(layout.msiDir, msi), stagedMsi);
   copyFileSync(msiSignaturePath, stagedMsiSignature);
   platforms["windows-x86_64-msi"] = {
     signature: readFileSync(stagedMsiSignature, "utf8").trim(),
@@ -91,8 +99,36 @@ const manifest = {
   platforms,
 };
 
-const target = join(BUNDLE_DIR, "latest.json");
-writeFileSync(target, `${JSON.stringify(manifest, null, 2)}\n`);
+const target = join(layout.nsisDir, "latest.json");
+// Verify a candidate first: a manifest that fails the gate must never be left
+// behind for the upload step to pick up.
+const candidate = `${target}.tmp`;
+writeFileSync(candidate, `${JSON.stringify(manifest, null, 2)}\n`);
+
+try {
+  // The gate runs on the staged copies, which are exactly what gets uploaded.
+  const report = verifyUpdaterArtifacts({
+    layout,
+    version,
+    installerPath: stagedInstaller,
+    signaturePath: stagedSignature,
+    installerName: nsisAsset,
+    manifestPath: candidate,
+    requireManifest: true,
+    appExe: skipAppExe ? null : layout.appExe,
+    pubkeyText: pubkeyFlag >= 0 ? readFileSync(args[pubkeyFlag + 1], "utf8") : undefined,
+    expectedFingerprint: fingerprintFlag >= 0 ? args[fingerprintFlag + 1] : undefined,
+  });
+  console.log(`[verify-updater] ${report.checks.length} checks passed (key ${report.publicKey.fingerprint})`);
+} catch (error) {
+  rmSync(candidate, { force: true });
+  console.error(`[verify-updater] FAIL: ${error.message}`);
+  console.error("Refusing to keep an unusable latest.json; fix the build before publishing.");
+  process.exit(1);
+}
+
+renameSync(candidate, target);
+
 console.log(`Wrote ${target}`);
 console.log(`Upload these release assets:`);
 console.log(`  ${stagedInstaller}`);

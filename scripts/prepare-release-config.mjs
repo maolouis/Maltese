@@ -8,25 +8,77 @@
 // `tauri build --config <file>` to replace it with the real key.
 //
 // Usage:
-//   TAURI_UPDATER_PUBKEY="$(cat ~/.tauri/fly-island.key.pub)" \
-//   TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/fly-island.key)" \
-//   node scripts/prepare-release-config.mjs
+//   node scripts/prepare-release-config.mjs            # write the overlay
+//   node scripts/prepare-release-config.mjs --check    # validate an existing overlay
+//
+// Key resolution: TAURI_UPDATER_PUBKEY, otherwise the local key pair in
+// %USERPROFILE%\.tauri\maltese\ (see scripts/release-signing.mjs). The overlay
+// is always checked against the local `.pub` when one exists, so a build can
+// never ship a public key that does not match the local signing chain.
 //
 // Optional:
 //   TAURI_UPDATER_ENDPOINTS  comma or newline separated list, overrides the
 //                            endpoints from tauri.conf.json (self-hosting, forks)
-import { readFileSync, writeFileSync } from "node:fs";
+//   TAURI_UPDATER_INSECURE=1 (or --allow-insecure-transport) accepts http://
+//                            endpoints and sets dangerousInsecureTransportProtocol.
+//                            Local mock testing only; release builds must never
+//                            carry it.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolveUpdaterPublicKey } from "./release-signing.mjs";
+import { decodePublicKey } from "./verify-updater-signature.mjs";
 
 const TARGET = "src-tauri/tauri.release.conf.json";
+const CONFIG = "src-tauri/tauri.conf.json";
 
-const pubkey = (process.env.TAURI_UPDATER_PUBKEY ?? "").trim();
-if (!pubkey) {
-  console.error(
-    "TAURI_UPDATER_PUBKEY is missing.\n" +
-      "Generate a key pair once with `pnpm tauri signer generate -w <path>`, then export the public key:\n" +
-      "  TAURI_UPDATER_PUBKEY=$(cat <path>.pub)",
-  );
+const argv = process.argv.slice(2);
+const checkOnly = argv.includes("--check");
+const allowInsecure = argv.includes("--allow-insecure-transport") || process.env.TAURI_UPDATER_INSECURE === "1";
+
+function fail(message) {
+  console.error(`✗ ${message}`);
   process.exit(1);
+}
+
+let pubkey = "";
+try {
+  pubkey = resolveUpdaterPublicKey(process.env).trim();
+} catch (error) {
+  fail(`${error.message}\nThe overlay would embed an empty pubkey, which disables every update.`);
+}
+
+let decoded;
+try {
+  decoded = decodePublicKey(pubkey, "updater public key");
+} catch (error) {
+  fail(`${error.message}\nRefusing to write a release overlay with an unusable public key.`);
+}
+
+// The overlay must use the same key the local private key signs with. A
+// mismatch would make every downloaded update fail verification.
+try {
+  const localPubkey = resolveUpdaterPublicKey({ ...process.env, TAURI_UPDATER_PUBKEY: "" }).trim();
+  if (localPubkey && localPubkey !== pubkey) {
+    fail(
+      "TAURI_UPDATER_PUBKEY does not match the local updater.key.pub. " +
+        "The build would embed a key that cannot verify the signed installer.",
+    );
+  }
+} catch {
+  // No local key pair on this machine: an explicit CI key is enough.
+}
+
+if (checkOnly) {
+  if (!existsSync(TARGET)) fail(`Missing ${TARGET}; run prepare-release-config.mjs before the build.`);
+  const overlay = JSON.parse(readFileSync(TARGET, "utf8"));
+  const problems = [];
+  if ((overlay.plugins?.updater?.pubkey ?? "").trim() !== pubkey) problems.push("pubkey does not match the resolved key");
+  if (overlay.bundle?.createUpdaterArtifacts !== true) problems.push("bundle.createUpdaterArtifacts is not true");
+  if (overlay.plugins?.updater?.dangerousInsecureTransportProtocol === true) {
+    problems.push("dangerousInsecureTransportProtocol is enabled (test-only flag leaked into a release overlay)");
+  }
+  if (problems.length) fail(`${TARGET} is not release-ready:\n  - ${problems.join("\n  - ")}`);
+  console.log(`✓ ${TARGET} matches ${decoded.fingerprint} and enables updater artifacts.`);
+  process.exit(0);
 }
 
 const overlay = {
@@ -50,20 +102,32 @@ if (endpoints.length > 0) {
   // here instead of shipping a build that panics on launch.
   const insecure = endpoints.filter((entry) => !entry.startsWith("https://"));
   if (insecure.length > 0) {
-    console.error(`Updater endpoints must use https:\n  ${insecure.join("\n  ")}`);
-    process.exit(1);
+    if (!allowInsecure) {
+      fail(`Updater endpoints must use https:\n  ${insecure.join("\n  ")}\nLocal mock testing needs an explicit --allow-insecure-transport.`);
+    }
+    overlay.plugins.updater.dangerousInsecureTransportProtocol = true;
+    console.warn("⚠ insecure updater transport enabled: test builds only, never publish this overlay");
   }
   overlay.plugins.updater.endpoints = endpoints;
 }
 
-const base = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
+const base = JSON.parse(readFileSync(CONFIG, "utf8"));
 const version = process.env.TAURI_RELEASE_VERSION?.trim();
 if (version) {
   overlay.version = version;
 }
 
+// Last line of defence: the release overlay always carries the real key, signs
+// its artifacts, and never enables cleartext transport unless asked to.
+if (overlay.plugins.updater.pubkey !== pubkey || overlay.bundle.createUpdaterArtifacts !== true) {
+  fail("Refusing to write an incomplete release overlay.");
+}
+if (overlay.plugins.updater.dangerousInsecureTransportProtocol === true && !allowInsecure) {
+  fail("Refusing to enable dangerousInsecureTransportProtocol without --allow-insecure-transport.");
+}
+
 writeFileSync(TARGET, `${JSON.stringify(overlay, null, 2)}\n`);
-console.log(`Wrote ${TARGET} for v${version ?? base.version}`);
+console.log(`Wrote ${TARGET} for v${version ?? base.version} with public key ${decoded.fingerprint}`);
 if (!endpoints.length) {
   console.log("Endpoints: inherited from src-tauri/tauri.conf.json");
 }

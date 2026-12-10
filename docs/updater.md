@@ -18,10 +18,11 @@
 - `src/updaterController.ts`：检查 / 下载 / 安装状态机，跨页面存活；`startAutoUpdateCheck()` 负责启动自动检查
 - `src/UpdateBanner.tsx`：主面板顶部的自动更新提示条
 - `src/UpdatePanel.tsx`：设置页里的检查更新面板，只负责渲染
-- `scripts/prepare-release-config.mjs`：构建发布包时写入公钥与签名开关
-- `scripts/make-latest-json.mjs`：根据构建产物生成 `latest.json`
-- `scripts/release.mjs`：一键构建 + 签名 + 生成清单 + 上传 Release
-- `scripts/release-signing.mjs`：优先使用显式环境变量，否则读取本机签名配置并通过 Windows DPAPI 解锁密码
+- `scripts/prepare-release-config.mjs`：构建发布包时写入公钥与签名开关（带 `--check` 复核）
+- `scripts/make-latest-json.mjs`：根据构建产物生成 `latest.json`，出清单前先验签
+- `scripts/verify-updater-signature.mjs`：零外依 minisign 验签门禁（公钥 fingerprint、exe 内嵌公钥、`.sig`、篡改、清单）
+- `scripts/release.mjs`：一键构建 + 签名 + 生成清单 + 上传 Release（`--dry-run` 只做本地全流程）
+- `scripts/release-signing.mjs`：优先使用显式环境变量，否则读取本机签名配置（默认 `%USERPROFILE%\.tauri\maltese\`）并通过 Windows DPAPI 解锁密码
 
 ## 网络、代理与镜像
 
@@ -69,7 +70,15 @@ pnpm tauri signer generate -w $env:USERPROFILE\.tauri\maltese\updater.key
 
 ### Windows 本机自动读取
 
-已配置的发布机器运行 `pnpm release` 即可，无需每次复制密钥内容或设置环境变量。本机配置路径为 `%USERPROFILE%\.tauri\maltese\release.json`，格式如下（路径应为实际绝对路径）：
+已配置的发布机器运行 `pnpm release` 即可，无需每次复制密钥内容或设置环境变量。解析顺序：
+
+1. `TAURI_UPDATER_PUBKEY` / `TAURI_SIGNING_PRIVATE_KEY`（显式传入时只用这一套，不混本机密钥）；
+2. `MALTESE_SIGNING_CONFIG` / `FOCUSD_SIGNING_CONFIG` 指向的 `release.json`；
+3. 默认密钥目录 `%USERPROFILE%\.tauri\maltese\`：该目录下的 `release.json`，或直接读
+   `updater.key.pub` + `updater.key` + `password.txt`。
+
+三处都找不到时**直接失败**并列出搜索过的路径，不会退化成「空公钥构建」。`release.json` 格式如下
+（路径应为实际绝对路径，`passwordFile` 可省略）：
 
 ```json
 {
@@ -80,9 +89,14 @@ pnpm tauri signer generate -w $env:USERPROFILE\.tauri\maltese\updater.key
 }
 ```
 
-私钥本身带密码；`password.dpapi` 是通过 `ConvertFrom-SecureString` 生成的 Windows 当前用户加密密码。密钥目录应只授予维护者账号访问。文件均位于仓库外，不能提交到 Git。可用 `FOCUSD_SIGNING_CONFIG` 指定其他本机配置路径。
+`password.dpapi` 是 `ConvertFrom-SecureString` 生成的 Windows 当前用户加密密码；默认目录里的
+`password.txt` 则是 64 位 hex **明文**口令，脚本按内容（DPAPI blob 头）自动区分，不再要求文件名。
+密钥目录应只授予维护者账号访问，文件均位于仓库外，不能提交到 Git。可用 `MALTESE_SIGNING_KEY_DIR`
+指定另一个密钥目录。
 
-更换 Windows 用户或重装系统后，原 DPAPI 密码文件无法解密。恢复时使用受保护备份中的私钥及恢复密码重新创建 DPAPI 密码文件；同一条发布线继续使用原密钥，不重新生成。恢复密码与私钥都属于敏感文件。
+更换 Windows 用户或重装系统后，原 DPAPI 密码文件无法解密。恢复时使用受保护备份中的私钥及恢复密码
+重新创建 DPAPI 密码文件；同一条发布线继续使用原密钥，不重新生成。恢复密码与私钥都属于敏感文件。
+离线加密备份的操作要求见 [local-build-deploy-sop.md](local-build-deploy-sop.md) 第 8.1 节。
 
 显式提供公钥或私钥时，脚本不会混入本机的另一套密钥，CI 仍需完整提供下面三项环境变量。
 
@@ -108,17 +122,25 @@ pnpm tauri signer generate -w $env:USERPROFILE\.tauri\maltese\updater.key
 
    脚本会依次：
 
-   - 校验三处版本号一致、`docs/releases/vX.Y.Z.md` 存在、工作区没有未提交改动、`gh` 已登录；
-   - 生成 `src-tauri/tauri.release.conf.json`（公钥 + `createUpdaterArtifacts`，该文件已被 git 忽略）；
-   - `tauri build --config` 出带签名的 NSIS、MSI 安装包与各自 `.sig`；
-   - 生成 `latest.json`；
-   - 生成两种安装包的 `SHA256SUMS.txt`；
-   - 创建指向当前提交的 Release 草稿，上传安装包、`.sig`、`latest.json` 与校验文件；
-   - 比较 GitHub 上每个文件的 SHA-256 与本地产物，一致后才公开并设为最新版本；已存在的版本会被拒绝，避免覆盖用户正在下载的更新包。
+   - 校验三处版本号一致、`docs/releases/vX.Y.Z.md` 存在、工作区没有未提交改动、`gh` 已登录，
+     并核对 `TAURI_UPDATER_PUBKEY` 的 fingerprint 仍是现役 `DC178057E83D11F9`（不允许静默换钥）；
+   - 生成 `src-tauri/tauri.release.conf.json`（公钥 + `createUpdaterArtifacts`，该文件已被 git 忽略），
+     再用 `--check` 确认覆盖层带真实公钥、打开签名产物、且没有 `dangerousInsecureTransportProtocol`；
+   - `tauri build --config src-tauri/tauri.release.conf.json` 出带签名的 NSIS 安装包与 `.sig`；
+   - 跑 `scripts/verify-updater-signature.mjs`：安装包验签 true、单字节篡改 false、exe 里含公钥特征串；
+   - 生成 `latest.json`（生成前先校验，失败不会留下清单）；
+   - 出便携 exe、便携 zip（从 `assets/pets` 打包资源）、插件 zip 与 `SHA256SUMS-vX.Y.Z.txt`；
+   - Defender 扫描 + 再跑一次带 `latest.json` 的验签门禁；
+   - 创建指向当前提交的 Release 草稿，上传安装包、`.sig`、`latest.json`、便携资产与校验文件；
+   - 比较 GitHub 上每个文件的 SHA-256 与本地产物，一致后才公开并设为最新版本；已存在的版本会被拒绝，
+     避免覆盖用户正在下载的更新包。
 
-   只出包不上传用 `pnpm release --no-upload`；安装包走镜像分发用 `pnpm release --base-url "https://..."`。
+   只出包不上传用 `pnpm release --dry-run`（`--no-upload` 同义，两者都会把整组资产在本地做完并打印校验和）；
+   安装包走镜像分发用 `pnpm release --base-url "https://..."`；`--output-dir <目录>` 可把整组资产复制到仓库外。
 
-5. 发布后已装「带更新功能」版本的用户点「检查更新」就能收到。更早的版本（v0.2.11 及以前）没有这段逻辑，需要手动下载安装一次。
+5. 发布后已装「带更新功能」版本的用户点「检查更新」就能收到。2.0.8–2.0.10 是例外：它们的
+   `plugins.updater.pubkey` 是空串，更新入口被禁用，**必须手动升级一次到 2.0.11**（安装包或便携 zip 覆盖），
+   2.0.11 起恢复应用内自动更新；≤2.0.7 的客户端在 `latest.json` 上线后可直接 OTA。
 
 CI 也可以复用同样的步骤：在仓库 Secrets 里存 `TAURI_UPDATER_PUBKEY`、`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，按上面的顺序跑 `prepare-release-config` → `tauri build --config` → `make-latest-json` → `gh release`。
 

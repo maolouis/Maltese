@@ -1,0 +1,32 @@
+// Shared paths for the release scripts.
+//
+// `CARGO_TARGET_DIR` is honoured so a build can keep its artifacts outside the
+// repository (the 2026-12-04 rule: build caches never live in F:\temp and the
+// checkout stays clean). Without it the layout matches a plain `tauri build`.
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+export function resolveReleaseLayout({ root = process.cwd(), env = process.env } = {}) {
+  const cargoTarget = env.CARGO_TARGET_DIR?.trim();
+  const targetRoot = cargoTarget ? resolve(cargoTarget) : join(root, "src-tauri", "target");
+  const releaseDir = join(targetRoot, "release");
+  return {
+    root,
+    targetRoot,
+    releaseDir,
+    nsisDir: join(releaseDir, "bundle", "nsis"),
+    msiDir: join(releaseDir, "bundle", "msi"),
+    appExe: join(releaseDir, "maltese-assistant.exe"),
+    configPath: join(root, "src-tauri", "tauri.conf.json"),
+    overlayPath: join(root, "src-tauri", "tauri.release.conf.json"),
+    releaseNotesDir: join(root, "docs", "releases"),
+  };
+}
+
+export function readAppVersion(layout = resolveReleaseLayout()) {
+  return JSON.parse(readFileSync(layout.configPath, "utf8")).version;
+}
+
+export function readOverlay(layout = resolveReleaseLayout()) {
+  return JSON.parse(readFileSync(layout.overlayPath, "utf8"));
+}

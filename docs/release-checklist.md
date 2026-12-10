@@ -68,9 +68,29 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
 
     群里没有这条同步，或同步后仍有未闭环的反对意见，**不得发版**。
 
-12. **构建缓存清理**（2026-12-04 主人指令）：本次构建/打包完成后清理 `F:\temp` 下的
-    `*-target`、`*-cache` 与仓库 `src-tauri/target/debug`，保留 `release/` 产物与 git worktree；
+12. **构建缓存清理**（2026-12-04 主人指令）：本次构建/打包完成后清理 `E:\temp` 下的
+    `*-target`、`*-tmp` 与仓库 `src-tauri/target/debug`，保留 `release/` 产物与 git worktree；
     清理日志落 `.tmp-build/clean-<timestamp>.log`，并在发版同步里附上清理前后剩余空间。
+    **不要用 `F:\temp`**（F 盘空间不足）。
+
+13. **updater 签名链路门禁**（T-47 / Item #137 新增）：构建后必须跑
+
+    ```powershell
+    node scripts/verify-updater-signature.mjs --require-manifest
+    ```
+
+    要求全部满足，任一不符**停止发版**：
+
+    - 公钥 fingerprint 为现役 `DC178057E83D11F9`，注释头与 key id 一致；
+    - 安装包 `.sig` 验签 true、单字节篡改后 false；
+    - 便携 exe 二进制里含真实公钥特征串（空公钥发版的 2.0.8–2.0.10 就是在这里被拦住）；
+    - `latest.json` 的 `windows-x86_64` 与 `windows-x86_64-nsis` 签名与 `.sig` 逐字符一致，
+      URL 为 HTTPS 且指向 `Maltese-<ver>-x64-setup.exe`；
+    - 构建必须带 `--config src-tauri/tauri.release.conf.json`，且该覆盖层没有
+      `dangerousInsecureTransportProtocol`。
+
+    另外确认 `https://github.com/maolouis/Maltese/releases/latest/download/latest.json` 发布后返回 200；
+    2.0.8–2.0.10 需手动桥接一次，对外说明见 `local-build-deploy-sop.md` 第 8.2 节。
 
 ## 关于误报与 SmartScreen
 

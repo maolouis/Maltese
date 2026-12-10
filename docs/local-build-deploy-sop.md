@@ -16,9 +16,11 @@
 | pnpm | `E:\node.js\pnpm.cmd`（12.16.1） | 11-20 依赖事故后恢复的 shim，默认 PATH 里没有 |
 | cargo | 1.99.x | `cargo check` / 构建用 |
 | 签名材料 | `%USERPROFILE%\.tauri\maltese\updater.key` / `.key.pub` / `password.txt` | `password.txt` 是**64 位十六进制明文口令**，不是 DPAPI 密文 |
+| 构建缓存 | `E:\temp\maltese-*-target` / `E:\temp\maltese-*-tmp` | **不要用 `F:\temp`**：F 盘空间不足（2026-12 起） |
 
 > ⚠️ `password.txt` 用 `ConvertTo-SecureString` 去解必然报 `cryptographic operation` 错误——它本来就不是 DPAPI blob。
 > 直接把它当字符串当口令用即可（`Get-Content ... -Raw` 后 `.Trim()`）。
+> 只有 `*.dpapi` 文件才是 `ConvertTo-SecureString` 密文。
 
 ---
 
@@ -62,56 +64,101 @@ node node_modules\vite\bin\vite.js build        # 等价 pnpm build 的后半段
 
 ## 3. 打包（NSIS 安装包 + 签名）
 
-### 3.1 覆盖层配置
+### 3.1 覆盖层配置（强制）
 
-`src-tauri\tauri.release.conf.json`（**被 .gitignore 忽略，属于本机私有文件**，需存在且内容如下）：
+发布/带签名的构建**必须**先用脚本生成覆盖层，不要手写、也不要跳过：
+
+```powershell
+node scripts\prepare-release-config.mjs            # 写 src-tauri\tauri.release.conf.json
+node scripts\prepare-release-config.mjs --check    # 校验：公钥 + createUpdaterArtifacts，且无危险开关
+```
+
+- 公钥来源优先级：`TAURI_UPDATER_PUBKEY` → `%USERPROFILE%\.tauri\maltese\release.json` →
+  默认密钥目录（`updater.key.pub` + `updater.key` + `password.txt`）。找不到就**直接失败**，
+  不会写出空公钥的覆盖层（2.0.8–2.0.10 就是这么断链的）。
+- 显式传入的公钥若与本机 `updater.key.pub` 不一致，脚本拒绝写覆盖层：公钥与签名私钥必须同一条链。
+- 覆盖层内容（`src-tauri\tauri.release.conf.json`，**被 .gitignore 忽略**）：
 
 ```json
 {
-  "plugins": {
-    "updater": {
-      "pubkey": "<updater.key.pub 的整段 base64>"
-    }
-  },
-  "bundle": { "createUpdaterArtifacts": true },
-  "build": { "beforeBuildCommand": "", "frontendDist": "../dist" }
+  "plugins": { "updater": { "pubkey": "<updater.key.pub 的整段 base64>" } },
+  "bundle": { "createUpdaterArtifacts": true }
 }
 ```
 
 - `pubkey` 必须与 `~\.tauri\maltese\updater.key.pub` 完全一致；换过密钥对会让老客户端拒绝更新。
-- 文件不存在时可用 `node scripts\prepare-release-config.mjs` 生成（读 `TAURI_UPDATER_PUBKEY`）。
+- 端点默认继承 `tauri.conf.json` 的三个 HTTPS 地址。**生产构建严禁 `dangerousInsecureTransportProtocol`**；
+  只有本地 HTTP mock 测试才允许 `--allow-insecure-transport`（`--check` 会拦下带该开关的覆盖层）。
 
 ### 3.2 构建命令
 
 ```powershell
 cd E:\Maltese
-$env:TEMP='E:\Maltese\.tmp-build'; $env:TMP=$env:TEMP
-$env:TAURI_SIGNING_PRIVATE_KEY=(Get-Content "$env:USERPROFILE\.tauri\maltese\updater.key" -Raw)
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD=(Get-Content "$env:USERPROFILE\.tauri\maltese\password.txt" -Raw).Trim()
-node node_modules\@tauri-apps\cli\tauri.js build --config src-tauri/tauri.release.conf.json --bundles nsis
+$env:TEMP='E:\temp\maltese-xxx-tmp'; $env:TMP=$env:TEMP
+$env:CARGO_TARGET_DIR='E:\temp\maltese-xxx-target'      # 构建缓存出仓库、别用 F 盘
+$env:PATH="E:\node.js;$env:PATH"                        # beforeBuildCommand 会调 pnpm build
+node scripts\prepare-release-config.mjs
+node node_modules\@tauri-apps\cli\tauri.js build --ci --config src-tauri\tauri.release.conf.json --bundles nsis
 ```
 
 要点：
-- 私钥必须走 `TAURI_SIGNING_PRIVATE_KEY`（内容），**只设 `TAURI_SIGNING_PRIVATE_KEY_PATH` 不生效**，会报 `A public key has been found, but no private key`。
-- 产物：
-  - `src-tauri\target\release\maltese-assistant.exe`（32 MB 左右）
-  - `src-tauri\target\release\bundle\nsis\Maltese_2.0.6_x64-setup.exe`（约 51 MiB）
-  - 同目录 `Maltese_2.0.6_x64-setup.exe.sig`
+- **必须带 `--config src-tauri\tauri.release.conf.json`**；漏掉它就等于空公钥 + 不签名，等于 2.0.8–2.0.10 的回归。
+- 私钥走 `TAURI_SIGNING_PRIVATE_KEY`（**文件内容**，不是路径）与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+  `pnpm release` / `prepare-release-config.mjs` 会自动从本机密钥目录读出内容并只放在进程内存里，不要手打、不要回显。
+- 产物（`CARGO_TARGET_DIR` 生效时在 `<CARGO_TARGET_DIR>\release\...`）：
+  - `release\maltese-assistant.exe`（约 32 MB）
+  - `bundle\nsis\Maltese_<ver>_x64-setup.exe`（约 51 MiB）
+  - 同目录 `Maltese_<ver>_x64-setup.exe.sig`
 - 重新打包**不是比特级可复现**（NSIS 内嵌时间戳），同一份源码两次构建 SHA-256 会不同；比对版本请以「源码 + 版本号」为准。
+
+### 3.3 签名门禁（强制）
+
+```powershell
+node scripts\verify-updater-signature.mjs                                # 安装包 + exe 内嵌公钥
+node scripts\verify-updater-signature.mjs --require-manifest              # 再校验 latest.json
+```
+
+它用 Node 内置 `crypto`（Ed25519 + BLAKE2b-512 预哈希）做 minisign 验签，检查：
+公钥 fingerprint 与注释头、exe 里含真实公钥特征串、`.sig` 对安装包验签为 true 且单字节篡改后为 false、
+`latest.json` 两个平台签名与 `.sig` 逐字符一致、URL 为 HTTPS 且文件名匹配。任一不符退出码 1，
+**构建流程必须中止**，不要继续上传。`pnpm release` 已把这一步串在构建后与出清单后。
 
 ---
 
-## 4. 组装本地发布目录（可选，纯本地留档）
+## 4. 组装本地发布目录
+
+### 4.1 一键（推荐）
+
+```powershell
+cd E:\Maltese
+$env:PATH="E:\node.js;$env:PATH"
+$env:TEMP='E:\temp\maltese-xxx-tmp'; $env:TMP=$env:TEMP
+$env:CARGO_TARGET_DIR='E:\temp\maltese-xxx-target'
+node scripts\release.mjs --dry-run --output-dir E:\temp\maltese-xxx-dist-check
+```
+
+`--dry-run` 会完整跑：版本一致性 → 覆盖层生成与校验 → 带 `--config` 的签名构建 → 签名门禁 →
+`latest.json`（并校验）→ 便携 exe / 便携 zip（从 `assets\pets` 打包资源）/ 插件 zip →
+`SHA256SUMS-v<ver>.txt` → Defender 扫描 → 再跑一次带清单的门禁。**只有上传被跳过**，
+所以本地就能验完整链路。`--output-dir` 把整组资产复制到指定目录，产物不落在仓库里。
+
+上传资产固定为：`Maltese-<ver>-x64-setup.exe` + `.sig`、`latest.json`、
+`maltese-assistant-v<ver>-win64.zip`、`Maltese-assistant.exe`、插件 zip、
+`SHA256SUMS-v<ver>.txt`。
+
+### 4.2 手工兜底
 
 ```powershell
 cd E:\Maltese
 $ver='2.0.6'; $out="release\v$ver"; New-Item -ItemType Directory -Force $out | Out-Null
-$nsis='src-tauri\target\release\bundle\nsis'
+$nsis="$env:CARGO_TARGET_DIR\release\bundle\nsis"   # 未设 CARGO_TARGET_DIR 时是 src-tauri\target\release\bundle\nsis
 Copy-Item "$nsis\Maltese-$ver-x64-setup.exe","$nsis\Maltese-$ver-x64-setup.exe.sig" -Destination $out -Force
-Copy-Item 'src-tauri\target\release\maltese-assistant.exe' -Destination "$out\Maltese-assistant.exe" -Force
+Copy-Item "$env:CARGO_TARGET_DIR\release\maltese-assistant.exe" -Destination "$out\Maltese-assistant.exe" -Force
 node scripts\make-latest-json.mjs --notes-file docs\releases\v2.0.6.md
 Copy-Item "$nsis\latest.json" -Destination $out -Force
 ```
+
+`make-latest-json.mjs` 自己也会验签与校验清单，失败不会留下 `latest.json`。
 
 便携 zip（`maltese-assistant-v2.0.6-win64.zip`）：
 
@@ -184,7 +231,8 @@ Remove-Item 'E:\Maltese2\data\instance.lock' -Force -ErrorAction SilentlyContinu
 
 ```powershell
 # 只清本次构建的 target/cache，保留 worktree、release 产物与依赖
-$dirs = @('F:\temp\maltese-xxx-target','F:\temp\maltese-xxx-cache')
+# 2026-12 起一律放 E:\temp：F 盘空间不足，禁止再用 F:\temp
+$dirs = @('E:\temp\maltese-xxx-target','E:\temp\maltese-xxx-tmp')
 foreach ($p in $dirs) {
   if (Test-Path -LiteralPath $p) {
     $m = Get-ChildItem $p -Recurse -Force -ErrorAction SilentlyContinue |
@@ -231,7 +279,48 @@ Copy-Item 'E:\Maltese2\maltese-assistant.exe.bak-<时间戳>' 'E:\Maltese2\malte
 
 ---
 
-## 8. 发版（默认不做，仅列流程）
+## 8. 密钥离线备份与 2.0.11 手动桥接（发布前必读）
+
+### 8.1 密钥离线加密备份
+
+现役密钥只有一份，位于 `%USERPROFILE%\.tauri\maltese\`：`updater.key`（私钥）、
+`updater.key.pub`（公钥）、`password.txt`（64 位 hex 明文口令）。私钥丢失等于所有 OTA 永久断链，
+只能换钥 + 全体手动升级，所以**每次换机 / 换 Windows 用户 / 重装系统前都要做一次离线加密备份**。
+
+要求（任何一步都不得把密钥或口令原文贴到聊天、文档、日志或 Git）：
+
+1. 只在发布机上操作，复制进加密容器（BitLocker 分区 / 7z AES-256 / 密码管理器附件）；
+   容器口令与 `password.txt` **分开保管**（不同介质或不同人）。
+2. 备份前后只核对元数据，不读内容：
+
+   ```powershell
+   $k = "$env:USERPROFILE\.tauri\maltese"
+   Get-ChildItem $k | Select-Object Name, Length
+   (Get-Content "$k\updater.key.pub" -Raw).Trim().Length   # 只取长度，不回显内容
+   ```
+
+   期望：`updater.key` 348 B、`updater.key.pub` 152 B、`password.txt` 64 B。
+3. 备份后记录**容器文件的 SHA-256**（哈希不是密钥），写进发布记录，便于确认备份没有被换过。
+4. 恢复演练：在隔离机器上用备份的私钥 + 口令签一个任意小文件，用 `.pub` 验签为 true 即备份可用；
+   演练产物立即删除。
+5. 禁止把备份放进仓库、`release/`、OneDrive 同步目录或任何会被 Git 索引的位置。
+
+### 8.2 2.0.11 手动桥接
+
+2.0.8–2.0.10 客户端构建时 `plugins.updater.pubkey` 是空串，`updater_configured()` 为 false，
+启动后根本不发起更新检查，**应用内自动升级在已发客户端上不可能成立**，也无法远程补公钥。
+2.0.11 是恢复点：它带正确公钥与 `.sig` / `latest.json`，发布后：
+
+- 2.0.8–2.0.10 用户：手动跑一次 `scripts\install-latest.ps1`（或从 Release 页装一次安装包 / 解压便携 zip 覆盖），完成桥接；
+- 2.0.11 及以后：应用内自动更新恢复；
+- ≤2.0.7 用户：本来就有公钥，`latest.json` 上线后可直接 OTA 到 2.0.11。
+
+对外说明只写「本次恢复应用内自动更新，2.0.8–2.0.10 需手动升级一次」；2.0.11 的功能描述保持
+「关系插件内测」，不展开其它改动。
+
+---
+
+## 9. 发版（默认不做，仅列流程）
 
 > 2.1.0 起：**先做第 0 步**，在 `Maltese总群` 同步版本、目标提交、改动范围、产物与校验结论、回滚方式；
 > 群里没有这条同步，不 push、不打 tag、不发 Release。
@@ -240,12 +329,14 @@ Copy-Item 'E:\Maltese2\maltese-assistant.exe.bak-<时间戳>' 'E:\Maltese2\malte
 1. 版本号五处 + `README` 徽章 + `docs\releases\vX.Y.Z.md`。
 2. 只 `git add` 这些文件（`docs\{architecture,plugins*,video-plugin-usage}.md`、`scripts\{build-pet-manifest,verify-architecture,verify-parity}.mjs` 是长期残留，等 owner 决定，不顺手提交）。
 3. `git tag -a vX.Y.Z -m "Maltese X.Y.Z"`，push 分支 + `HEAD:main` + tag。
-4. GitHub Release：本机没有 `gh`，用 REST API（token 可从 Windows 凭据管理器 `git:https://github.com` 读取），上传 10 个资产：setup exe / sig / latest.json / 便携 zip / 便携 exe / 4 个插件 zip / `SHA256SUMS-vX.Y.Z.txt`。
-5. `make_latest: true`，校验 `/releases/latest` 返回新版本。
+4. GitHub Release：`pnpm release` 已串好「构建 → 签名 → 校验 → 出 `latest.json` → 上传 → 逐件核对 digest → 转正」，
+   资产为 setup exe / `.sig` / `latest.json` / 便携 zip / 便携 exe / 插件 zip / `SHA256SUMS-vX.Y.Z.txt`；
+   需要手工补传时先建 draft，核对 `size` / `digest` 与本地一致再公开。
+5. `make_latest: true`，校验 `/releases/latest` 返回新版本，并 `HEAD .../releases/latest/download/latest.json` 为 200。
 
 ---
 
-## 9. 常见坑速查
+## 10. 常见坑速查
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
@@ -253,7 +344,10 @@ Copy-Item 'E:\Maltese2\maltese-assistant.exe.bak-<时间戳>' 'E:\Maltese2\malte
 | `node -v` 是 v22 | 沙箱 node | 显式 `E:\node.js\node.exe` |
 | `A public key ... no private key` | 只设了 `_KEY_PATH` | 改设 `_KEY`（内容） |
 | `incorrect updater private key password` | 把 `password.txt` 当 DPAPI | 它是 64 位 hex 明文口令 |
-| 便携 zip 里没有表情包 | `target\release\resources` 是空壳 | 从 `assets\pets` 复制 |
+| 构建后没有 `.sig` | 漏了 `--config src-tauri\tauri.release.conf.json`，或没设签名环境 | 走 `prepare-release-config.mjs` + 签名环境重来，**不要**继续出清单 |
+| `verify-updater-signature` 报 exe 不含公钥 | 覆盖层没生效（空 `pubkey` 编进二进制） | 重新生成覆盖层再构建；这是 2.0.8–2.0.10 的断链原因 |
+| `latest.json` 404 | 该版本没上传 `latest.json` | 本次发版必须把 `latest.json` 挂到 latest Release |
+| 便携 zip 里没有表情包 | `target\release\resources` 是空壳 | 从 `assets\pets` 复制（`release.mjs` 已自动处理） |
 | 双击后无窗口、进程不响应 | 残留 WebView2 子进程锁 EBWebView | 杀 `com.maolouis.maltese` 的 msedgewebview2 |
 | `Get-Content instance.lock` 被锁 | 正常现象，说明有实例在跑 | 先停进程 |
 | 未签名告警 | 无代码签名证书 | 只能接受，Defender 扫描必须过 |

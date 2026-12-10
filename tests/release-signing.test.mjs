@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadSigningEnvironment } from "../scripts/release-signing.mjs";
+import { loadSigningEnvironment, resolveLocalSigning, resolveUpdaterPublicKey } from "../scripts/release-signing.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "focusd-signing-test-"));
@@ -32,7 +32,7 @@ test("an explicitly selected key never mixes with a different local key pair", (
   assert.deepEqual(loadSigningEnvironment(env, { configPath, decryptPassword: () => { throw new Error("must not decrypt"); } }), env);
 });
 
-test("local signing loads the public key and private-key path without exposing key content", () => {
+test("local signing loads the public key and private-key content without exposing it", () => {
   const { config, configPath } = fixture();
   const env = { OTHER_SETTING: "retained" };
   const result = loadSigningEnvironment(env, {
@@ -43,7 +43,8 @@ test("local signing loads the public key and private-key path without exposing k
     },
   });
   assert.equal(result.TAURI_UPDATER_PUBKEY, "fixture public key");
-  assert.equal(result.TAURI_SIGNING_PRIVATE_KEY, config.privateKeyPath);
+  // Tauri only reads the key content; a bare path silently yields an unsigned build.
+  assert.equal(result.TAURI_SIGNING_PRIVATE_KEY, "encrypted fixture key");
   assert.equal(result.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, "unlocked fixture password");
   assert.equal(result.OTHER_SETTING, "retained");
   assert.deepEqual(env, { OTHER_SETTING: "retained" });
@@ -79,6 +80,48 @@ test("Windows password decryption errors stop the release", () => {
   }), /fixture DPAPI failure/);
 });
 
-test("a missing local configuration leaves the normal environment-variable checks in charge", () => {
-  assert.deepEqual(loadSigningEnvironment({}, { configPath: "not-present.json" }), {});
+test("a missing local configuration fails closed instead of shipping an empty pubkey", () => {
+  const root = mkdtempSync(join(tmpdir(), "focusd-signing-empty-"));
+  assert.throws(
+    () => loadSigningEnvironment({}, { homeDir: root }),
+    /No local updater signing credentials found[\s\S]*updater\.key\.pub/,
+  );
+  assert.throws(() => resolveLocalSigning({}, { homeDir: root }), /No local updater signing credentials found/);
+});
+
+test("the default %USERPROFILE%\\.tauri\\maltese layout resolves without environment variables", () => {
+  const home = mkdtempSync(join(tmpdir(), "focusd-signing-home-"));
+  const keyDir = join(home, ".tauri", "maltese");
+  mkdirSync(keyDir, { recursive: true });
+  writeFileSync(join(keyDir, "updater.key.pub"), "  base64-public-key\n");
+  writeFileSync(join(keyDir, "updater.key"), "base64-private-key\n");
+  writeFileSync(join(keyDir, "password.txt"), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+
+  const resolved = resolveLocalSigning({}, { homeDir: home });
+  assert.equal(resolved.source, keyDir);
+  assert.equal(resolveUpdaterPublicKey({}, { homeDir: home }), "base64-public-key");
+
+  const env = loadSigningEnvironment({}, { homeDir: home });
+  assert.equal(env.TAURI_UPDATER_PUBKEY, "base64-public-key");
+  assert.equal(env.TAURI_SIGNING_PRIVATE_KEY, "base64-private-key");
+  // password.txt is a plain-text password, not a DPAPI blob.
+  assert.equal(env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+});
+
+test("an explicitly configured key directory wins over the default home layout", () => {
+  const root = mkdtempSync(join(tmpdir(), "focusd-signing-keydir-"));
+  writeFileSync(join(root, "updater.key.pub"), "explicit-public-key\n");
+  writeFileSync(join(root, "updater.key"), "explicit-private-key\n");
+  const env = loadSigningEnvironment({}, { keyDir: root });
+  assert.equal(env.TAURI_UPDATER_PUBKEY, "explicit-public-key");
+  assert.equal(env.TAURI_SIGNING_PRIVATE_KEY, "explicit-private-key");
+  // No password file: an unencrypted key still gets an explicit empty password.
+  assert.equal(env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD, "");
+});
+
+test("MALTESE_SIGNING_KEY_DIR redirects the search without touching the home layout", () => {
+  const root = mkdtempSync(join(tmpdir(), "focusd-signing-envdir-"));
+  writeFileSync(join(root, "updater.key.pub"), "env-public-key\n");
+  writeFileSync(join(root, "updater.key"), "env-private-key\n");
+  assert.equal(resolveLocalSigning({ MALTESE_SIGNING_KEY_DIR: root }).source, root);
 });
