@@ -103,9 +103,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 ## 正在研发
 
-- **T-46 Agent 权限设置（2.1.0）**：小狗接入的 CLI 可调工具权限，最高开放至该 CLI 的全部权限；默认值、分级与风险提示见 [docs/TODO.md](docs/TODO.md)。
-
-完整清单、状态与影响统一维护在 [docs/TODO.md](docs/TODO.md)，首页不再逐条罗列。
+- **2.0.11（立即排期）**：更新公钥与更新清单、主动聊天记录开关、Agent 权限设置；关系插件仍在内测。其他功能不展开，详见 [docs/TODO.md](docs/TODO.md)。
 
 ## 桌宠形象预览
 
