@@ -37,7 +37,9 @@ $sumsCandidates = $script:ReleaseSumsCandidates
 
 function Download([string]$url, [string]$path) {
   Assert-ReleaseUrl $url "下载地址" | Out-Null
-  Write-Host ("下载 {0} …" -f (Split-Path -LiteralPath $path -Leaf))
+  # PowerShell 5.1 的 Split-Path 把 -LiteralPath 与 -Leaf 放在互斥参数集里
+  # （Parameter set cannot be resolved），所以文件名一律走 .NET。
+  Write-Host ("下载 {0} …" -f ([System.IO.Path]::GetFileName($path)))
   Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
   Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
 }
@@ -120,7 +122,7 @@ function Get-Checksum([string]$name) {
 function Test-Checksum([string]$path, [string]$name) {
   $expected = Get-Checksum $name
   $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-  if (-not (Assert-ChecksumAvailable -Expected $expected -Name $name -AllowUnverified:$AllowUnverified)) {
+  if (-not (Assert-ChecksumAvailable -Expected $expected -Name $name -Version $version -AllowUnverified:$AllowUnverified)) {
     Write-Host ("没有可用校验和，按 -AllowUnverified 跳过比对（实际 {0}）。" -f $actual) -ForegroundColor Yellow
     return $false
   }

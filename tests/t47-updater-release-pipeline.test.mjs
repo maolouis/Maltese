@@ -413,11 +413,82 @@ test("install-latest 的 URL/版本/校验和校验真实跑 PowerShell 通过",
   assert.match(cases.sumStar, /^b{64}$/, "`*` 前缀的二进制校验和行必须能解析");
   assert.equal(cases.sumMissing, "");
   assert.equal(cases.rejectMissingChecksum, true, "缺失校验和必须 fail-closed");
+  assert.match(cases.missingChecksumMessage, /SHA256SUMS-v2\.0\.10\.txt 与 SHA256SUMS\.txt/, "报错必须给出真实校验和文件名");
+  assert.doesNotMatch(cases.missingChecksumMessage, /\{0\}/, "模板占位符不能漏进用户可见文案");
   assert.equal(cases.allowUnverifiedReturnsFalse, true);
   assert.equal(cases.presentChecksumReturnsTrue, true);
   assert.equal(cases.rejectMismatch, true);
   assert.equal(cases.matchOk, true);
   assert.match(cases.bomHash, /^c{64}$/, "带 BOM 的 SHA256SUMS 必须能正确读出首行");
+});
+
+const installScript = join(repo, "scripts", "install-latest.ps1");
+const installScriptHarness = join(repo, "tests", "fixtures", "install-latest-script-harness.ps1");
+
+// 真正执行 install-latest.ps1：只把三个网络/外壳命令换成桩，其余校验逻辑全跑真实脚本。
+function runInstallScriptCase(t, name) {
+  const root = tempDir(t, `t47-install-${name}-`);
+  const outJson = join(root, "result.json");
+  const result = run(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      installScriptHarness,
+      "-ScriptPath",
+      installScript,
+      "-FixtureDir",
+      join(root, "fixture"),
+      "-Case",
+      name,
+      "-WorkDir",
+      join(root, "work"),
+      "-OutJson",
+      outJson,
+    ],
+    { timeout: 180000 },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(outJson), `harness 没有写结果文件；stderr=${result.stderr}`);
+  return { report: JSON.parse(readFileSync(outJson, "utf8")), root };
+}
+
+test("install-latest.ps1 真实执行 -CheckOnly：下载、校验和回退与 fail-closed", { skip: process.platform !== "win32" && "Windows PowerShell 5.1 只在 Windows 上可跑" }, (t) => {
+  // 1) 正常路径：连 Download 都走真实代码（PowerShell 5.1 下 Split-Path -LiteralPath -Leaf
+  //    会报 Parameter set cannot be resolved，这条用例就是它的回归门禁）。
+  const ok = runInstallScriptCase(t, "ok");
+  assert.equal(ok.report.Ok, true, ok.report.Message);
+  assert.match(ok.report.Output, /下载 Maltese-2\.0\.11-x64-setup\.exe/);
+  assert.match(ok.report.Output, /哈希校验通过/);
+  assert.match(ok.report.Output, /已下载并校验/);
+  const downloaded = join(ok.root, "work", "maltese-install", "Maltese-2.0.11-x64-setup.exe");
+  assert.ok(existsSync(downloaded), "Download 必须真的把安装包落到 %TEMP%\\maltese-install");
+  assert.ok(readFileSync(downloaded).length > 0);
+
+  // 2) 首个候选 404 时必须继续尝试 SHA256SUMS.txt（含 `*` 二进制前缀条目）。
+  const fallback = runInstallScriptCase(t, "bare-only");
+  assert.equal(fallback.report.Ok, true, fallback.report.Message);
+  assert.match(fallback.report.Output, /哈希校验通过/);
+
+  // 3) 两份校验和都没有目标条目：fail-closed，且报错用真实文件名而不是 {0} 模板。
+  const missing = runInstallScriptCase(t, "missing-entry");
+  assert.equal(missing.report.Threw, true);
+  assert.match(missing.report.Message, /SHA256SUMS-v2\.0\.11\.txt 与 SHA256SUMS\.txt/);
+  assert.doesNotMatch(missing.report.Message, /\{0\}/);
+
+  // 4) 哈希对不上直接失败，不能"下载完就装"。
+  const tampered = runInstallScriptCase(t, "tampered");
+  assert.equal(tampered.report.Threw, true);
+  assert.match(tampered.report.Message, /哈希不匹配/);
+
+  // 5) 只有显式 -AllowUnverified 才允许跳过，且输出必须明说未校验。
+  const skipped = runInstallScriptCase(t, "allow-unverified");
+  assert.equal(skipped.report.Ok, true, skipped.report.Message);
+  assert.match(skipped.report.Output, /已下载但未校验（-AllowUnverified）/);
+  assert.doesNotMatch(skipped.report.Output, /已下载并校验/);
 });
 
 function readInstallerPattern() {

@@ -3,6 +3,9 @@
 param([Parameter(Mandatory)][string]$LibPath)
 
 $ErrorActionPreference = "Continue"
+# 结果里带中文报错文案；Windows PowerShell 5.1 默认按 OEM 代码页写管道，
+# Node 按 UTF-8 读会变乱码，所以这里显式把控制台输出编码定为 UTF-8。
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 . $LibPath
 
 function Test-Throws {
@@ -53,6 +56,10 @@ $results.sumPlain = Select-Checksum -Lines $sums -Name "Maltese-2.0.10-x64-setup
 $results.sumStar = Select-Checksum -Lines $sums -Name "maltese-assistant-v2.0.10-win64.zip"
 $results.sumMissing = [string](Select-Checksum -Lines $sums -Name "missing.zip")
 $results.rejectMissingChecksum = Test-Throws { Assert-ChecksumAvailable -Expected $null -Name "missing.zip" }
+$results.missingChecksumMessage = try {
+  Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -Version "v2.0.10"
+  ""
+} catch { $_.Exception.Message }
 $results.allowUnverifiedReturnsFalse = (Assert-ChecksumAvailable -Expected $null -Name "missing.zip" -AllowUnverified) -eq $false
 $results.presentChecksumReturnsTrue = (Assert-ChecksumAvailable -Expected ("a" * 64) -Name "x.zip") -eq $true
 $results.rejectMismatch = Test-Throws { Assert-ChecksumMatches -Expected ("a" * 64) -Actual ("b" * 64) -Name "x.zip" }

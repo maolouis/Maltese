@@ -95,11 +95,14 @@ function Assert-ChecksumAvailable {
   param(
     [AllowNull()][string]$Expected,
     [Parameter(Mandatory)][string]$Name,
+    [string]$Version = "",
     [switch]$AllowUnverified
   )
   if ($Expected) { return $true }
   if ($AllowUnverified) { return $false }
-  throw "找不到 $Name 的 SHA-256（已尝试 $($script:ReleaseSumsCandidates -join ' 与 ')）。拒绝在未校验的情况下继续；确需跳过请显式加 -AllowUnverified。"
+  # 报错里要给出真实尝试过的文件名，不能把 "{0}" 模板原样抛给用户。
+  $tried = @($script:ReleaseSumsCandidates | ForEach-Object { if ($Version) { $_ -f $Version } else { $_ } })
+  throw "找不到 $Name 的 SHA-256（已尝试 $($tried -join ' 与 ')）。拒绝在未校验的情况下继续；确需跳过请显式加 -AllowUnverified。"
 }
 
 function Assert-ChecksumMatches {
