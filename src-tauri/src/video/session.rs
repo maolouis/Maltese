@@ -13,7 +13,7 @@ use super::CommentReport;
 use super::config::{apply_patch, validate_config, VideoCommentModelConfig, VideoConfig, VideoConfigPatch};
 use super::delivery::can_deliver;
 use super::digest::build_digest;
-use super::extract::{is_video_page, normalize_value, PageFacts, PageKind};
+use super::extract::{is_video_page, normalize_value, PageFacts, PageKind, RawFacts};
 use super::guard::Guard;
 use super::interest::score;
 use super::model::*;
@@ -42,6 +42,19 @@ pub const SAMPLE_BURST_LIMIT: usize = 30;
 pub const SAMPLE_BURST_KEEP: usize = 10;
 const MAX_CDP_FAILURES: u32 = 3;
 const MAX_RECONNECT_FAILURES: u32 = 3;
+
+fn classify_feed_probe(value: &serde_json::Value, adapter: &'static dyn PlatformAdapter, platform: Platform) -> Option<PageKind> {
+    let raw = serde_json::from_value::<RawFacts>(value.clone()).ok();
+    if raw.as_ref().is_some_and(|facts| facts.captcha_visible || facts.risk_banner) {
+        return Some(PageKind::RiskControl);
+    }
+    if raw.as_ref().is_some_and(|facts| facts.login_visible) {
+        return Some(PageKind::Login);
+    }
+    normalize_value(value, platform, 1.0)
+        .ok()
+        .map(|(facts, _)| adapter.classify_page(&facts))
+}
 
 /// 专用浏览器实例的现状（面板高级设置里展示，便于判断「会不会复用上次的浏览器」）。
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1181,6 +1194,7 @@ impl SessionEngine {
 
             let mut session = VideoSession::new(session_id.clone(), provider, started_at);
             session.account_id = account_id.clone();
+            session.channel_capability = state.channel.capability;
             self.store.save_session(&session);
             // N3：每次运行开始必须落日志（启动事件）。
             self.store.log(DiagnosticEntry {
@@ -1535,13 +1549,35 @@ impl SessionEngine {
 
     /// 从当前页面批量抓候选链接入队，写 `CANDIDATES n=… sample=…`。
     async fn fill_candidate_queue(
-        &self,
+        self: &Arc<Self>,
+        app: &AppHandle,
         cdp: &mut CdpSession,
         adapter: &'static dyn PlatformAdapter,
         platform: Platform,
         queue: &mut CandidateQueue,
         session_id: &str,
     ) -> usize {
+        // Feed/补货阶段先做一次只读页面状态探针，验证码/风控或登录墙立即停机。
+        if let Ok(value) = cdp.evaluate(adapter.extract_script(), EVALUATE_TIMEOUT).await {
+            let kind = classify_feed_probe(&value, adapter, platform);
+            match kind {
+                Some(PageKind::RiskControl) => {
+                    self.set_runtime_error("RISK_CONTROL", "检测到验证码、滑块或风控页面，已停止采集，请人工处理后重试");
+                    self.log_event(Some(session_id), Some(ChannelType::Cdp), "error", "RISK_CONTROL", "feed_probe=true action=stop reason=验证码或风控");
+                    self.finish(app, StopReason::RiskControl, false);
+                    self.stop.store(true, Ordering::SeqCst);
+                    return 0;
+                }
+                Some(PageKind::Login) => {
+                    self.set_runtime_error("LOGIN_REQUIRED", "检测到登录墙，请先在专用浏览器中人工登录");
+                    self.log_event(Some(session_id), Some(ChannelType::Cdp), "warn", "LOGIN_REQUIRED", "feed_probe=true action=stop reason=登录墙");
+                    self.finish(app, StopReason::LoginRequired, false);
+                    self.stop.store(true, Ordering::SeqCst);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
         let value = match cdp.evaluate(adapter.candidate_script(), EVALUATE_TIMEOUT).await {
             Ok(value) => value,
             Err(_) => {
@@ -1870,6 +1906,7 @@ impl SessionEngine {
                         let _ = session.navigate(adapter.feed_url()).await;
                         tokio::time::sleep(Duration::from_millis(1500)).await;
                         self.fill_candidate_queue(
+                            &app,
                             &mut session,
                             adapter,
                             platform,
@@ -1893,6 +1930,7 @@ impl SessionEngine {
             // 队列见底就补货；补不到就回热门/排行榜兜底。
             if queue.remaining() < REFILL_THRESHOLD {
                 self.fill_candidate_queue(
+                    &app,
                     &mut session,
                     adapter,
                     platform,
@@ -1914,6 +1952,7 @@ impl SessionEngine {
                                 let _ = session.evaluate(script, EVALUATE_TIMEOUT).await;
                                 tokio::time::sleep(Duration::from_millis(350)).await;
                                 self.fill_candidate_queue(
+                                    &app,
                                     &mut session,
                                     adapter,
                                     platform,
@@ -1933,6 +1972,7 @@ impl SessionEngine {
                         }
                         tokio::time::sleep(Duration::from_millis(1600)).await;
                         self.fill_candidate_queue(
+                            &app,
                             &mut session,
                             adapter,
                             platform,
@@ -1966,7 +2006,7 @@ impl SessionEngine {
                                 "NO_CANDIDATES",
                                 "连续 3 次抓不到候选视频链接（页面结构可能变了），本轮已停止。",
                             );
-                            self.finish(&app, StopReason::Crash, false);
+                            self.finish(&app, StopReason::NoCandidates, false);
                             break;
                         }
                         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3852,8 +3892,9 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         Ok(report)
     }
 
-    pub fn probe_channels(&self) -> Vec<ChannelState> {
-        ChannelManager::default_health()
+    pub fn probe_channels(&self, platform: Option<Platform>) -> Vec<ChannelState> {
+        let selected = platform.unwrap_or_else(|| lock_state(&self.state).platform);
+        ChannelManager::new_for_platform(selected).states().to_vec()
     }
 
     pub fn close_browser(&self) -> VideoResult<()> {
@@ -4104,6 +4145,23 @@ mod tests {
     use crate::video::extract::normalize_facts;
     use crate::video::extract::RawFacts;
     use crate::video::model::Platform;
+
+    #[test]
+    fn feed_probe_stops_on_risk_and_login_hints() {
+        let adapter = adapter_for(Platform::Douyin);
+        let risk = serde_json::json!({
+            "url": "https://www.douyin.com/jingxuan",
+            "title": "验证码中间页",
+            "captchaVisible": true
+        });
+        assert_eq!(classify_feed_probe(&risk, adapter, Platform::Douyin), Some(PageKind::RiskControl));
+        let login = serde_json::json!({
+            "url": "https://www.douyin.com/jingxuan",
+            "title": "登录",
+            "loginVisible": true
+        });
+        assert_eq!(classify_feed_probe(&login, adapter, Platform::Douyin), Some(PageKind::Login));
+    }
 
     #[test]
     fn transition_matrix_covers_all_pairs() {

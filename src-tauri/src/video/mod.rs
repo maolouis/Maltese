@@ -241,9 +241,10 @@ pub fn video_comment_selftest(app: AppHandle, text: Option<String>) -> Result<()
 }
 
 #[tauri::command]
-pub fn video_probe_channels(app: AppHandle) -> Vec<ChannelState> {
+pub fn video_probe_channels(app: AppHandle, platform: Option<String>) -> Vec<ChannelState> {
     let _guard = command_guard(&app, "video_probe_channels");
-    session::engine(&app).probe_channels()
+    let selected = platform.as_deref().and_then(|value| parse_provider(value).ok());
+    session::engine(&app).probe_channels(selected)
 }
 
 #[tauri::command]

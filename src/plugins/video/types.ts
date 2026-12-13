@@ -42,7 +42,8 @@ export type StopReason =
   | "takeoverTimeout"
   | "browserUnavailable"
   | "loginRequired"
-  | "parseFailed";
+  | "parseFailed"
+  | "noCandidates";
 
 export type Capability = "full" | "enhanced" | "basic";
 

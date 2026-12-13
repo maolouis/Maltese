@@ -527,7 +527,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
           <VideoChannelCard
             channel={video.channel}
             diagnostics={video.diagnostics}
-            onProbe={() => void video.probeChannels()}
+            onProbe={() => void video.probeChannels(provider)}
           />
 
           <div className="video-automation__danger-zone">

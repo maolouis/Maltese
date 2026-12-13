@@ -99,6 +99,8 @@ pub enum StopReason {
     LoginRequired,
     /// 页面能打开但解析不到内容（选择器失效 / 未加载完，QA U5）。
     ParseFailed,
+    /// 璇存槑琛ヨ揣澶氭涓嶅瓨鍦ㄥ€欓€夛紝灏忕粍姝ｅ父缁撴潫鑰屼笉鏄穿婧冦€?
+    NoCandidates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

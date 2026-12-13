@@ -280,4 +280,12 @@ mod tests {
         assert!(manager.active().failure_reason.is_none());
         assert_eq!(manager.failures, 0);
     }
+
+    #[test]
+    fn douyin_channel_matrix_only_allows_cdp_full() {
+        let manager = ChannelManager::new_for_platform(Platform::Douyin);
+        assert_eq!(manager.states()[0].channel_type, ChannelType::Cdp);
+        assert_eq!(manager.states()[0].capability, Capability::Full);
+        assert!(manager.states()[1..].iter().all(|state| state.capability == Capability::Basic));
+    }
 }

@@ -295,6 +295,9 @@ fn absolute_url(raw: &str, platform: Platform) -> Option<String> {
     if without_fragment.starts_with("http://") || without_fragment.starts_with("https://") {
         return Some(without_fragment.to_string());
     }
+    if without_fragment.starts_with("//") {
+        return Some(format!("https:{without_fragment}"));
+    }
     if !without_fragment.starts_with('/') {
         return None;
     }
@@ -600,6 +603,15 @@ mod tests {
             Some("https://www.douyin.com/note/730123456789")
         );
         assert_eq!(canonical_video_url("bad id", Platform::Bilibili), None);
+    }
+
+    #[test]
+    fn protocol_relative_urls_keep_their_host() {
+        let payload = serde_json::json!({
+            "hrefs": ["//www.bilibili.com/video/BV1hXWP6dEVL"]
+        });
+        let candidates = parse_candidates(&payload, Platform::Bilibili);
+        assert_eq!(candidates[0].url, "https://www.bilibili.com/video/BV1hXWP6dEVL");
     }
 
     #[test]

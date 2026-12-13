@@ -63,7 +63,7 @@ export type VideoPluginState = {
   openAccountLogin: (account: AgentAccount) => Promise<void>;
   markAccountReady: (accountId: string) => Promise<void>;
   setActiveAccount: (accountId: string) => Promise<void>;
-  probeChannels: () => Promise<void>;
+  probeChannels: (platform?: Platform) => Promise<void>;
   loadSessions: () => Promise<void>;
   resetTaste: () => Promise<void>;
   takePending: () => Promise<void>;
@@ -90,7 +90,7 @@ export function useVideoPluginState(): VideoPluginState {
   const openAccountLogin = useCallback((account: AgentAccount) => openVideoAccountLogin(account), []);
   const markAccountReady = useCallback((accountId: string) => markVideoAccountReady(accountId).then(() => undefined), []);
   const setActiveAccount = useCallback((accountId: string) => setActiveVideoAccount(accountId).then(() => undefined), []);
-  const probeChannels = useCallback(() => probeVideoChannels(), []);
+  const probeChannels = useCallback((platform?: Platform) => probeVideoChannels(platform), []);
   const loadSessions = useCallback(() => loadVideoSessions(), []);
   const resetTaste = useCallback(() => resetVideoTaste(), []);
   const takePending = useCallback(() => takeVideoPending(), []);
