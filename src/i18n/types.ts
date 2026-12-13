@@ -969,6 +969,13 @@ export type Translations = {
       maxItems: string;
     };
 
+    /** T-48：主动聊天是否写入聊天框 / 小狗日记（两个开关各自独立）。 */
+    proactiveChat: {
+      recordToChat: string;
+      recordToDiary: string;
+      recordHint: string;
+    };
+
     colors: {
       title: string;
       taskText: string;

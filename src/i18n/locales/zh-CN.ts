@@ -897,6 +897,12 @@ const zhCN: Translations = {
       maxItems: "最大历史条数",
     },
 
+    proactiveChat: {
+      recordToChat: "记录到聊天框",
+      recordToDiary: "记录到小狗日记",
+      recordHint: "只影响记录位置，主动气泡照常显示。",
+    },
+
     colors: {
       title: "颜色设置",
       taskText: "任务/待办字样",
