@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.10-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -92,7 +92,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.10.md](docs/releases/v2.0.10.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.11.md](docs/releases/v2.0.11.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
@@ -103,7 +103,6 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 ## 正在研发
 
-- **2.0.11（立即排期）**：更新公钥与更新清单、主动聊天记录开关、Agent 权限设置；关系插件仍在内测。其他功能不展开，详见 [docs/TODO.md](docs/TODO.md)。
 - **2.0.12（已排期）**：刷视频插件的抖音功能补齐并可用，不再以实验特性交付；固定到桌面支持插件页，固定窗「快捷」页在固定尺寸下显示清晰；B 站链路不退化。详见 [docs/TODO.md](docs/TODO.md)。
 - **2.1.0（已排期）**：自定义插件标准——第三方插件按声明能力放行，不得影响应用本体，也不得借应用做超出能力范围的事；其余 2.1.0 项见 [docs/TODO.md](docs/TODO.md)。
 
