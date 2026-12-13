@@ -417,6 +417,95 @@ export type Translations = {
     };
   };
 
+  agentPermission: {
+    title: string;
+    hint: string;
+    tierStrict: string;
+    tierReadOnly: string;
+    tierReadWrite: string;
+    tierAll: string;
+    tierStrictHint: string;
+    tierReadOnlyHint: string;
+    tierReadWriteHint: string;
+    tierAllHint: string;
+    allLocked: string;
+    allLockedShort: string;
+    unsupported: string;
+    unsupportedHint: string;
+    workspace: string;
+    readRoots: string;
+    readRootsHint: string;
+    readRootsPlaceholder: string;
+    readRootsAdd: string;
+    readRootsRemove: string;
+    readRootsEmpty: string;
+    readRootsDuplicate: string;
+    updatedAt: string;
+    reason: string;
+    probe: string;
+    probing: string;
+    probeModes: (current: string, available: string) => string;
+    cliTabsLabel: string;
+    cliDoubao: string;
+    cliDsh: string;
+    cliLocal: string;
+    fixedStrict: string;
+    fixedStrictHint: string;
+    autoOnlyShort: string;
+    autoOnlyNotice: string;
+    auditUnwritableHint: string;
+    auditTitle: string;
+    auditHint: string;
+    auditRefresh: string;
+    auditVerify: string;
+    auditVerified: (files: number, records: number) => string;
+    auditBroken: string;
+    auditFiles: (files: number, records: number) => string;
+    auditSize: (size: string) => string;
+    auditWritable: string;
+    auditUnwritable: string;
+    auditHeadOk: string;
+    auditHeadBroken: string;
+    auditFilterTier: string;
+    auditFilterDecision: string;
+    auditFilterDate: string;
+    auditAll: string;
+    auditAllow: string;
+    auditDeny: string;
+    auditLateViolation: string;
+    auditTime: string;
+    auditTier: string;
+    auditTool: string;
+    auditDecision: string;
+    auditResult: string;
+    auditEmpty: string;
+    auditExport: string;
+    auditExported: (path: string) => string;
+    auditClear: string;
+    auditClearConfirm: string;
+    auditClearHint: string;
+    allConfirmTitle: string;
+    allRiskTitle: string;
+    allRisk1: string;
+    allRisk2: string;
+    allRisk3: string;
+    allRisk4: string;
+    allConfirmCheck: string;
+    allConfirmPhrase: (phrase: string) => string;
+    allConfirmPhrasePlaceholder: string;
+    allConfirmCountdown: (seconds: number) => string;
+    allConfirmTokenTtl: (minutes: number) => string;
+    allConfirmSubmit: string;
+    allConfirmCancel: string;
+    bannerTitle: string;
+    bannerStrict: string;
+    bannerReadOnly: string;
+    bannerReadWrite: string;
+    bannerAll: string;
+    bannerRestart: string;
+    bannerChange: string;
+  };
+
   notebook: {
     sectionLabel: string;
     backToToday: string;
@@ -878,6 +967,13 @@ export type Translations = {
       enabled: string;
       captureImages: string;
       maxItems: string;
+    };
+
+    /** T-48：主动聊天是否写入聊天框 / 小狗日记（两个开关各自独立）。 */
+    proactiveChat: {
+      recordToChat: string;
+      recordToDiary: string;
+      recordHint: string;
     };
 
     colors: {

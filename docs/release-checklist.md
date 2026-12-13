@@ -54,7 +54,10 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
     node scripts/verify-release-binary.mjs release\vX.Y.Z\Maltese-assistant.exe
     ```
 
-    必须 0 命中（`F:\Strata`、`C:\Users\<当前用户名>`、桌面快捷方式绝对路径）。
+    必须 0 阻塞命中（`F:\Strata`、`C:\Users\<当前用户名>`、桌面快捷方式绝对路径）。
+    唯一例外：`src-tauri/src/agent_tools.rs` 的 `redact_user_home()` 脱敏常量，只有 `C:\Users\`
+    完整落在编译后相邻片段 `<user>C:\Users\C:/Users/` 内才豁免（打印「豁免 1 处已知脱敏常量」）；
+    孤立 `C:\Users\`、真实用户路径与其它黑名单照旧拦截。
     命中说明构建没有走 `scripts/build-windows.mjs` 的 `--remap-path-prefix` 处理，
     **禁止发布**，用一键脚本重新构建后再扫。
 
@@ -68,9 +71,37 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
 
     群里没有这条同步，或同步后仍有未闭环的反对意见，**不得发版**。
 
-12. **构建缓存清理**（2026-12-04 主人指令）：本次构建/打包完成后清理 `F:\temp` 下的
-    `*-target`、`*-cache` 与仓库 `src-tauri/target/debug`，保留 `release/` 产物与 git worktree；
+12. **构建缓存清理**（2026-12-04 主人指令）：本次构建/打包完成后清理 `E:\temp` 下的
+    `*-target`、`*-tmp` 与仓库 `src-tauri/target/debug`，保留 `release/` 产物与 git worktree；
     清理日志落 `.tmp-build/clean-<timestamp>.log`，并在发版同步里附上清理前后剩余空间。
+    **不要用 `F:\temp`**（F 盘空间不足）。
+
+13. **updater 签名链路门禁**（T-47 / Item #137 新增）：构建后必须跑
+
+    ```powershell
+    node scripts/verify-updater-signature.mjs --require-manifest
+    ```
+
+    要求全部满足，任一不符**停止发版**：
+
+    - 公钥 fingerprint 为现役 `DC178057E83D11F9`，注释头与 key id 一致；
+    - 安装包 `.sig` 验签 true、单字节篡改后 false；
+    - `.sig` 第 3/4 行的 trusted comment 与 64 字节全局签名必须通过覆盖校验
+      （`minisign-verify` 会验它，篡改 comment 或 global signature 直接判失败）；
+    - 便携 exe 二进制里含真实公钥特征串（空公钥发版的 2.0.8–2.0.10 就是在这里被拦住）；
+    - `latest.json` 的 `windows-x86_64` 与 `windows-x86_64-nsis` 签名与 `.sig` 逐字符一致，
+      URL 为 HTTPS 且指向 `Maltese-<ver>-x64-setup.exe`；
+    - 构建必须带 `--config src-tauri/tauri.release.conf.json`，且该覆盖层没有
+      `dangerousInsecureTransportProtocol`。
+
+    另外确认 `https://github.com/maolouis/Maltese/releases/latest/download/latest.json` 发布后返回 200；
+    2.0.8–2.0.10 需手动桥接一次，对外说明见 `local-build-deploy-sop.md` 第 8.2 节。
+
+14. **插件发版范围**（Item #138）：`billiards` 与 `hello-world` 不跟随上线，
+    `release/v<ver>/plugins/` 里出现 `billiards.zip` 或 `hello-world.zip` 就是错，
+    上传清单里的插件 zip 应为 5 个（`douyin-open-cli` / `orca-monitor` / `relation` /
+    `relationship` / `video-automation`）。`pack-plugins.ps1` 默认排除这两个，
+    `release.mjs` 打包后还会再断言一次；源码保留在 `examples/plugins/`，不进资产。
 
 ## 关于误报与 SmartScreen
 

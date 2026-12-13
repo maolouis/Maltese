@@ -49,7 +49,10 @@
   - 同一个情境只主动说一次；两次之间至少有「最短间隔」（即上面那个分钟数）的冷却。
 
 - 到点且小狗处于**挂机（收起态）**时，读取前台程序、正在播放的音乐、系统闲置时长和当前时间，交给当前后端（本地模型 / DSH）生成一句不超过 30 字的中文关心。
-- 生成后弹出只显示正文的云朵聊天气泡，同时写入聊天记录 `focusd-island-pet-chat-messages`，下次打开聊天能看到这句话。情绪由现有 GIF 和互动场景表达，不再用「小狗想你了」类标题表达情绪。
+- 生成后弹出只显示正文的云朵聊天气泡。记录位置由两个独立开关控制；**开关关掉只影响记录，气泡仍照常显示**：
+  - 「记录到聊天框」默认开：写入 `focusd-island-pet-chat-messages`，下次打开聊天能看到这句话；
+  - 「记录到小狗日记」默认关：打开后把这句话写进 `focusd-island-diary-events`（kind=`pet`），日记时间线立即可见。
+  - 两个开关独立持久化在 `focusd-island-settings`，支持全开 / 仅聊天框 / 仅日记 / 全关，重启后准确恢复。情绪由现有 GIF 和互动场景表达，不再用「小狗想你了」类标题表达情绪。
 - 面板展开或正在聊天时本轮跳过，等回到挂机状态再说，避免打断。
 - 模型未配置、调用失败或返回空内容时，用按时间段准备的本地兜底台词，保证气泡照常出现。
 - 主动聊天提示词会按当前形象加入《亲爱的小狗》的故事语气。小白是安静细心、略害羞的白色马尔济斯，小鸡毛是活泼黏人、带一点贪吃和撒娇的金黄色小金毛；选择两只一起时保留一静一动的陪伴感。模型不可用时，兜底台词也按形象切换。
@@ -120,15 +123,25 @@
 - 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
 - 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`。设置页/聊天错误区现在提供完整引导：「安装豆包 CLI」只打开[官方 npm 包页](https://www.npmjs.com/package/@bytedance/doubao-cli)并支持复制固定安装命令，**不自动执行任何 npm/shell**；「登录豆包 CLI」调用 Rust `doubao_cli_login()`，在 Windows 新控制台（`CREATE_NEW_CONSOLE`）用 `cmd.exe /C ""<cli>" login"` 跑固定 `doubao login`（cmd 直接等待 CLI，退出码原样回传，5 秒内非 0 退出立即通知前端，不再空等 180 秒），前端每 2 秒串行轮询 `doubao_cli_probe(true)`、最长 180 秒，成功后无需重启即更新状态。状态显示版本/路径/登录态（实测 `doubao 2.38.4`，路径中的用户目录脱敏为 `C:\Users\<user>`），不展示 `auth status` 原文；聊天窗错误条会同步展示早退 code 与升级建议，并立即恢复登录按钮。
 - `doubao_cli_probe` 带两层 60 秒缓存（前端内存 + Rust `Mutex<TimedProbeCache>`）；`force=true` 绕过缓存并复用已缓存的 path/version，只重跑 `auth status`，把登录轮询从两命令降到一命令。成功后 `emit("maltese-doubao-cli-status")`，主聊天窗与独立设置窗共享同一份状态。发送前只拦截「明确未安装 / 明确未登录」，登录状态未知或探测失败一律允许尝试；错误区按 `CHAT_DOUBAO_MISSING/AUTH/EXIT/PROTOCOL/ERROR/TIMEOUT` 给「安装 / 登录 / 重新检查」动作，并始终保留「改用 DSH / 本地模型」入口。
-- 启动命令是 `doubao acp serve --permission-mode default`，然后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
+- 启动命令先不带 `--permission-mode` 做 ACP 模式发现：优先 `default`，受限账号才按档位条件回退 `auto`，永不使用 `bypass_permissions` / `-y`；随后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
 - 参数被拒时的错误文案必须含「当前值 + 可用值（列表或无声明说明）+ 下一步」，由 `src-tauri/src/doubao_acp.rs` 的 `model_error` / effort 提示和 `src/chatGuard.ts` 的 `doubaoArgumentMessage` 共同保证，不再用一句通用指引盖掉细节。
-- 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
+- 安全边界：ACP 下所有工具调用先经过四档门禁（严格默认拒绝、只读/读写按白名单、全部档仍受审计与自保护）；`session/request_permission` 只允许 `allow_once`，收到拒绝即 `session/cancel` 并按档位 0ms/200ms 强杀。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。四档配置、确认流程与审计字段见 [agent-permissions.md](agent-permissions.md)。
 - 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
 - 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
 - 小狗人设：聊天头部可选「跟随当前形象（默认）/ 小白 / 小鸡毛 / 双狗 / 纯助手（关闭人设）」。关闭时前端传 `assistant` 哨兵，豆包 CLI、DSH、本地模型三个后端统一切纯助手 system prompt，不再拼小狗后缀或贴纸指令；默认 follow 保持原角色。选择按发送这一刻读取，存 `localStorage` 的 `maltese-dog-persona`。
 - 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受，文案带当前值、可用值与下一步操作）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
 
 > 状态：T-16 的初版接入为 `8466733` + `65db433`；2.0.8 又合入 `15e70f1` / `79d73af`（五档强度、模型快捷区、小狗人设开关），以及 T-19-S1 `aecde73`、T-25 `49c7e16`。当前 `main` 已包含这些提交，发布走独立发版流程。
+
+## Agent 四档权限与审计日志（T-46，2026-12-10）
+
+- 设置页「Agent 权限」按接入 CLI 分键（`byCli.doubao` / `dsh` / `local`），策略文件是 `<data_root>\agent-permissions.json`；文件缺失、损坏、版本未知或字段缺失一律 fail-closed 回落到 `strict`，老用户升级不会静默获得工具权限。
+- 四档：严格（默认，拒绝全部工具）、只读（工作区 + 设置页添加的授权只读目录的 read/search/think）、读写（工作区内 read/search/think/edit）、全部（跟随 CLI 非 bypass 模式）。DSH / 本地模型没有工具协议，代码层只接受 `strict`，UI 置灰说明。
+- 「全部」在生产被 `ALL_TIER_ENABLED = false` 硬锁：设置页置灰，后端拒绝直接启用；交互链路（风险清单、勾选、输入「全部权限」、5 秒倒计时、60 秒一次性 token）仅在受控测试注入时走通。应用重启后必须重新确认，未确认前不会以全部档执行对话。
+- 门禁是拦截式而非 OS 沙箱：路径严格规范化（拒绝 `..` / UNC / 设备路径 / ADS / 环境变量 / 尾部点空格），工作区外仅显式授权的只读目录可读；`.ssh`、`.aws`、`.orca`、`%LOCALAPPDATA%\doubao_cli`、系统目录等永拒，任何档位都不得写/删 `agent-audit` 与 `agent-permissions.json`。
+- 审计落盘 `<data_root>\agent-audit\audit-YYYYMMDD[-N].jsonl`：append-only、8MB 分片、30 天/200MB 清理、SHA-256 哈希链 + `audit-head.json`。只记工具名/kind/脱敏参数摘要/占位路径/决策原因/结果/耗时，不记 prompt、回复正文、文件内容、`rawInput` 原文、token 或完整用户目录。
+- 审计不可写时，非严格档本轮强制退回严格并提示；任何档位都不能通过工具改写审计或策略文件。设置页可筛选、校验完整性、导出到 `agent-audit\exports` 并打开、二次确认清空。
+- G1：没有前置 `tool_call` 的迟到 `tool_call_update` 记 `late_violation` 并提示；G2：Agent 自行切换到超档位模式记 `mode_violation`，立即 `session/cancel` + 强杀；G3：用户可见的 `ToolCallInfo` 摘要只显示标题与「涉及 N 个路径」，不泄露完整用户目录。
 
 ## 形象与聊天提示词
 

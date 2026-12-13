@@ -142,7 +142,6 @@ import { useOrcaPluginBubbleSettings } from "./orcaPluginBubbleSettings";
 import {
   buildPrompt as buildProactivePrompt,
   cleanTitle as cleanActivityTitle,
-  describeProactivePlan,
   inQuietHours,
   isRepeated as isRepeatedProactiveLine,
   loadProactiveLevel,
@@ -150,13 +149,14 @@ import {
   pickAngle as pickProactiveAngle,
   proactivePlan,
   recordSpeakTime,
-  saveProactiveLevel,
   pickFallback as pickProactiveFallback,
   recentLines as recentProactiveLines,
   rememberLine as rememberProactiveLine,
   type ProactiveAngle,
   type ProactiveContext,
 } from "./proactiveChat";
+import { normalizeProactiveChatLogSettings, loadProactiveChatLogSettings, recordProactiveSpeech } from "./proactiveChatRecord";
+import { ProactiveChatSettings } from "./ProactiveChatSettings";
 import { loadVitalsSummary } from "./petContext";
 import { canSeekComfort, loadComfortState, recordComfort, saveComfortState, trackMoodRecovery } from "./petComfort";
 import { CustomSoundControl } from "./CustomSoundControl";
@@ -446,6 +446,10 @@ type IslandSettings = {
   /** 多屏：Bongo 所在屏（`follow` 跟随小狗 / `last` / `primary` / 指纹 key）。 */
   bongoScreen: string;
   proactiveChatMinutes: number;
+  /** T-48：主动说话是否写入聊天框历史，默认开。 */
+  proactiveLogToChat: boolean;
+  /** T-48：主动说话是否写入小狗日记，默认关。 */
+  proactiveLogToDiary: boolean;
   /** 主动聊天方式：定时（interval）或跟随状态变化（state）。 */
   proactiveChatMode: ProactiveChatMode;
   /** 主动程度 0–100：同时决定冷却、每小时上限、稳定时长与免打扰时段。 */
@@ -773,6 +777,8 @@ const DEFAULT_SETTINGS: IslandSettings = {
   islandScreen: "last",
   bongoScreen: "follow",
   proactiveChatMinutes: 30,
+  proactiveLogToChat: true,
+  proactiveLogToDiary: false,
   proactiveChatMode: "interval",
   proactiveLevel: 50,
   petFlipY: false,
@@ -929,9 +935,12 @@ function normalizeSettings(
   const marginY = settings?.marginY ?? settings?.margin ?? DEFAULT_SETTINGS.marginY;
   const hasPreviousDefaultMargin =
     settings?.topEdgeLayoutVersion !== 1 && (marginY === 31 || marginY === 12);
+  const proactiveChatLog = normalizeProactiveChatLogSettings(settings);
 
   return {
     topEdgeLayoutVersion: 1,
+    proactiveLogToChat: proactiveChatLog.recordToChat,
+    proactiveLogToDiary: proactiveChatLog.recordToDiary,
     fontFamily: settings?.fontFamily === "pixel" ? "pixel" : "system",
     // 云朵窗口主题：彻底停用灵动岛玻璃外观，避免残留亚克力模糊底。
     appearanceMode: "classic",
@@ -1431,6 +1440,8 @@ function loadDiaryEvents(): DiaryEvent[] {
         at: event.at!,
         kind: event.kind as DiaryEvent["kind"],
         text: event.text!.trim(),
+        // T-48：保留主动来源标记，重启后仍能在构造上下文时跳过。
+        source: event.source === "proactive" ? event.source : undefined,
       }))
       .slice(-500);
   } catch {
@@ -3063,72 +3074,11 @@ function LayoutEditor({
           checked={settings.proactiveBubbles}
           onChange={(proactiveBubbles) => onSettingsChange({ ...settings, proactiveBubbles })}
         />
-        <ToggleControl
-          label="让模型观察并主动找你聊天（本机模型 / DSH）"
-          checked={settings.proactiveChat}
-          onChange={(proactiveChat) => onSettingsChange({ ...settings, proactiveChat })}
+        <ProactiveChatSettings
+          settings={settings}
+          t={t}
+          onChange={(patch) => onSettingsChange({ ...settings, ...patch })}
         />
-        {settings.proactiveChat && (
-          <div className="appearance-mode-control">
-            <span>主动聊天自测</span>
-            <div className="appearance-mode-control__segments">
-              <button
-                type="button"
-                onClick={() => {
-                  // 手动触发一次：先收起面板，回到挂机态才能弹云朵气泡。
-                  window.dispatchEvent(new Event("maltese-collapse-panel"));
-                  window.setTimeout(() => {
-                    window.dispatchEvent(new Event("maltese-proactive-chat-now"));
-                  }, 600);
-                }}
-              >
-                立即试一句
-              </button>
-            </div>
-          </div>
-        )}
-        {settings.proactiveChat && (
-          <>
-            <div className="appearance-mode-control">
-              <span>主动聊天方式</span>
-              <div className="appearance-mode-control__segments" role="group" aria-label="主动聊天方式">
-                <button
-                  type="button"
-                  className={settings.proactiveChatMode === "interval" ? "appearance-mode-control--active" : ""}
-                  aria-pressed={settings.proactiveChatMode === "interval"}
-                  onClick={() => onSettingsChange({ ...settings, proactiveChatMode: "interval" })}
-                >
-                  定时
-                </button>
-                <button
-                  type="button"
-                  className={settings.proactiveChatMode === "state" ? "appearance-mode-control--active" : ""}
-                  aria-pressed={settings.proactiveChatMode === "state"}
-                  onClick={() => onSettingsChange({ ...settings, proactiveChatMode: "state" })}
-                >
-                  跟随状态
-                </button>
-              </div>
-            </div>
-            <SliderControl
-              label="主动程度"
-              value={settings.proactiveLevel}
-              min={0}
-              max={100}
-              step={5}
-              suffix="%"
-              onChange={(proactiveLevel) => {
-                saveProactiveLevel(proactiveLevel);
-                onSettingsChange({ ...settings, proactiveLevel });
-              }}
-            />
-            <p className="settings-hint">
-              {settings.proactiveLevel === 0
-                ? "0% —— 小狗不会主动开口，只在被叫到时说话。"
-                : `${settings.proactiveLevel}% —— ${describeProactivePlan(proactivePlan(settings.proactiveLevel))}`}
-            </p>
-          </>
-        )}
         <SliderControl
           label="多久没动静就趴下睡"
           value={settings.sleepAfterSeconds}
@@ -5639,10 +5589,11 @@ function IslandApp({
       try {
         const raw = window.localStorage.getItem("focusd-island-diary-events");
         if (!raw) return [];
-        const parsed = JSON.parse(raw) as Array<{ text?: string; at?: number }>;
+        const parsed = JSON.parse(raw) as Array<{ text?: string; at?: number; source?: string }>;
         if (!Array.isArray(parsed)) return [];
         return parsed
-          .filter((item) => typeof item.text === "string" && item.text.trim())
+          // 跳过主动聊天自己写的日记，避免把「刚说过的话」当成最近发生的事形成自反馈。
+          .filter((item) => typeof item.text === "string" && item.text.trim() && item.source !== "proactive")
           .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
           .slice(0, count)
           .map((item) => String(item.text).trim().slice(0, 24));
@@ -5657,22 +5608,6 @@ function IslandApp({
     if (lastProactiveChatAt.current === 0) {
       lastProactiveChatAt.current = Date.now();
     }
-    const appendChat = (text: string) => {
-      try {
-        const key = "focusd-island-pet-chat-messages";
-        const raw = window.localStorage.getItem(key);
-        const list = raw ? (JSON.parse(raw) as Array<Record<string, unknown>>) : [];
-        list.push({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          role: "assistant",
-          text,
-          at: Date.now(),
-        });
-        window.localStorage.setItem(key, JSON.stringify(list.slice(-200)));
-      } catch {
-        // 存储不可用时只弹气泡
-      }
-    };
 
     const tick = async (force = false) => {
       // 面板展开或正在聊天时先不插话，等回到挂机状态再处理。
@@ -5920,7 +5855,8 @@ function IslandApp({
       // 模型调用可能花几秒，弹之前再确认一次仍在挂机；没弹出去就不该占用额度。
       if (modeRef.current !== "collapsed") return;
       recordSpeakTime(Date.now());
-      appendChat(line);
+      // T-48：气泡已在上面无条件落队；这里在写入瞬间直接读 storage，按两个开关决定落库。
+      recordProactiveSpeech(line, loadProactiveChatLogSettings());
       try {
         window.localStorage.setItem("maltese-proactive-last", String(Date.now()));
         window.dispatchEvent(new Event("maltese-proactive-chat-done"));

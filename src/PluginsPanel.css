@@ -513,6 +513,15 @@
   color: #24493a;
 }
 
+/* 卸载的二次确认按钮：浅色面板必须换成深红字 + 浅红实底。
+   深色主题的浅粉字 #ffd6d6 直接铺在白色卡片上只有约 1.06:1，确认时看不清。 */
+.island__expanded .plugin-card button.plugin-card__danger--armed {
+  border-color: #c0392b !important;
+  background: #fde2e1 !important;
+  color: #8f1d14 !important;
+  font-weight: 700;
+}
+
 .island__expanded .plugin-card button.plugin-card__tab-toggle--active {
   border-color: #c98d3c !important;
   background: #f7e2c4 !important;

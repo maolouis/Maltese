@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.10-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -67,7 +67,11 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 **聊天**
 
 - 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
+- 主动聊天可分别开关「记录到聊天框」「记录到小狗日记」；默认只写聊天框，气泡始终照常显示。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
+
+- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按接入 CLI 分别保存；设置页可在豆包 / DSH / 本地 CLI 间切换，后两者固定严格档。默认严格，文件缺失或损坏一律 fail-closed，老用户升级不放开权限；账号仅 `auto` 或审计目录不可写时有效状态自动收敛到严格并标注原因。全部档生产硬锁并需二次确认 + 重启后再确认，所有门禁决策写脱敏审计日志。边界、确认流程与审计字段见 [docs/agent-permissions.md](docs/agent-permissions.md)。
+- 收尾只回收自己拉起的那个 `acp serve`（单进程 `taskkill /F /PID`，**不带 `/T`**），绝不会连带打死豆包 CLI 全机共享的 `doubao.exe --type=service`；旧会话句柄失效（工作目录变了/被清理）会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 
 **消息提醒**
 
@@ -92,7 +96,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.10.md](docs/releases/v2.0.10.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.11.md](docs/releases/v2.0.11.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |

@@ -40,7 +40,8 @@ test("saved preferences override the system while unavailable storage falls back
   } finally {
     if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor);
     else delete globalThis.window;
-    Object.defineProperty(globalThis, "navigator", navigatorDescriptor);
+    if (navigatorDescriptor) Object.defineProperty(globalThis, "navigator", navigatorDescriptor);
+    else delete globalThis.navigator;
   }
 });
 

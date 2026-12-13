@@ -5,6 +5,16 @@
 //! `doubao_model_catalog` 不依赖 Tauri；把 `doubao_acp` 一起按路径引入，
 //! 让纯逻辑在这个独立测试二进制里跑（整包 lib 测试在这台机器上起不来）。
 
+#[path = "../src/agent_tools.rs"]
+mod agent_tools;
+#[path = "../src/paths.rs"]
+mod paths;
+#[path = "../src/agent_permission.rs"]
+mod agent_permission;
+#[path = "../src/agent_audit.rs"]
+mod agent_audit;
+#[path = "../src/doubao_permission.rs"]
+mod doubao_permission;
 #[path = "../src/doubao_acp.rs"]
 mod doubao_acp;
 #[path = "../src/doubao_model_catalog.rs"]
