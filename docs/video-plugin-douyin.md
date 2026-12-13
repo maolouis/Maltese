@@ -1,0 +1,80 @@
+# 抖音采集契约（T-50 P1：URL / 作品 ID / 详情类型）
+
+> 目标版本 2.0.12（P1 **未升版本号**，只本地 commit）。研究依据：`research-t50-douyin.md`。
+> 代码：`src-tauri/src/video/{douyin,extract,queue,adapter,model,session}.rs`。
+
+## 一、边界
+
+- 新增纯逻辑模块 `video/douyin.rs`，只服务抖音：详情 URL 识别/规范化、作品 ID、
+  详情类型。B 站 `BV`/`av` 与小红书 `/explore/<id>?xsec_token=…` 的规则不经过它。
+- `session.rs` 不加平台分支，只把 `detail_kind` 原样写进 `ContentItem`；
+  平台差异停留在 `adapter`（页面脚本）、`extract`（canonical/伪条目）、`queue`（去重/导航）三处。
+- 老板拍板：抖音**继续关闭自动点赞与收藏**，`DOUYIN.interact_script` 对 Like/Favorite
+  都返回 `None`；只保留采集、小结、预演、确认后评论。
+
+## 二、详情 URL
+
+只认两种作品路径（host 白名单 `www.douyin.com` / `douyin.com` / `m.douyin.com`）：
+
+- `/video/<digits>` → `DouyinDetailKind::Video`
+- `/note/<digits>` → `DouyinDetailKind::Note`（图文）
+
+规范化规则：
+
+- 接受 `http(s)://`、协议相对 `//host/…`、站内相对 `/video/…`；host 大小写不敏感，
+  端口/末尾点忽略；统一输出 `https://www.douyin.com/<kind>/<id>`；
+- 剥离 query 与 fragment，允许末尾斜杠；id 取 5–32 位纯数字；
+- **保留 `/note/` 原始路径，绝不改写 `/video/`**（改写会把图文导航到错误作品）；
+- 拒绝：首页 `/`、`/discover`、`/search/…`、`/user/…`、`/live/…`、`/hot`、`/rank`、
+  `/follow`、`/collection/…`、`/music/…`、短链 `v.douyin.com/…`（需跳转，离线不猜）、
+  非数字 id、`/video/`（缺 id）、`/video/<id>/comment`（多余路径段）。
+
+## 三、ID 与去重
+
+- 队列去重 id 带详情类型：`video:730…` / `note:730…`；
+  `itemKey` 由该 id 派生，所以同号 video 与 note 是两条，不撞键；
+- `canonical_video_url` 保留 kind；裸数字 id 沿用旧行为（`/video/<id>`），旧队列/旧接口不破；
+- URL 命中判定：两边都带 kind 时严格比较（`note:` ≠ `video:`）；任一侧是裸数字时
+  退化为数字比较，兼容外部只传纯 id 的调用。
+
+## 四、字段
+
+`PageFacts` / `ContentItem` 新增（`serde(default)`，旧会话反序列化为 `None`）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `detail_kind` | 抖音专用：`video` / `note`；其它平台 `None` |
+
+与小红书 `note_type`（`image`/`video`，描述载体形态）是两套语义，**不共用、不互转**。
+`extract.rs` 的 `RAW_FIELDS` 白名单同步加入 `detailKind`。
+
+## 五、图文不被误过滤
+
+图文页面没有 `<video>`，时长为 0 是结构性缺失。对抖音 `note`：
+
+- 跳过「短时长 + 无作者 = 伪条目」（`short_without_author`）；
+- 跳过「标题/标签含直播·广告且无时长」的视频规则。
+
+正文摘要/封面缺失等其它伪条目规则仍然生效。采集脚本从 `pathname` 同时匹配
+`video|note` 并带出 `detailKind`；候选脚本同时收 `/video/` 与 `/note/` 链接，
+host/路径合法性仍由 Rust 侧统一校验。
+
+## 六、测试与已知遗留
+
+- P1 新增 21 条 Rust 单测（`douyin` 16 条 + adapter/extract/queue 5 条），覆盖：
+  `/video`、`/note`、query/fragment/末尾斜杠、首页/搜索/用户页/直播拒绝、
+  itemKey 不冲突、图文不被伪条目误删、B 站 `BV`/`av` 与小红书 `xsec_token` 回归。
+- `cargo test --lib video`：205 passed / 7 failed。这 7 条在基线 `2956925`
+  上同样失败（已 stash 复跑核对），属基线遗留，非 P1 引入：
+  - 5 条夹具用了非法 BV 号（`BV1`/`BV1xx`）且部分断言停留在旧观看时长规则：
+    `adapter::classifies_four_page_kinds`、`extract::strips_query_and_fragment_from_url`、
+    `session::{same_item_is_merged_not_duplicated,like_signal_is_monotonic,seek_jump_records_signal_without_watch_time}`；
+  - 2 条依赖真实 Chrome/本机数据目录：`browser::{launch_without_browser_returns_stable_code,migrate_profiles_copies_then_renames_legacy}`。
+  - 建议单开夹具修复任务，由 QA 决定是否把「本机无浏览器」改成可注入的探测接口。
+- `pnpm exec tsc --noEmit` 通过；`node --test tests/video-*.test.mjs` 44/44 通过；
+  `node scripts/verify-parity.mjs` 17/17 通过。
+
+## 七、下一阶段（P2 起）
+
+feed 虚拟列表与滚动采集、保守风控探针（验证弹层即停）、评论预演与平台回执校验
+（无回执时截屏回读或按文本前缀 + 作者/时间灰度确认）。P1 只交付 URL/ID/类型契约。

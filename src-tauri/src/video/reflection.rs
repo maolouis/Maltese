@@ -185,6 +185,7 @@ mod tests {
             canonical_url: None,
             image_urls: Vec::new(),
             note_type: None,
+            detail_kind: None,
             like_count: None,
             collect_count: None,
             published_at: None,

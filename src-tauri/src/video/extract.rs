@@ -2,6 +2,7 @@
 //!
 //! 纯函数、无 I/O；指纹与脱敏都在这里完成。
 
+use super::douyin::{self, DouyinDetailKind};
 use super::model::{now_seconds, NoteType, Platform};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -39,6 +40,7 @@ pub const RAW_FIELDS: &[&str] = &[
     "publishedAt",
     "xsecToken",
     "coverUrl",
+    "detailKind",
 ];
 
 /// 适配器脚本返回的宽字段（字段名与页面脚本一致）。
@@ -102,6 +104,9 @@ pub struct RawFacts {
     pub xsec_token: String,
     #[serde(default)]
     pub cover_url: String,
+    /// 抖音详情类型（`video` / `note`）；其它平台留空。
+    #[serde(default)]
+    pub detail_kind: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +184,12 @@ pub struct PageFacts {
     pub xsec_token: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// 抖音详情类型（视频 / 图文）；其它平台 None。
+    ///
+    /// 与小红书 `note_type` 是两套语义：小红书描述「图文/视频」的载体形态，
+    /// 抖音描述详情页路径（`/video/` 或 `/note/`），不要互相赋值。
+    #[serde(default)]
+    pub detail_kind: Option<DouyinDetailKind>,
     pub confidence: f32,
     pub hints: PageHints,
     pub filtered: bool,
@@ -267,10 +278,16 @@ pub fn normalize_image_urls(values: &[String]) -> Vec<String> {
 }
 
 /// 只保留平台 + 路径段，剥掉 query 与 fragment。
+///
+/// 抖音走 `douyin` 模块：`/video/<id>` 与 `/note/<id>` 都保留原始路径语义；
+/// 小红书仍按 `/explore/<id>` 归一（导航用的 xsec_token 由候选 URL 保留，不在这里）。
 pub fn canonical_url(value: &str, platform: Platform) -> Option<String> {
     let trimmed = value.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
         return None;
+    }
+    if platform == Platform::Douyin {
+        return douyin::canonical_detail_url(trimmed);
     }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
@@ -283,7 +300,10 @@ pub fn canonical_url(value: &str, platform: Platform) -> Option<String> {
     Some(without_query.to_string())
 }
 
-/// 判断 URL 是否落在「具体视频页」路径：B 站 /video/BVxxx 或 /video/av123，抖音 /video/<数字>。
+/// 判断 URL 是否落在「具体作品页」：B 站 /video/BVxxx 或 /video/av123，
+/// 抖音 /video/<数字> 或 /note/<数字>，小红书 /explore/<id>。
+///
+/// 抖音的详情路径规则只在 `douyin` 模块维护，这里只做转发。
 pub fn is_video_page(url: &str, platform: Platform) -> bool {
     let lower = url.to_ascii_lowercase();
     let path = lower
@@ -306,13 +326,7 @@ pub fn is_video_page(url: &str, platform: Platform) -> bool {
             }
             false
         }
-        Platform::Douyin => {
-            let Some(rest) = path.strip_prefix("/video/") else {
-                return false;
-            };
-            let id = rest.split('/').next().unwrap_or("");
-            !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit())
-        }
+        Platform::Douyin => douyin::is_detail_url(url),
         Platform::Xiaohongshu => {
             // 笔记详情：/explore/<noteId> 或 /discovery/item/<noteId>；/explore 本身是 feed。
             let id = path
@@ -419,7 +433,19 @@ pub fn normalize_facts(
     } else {
         Some(raw.duration_seconds)
     };
-    let key = item_key(platform, &raw.item_id, &title, author.as_deref());
+    // 抖音：详情类型与作品身份都从 URL 派生（URL 是唯一事实源），
+    // 这样 `/video/123` 与 `/note/123` 会得到不同的 itemKey，混采不撞键。
+    let douyin_ref = if platform == Platform::Douyin {
+        douyin::ref_from_parts(&raw.url, &raw.detail_kind, &raw.item_id)
+    } else {
+        None
+    };
+    let detail_kind = douyin_ref.as_ref().map(|reference| reference.kind);
+    let identity = douyin_ref
+        .as_ref()
+        .map(|reference| reference.key())
+        .unwrap_or_else(|| raw.item_id.clone());
+    let key = item_key(platform, &identity, &title, author.as_deref());
     let cluster = {
         let computed = cluster_key(platform, author.as_deref(), &tags);
         if computed.is_empty() {
@@ -451,7 +477,12 @@ pub fn normalize_facts(
         }
     };
 
-    let live_or_ad = platform != Platform::Xiaohongshu
+    // 抖音图文的「没有时长」是结构性的（页面本来就没有 <video>），
+    // 不能套用「短时长 + 无作者 = 伪条目」「直播/广告且无时长」这两条视频规则，
+    // 否则正常图文会被静默丢掉（P1 验收项：混采不被伪条目过滤误删）。
+    let durationless_is_structural = detail_kind == Some(DouyinDetailKind::Note);
+    let live_or_ad = !durationless_is_structural
+        && platform != Platform::Xiaohongshu
         && (tags.iter().any(|tag| tag.contains("直播") || tag.contains("广告"))
             || title.contains("直播")
             || title.contains("广告"));
@@ -461,7 +492,8 @@ pub fn normalize_facts(
         duration,
         canonical.as_deref(),
         raw.on_feed,
-    );
+    )
+    .filter(|reason| !(durationless_is_structural && *reason == "short_without_author"));
     let (filtered, filter_reason) = if let Some(reason) = pseudo {
         (true, Some(reason.to_string()))
     } else if live_or_ad && duration.is_none() {
@@ -497,6 +529,7 @@ pub fn normalize_facts(
         published_at,
         xsec_token,
         cover_url,
+        detail_kind,
         confidence,
         hints: PageHints {
             login_visible: raw.login_visible,
@@ -676,6 +709,67 @@ mod url_tests {
         assert!(canonical_url("https://www.bilibili.com/v/popular/all", Platform::Bilibili).is_none());
         assert!(canonical_url("https://www.douyin.com/video/7300000000000000000", Platform::Douyin).is_some());
         assert!(canonical_url("https://www.douyin.com/", Platform::Douyin).is_none());
+    }
+
+    #[test]
+    fn douyin_note_and_video_are_both_detail_pages() {
+        // 抖音详情页有两种路径，都算「具体作品页」，且各自保留原始路径。
+        let video = canonical_url(
+            "https://www.douyin.com/video/7300000000000000001?previous_page=app_code_link#top",
+            Platform::Douyin,
+        )
+        .expect("video");
+        assert_eq!(video, "https://www.douyin.com/video/7300000000000000001");
+        let note = canonical_url(
+            "https://www.douyin.com/note/7300000000000000002/?previous_page=web_code_link",
+            Platform::Douyin,
+        )
+        .expect("note");
+        assert_eq!(note, "https://www.douyin.com/note/7300000000000000002");
+
+        // 非详情页（首页 / 搜索 / 用户主页 / 直播）一律拒绝。
+        for raw in [
+            "https://www.douyin.com/",
+            "https://www.douyin.com/search/%E7%8C%AB",
+            "https://www.douyin.com/user/MS4wLjABAAAA",
+            "https://www.douyin.com/live/7300000000000000009",
+        ] {
+            assert!(canonical_url(raw, Platform::Douyin).is_none(), "raw={raw}");
+            assert!(!is_video_page(raw, Platform::Douyin), "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn xiaohongshu_token_rule_is_unchanged_by_douyin_support() {
+        let canonical = canonical_url(
+            "https://www.xiaohongshu.com/explore/64f0000000000000000000aa?xsec_token=ABC123&xsec_source=pc_feed",
+            Platform::Xiaohongshu,
+        )
+        .expect("canonical");
+        // canonical 仍剥掉 token（导航用的完整链接由候选队列保留）。
+        assert_eq!(
+            canonical,
+            "https://www.xiaohongshu.com/explore/64f0000000000000000000aa"
+        );
+        assert!(is_video_page(
+            "https://www.xiaohongshu.com/explore/64f0000000000000000000aa?xsec_token=ABC123",
+            Platform::Xiaohongshu
+        ));
+        // 抖音规则不接管其它平台域名。
+        assert!(!is_video_page(
+            "https://www.xiaohongshu.com/explore/64f0000000000000000000aa",
+            Platform::Douyin
+        ));
+    }
+
+    #[test]
+    fn bilibili_bv_and_av_rules_are_unchanged() {
+        assert!(is_video_page("https://www.bilibili.com/video/BV1xx411c7mD?spm=1", Platform::Bilibili));
+        assert!(is_video_page("https://www.bilibili.com/video/av170001/", Platform::Bilibili));
+        assert!(!is_video_page("https://www.bilibili.com/video/BV1", Platform::Bilibili));
+        assert!(!is_video_page("https://www.bilibili.com/v/popular/all", Platform::Bilibili));
+        // 抖音的 /note/ 规则不能漏到 B 站。
+        assert!(!is_video_page("https://www.bilibili.com/note/7300000000000000002", Platform::Bilibili));
     }
 
     #[test]

@@ -5,6 +5,8 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::douyin::DouyinDetailKind;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub fn now_seconds() -> u64 {
@@ -365,6 +367,11 @@ pub struct ContentItem {
     /// 小红书笔记类型：image / video；其它平台 None。
     #[serde(default)]
     pub note_type: Option<NoteType>,
+    /// 抖音详情类型：video（`/video/<id>`）/ note（`/note/<id>`）；其它平台 None。
+    ///
+    /// 旧会话没有这个字段，按 None 反序列化；与 `note_type` 是两套语义，不共用。
+    #[serde(default)]
+    pub detail_kind: Option<DouyinDetailKind>,
     #[serde(default)]
     pub like_count: Option<u64>,
     #[serde(default)]

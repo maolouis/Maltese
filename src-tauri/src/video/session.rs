@@ -234,6 +234,7 @@ pub fn merge_facts(items: &mut Vec<ContentItem>, facts: &PageFacts, now: u64) ->
         item.author = facts.author.clone();
         item.tags = facts.tags.clone();
         item.canonical_url = facts.canonical_url.clone();
+        item.detail_kind = facts.detail_kind;
         item.source_confidence = facts.confidence;
         item.last_seen_at = now;
         item.visits = item.visits.saturating_add(1);
@@ -280,6 +281,7 @@ pub fn merge_facts(items: &mut Vec<ContentItem>, facts: &PageFacts, now: u64) ->
         canonical_url: facts.canonical_url.clone(),
         image_urls: facts.image_urls.clone(),
         note_type: facts.note_type,
+        detail_kind: facts.detail_kind,
         like_count: facts.like_count,
         collect_count: facts.collect_count,
         published_at: facts.published_at,

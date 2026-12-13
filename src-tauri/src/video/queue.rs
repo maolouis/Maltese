@@ -26,11 +26,16 @@ pub struct QueuedCandidate {
     pub url: String,
 }
 
-/// 从任意写法里归一化出内容 id（B 站 `BV1xx…`/`av123`、抖音 `123456`、小红书 24 位 hex）。
+/// 从任意写法里归一化出内容 id（B 站 `BV1xx…`/`av123`、抖音 `123456` 或
+/// `video:123…`/`note:123…`、小红书 24 位 hex）。
 pub fn normalize_video_id(raw: &str) -> Option<String> {
     let value = raw.trim();
     if value.len() < 2 || value.len() > 32 {
         return None;
+    }
+    // 抖音带详情类型的去重 id（video:… / note:…）：video 与 note 是不同形态，不能合并。
+    if let Some(reference) = super::douyin::parse_detail_key(value) {
+        return Some(reference.key());
     }
     let lower = value.to_ascii_lowercase();
     if lower.starts_with("bv") {
@@ -57,8 +62,12 @@ pub fn normalize_video_id(raw: &str) -> Option<String> {
     None
 }
 
-/// 从 URL（含 `?spm_id_from=…`、`#reply`、相对路径）里取视频 id。
+/// 从 URL（含 `?spm_id_from=…`、`#reply`、相对路径）里取内容 id。
+/// 抖音会返回带详情类型的 id（`video:…` / `note:…`），保证两种详情不撞键。
 pub fn video_id_from_url(url: &str) -> Option<String> {
+    if let Some(id) = super::douyin::detail_id_from_url(url) {
+        return Some(id);
+    }
     let lower = url.to_ascii_lowercase();
     for marker in ["/video/", "/explore/", "/discovery/item/"] {
         if let Some(position) = lower.find(marker) {
@@ -73,23 +82,31 @@ pub fn video_id_from_url(url: &str) -> Option<String> {
 }
 
 /// 归一化成可稳定直接导航的详情页 URL（去掉 query / fragment）。
+///
+/// 抖音保留 `/video` / `/note` 原始路径：带 `note:` 前缀的 id 还原成 `/note/<id>`，
+/// 裸数字沿用旧行为（`/video/<id>`）。
 pub fn canonical_video_url(id: &str, platform: Platform) -> Option<String> {
     let id = normalize_video_id(id)?;
-    let host = match platform {
-        Platform::Bilibili => "https://www.bilibili.com/video/",
-        Platform::Douyin => "https://www.douyin.com/video/",
-        Platform::Xiaohongshu => "https://www.xiaohongshu.com/explore/",
-    };
-    Some(format!("{host}{id}"))
+    match platform {
+        Platform::Douyin => super::douyin::canonical_url_for_id(&id),
+        Platform::Bilibili => Some(format!("https://www.bilibili.com/video/{id}")),
+        Platform::Xiaohongshu => Some(format!("https://www.xiaohongshu.com/explore/{id}")),
+    }
 }
 
-/// 当前页面是否命中期望视频：只比较视频 id，忽略 query / fragment / 末尾斜杠。
+/// 当前页面是否命中期望视频：只比较内容 id，忽略 query / fragment / 末尾斜杠。
 /// `expected` 既可以是 bvid（`BV1xx…`），也可以是完整 URL。
+///
+/// 抖音：两边都带详情类型时严格比较（`note:` ≠ `video:`）；任一侧是裸数字时
+/// 退化为裸 id 比较，兼容旧队列与外部传入的纯 id。
 pub fn url_matches_video_id(actual: &str, expected: &str) -> bool {
     let Some(expected) = normalize_video_id(expected).or_else(|| video_id_from_url(expected)) else {
         return false;
     };
-    video_id_from_url(actual).map(|id| id == expected).unwrap_or(false)
+    let Some(actual) = video_id_from_url(actual) else {
+        return false;
+    };
+    actual == expected || super::douyin::ids_match(&actual, &expected)
 }
 
 /// 站点级标题（首页/错误页），不是视频标题。
@@ -359,8 +376,14 @@ mod tests {
         );
         assert_eq!(
             video_id_from_url("https://www.douyin.com/video/730123456789"),
-            Some("730123456789".to_string())
+            Some("video:730123456789".to_string())
         );
+        // /note/ 是图文作品的原始路径，类型前缀保证与同号视频不撞键。
+        assert_eq!(
+            video_id_from_url("https://www.douyin.com/note/730123456789?previous_page=1"),
+            Some("note:730123456789".to_string())
+        );
+        assert_eq!(video_id_from_url("https://www.douyin.com/discover"), None);
         assert_eq!(video_id_from_url("https://www.bilibili.com/"), None);
         assert_eq!(video_id_from_url("https://www.bilibili.com/video/BV1"), None);
     }
@@ -562,6 +585,28 @@ mod tests {
             canonical_video_url("730123456789", Platform::Douyin).as_deref(),
             Some("https://www.douyin.com/video/730123456789")
         );
+        // 带 kind 的抖音 id 保留 /note 路径；裸数字沿用 /video（旧行为）。
+        assert_eq!(
+            canonical_video_url("note:730123456789", Platform::Douyin).as_deref(),
+            Some("https://www.douyin.com/note/730123456789")
+        );
         assert_eq!(canonical_video_url("bad id", Platform::Bilibili), None);
+    }
+
+    #[test]
+    fn url_match_treats_video_and_note_as_distinct_details() {
+        assert!(url_matches_video_id(
+            "https://www.douyin.com/note/730123456789/?previous_page=1",
+            "note:730123456789"
+        ));
+        assert!(!url_matches_video_id(
+            "https://www.douyin.com/note/730123456789/",
+            "video:730123456789"
+        ));
+        // 旧接口只传裸 id：仍按数字命中，不因新增类型而失效。
+        assert!(url_matches_video_id(
+            "https://www.douyin.com/video/730123456789",
+            "730123456789"
+        ));
     }
 }

@@ -150,7 +150,10 @@ const DOUYIN_EXTRACT: &str = r#"
   const video = document.querySelector('video');
   const duration = Number.isFinite(video?.duration) ? Math.round(video.duration) : 0;
   const position = Number.isFinite(video?.currentTime) ? Math.round(video.currentTime) : 0;
-  const itemId = location.pathname.match(/\/video\/(\d+)/)?.[1] || '';
+  const pathMatch = location.pathname.match(/\/(video|note)\/(\d+)/);
+  const itemId = pathMatch?.[2] || '';
+  // 详情类型只从路径取：/video/<id> 与 /note/<id> 是两种作品形态，不能互相改写。
+  const detailKind = pathMatch?.[1] || '';
   return {
     itemId, title, description, author, durationSeconds: duration, positionSeconds: position,
     playing: !!video && !video.paused && !video.ended, visible,
@@ -159,7 +162,7 @@ const DOUYIN_EXTRACT: &str = r#"
     liked: !!pick('[data-e2e="video-like"].active'),
     favorited: !!pick('[data-e2e="video-collect"].active'),
     coinOrShare: false, commentSeconds: 0, authorClicked: false, seekBack: false, visits: 0,
-    url: location.href,
+    url: location.href, detailKind,
     loginVisible: !!pick('.login-modal, [data-e2e="login-modal"]'),
     captchaVisible: !!pick('.captcha, [class*="captcha" i]'),
     riskBanner: /(验证|风控|异常)/.test(document.body?.innerText?.slice(0, 2000) || ''),
@@ -172,7 +175,8 @@ const DOUYIN_CANDIDATES: &str = r#"
 (() => {
   const out = { state: [], hrefs: [] };
   try {
-    const links = document.querySelectorAll('a[href*="/video/"]');
+    // 视频与图文（/note/）都算详情候选；host/路径合法性由 Rust 侧统一校验。
+    const links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
     for (const link of links) {
       if (out.hrefs.length >= 60) break;
       const href = link.getAttribute('href') || '';
@@ -673,7 +677,21 @@ mod tests {
 
     #[test]
     fn douyin_has_no_interact_scripts() {
+        // 老板拍板：抖音继续关闭自动点赞与收藏，只保留采集/小结/预演/确认后评论。
         let adapter = adapter_for(Platform::Douyin);
         assert!(adapter.interact_script(InteractAction::Like).is_none());
+        assert!(adapter.interact_script(InteractAction::Favorite).is_none());
+    }
+
+    #[test]
+    fn douyin_scripts_cover_video_and_note_details() {
+        let adapter = adapter_for(Platform::Douyin);
+        let extract = adapter.extract_script();
+        // 详情类型必须来自路径，并被采集脚本带出来（video/note 两种形态）。
+        assert!(extract.contains("(video|note)"));
+        assert!(extract.contains("detailKind"));
+        let candidates = adapter.candidate_script();
+        assert!(candidates.contains("a[href*=\"/video/\"]"));
+        assert!(candidates.contains("a[href*=\"/note/\"]"));
     }
 }
