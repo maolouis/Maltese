@@ -309,6 +309,15 @@ fn absolute_url(raw: &str, platform: Platform) -> Option<String> {
 /// 解析页面候选：`state`（裸 id）→ `urls`（带 xsec_token 的完整链接，小红书必须用这个）
 /// → `hrefs`（DOM 链接兜底）。按内容 id 去重。
 pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandidate> {
+    if platform == Platform::Douyin {
+        return super::douyin::extract_feed_urls(payload)
+            .into_iter()
+            .filter_map(|url| {
+                let id = super::douyin::detail_id_from_url(&url)?;
+                Some(QueuedCandidate { id, url })
+            })
+            .collect();
+    }
     let mut result: Vec<QueuedCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |id: String, url: String| {

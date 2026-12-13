@@ -1892,6 +1892,31 @@ impl SessionEngine {
                 )
                 .await;
                 if queue.remaining() == 0 {
+                    // 抖音虚拟列表只允许一次受控小步滚动；脚本自身校验域名/Feed 路径，
+                    // Rust 侧再校验当前 URL，避免前台已切换时触发滚动。
+                    if platform == Platform::Douyin {
+                        let current = session.current_url().await;
+                        if (current.starts_with("https://www.douyin.com/")
+                            || current.starts_with("https://m.douyin.com/"))
+                            && !current.contains("/video/")
+                            && !current.contains("/note/")
+                        {
+                            if let Some(script) = adapter.candidate_nudge_script() {
+                                let _ = session.evaluate(script, EVALUATE_TIMEOUT).await;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                self.fill_candidate_queue(
+                                    &mut session,
+                                    adapter,
+                                    platform,
+                                    &mut queue,
+                                    &session_id,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+                if queue.remaining() == 0 {
                     for fallback in fallback_candidate_pages(platform) {
                         if session.navigate(fallback).await.is_err() {
                             cdp_failures = cdp_failures.saturating_add(1);
@@ -2099,7 +2124,7 @@ impl SessionEngine {
             };
 
             // 小红书登录判定：用三级探针覆盖 extract 的粗判，避免「已登录仍报登录墙」。
-            if platform == Platform::Xiaohongshu {
+            if matches!(platform, Platform::Xiaohongshu | Platform::Douyin) {
                 if let Some(script) = adapter.login_probe_script() {
                     if let Ok(value) = session.evaluate(script, EVALUATE_TIMEOUT).await {
                         let redirect = value.get("redirected").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2115,25 +2140,30 @@ impl SessionEngine {
                             .get("nickname")
                             .and_then(|item| item.as_str())
                             .unwrap_or("");
-                        {
+                        if platform == Platform::Xiaohongshu {
                             let mut state = lock_state(&self.state);
                             state.xhs_login_known = true;
                             state.xhs_login_ok = !wall;
                             state.xhs_login_name = nickname.to_string();
+                        }
+                        if platform == Platform::Douyin {
+                            facts.hints.login_visible = wall;
+                            facts.hints.captcha_visible = value.get("captchaVisible").and_then(|v| v.as_bool()).unwrap_or(false);
+                            facts.hints.risk_banner = value.get("riskBanner").and_then(|v| v.as_bool()).unwrap_or(false);
                         }
                         // 每次小红书页面加载都写一行（不论结论），便于面板/日志核对。
                         self.log_event(
                             Some(&session_id),
                             Some(ChannelType::Cdp),
                             if wall { "warn" } else { "info" },
-                            "XHS_LOGIN_PROBE",
+                            if platform == Platform::Douyin { "DOUYIN_LOGIN_PROBE" } else { "XHS_LOGIN_PROBE" },
                             format!(
                                 "{probe_line} nickname={} verdict={}",
                                 nickname,
                                 if wall { "login-wall" } else { "logged-in" }
                             ),
                         );
-                        facts.hints.login_visible = wall;
+                        if platform == Platform::Xiaohongshu { facts.hints.login_visible = wall; }
                     }
                 }
             }

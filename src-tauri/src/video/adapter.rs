@@ -17,6 +17,8 @@ pub trait PlatformAdapter: Send + Sync {
     fn extract_script(&self) -> &'static str;
     /// 批量抓候选视频链接（不再用点击/滚动翻页）。
     fn candidate_script(&self) -> &'static str;
+    /// Performs at most one bounded virtual-list nudge; other platforms remain read-only.
+    fn candidate_nudge_script(&self) -> Option<&'static str> { None }
     fn interact_script(&self, action: InteractAction) -> Option<&'static str>;
     fn classify_page(&self, facts: &PageFacts) -> PageKind;
     /// 登录状态探针（小红书专用）；None 表示用通用逻辑。
@@ -143,50 +145,22 @@ const DOUYIN_EXTRACT: &str = r#"
   const pick = (sel) => document.querySelector(sel);
   const text = (sel) => (pick(sel)?.textContent || '').trim();
   const meta = (name) => (document.querySelector(`meta[property="${name}"], meta[name="${name}"]`)?.content || '').trim();
-  const visible = document.visibilityState === 'visible';
+  const body = document.body?.innerText || '';
   const title = text('[data-e2e="video-desc"]') || text('.video-desc') || document.title;
-  const description = text('[data-e2e="video-desc"]') || meta('og:description') || meta('description');
-  const author = text('[data-e2e="video-author"]') || text('.author-name');
   const video = document.querySelector('video');
-  const duration = Number.isFinite(video?.duration) ? Math.round(video.duration) : 0;
-  const position = Number.isFinite(video?.currentTime) ? Math.round(video.currentTime) : 0;
   const pathMatch = location.pathname.match(/\/(video|note)\/(\d+)/);
-  const itemId = pathMatch?.[2] || '';
-  // 详情类型只从路径取：/video/<id> 与 /note/<id> 是两种作品形态，不能互相改写。
-  const detailKind = pathMatch?.[1] || '';
-  return {
-    itemId, title, description, author, durationSeconds: duration, positionSeconds: position,
-    playing: !!video && !video.paused && !video.ended, visible,
-    tags: Array.from(document.querySelectorAll('[data-e2e="video-tag"], .tag'))
-      .map((node) => (node.textContent || '').trim()).filter(Boolean).slice(0, 10),
-    liked: !!pick('[data-e2e="video-like"].active'),
-    favorited: !!pick('[data-e2e="video-collect"].active'),
-    coinOrShare: false, commentSeconds: 0, authorClicked: false, seekBack: false, visits: 0,
-    url: location.href, detailKind,
-    loginVisible: !!pick('.login-modal, [data-e2e="login-modal"]'),
-    captchaVisible: !!pick('.captcha, [class*="captcha" i]'),
-    riskBanner: /(验证|风控|异常)/.test(document.body?.innerText?.slice(0, 2000) || ''),
-    onFeed: location.pathname === '/' || /^\/discover/.test(location.pathname)
-  };
+  const shown = (node) => { try { const b=node.getBoundingClientRect(), s=getComputedStyle(node); return b.width>20 && b.height>20 && s.display!=='none' && s.visibility!=='hidden'; } catch(e) { return false; } };
+  const anyShown = (sel) => Array.from(document.querySelectorAll(sel)).some(shown);
+  return { itemId:pathMatch?.[2]||'', title, description:text('[data-e2e="video-desc"]')||meta('og:description')||meta('description'), author:text('[data-e2e="video-author"]')||text('.author-name'), durationSeconds:Number.isFinite(video?.duration)?Math.round(video.duration):0, positionSeconds:Number.isFinite(video?.currentTime)?Math.round(video.currentTime):0, playing:!!video&&!video.paused&&!video.ended, visible:document.visibilityState==='visible', tags:[], liked:!!pick('[data-e2e="video-like"].active'), favorited:!!pick('[data-e2e="video-collect"].active'), coinOrShare:false, commentSeconds:0, authorClicked:false, seekBack:false, visits:0, url:location.href, detailKind:pathMatch?.[1]||'', loginVisible:anyShown('[data-e2e="login-modal"], .login-modal, .login-mask, [class*="qrcode" i]')||/\u767b\u5f55\u540e(\u67e5\u770b|\u7ee7\u7eed)|\u8bf7\u5148\u767b\u5f55|\u626b\u7801\u767b\u5f55|log in to continue/i.test(body.slice(0,2500)), captchaVisible:anyShown('.captcha, [class*="captcha" i], [class*="slider" i], .verify-wrap, iframe[src*="captcha" i]'), riskBanner:/(\u8d26\u53f7\u5b58\u5728\u5f02\u5e38|\u8bbf\u95ee\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u5b89\u5168\u9a8c\u8bc1|\u6ed1\u5757\u9a8c\u8bc1|\u8bf7\u5b8c\u6210\u9a8c\u8bc1|risk control|verify you are human|too many requests)/i.test(body.slice(0,3000)), onFeed:/^\/$|^\/discover(?:\/|$)/.test(location.pathname) };
 })()
 "#;
 
 const DOUYIN_CANDIDATES: &str = r#"
-(() => {
-  const out = { state: [], hrefs: [] };
-  try {
-    // 视频与图文（/note/）都算详情候选；host/路径合法性由 Rust 侧统一校验。
-    const links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
-    for (const link of links) {
-      if (out.hrefs.length >= 60) break;
-      const href = link.getAttribute('href') || '';
-      if (href && !out.hrefs.includes(href)) out.hrefs.push(href);
-    }
-  } catch (e) {}
-  return out;
-})()
+(() => { const out={state:[],urls:[],hrefs:[]}; const add=(raw)=>{if(out.urls.length>=50||typeof raw!=='string'||!raw)return;try{const url=new URL(raw,location.origin);url.hash='';if(!/^(?:www|m)\.douyin\.com$|^douyin\.com$/i.test(url.hostname)||!/^\/(video|note)\/\d+\/?$/.test(url.pathname))return;const full=url.toString();if(!out.urls.includes(full))out.urls.push(full)}catch(e){}}; const visible=(n)=>{try{const b=n.getBoundingClientRect(),s=getComputedStyle(n);return b.width>2&&b.height>2&&b.bottom>=0&&b.top<=innerHeight&&s.display!=='none'&&s.visibility!=='hidden'}catch(e){return false}}; try{for(const link of document.querySelectorAll('a[href*="/video/"],a[href*="/note/"]')){if(out.urls.length>=50)break;if(visible(link))add(link.getAttribute('href')||'')}}catch(e){} try{const state=window.__INITIAL_STATE__||window.__NEXT_DATA__||{};const walk=(node,d)=>{if(!node||d>6||out.urls.length>=50)return;if(typeof node==='string'){if(node.includes('/video/')||node.includes('/note/'))add(node);return}if(Array.isArray(node)){for(const item of node.slice(0,80))walk(item,d+1);return}if(typeof node!=='object')return;for(const key of ['url','href','detailUrl','detail_url','videoUrl','noteUrl'])add(String(node[key]||''));for(const key of ['videoId','video_id','awemeId','aweme_id']){const id=String(node[key]||'');if(/^\d{5,32}$/.test(id))add('/video/'+id)}for(const key of ['noteId','note_id']){const id=String(node[key]||'');if(/^\d{5,32}$/.test(id))add('/note/'+id)}for(const key of Object.keys(node))if(/^(video|note|aweme|item|feed|recommend|list|card|data|props|page)/i.test(key))walk(node[key],d+1)};walk(state,0)}catch(e){} out.hrefs=out.urls.slice();return out })()
 "#;
 
+const DOUYIN_CANDIDATE_NUDGE: &str = r#"(() => { if (!/^(www|m)\.douyin\.com$|^douyin\.com$/i.test(location.hostname)) return false; if (!document.hidden && (/^\/$/.test(location.pathname) || /^\/discover(?:\/|$)/.test(location.pathname))) { window.scrollBy({top:Math.min(Math.max(innerHeight*.55,240),520),left:0,behavior:'instant'}); return true; } return false; })()"#;
+const DOUYIN_LOGIN_PROBE: &str = r#"(() => { const href=location.href,body=(document.body?.innerText||'').slice(0,3000);const shown=(n)=>{try{const b=n.getBoundingClientRect(),s=getComputedStyle(n);return b.width>30&&b.height>20&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05}catch(e){return false}};const any=(s)=>Array.from(document.querySelectorAll(s)).some(shown);const redirected=/\/(login|passport)\b|redirect_uri=/i.test(location.pathname+location.search);const loginModal=any('[data-e2e="login-modal"],.login-modal,.login-mask,[class*="qrcode" i]');const loginButton=Array.from(document.querySelectorAll('button,a,[role="button"]')).some(n=>shown(n)&&/\u767b\u5f55|\u626b\u7801\u767b\u5f55|log in|sign in/i.test((n.textContent||'').trim()));const hasAvatar=any('[data-e2e="user-avatar"],[class*="avatar" i],[class*="user-info" i]');const captchaVisible=any('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]');const riskBanner=/(\u8d26\u53f7\u5b58\u5728\u5f02\u5e38|\u8bbf\u95ee\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u5b89\u5168\u9a8c\u8bc1|\u6ed1\u5757\u9a8c\u8bc1|\u8bf7\u5b8c\u6210\u9a8c\u8bc1|risk control|verify you are human|too many requests)/i.test(body);return {href,redirected,loginModal,loginButton,hasAvatar,loggedIn:hasAvatar&&!loginModal&&!redirected,loginWall:redirected||loginModal||/\u767b\u5f55\u540e\u67e5\u770b|\u8bf7\u5148\u767b\u5f55|\u626b\u7801\u767b\u5f55/i.test(body),captchaVisible,riskBanner} })()"#;
 
 /// 小红书笔记详情页：标题/作者/正文/标签/图片/互动数/发布时间/xsec_token。
 /// 注意：图片只记录直链，不下载、不转存（防盗链与版权见 docs/video-plugin-xiaohongshu.md）。
@@ -503,6 +477,10 @@ impl PlatformAdapter for DouyinAdapter {
     fn candidate_script(&self) -> &'static str {
         DOUYIN_CANDIDATES
     }
+
+    fn candidate_nudge_script(&self) -> Option<&'static str> { Some(DOUYIN_CANDIDATE_NUDGE) }
+
+    fn login_probe_script(&self) -> Option<&'static str> { Some(DOUYIN_LOGIN_PROBE) }
 
     fn interact_script(&self, action: InteractAction) -> Option<&'static str> {
         // 抖音本期只做采集，不提供自动互动脚本。

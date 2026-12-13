@@ -12,6 +12,12 @@
 //! 纯逻辑、无 I/O，便于单测。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+
+/// 抖音推荐流单批最多接收的候选数。虚拟列表可能在 hydration 中保留大量历史项，
+/// 因此这里在平台边界再次限流，避免把不可见的旧项灌入队列。
+pub const MAX_FEED_CANDIDATES: usize = 50;
 
 /// 允许的抖音站点。`v.douyin.com` 是短链域名，必须先跳转才能拿到作品 id，
 /// 离线规则解析不了，因此不在白名单里（宁可不采，也不猜）。
@@ -251,6 +257,82 @@ pub fn ids_match(left: &str, right: &str) -> bool {
             _ => false,
         },
     }
+}
+
+/// 从抖音 feed 的 DOM/hydration 结果中提取详情 URL。
+///
+/// 脚本只返回公开的 `urls`/`hrefs`/`state` 或 hydration 对象；此处是唯一的
+/// 平台校验边界，任何首页、搜索、用户主页、直播和未知路径都会被丢弃。
+/// 返回值按 `video:`/`note:` 内容键去重，并限制在 [`MAX_FEED_CANDIDATES`] 内。
+pub fn extract_feed_urls(payload: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |raw: &str| {
+        if out.len() >= MAX_FEED_CANDIDATES {
+            return;
+        }
+        let Some(reference) = parse_detail_url(raw) else { return };
+        if seen.insert(reference.key()) {
+            out.push(reference.canonical_url());
+        }
+    };
+
+    fn walk(value: &Value, add: &mut impl FnMut(&str), budget: &mut usize) {
+        if *budget == 0 { return; }
+        match value {
+            Value::String(raw) => {
+                // 只接受完整/站内详情链接，避免把任意 hydration 字符串当成 ID。
+                if raw.contains("/video/") || raw.contains("/note/") { add(raw); }
+            }
+            Value::Array(items) => {
+                for item in items { walk(item, add, budget); if *budget == 0 { break; } }
+            }
+            Value::Object(map) => {
+                // hydration 常见字段直接带 URL；其余对象递归但设有预算，防止异常大树。
+                for key in ["url", "href", "detailUrl", "detail_url", "videoUrl", "noteUrl"] {
+                    if let Some(Value::String(raw)) = map.get(key) { add(raw); }
+                }
+                for (key, item) in map {
+                    if matches!(key.as_str(), "url" | "href" | "detailUrl" | "detail_url" | "videoUrl" | "noteUrl") { continue; }
+                    *budget = budget.saturating_sub(1);
+                    walk(item, add, budget);
+                    if *budget == 0 { break; }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut budget = 4096usize;
+    walk(payload, &mut add, &mut budget);
+
+    // 某些页面只暴露 aweme/note 数字 ID；仅在明确的详情类型字段下补全路径。
+    if out.len() < MAX_FEED_CANDIDATES {
+        fn typed_ids(value: &Value, kind: DouyinDetailKind, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+            if out.len() >= MAX_FEED_CANDIDATES { return; }
+            match value {
+                Value::Object(map) => {
+                    let keys = match kind {
+                        DouyinDetailKind::Video => ["videoId", "video_id", "awemeId", "aweme_id"].as_slice(),
+                        DouyinDetailKind::Note => ["noteId", "note_id"].as_slice(),
+                    };
+                    for key in keys {
+                        if let Some(Value::String(id)) = map.get(*key) {
+                            if let Some(reference) = DouyinRef::new(kind, id) {
+                                if seen.insert(reference.key()) { out.push(reference.canonical_url()); }
+                            }
+                        }
+                    }
+                    for item in map.values() { typed_ids(item, kind, out, seen); }
+                }
+                Value::Array(items) => for item in items { typed_ids(item, kind, out, seen); },
+                _ => {}
+            }
+        }
+        typed_ids(payload, DouyinDetailKind::Video, &mut out, &mut seen);
+        typed_ids(payload, DouyinDetailKind::Note, &mut out, &mut seen);
+    }
+    out.truncate(MAX_FEED_CANDIDATES);
+    out
 }
 
 #[cfg(test)]
@@ -550,6 +632,32 @@ mod tests {
         assert!(candidates[0].url.contains(&format!("/video/{VIDEO_ID}")));
         assert!(candidates[1].url.contains(&format!("/note/{NOTE_ID}")));
         assert!(candidates[2].url.contains(&format!("/note/{VIDEO_ID}")));
+    }
+
+    #[test]
+    fn feed_fixture_mixes_video_and_note_and_rejects_non_detail() {
+        let payload = serde_json::json!({
+            "hrefs": [
+                format!("/video/{VIDEO_ID}?from=feed"),
+                format!("/note/{NOTE_ID}"),
+                format!("/video/{VIDEO_ID}"),
+                "/search/猫", "/user/123", "/live/7300000000000000009"
+            ],
+            "hydration": [{"aweme_id": VIDEO_ID}, {"note_id": NOTE_ID}]
+        });
+        let urls = extract_feed_urls(&payload);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].contains("/video/") || urls[1].contains("/video/"));
+        assert!(urls.iter().any(|url| url.contains("/note/")));
+    }
+
+    #[test]
+    fn feed_fixture_is_capped_at_fifty() {
+        let hrefs: Vec<String> = (0..80)
+            .map(|index| format!("/video/{}", 7300000000000000000u64 + index))
+            .collect();
+        let urls = extract_feed_urls(&serde_json::json!({"hrefs": hrefs}));
+        assert_eq!(urls.len(), MAX_FEED_CANDIDATES);
     }
 
     #[test]
