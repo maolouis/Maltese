@@ -12,7 +12,9 @@
 //! - `session/load` 会把历史整段回放成 `session/update`：本轮 `session/prompt` 发出
 //!   （`begin_prompt`）之前的事件一律丢弃，历史正文不并进本轮、不推 delta、不置拒绝；
 //!   只有本轮 `pending` / `in_progress` 的 `tool_call` 才算调用。
-//! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再杀进程树。
+//! - 首正文 / 空窗 / 总时长都有硬超时；「停止生成」会发 `session/cancel` 再**单进程**
+//!   强杀本次 spawn 的 `acp serve`。绝不用 `taskkill /T` 杀整棵树：豆包 CLI 2.38.4 的
+//!   `doubao.exe --type=service` 是全机共享守护进程，杀树会连带打死其它 CLI 会话。
 //! - 错误统一给中文可操作提示，前端按错误码展示下一步；不再有静默回退 DSH 的分支。
 //!
 //! 能力边界：豆包后端只做闲聊，不提供文件/命令/技能工具；多轮会话仍按 ACP 的
@@ -22,20 +24,29 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
 use crate::doubao_acp::{
-    handle_notification, mode_unavailable, parse_acp_error, parse_session_info, permission_action,
-    set_mode_retryable, AcpClient, PermissionAction, PermissionMode, PermissionStartup, SessionModes,
+    handle_notification, mode_unavailable, parse_acp_error, parse_session_info, set_mode_retryable,
+    AcpClient, AcpErrorInfo, PermissionAction, PermissionMode, PermissionStartup, SessionModes,
     ACP_PROTOCOL_VERSION, CLIENT_NAME, CLIENT_VERSION,
 };
 use crate::doubao_cli_status::run_capture;
+use crate::{
+    agent_permission::{AgentTier, ResolvedPolicy},
+    doubao_permission::{permission_action_for, DoubaoGate},
+};
 
+mod process;
+mod recovery;
 mod run;
+pub(crate) use process::{cli_detail, kill_child_process, looks_like_missing_session};
+#[cfg(test)]
+pub(crate) use process::map_error_message;
+use recovery::{chat_workspace, load_session_recoverable, STALE_SESSION_RESET_NOTICE};
 use run::AcpRun;
 
 /// 首正文上限：CLI 启动握手 + 模型首字，实测 5–6 秒；超过 45 秒没有任何正文基本是卡住了。
@@ -50,7 +61,7 @@ const CHAT_POST_CONTENT_IDLE_OPEN: Duration = Duration::from_secs(20);
 /// 启动握手（initialize + session/new|load + 配置模型）上限。
 const ACP_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 拒绝工具调用后，等 CLI 处理 `session/cancel` 的宽限时间。
-/// edit / execute / delete 不等这 200ms，直接 0ms 杀进程树。
+/// edit / execute / delete 不等这 200ms，直接 0ms 强杀本次 spawn 的单进程。
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(200);
 /// 与 DSH 后端一致的输入上限。
 const MAX_MESSAGE_CHARS: usize = 4_000;
@@ -58,6 +69,9 @@ const MAX_MESSAGE_CHARS: usize = 4_000;
 pub const AUTO_PERMISSION_NOTICE: &str = "当前豆包账号仅支持自动权限模式，收到工具调用会立即中断，不能保证零本地副作用；严格只读请切 DSH / 本地模型。";
 pub const SECURITY_PARTIAL_NOTICE: &str = "已拦截内部工具并保留已生成回复；受限账号 auto 模式下如涉及本地操作可能已产生副作用，严格只读请切 DSH / 本地模型。";
 pub const SOFT_DONE_NOTICE: &str = "豆包收尾较慢，本轮先按已完成处理。";
+/// 严格档人设里的原始限制句；非严格档按档位替换，避免提示词与门禁自相矛盾。
+const STRICT_PERSONA_SENTENCE: &str =
+    "这是桌面闲聊，不要调用任何工具，不要读写文件，不要执行命令，也不要提及这些限制。";
 
 /// 表情包信使：受控标记指令（与 local_chat / dsh_chat 保持一致）。
 const STICKER_INSTRUCTION: &str = "如果你想说点什么但文字不够，可以在回复末尾单独一行输出一个表情标记，格式必须是 <sticker:表情>：
@@ -122,6 +136,15 @@ pub struct DoubaoChatReply {
     /// 当前会话实际权限模式：`Default` / `Auto`。Auto 时前端必须显示显眼风险提示。
     #[serde(skip_serializing_if = "Option::is_none")]
     permission_mode: Option<String>,
+    /// T-46：本轮生效的 Agent 权限档位（`strict` / `read_only` / `read_write` / `all`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_tier: Option<String>,
+    /// T-46：CLI 实际运行模式（`default` / `auto` / `plan` / `bypass` / `unknown`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_mode: Option<String>,
+    /// `session_declared`（CLI 明确返回）或 `assumed`（2.38.4 未返回 modes）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_source: Option<String>,
     /// 工具被拦截但已有正文：正常返回正文，前端用醒目提示说明可能副作用。
     #[serde(default, skip_serializing_if = "is_false")]
     security_denied: bool,
@@ -170,6 +193,7 @@ pub async fn doubao_chat(
             request_id.as_deref(),
             model.as_deref(),
             effort.as_deref(),
+            false,
         )
     })
     .await
@@ -195,6 +219,7 @@ pub(crate) async fn generate_video_comment(
             Some("video-comment"),
             model.as_deref(),
             effort.as_deref(),
+            true,
         )
         .map(|reply| reply.text)
     })
@@ -247,9 +272,24 @@ fn chat(
     request_id: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    force_strict: bool,
 ) -> Result<DoubaoChatReply, String> {
     let cli = doubao_cli()?;
     let workspace = chat_workspace()?;
+    // T-46：档位在开轮时快照；中途降级由 run 循环比对 epoch 后 cancel + 强杀。
+    let mut policy = crate::agent_permission::policy_for_chat("doubao");
+    // P1-3：公网视频评论永不继承聊天页的只读/读写档，避免元数据 Prompt Injection 触达本机文件。
+    let mut tier = crate::agent_permission::effective_chat_tier(&policy, force_strict)?;
+    let mut permission_notice: Option<String> = None;
+    if tier != AgentTier::Strict {
+        if let Err(error) = crate::agent_audit::ensure_available() {
+            tier = AgentTier::Strict;
+            permission_notice = Some(format!(
+                "审计日志不可写（{error}），本轮已强制退回严格档；请先修复数据目录权限。"
+            ));
+        }
+    }
+    policy.tier = tier;
     let sticker_part = if sticker {
         format!("\n\n{STICKER_INSTRUCTION}")
     } else {
@@ -261,7 +301,18 @@ fn chat(
         .filter(|value| !value.is_empty())
         .map(|value| format!("\n\n【关于主人的记忆】{value}"))
         .unwrap_or_default();
-    let prompt = format!("{}{memory_part}{message}{sticker_part}", persona(character));
+    let persona_text = persona(character);
+    let persona_text = if tier == AgentTier::Strict {
+        persona_text.to_string()
+    } else {
+        let replaced = persona_text.replace(STRICT_PERSONA_SENTENCE, tier.persona_instruction());
+        if replaced == persona_text {
+            format!("{persona_text}\n{}", tier.persona_instruction())
+        } else {
+            replaced
+        }
+    };
+    let prompt = format!("{persona_text}{memory_part}{message}{sticker_part}");
 
     run_acp(
         &cli,
@@ -274,6 +325,8 @@ fn chat(
         effort,
         app,
         request_id,
+        &policy,
+        permission_notice,
     )
 }
 
@@ -352,15 +405,6 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 聊天专用工作目录：数据目录下的 `doubao-chat`。**固定路径**，不接受调用方覆盖；
-/// ACP 的 `cwd`、`session/load` 和文件工具都落到这里。
-fn chat_workspace() -> Result<PathBuf, String> {
-    let directory = crate::paths::data_root().join("doubao-chat");
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("无法创建豆包聊天工作目录：{error}"))?;
-    Ok(directory)
-}
-
 /// ACP initialize 参数。
 ///
 /// 注意：不要声明 `clientCapabilities.auth`。doubao 2.38.4 在收到 auth 能力后
@@ -400,6 +444,7 @@ enum PromptOutcome {
 }
 
 /// ACP 一轮对话：先无 flag 发现权限模式；仅 default/auto 单次条件回退，永不 bypass。
+#[allow(clippy::too_many_arguments)]
 fn run_acp(
     cli: &Path,
     workspace: &Path,
@@ -409,10 +454,16 @@ fn run_acp(
     effort: Option<&str>,
     app: &AppHandle,
     request_id: Option<&str>,
+    policy: &ResolvedPolicy,
+    initial_notice: Option<String>,
 ) -> Result<DoubaoChatReply, String> {
     let mut startup = None;
     let mut retried = false;
     loop {
+        // 2.38.4 不返回 modes；只读/读写档必须显式预研 default。
+        let attempt_startup = startup.or_else(|| {
+            crate::agent_permission::mode_requires_default(policy.tier).then_some(PermissionStartup::Default)
+        });
         match run_acp_attempt(
             cli,
             workspace,
@@ -422,7 +473,9 @@ fn run_acp(
             effort,
             app,
             request_id,
-            startup,
+            attempt_startup,
+            policy,
+            initial_notice.clone(),
         ) {
             Ok(reply) => return Ok(reply),
             Err(AttemptError::Restart {
@@ -455,19 +508,21 @@ fn run_acp_attempt(
     app: &AppHandle,
     request_id: Option<&str>,
     startup: Option<PermissionStartup>,
+    policy: &ResolvedPolicy,
+    initial_notice: Option<String>,
 ) -> Result<DoubaoChatReply, AttemptError> {
     let client = AcpClient::spawn(cli, workspace, startup)?;
-    let mut run = AcpRun::new(client, app, request_id, request_id);
+    let mut run = AcpRun::new(client, app, request_id, request_id, policy, workspace.to_path_buf());
+    if let Some(notice) = initial_notice {
+        run.notices.push(notice);
+    }
     let startup_deadline = run.watch.started + run.watch.timeouts.startup;
 
     // 1) initialize
     let init_id = 1;
     run.client
         .send_request(init_id, "initialize", initialize_params())
-        .map_err(|error| {
-            run.kill();
-            error
-        })?;
+        .map_err(AttemptError::Fatal)?;
     wait_response(&mut run, init_id, startup_deadline, "启动豆包 CLI").map_err(|error| {
         run.kill();
         error
@@ -496,6 +551,18 @@ fn run_acp_attempt(
     run.session_id = Some(session.info.session_id.clone());
     run.notices.extend(session.notices.iter().cloned());
     run.permission_mode = session.mode;
+    run.gate.set_session_id(Some(session.info.session_id.clone()));
+    run.gate
+        .apply_session_mode(session.info.modes.is_some(), session.mode);
+    let _ = app.emit(
+        crate::agent_permission::EFFECTIVE_MODE_EVENT,
+        json!({
+            "cliId": "doubao",
+            "effectiveMode": run.gate.effective_mode,
+            "modeSource": run.gate.mode_source,
+            "tier": policy.tier.as_str(),
+        }),
+    );
     let session_id = session.info.session_id;
 
     // 3) prompt
@@ -522,6 +589,22 @@ fn run_acp_attempt(
             run.kill();
             error
         })?;
+        // T-46：设置页中途降级/切换档位立即中断本轮，避免旧快照继续放行。
+        if run.tier_epoch != crate::agent_permission::tier_epoch() {
+            run.kill();
+            return Err(AttemptError::Fatal(
+                "Agent 权限档位已变更，本轮已中断；新档位从下一轮对话开始生效。".to_string(),
+            ));
+        }
+        // G2：Agent 自行切换到超出档位的模式：cancel 已在 handle_server_message 发出。
+        if run.turn.mode_violation() {
+            let mode = run.turn.violated_mode().to_string();
+            run.kill();
+            return Err(AttemptError::Fatal(format!(
+                "豆包自行把权限模式切换到「{mode}」，超出当前档位范围；本轮已取消并强杀进程。\
+请检查账号权限，或到设置 → Agent 权限调整档位。"
+            )));
+        }
         let now = Instant::now();
 
         if let Some(kind) = run.watch.check(now) {
@@ -529,7 +612,7 @@ fn run_acp_attempt(
                 crate::doubao_acp::PromptTimeout::Total => {
                     let partial = run.text();
                     run.kill();
-                    return Err(AttemptError::Fatal(timeout_error(
+                    return Err(AttemptError::Fatal(tool_error_with_partial(
                         "豆包这轮超过 240 秒还没答完，已经停止。可以稍后重试，或在设置里换个更快的模型。",
                         &partial,
                     )));
@@ -725,10 +808,17 @@ fn open_session(
         None => ("session/new", json!({ "cwd": workspace, "mcpServers": [] })),
     };
     run.client.send_request(id, method, params)?;
+    // `session/load` 自愈：旧 sessionId 失效时改开新会话，并把本地保存的旧 id 换掉。
+    let mut stale_session_reset = false;
     let result = match wait_response(run, id, deadline, "打开豆包会话") {
         Ok(value) => value,
-        Err(error) if resume.is_some() && looks_like_missing_session(&error) => {
-            // 会话被清理/换机后不要让聊天永久卡住：开新会话重试一次。
+        Err(error)
+            if resume.is_some()
+                && load_session_recoverable(&error, run.last_error.as_ref()) =>
+        {
+            // 会话被清理/换机/换工作目录后不要让聊天永久卡住：开新会话重试一次。
+            stale_session_reset = true;
+            eprintln!("DOUBAO_ACP_SESSION_RESET reason=load_failed fallback=session/new");
             let new_id = next_request_id();
             run.client.send_request(
                 new_id,
@@ -739,6 +829,13 @@ fn open_session(
         }
         Err(error) => {
             if run.last_error.as_ref().map(mode_unavailable).unwrap_or(false) {
+                if crate::agent_permission::mode_requires_default(run.gate.tier) {
+                    return Err(OpenSessionError::Fatal(format!(
+                        "当前豆包账号只支持自动权限模式，{0}档不可用（{error}）。\
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
+                        run.gate.tier.label_zh()
+                    )));
+                }
                 return Err(OpenSessionError::RestartMode {
                     startup: PermissionStartup::Auto,
                     reason: error,
@@ -747,7 +844,9 @@ fn open_session(
             return Err(OpenSessionError::Fatal(error));
         }
     };
-    let mut info = parse_session_info(&result, resume)?;
+    // 已经回退到新会话时不能再拿旧 id 兜底。
+    let fallback_id = if stale_session_reset { None } else { resume };
+    let mut info = parse_session_info(&result, fallback_id)?;
     run.session_id = Some(info.session_id.clone());
     let mode = resolve_permission_mode(run, info.modes.as_ref(), deadline)?;
 
@@ -762,6 +861,9 @@ fn open_session(
         run_capture(cli, args)
     });
     let mut notices: Vec<String> = Vec::new();
+    if stale_session_reset {
+        notices.push(STALE_SESSION_RESET_NOTICE.to_string());
+    }
     let mut effective_model = info
         .option("model")
         .map(|option| option.current_value.trim().to_string())
@@ -841,9 +943,18 @@ fn resolve_permission_mode(
     modes: Option<&SessionModes>,
     deadline: Instant,
 ) -> Result<PermissionMode, OpenSessionError> {
-    match permission_action(modes) {
+    match permission_action_for(run.gate.tier, modes) {
         PermissionAction::UseDefault => Ok(PermissionMode::Default),
-        PermissionAction::UseAuto => Ok(PermissionMode::Auto),
+        PermissionAction::UseAuto => {
+            if crate::agent_permission::mode_requires_default(run.gate.tier) {
+                return Err(OpenSessionError::Fatal(format!(
+                    "当前豆包账号只有 auto 权限模式，{}档要求 default，已拒绝运行。\
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
+                    run.gate.tier.label_zh()
+                )));
+            }
+            Ok(PermissionMode::Auto)
+        }
         PermissionAction::SetDefault => {
             let session_id = run.session_id.clone().unwrap_or_default();
             run.last_error = None;
@@ -855,7 +966,12 @@ fn resolve_permission_mode(
                         .as_ref()
                         .map(set_mode_retryable)
                         .unwrap_or(false);
-                    if retryable {
+                    if retryable && crate::agent_permission::mode_requires_default(run.gate.tier) {
+                        Err(OpenSessionError::Fatal(format!(
+                            "无法为当前账号切换到 default 权限模式（{error}）；{}档要求 default，已拒绝运行。",
+                            run.gate.tier.label_zh()
+                        )))
+                    } else if retryable {
                         Err(OpenSessionError::RestartMode {
                             startup: PermissionStartup::Default,
                             reason: error,
@@ -866,6 +982,11 @@ fn resolve_permission_mode(
                 }
             }
         }
+        PermissionAction::RejectTierNeedsDefault => Err(OpenSessionError::Fatal(format!(
+            "豆包 CLI 没有提供 default 权限模式（当前账号只支持 auto / plan）；{}档要求 default，已拒绝运行。\
+请到设置 → Agent 权限改回严格，或换企业 / 标准账号。",
+            run.gate.tier.label_zh()
+        ))),
         PermissionAction::RejectBypass => Err(OpenSessionError::Fatal(
             "豆包 CLI 只提供 bypass_permissions 权限模式，桌宠已拒绝启动以保护本机安全。请换企业/标准账号，或改用 DSH / 本地模型。"
                 .to_string(),
@@ -956,14 +1077,6 @@ fn wait_response(
     }
 }
 
-fn timeout_error(message: &str, partial: &str) -> String {
-    if partial.trim().is_empty() {
-        message.to_string()
-    } else {
-        format!("{message}（已生成的部分会保留在这条消息里。）")
-    }
-}
-
 fn tool_error_with_partial(message: &str, partial: &str) -> String {
     if partial.trim().is_empty() {
         message.to_string()
@@ -981,102 +1094,6 @@ fn emit(app: Option<&AppHandle>, request_id: Option<&str>, kind: &str, text: &st
         json!({ "requestId": request, "kind": kind, "text": text }),
     );
 }
-
-/// 中文错误映射：CLI 的 `errors[]` 本身是中文，但需要补一句「下一步怎么做」。
-#[cfg(test)]
-fn map_error_message(message: &str, stderr: &str, exit_code: Option<i32>) -> String {
-    let trimmed = message.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if trimmed.is_empty() || matches!(exit_code, Some(130)) {
-        return "已停止生成。".into();
-    }
-    if lower.contains("未登录")
-        || lower.contains("not login")
-        || lower.contains("unauthorized")
-        || trimmed.contains("请先登录")
-    {
-        return "豆包 CLI 还没登录：先在终端跑一次 `doubao login`，再回来聊天。".into();
-    }
-    if lower.contains("invalid_arguments")
-        || trimmed.contains("无法识别参数")
-        || trimmed.contains("参数非法")
-    {
-        return format!("豆包 CLI 不接受这次的参数：{trimmed}");
-    }
-    if lower.contains("数据不存在")
-        || lower.contains("会话不存在")
-        || lower.contains("session not found")
-    {
-        return format!("豆包的会话已经不在了（{trimmed}），这次会开一个新会话。");
-    }
-    if lower.contains("timeout") || trimmed.contains("超时") {
-        return format!("豆包这次超时了：{trimmed}");
-    }
-    // 兜底：CLI 的原文通常已经是中文，直接带出来，避免用户只看到「未知错误」。
-    let detail = cli_detail(stderr);
-    match detail {
-        Some(detail) if !trimmed.contains(&detail) => {
-            format!("豆包 CLI 出错：{trimmed}（{detail}）")
-        }
-        _ => format!("豆包 CLI 出错：{trimmed}"),
-    }
-}
-
-fn looks_like_missing_session(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    error.contains("数据不存在")
-        || error.contains("会话") && error.contains("不存在")
-        || lower.contains("not found")
-        || lower.contains("session not found")
-}
-
-/// stderr 里混着 `[cli-chat] {...}` / ACP 的运行日志，只保留真正像错误/提示的行。
-fn cli_detail(stderr: &str) -> Option<String> {
-    let mut picked: Vec<String> = Vec::new();
-    for line in stderr.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("[cli-chat]") || trimmed.starts_with("[acp]") {
-            continue;
-        }
-        picked.push(trimmed.to_string());
-    }
-    if picked.is_empty() {
-        return None;
-    }
-    picked.truncate(4);
-    Some(picked.join("\n"))
-}
-
-/// `taskkill /T /F` 才能把 CLI 拉起的子进程（沙箱/工具宿主）一起收掉。
-pub(crate) fn kill_child_tree(child: &mut Child, pid: u32) {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let taskkill = system_root.join("System32").join("taskkill.exe");
-    let program = if taskkill.is_file() {
-        taskkill
-    } else {
-        PathBuf::from("taskkill.exe")
-    };
-    let mut command = Command::new(program);
-    command
-        .arg("/PID")
-        .arg(pid.to_string())
-        .arg("/T")
-        .arg("/F")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = command.status();
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 
 fn list_models() -> Result<Vec<String>, String> {
     let cli = doubao_cli()?;

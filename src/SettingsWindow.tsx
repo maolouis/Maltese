@@ -8,6 +8,7 @@ import { describeProactivePlan, proactivePlan, saveProactiveLevel } from "./proa
 import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale } from "./i18n";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
+import { AgentPermissionSettings } from "./AgentPermissionSettings";
 import { resetLocalChatConfig } from "./localChat";
 import { ResetSettingsConfirm } from "./ResetSettingsConfirm";
 import {
@@ -767,6 +768,11 @@ export default function SettingsWindow() {
       <section className="sw-card">
         <h2>聊天模型</h2>
         <LocalChatSettings embedded />
+      </section>
+
+      <section className="sw-card">
+        <h2>{t.agentPermission.title}</h2>
+        <AgentPermissionSettings />
       </section>
 
       <section className="sw-card">

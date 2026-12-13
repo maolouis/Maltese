@@ -7,8 +7,15 @@ function read(relative) {
 }
 
 const acp = read("src-tauri/src/doubao_acp.rs");
+const perm = read("src-tauri/src/doubao_permission.rs");
 const chat =
-  read("src-tauri/src/doubao_chat.rs") + "\n" + read("src-tauri/src/doubao_chat/run.rs");
+  read("src-tauri/src/doubao_chat.rs") +
+  "\n" +
+  read("src-tauri/src/doubao_chat/run.rs") +
+  "\n" +
+  read("src-tauri/src/doubao_chat/recovery.rs") +
+  "\n" +
+  read("src-tauri/src/doubao_chat/process.rs");
 const cargo = read("src-tauri/Cargo.toml");
 
 test("ACP 权限发现：无 flag 启动、default 优先、auto 单次回退、bypass 永不使用", () => {
@@ -16,12 +23,12 @@ test("ACP 权限发现：无 flag 启动、default 优先、auto 单次回退、
   assert.match(acp, /if let Some\(mode\) = startup \{/);
   assert.match(acp, /command\.arg\("--permission-mode"\)\.arg\(mode\.flag\(\)\)/);
   assert.doesNotMatch(acp, /arg\("-y"\)|arg\("\-\-dangerously/);
-  assert.match(acp, /Self::Default\s*=>\s*"default"/);
-  assert.match(acp, /Self::Auto\s*=>\s*"auto"/);
-  assert.match(acp, /pub fn permission_action/);
-  assert.match(acp, /RejectBypass/);
-  assert.match(acp, /当前已是 default/);
-  assert.match(acp, /没有 default、只有 auto/);
+  assert.match(perm, /Self::Default\s*=>\s*"default"/);
+  assert.match(perm, /Self::Auto\s*=>\s*"auto"/);
+  assert.match(perm, /pub fn permission_action/);
+  assert.match(perm, /RejectBypass/);
+  assert.match(perm, /当前已是 default/);
+  assert.match(perm, /没有 default、只有 auto/);
 });
 
 test("session/new / load 参数精确且不注入 mode", () => {
@@ -61,25 +68,77 @@ test("工具拦截 200ms + 高危 0ms + 三段 PromptWatch 常量", () => {
   assert.match(chat, /SOFT_DONE_NOTICE/);
 });
 
-test("Job Object KILL_ON_JOB_CLOSE + Drop/kill 双保险", () => {
-  assert.match(cargo, /Win32_System_JobObjects/);
-  assert.match(cargo, /Win32_Security/);
-  assert.match(acp, /CreateJobObjectW/);
-  assert.match(acp, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
-  assert.match(acp, /AssignProcessToJobObject/);
-  assert.match(acp, /TerminateJobObject/);
+test("P0-1 单进程收尾：不绑 Job Object、不按进程树杀、不误杀共享守护进程", () => {
+  // 2.0.11 起彻底移除 Job Object 绑定：KILL_ON_JOB_CLOSE 会被子进程继承，
+  // 句柄一关就连带杀掉 CLI 全机共享的 `doubao.exe --type=service`。
+  assert.doesNotMatch(cargo, /Win32_System_JobObjects/, "Cargo 不得再启用 JobObjects feature");
+  assert.doesNotMatch(acp, /CreateJobObjectW/, "不得再创建 Job Object");
+  assert.doesNotMatch(acp, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/, "不得再设置 kill-on-close");
+  assert.doesNotMatch(acp, /AssignProcessToJobObject/, "不得再把子进程塞进 Job");
+  assert.doesNotMatch(acp, /TerminateJobObject/, "不得再用 TerminateJobObject 强杀");
+  assert.doesNotMatch(acp, /attach_kill_on_close_job/, "旧的 Job 绑定函数必须移除");
+  assert.doesNotMatch(acp, /fn job_attached/, "旧的 job_attached 探针必须移除");
+  // Drop 仍然要有兜底，但只针对直接子进程。
   assert.match(acp, /impl Drop for AcpClient/);
-  assert.match(acp, /self\.job\.take\(\)/);
-  assert.match(acp, /taskkill_tree\(&mut self\.child, pid\)/);
+  assert.match(acp, /fn taskkill_child\(child: &mut Child, pid: u32\)/);
+  assert.match(acp, /taskkill_child\(&mut self\.child, pid\)/);
+  // `/T` 只能出现在解释性注释里，绝不能作为参数出现。
+  assert.doesNotMatch(acp, /"\/T"/, "taskkill 不得再带 /T");
+  assert.doesNotMatch(chat, /"\/T"/, "taskkill 不得再带 /T");
 });
 
-test("P1-3 taskkill 锁定 System32 且无黑窗，Drop 正常退出不再重复拉起", () => {
+test("P0-1 kill_child_process 只杀直接子进程且锁定 System32 无黑窗", () => {
+  assert.match(chat, /pub\(crate\) fn kill_child_process\(child: &mut Child, pid: u32\)/);
+  // 实现只有一份（acp），chat 侧只做委托，不能再长出第二套 taskkill 参数。
+  assert.match(chat, /crate::doubao_acp::taskkill_child\(child, pid\)/);
+  assert.match(acp, /pub\(crate\) fn taskkill_child\(child: &mut Child, pid: u32\)/);
+  assert.match(acp, /\.args\(\["\/F", "\/PID", &pid\.to_string\(\)\]\)/);
+  // 共享服务是 CLI 的，不该由桌宠按重启/超时/取消去回收。
+  assert.match(chat, /--type=service/);
   assert.match(acp, /System32/);
   assert.match(acp, /taskkill\.exe/);
-  assert.match(acp, /0x0800_0000/);
   assert.match(acp, /creation_flags\(0x0800_0000\)/);
-  assert.doesNotMatch(acp, /Command::new\("taskkill"\)/);
-  assert.match(acp, /let had_job = self\.job\.take\(\)\.is_some\(\);/, "Drop 必须先记录 Job 是否存在");
-  assert.match(acp, /matches!\(self\.child\.try_wait\(\), Ok\(Some\(_\)\)\)/, "子进程已退出时跳过多余 taskkill");
+  assert.match(acp, /system_root\.join\("System32"\)\.join\("taskkill\.exe"\)/);
+  assert.match(acp, /let mut command = Command::new\(program\);/);
+  assert.match(
+    acp,
+    /matches!\(self\.child\.try_wait\(\), Ok\(Some\(_\)\)\)/,
+    "子进程已退出时跳过多余 taskkill",
+  );
   assert.match(acp, /\.stdin\(Stdio::null\(\)\)/);
+  // run.rs 的 kill 只调单进程收尾，不再额外 Job 强杀。
+  assert.match(chat, /fn kill\(&mut self\) \{\s*\n\s*let pid = self\.client\.pid\(\);\s*\n\s*kill_child_process\(self\.client\.child_mut\(\), pid\);/);
+  assert.doesNotMatch(chat, /terminate_job/);
+});
+
+test("P0-2 session/load 遇 -32602 自愈回退 session/new，且不吞 new/prompt 的错误", () => {
+  assert.match(chat, /fn load_session_recoverable\(error: &str, last: Option<&AcpErrorInfo>\) -> bool/);
+  // 判定必须同时排除权限模式类 -32602（那个要留给 mode_unavailable 走单次重启）。
+  assert.match(chat, /info\.code == -32602 && !mode_unavailable\(info\)/);
+  assert.match(chat, /if looks_like_missing_session\(error\) \{\s*\n\s*return true;/);
+  // 回退只挂在 resume（session/load）分支上。
+  assert.match(chat, /resume\.is_some\(\)[\s\S]{0,120}?load_session_recoverable\(&error, run\.last_error\.as_ref\(\)\)/);
+  assert.match(chat, /stale_session_reset = true;/);
+  assert.match(chat, /DOUBAO_ACP_SESSION_RESET reason=load_failed fallback=session\/new/);
+  assert.match(chat, /let fallback_id = if stale_session_reset \{ None \} else \{ resume \};/);
+  assert.match(chat, /STALE_SESSION_RESET_NOTICE/);
+  // 判定函数只能有一个调用点（= session/load 分支），new/prompt 不得复用。
+  assert.equal(
+    (chat.match(/load_session_recoverable\(/g) || []).length,
+    2,
+    "load_session_recoverable 只允许定义 1 次 + session/load 分支调用 1 次",
+  );
+  // session/prompt 的错误仍然原样 Fatal 上抛。
+  assert.match(chat, /let error = parse_acp_error\(error\);\s*\n\s*run\.kill\(\);\s*\n\s*return Err\(AttemptError::Fatal\(error\.message\)\);/);
+  // set_config 的 -32602 仍然只降级成非阻断提示。
+  assert.match(chat, /Err\(error\) if parameter_rejected\(&error\)/);
+});
+
+test("P0-2 工作目录大小写收敛只作用于交给 CLI 的 cwd", () => {
+  assert.match(chat, /fn normalize_workspace_path\(path: &Path\) -> PathBuf/);
+  assert.match(chat, /match std::fs::canonicalize\(path\) \{/);
+  assert.match(chat, /fn strip_verbatim_prefix\(path: PathBuf\) -> PathBuf/);
+  assert.match(chat, /Ok\(normalize_workspace_path\(&directory\)\)/);
+  // 目录不存在时回退原路径，绝不因为规范化失败而阻断聊天。
+  assert.match(chat, /Err\(_\) => path\.to_path_buf\(\)/);
 });
