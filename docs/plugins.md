@@ -143,9 +143,13 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 - **默认不安装任何插件**，插件中心初始是空的。
 - 每个插件打成一个独立 zip：`powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>`，
-  压缩包里带一层同名目录，根目录含 `plugin.json`。当前仓库产出 6 个：
-  `billiards.zip`（桌面图标台球）、`video-automation.zip`（自动刷视频）、`relationship.zip`（关系）、
-  `orca-monitor.zip`（Orca 监控）、`douyin-open-cli.zip`（抖音运营）、`hello-world.zip`（最小示例）。
+  压缩包里带一层同名目录，根目录含 `plugin.json`。
+  **默认排除 `billiards` 与 `hello-world`**（Item #138：台球插件仍有问题、hello-world 只是示例，
+  不跟随 2.0.11 上线），所以默认产出 5 个：`video-automation.zip`（自动刷视频）、
+  `relationship.zip`（关系）、`relation.zip`（关系·邀请制）、`orca-monitor.zip`（Orca 监控）、
+  `douyin-open-cli.zip`（抖音运营）。本机自用要打全量时加 `-IncludeExcluded`，
+  会额外产出 `billiards.zip`（桌面图标台球）与 `hello-world.zip`（最小示例）共 7 个；
+  这两个源码仍在 `examples/plugins/`，只是不进正式发版资产。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
 - **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
@@ -179,8 +183,13 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 ## 最小示例
 
-仓库里的 `examples/plugins/hello-world/` 是最小示例，可用 `scripts/pack-plugins.ps1`
-打成 `hello-world.zip`：
+仓库里的 `examples/plugins/hello-world/` 是最小示例。它**不在默认打包范围**内
+（Item #138：示例插件不跟随发版），要打成 `hello-world.zip` 必须显式加
+`-IncludeExcluded`：
+
+```powershell
+powershell -File scripts/pack-plugins.ps1 -OutputDir dist-plugins -IncludeExcluded
+```
 
 1. 在插件中心把 zip 路径粘进去点「安装插件」；
 2. 装好后点「打开」，会看到插件自带的 `index.html` 页面；
