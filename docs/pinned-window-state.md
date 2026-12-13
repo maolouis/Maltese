@@ -1,0 +1,20 @@
+# Fixed window state (T-51 stage B)
+
+Rust owns the fixed-page state in `data/pinned-window.json`. The file uses a
+camel-case schema with `schemaVersion`, `pinned`, `pageId`, `pluginId`,
+`updatedAt`, and a monotonic `generation`. A write goes through a temporary
+file and rename before the in-memory cache or window event is changed. Legacy
+bare page values (`chat`, `todo`, `music`, and `assistant`) are normalized to
+`builtin:*`; malformed files fall back to the assistant page.
+
+`get_pinned_page` remains the legacy string query. `get_pinned_page_snapshot`
+returns the structured state used by the pinned panel, including fallback,
+failure reason, generation, and timestamp. `set_pinned_page` changes the page
+without recreating the pinned window.
+
+Plugin enable/disable state is persisted alongside the pinned state. Install,
+enable, disable, and removal increment `generation` and emit
+`maltese-plugin-state-changed` plus `maltese-plugin-list-changed`. Removing or
+disabling the active plugin writes `builtin:assistant` and emits
+`maltese-pinned-page-invalidated` with the original page, plugin, state, and
+fallback. `billiards` remains explicitly unsupported inside the pinned window.
