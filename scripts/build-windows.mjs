@@ -124,6 +124,8 @@ if (!dryRun || existsSync(EXE_SOURCE)) {
     fail(error.message);
   }
   // T-33：发布 exe 不允许出现本机私有路径（ASCII/UTF-8 与 UTF-16LE 都扫）。
+  // redact_user_home() 脱敏常量的精确例外在 scanFile → scanBuffer 内部生效，
+  // 与 verify-release-binary.mjs CLI 共用同一套规则。
   const scan = scanFile(EXE_TARGET, defaultForbiddenPatterns());
   if (scan.hits.length > 0) {
     for (const hit of scan.hits) {

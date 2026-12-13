@@ -54,7 +54,10 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
     node scripts/verify-release-binary.mjs release\vX.Y.Z\Maltese-assistant.exe
     ```
 
-    必须 0 命中（`F:\Strata`、`C:\Users\<当前用户名>`、桌面快捷方式绝对路径）。
+    必须 0 阻塞命中（`F:\Strata`、`C:\Users\<当前用户名>`、桌面快捷方式绝对路径）。
+    唯一例外：`src-tauri/src/agent_tools.rs` 的 `redact_user_home()` 脱敏常量，只有 `C:\Users\`
+    完整落在编译后相邻片段 `<user>C:\Users\C:/Users/` 内才豁免（打印「豁免 1 处已知脱敏常量」）；
+    孤立 `C:\Users\`、真实用户路径与其它黑名单照旧拦截。
     命中说明构建没有走 `scripts/build-windows.mjs` 的 `--remap-path-prefix` 处理，
     **禁止发布**，用一键脚本重新构建后再扫。
 
