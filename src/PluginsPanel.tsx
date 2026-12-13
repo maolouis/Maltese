@@ -226,9 +226,28 @@ export function PluginsPanel() {
     }
   };
 
-  const toggle = (plugin: PluginInfo) => {
+  const toggle = async (plugin: PluginInfo) => {
     if (plugin.builtin) return;
     setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    try {
+      await invoke("set_plugin_enabled", { id: plugin.id, enabled: catalog.disabledIds.includes(plugin.id) });
+      notifyPluginsChanged();
+    } catch (error) {
+      setNotice(`同步插件状态失败：${String(error)}`);
+    }
+  };
+
+  const pinPlugin = async (plugin: PluginInfo) => {
+    if (catalog.disabledIds.includes(plugin.id)) {
+      setNotice(`${plugin.name} 已停用，请先启用插件。`);
+      return;
+    }
+    try {
+      await invoke("pin_page_to_desktop", { page: `plugin:${plugin.id}` });
+      setNotice(`${plugin.name} 已固定到桌面`);
+    } catch (error) {
+      setNotice(`固定失败：${String(error)}`);
+    }
   };
 
   const toggleTab = (plugin: PluginInfo, visible: boolean) => {
@@ -445,6 +464,14 @@ export function PluginsPanel() {
                 >
                   {t.plugins.open}
                 </button>
+                <button
+                  type="button"
+                  disabled={!hasUi || isDisabled}
+                  title={!hasUi ? "插件没有可嵌入界面" : isDisabled ? "插件已停用" : "固定到桌面"}
+                  onClick={() => void pinPlugin(plugin)}
+                >
+                  固定到桌面
+                </button>
                 {plugin.actions.map((action) => (
                   <button
                     type="button"
@@ -457,7 +484,7 @@ export function PluginsPanel() {
                   </button>
                 ))}
                 {canManage && (
-                  <button type="button" onClick={() => toggle(plugin)}>
+                    <button type="button" onClick={() => void toggle(plugin)}>
                     {isDisabled ? t.plugins.enable : t.plugins.disable}
                   </button>
                 )}
