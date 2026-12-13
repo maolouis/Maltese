@@ -88,8 +88,9 @@
 
 ## 已知限制
 
-- 抖音推荐流为虚拟列表，抽取标记为 experimental。
+- 抖音推荐流为正式采集能力：使用受控虚拟列表与详情抽取；登录、验证码和风控必须由人工处理。
 - UIA 与浏览器扩展通道只保留接口与能力占位，本期未发布扩展。
 - 自动点赞/收藏的选择器随适配器迭代；默认关闭。
 - 专用浏览器最小化会被 Chromium 节流；建议窗口置后但不要最小化。
 - 如果浏览器被关闭、页面连续无响应或 CDP 重连失败，插件会结束本轮并在面板显示明确错误，不会继续保持“正在看”的假状态。
+- Douyin feed is a supported collection path with bounded virtual-list sampling and detail extraction. Login, captcha and risk-control states require manual handling; the plugin does not bypass or click verification.

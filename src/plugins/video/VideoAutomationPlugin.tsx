@@ -383,10 +383,11 @@ export function VideoAutomationPanel({ onNotice }: Props) {
             onChange={(event) => setProvider(event.currentTarget.value as Platform)}
           >
             <option value="bilibili">B站推荐流</option>
-            <option value="douyin">抖音推荐流（实验）</option>
+            <option value="douyin">抖音推荐流</option>
             <option value="xiaohongshu">小红书（采集 · 评论 · 草稿）</option>
           </select>
         </label>
+        {provider === "douyin" && <span className="video-automation__hint">登录、验证码与风控需人工处理</span>}
         <span className="video-automation__login" title={selectedAccount ? "使用独立浏览器 profile" : "临时观看，不绑定账号档案"}>
           登录：{loginLabel}
         </span>

@@ -1,6 +1,6 @@
 //! 通道治理：固定降级链、失败阈值、能力损失文案与单周期单通道作答。
 
-use super::model::{Capability, ChannelState, ChannelType, FailureReason};
+use super::model::{Capability, ChannelState, ChannelType, FailureReason, Platform};
 use super::rules::channel_chain;
 
 pub const DEGRADE_AFTER_FAILURES: u32 = 3;
@@ -18,6 +18,7 @@ pub enum ChannelAction {
 }
 
 pub struct ChannelManager {
+    platform: Platform,
     states: Vec<ChannelState>,
     active: usize,
     failures: u32,
@@ -36,11 +37,16 @@ impl Default for ChannelManager {
 
 impl ChannelManager {
     pub fn new() -> Self {
+        Self::new_for_platform(Platform::Bilibili)
+    }
+
+    pub fn new_for_platform(platform: Platform) -> Self {
         let states = channel_chain()
             .iter()
-            .map(|channel| ChannelState::for_type(*channel))
+            .map(|channel| ChannelState::for_platform(platform, *channel))
             .collect();
         Self {
+            platform,
             states,
             active: 0,
             failures: 0,
@@ -50,6 +56,17 @@ impl ChannelManager {
             last_answer_at: 0,
             sample_interval: 2,
         }
+    }
+
+    pub fn set_platform(&mut self, platform: Platform) {
+        if self.platform == platform { return; }
+        self.platform = platform;
+        self.states = channel_chain()
+            .iter()
+            .map(|channel| ChannelState::for_platform(platform, *channel))
+            .collect();
+        self.active = 0;
+        self.failures = 0;
     }
 
     pub fn active(&self) -> ChannelState {

@@ -164,7 +164,7 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
 
 ## 五、已知限制
 
-- **抖音是实验特性**（虚拟列表 + experimental 选择器），优先用 B 站。
+- **抖音推荐流为正式采集能力**（受控虚拟列表 + 专用详情/评论选择器）；登录、验证码和风控必须由人工处理。
 - **必须本机有 Chrome/Edge ≥120**；插件自己启动浏览器，没有内置内核。
 - **依赖页面结构**：平台改版后可能解析不到内容/翻不动页/发不出评论；诊断日志会写明。
 - **专用浏览器不要最小化**（Chromium 会节流后台页）。
@@ -282,7 +282,10 @@ showCloudBubble 只在 mode === "collapsed" 时显示，用户操作采集时面
 
 ### 抖音（douyin）现状
 
-抖音目前仍是**通用适配**（走同一套 feed 导航/采集/评论），尚未补齐专用能力：
-is_video_page 未支持 /note/<id>；首页瀑布流/登录弹窗/验证码的选择器没有专门处理；
-评论输入框/发送按钮选择器仍是 B 站为主；channelCapability 未按抖音给出真实能力说明。
-当前行为：能打开抖音首页并尝试导航/采集，但稳定性与评论不支持，UI 仍标注为实验特性。
+抖音使用独立 feed/详情抽取与评论链路；登录、验证码和风控状态由人工处理，channelCapability 按实际通道能力报告。
+详情支持 `/video/<id>` 与 `/note/<id>`，评论回读不到唯一回执时保持未验证并写入诊断。
+当前行为：抖音使用独立详情抽取与评论脚本；预演不触碰页面，真实发送只使用可见编辑器并等待回读确认。
+
+### Douyin supported path
+
+Douyin feed and `video`/`note` detail extraction are supported through the dedicated adapter. Login, captcha and risk-control prompts require manual handling; comment dry-run never edits the page, and real comments use a visible Douyin editor with post-send readback. The separate `douyin-open-cli` plugin remains responsible for its own account/token workflow.

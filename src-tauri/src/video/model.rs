@@ -649,6 +649,17 @@ impl ChannelState {
             degraded_reason: channel_type.degraded_reason(),
         }
     }
+
+    /// 平台能力矩阵：抖音目前只把 CDP（候选、详情、登录/风控、评论回读）声明为 full，
+    /// 其他尚未接入的通道保守降级为 basic。
+    pub fn for_platform(platform: Platform, channel_type: ChannelType) -> Self {
+        let mut state = Self::for_type(channel_type);
+        if platform == Platform::Douyin && channel_type != ChannelType::Cdp {
+            state.capability = Capability::Basic;
+            state.degraded_reason = Some("抖音仅 CDP 通道支持详情与评论回读".to_string());
+        }
+        state
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -697,6 +708,14 @@ mod tests {
         assert_eq!(ChannelType::Smtc.confidence(), 0.6);
         assert_eq!(ChannelType::Uia.confidence(), 0.5);
         assert_eq!(ChannelType::WindowTitle.confidence(), 0.3);
+    }
+
+    #[test]
+    fn douyin_capability_matrix_is_conservative() {
+        assert_eq!(ChannelState::for_platform(Platform::Douyin, ChannelType::Cdp).capability, Capability::Full);
+        assert_eq!(ChannelState::for_platform(Platform::Douyin, ChannelType::Extension).capability, Capability::Basic);
+        assert!(ChannelState::for_platform(Platform::Douyin, ChannelType::Extension).degraded_reason.is_some());
+        assert_eq!(ChannelState::for_platform(Platform::Bilibili, ChannelType::Extension).capability, Capability::Full);
     }
 
     #[test]

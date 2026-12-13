@@ -1113,6 +1113,12 @@ impl SessionEngine {
         let config = self.config();
         validate_config(&config)
             .map_err(|message| VideoError::new("INVALID_CONFIG", message))?;
+        if let Ok(mut channels) = self.channel.lock() {
+            channels.set_platform(provider);
+            let active = channels.active();
+            let mut state = lock_state(&self.state);
+            state.channel = active;
+        }
 
         let account = {
             let accounts = self.accounts.lock().map_err(|_| VideoError::new("ACCOUNT_ERROR", "小狗账号状态不可用。"))?;
@@ -1166,6 +1172,9 @@ impl SessionEngine {
                 started_at,
                 ..RuntimeState::default()
             };
+            if let Ok(channels) = self.channel.lock() {
+                state.channel = channels.active();
+            }
             let mut diagnostics = 0;
             try_transition(&mut state.phase, Phase::Collecting, &mut diagnostics);
             state.diagnostics = diagnostics;
@@ -2304,6 +2313,8 @@ impl SessionEngine {
                 );
                 if let Ok(mut channel) = self.channel.lock() {
                     channel.record_success(now);
+                    let active = channel.active();
+                    lock_state(&self.state).channel = active;
                 }
                 self.persist_runtime_session();
                 last_progress_at = now_seconds();
@@ -2345,6 +2356,8 @@ impl SessionEngine {
                     );
                     if let Ok(mut channel) = self.channel.lock() {
                         channel.record_failure(FailureReason::LeftRecommendFeed, now_seconds());
+                        let active = channel.active();
+                        lock_state(&self.state).channel = active;
                     }
                     continue;
                 }
@@ -3079,6 +3092,33 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 let state = lock_state(&engine.state);
                 state.platform
             };
+            if platform == Platform::Douyin
+                && (facts.canonical_url.as_deref().map(crate::video::douyin::is_detail_url) != Some(true)
+                    || facts.hints.login_visible
+                    || facts.hints.captcha_visible
+                    || facts.hints.risk_banner)
+            {
+                let reason = if facts.hints.captcha_visible || facts.hints.risk_banner {
+                    "RISK_CONTROL"
+                } else if facts.hints.login_visible {
+                    "LOGIN_REQUIRED"
+                } else {
+                    "PARSER_MISMATCH"
+                };
+                engine.store.log(DiagnosticEntry {
+                    at: now_seconds(),
+                    session_id: Some(engine.snapshot().session_id.clone()),
+                    channel: Some(ChannelType::Cdp),
+                    level: "warn".to_string(),
+                    code: "COMMENT_SKIPPED".to_string(),
+                    message: format!("platform=douyin reason={reason} url={}", facts.canonical_url.clone().unwrap_or_default()),
+                });
+                if reason == "RISK_CONTROL" {
+                    engine.set_runtime_error("RISK_CONTROL", "检测到验证码或风控，已停止评论");
+                    engine.stop.store(true, Ordering::SeqCst);
+                }
+                return;
+            }
             let model = {
                 let state = lock_state(&engine.state);
                 state.comment_model.clone()
@@ -3220,6 +3260,8 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 let url = cdp.current_url().await;
                 if platform == Platform::Xiaohongshu {
                     url.contains("/explore/") || url.contains("/discovery/item/")
+                } else if platform == Platform::Douyin {
+                    url.contains("/video/") || url.contains("/note/")
                 } else {
                     url.contains("/video/")
                 }
@@ -3556,6 +3598,8 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         }
         let script = if platform == Platform::Xiaohongshu {
             crate::video::comment::build_xhs_comment_script(text)
+        } else if platform == Platform::Douyin {
+            crate::video::comment::build_douyin_comment_script(text)
         } else {
             crate::video::comment::build_comment_script(text)
         }
@@ -3588,13 +3632,13 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             .unwrap_or_else(|| value.to_string());
         let parsed: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| VideoError::with_detail("comment-parse", "评论结果解析失败", error.to_string()))?;
-        let ok = parsed.get("ok").and_then(|item| item.as_bool()).unwrap_or(false);
-        let reason = parsed
+        let mut ok = parsed.get("ok").and_then(|item| item.as_bool()).unwrap_or(false);
+        let mut reason = parsed
             .get("reason")
             .and_then(|item| item.as_str())
             .unwrap_or("unknown")
             .to_string();
-        let message = parsed
+        let mut message = parsed
             .get("message")
             .and_then(|item| item.as_str())
             .unwrap_or("")
@@ -3603,6 +3647,18 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             .get("detail")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        if platform == Platform::Douyin && ok {
+            let cleared = detail.get("editorCleared").and_then(|item| item.as_bool()).unwrap_or(false);
+            if !cleared {
+                ok = false;
+                reason = "COMMENT_NOT_SUBMITTED".to_string();
+                message = "抖音评论编辑器未清空，未确认发送成功".to_string();
+            }
+        }
+        if platform == Platform::Douyin && reason == "risk-control" {
+            self.set_runtime_error("RISK_CONTROL", "检测到验证码或风控，评论与本轮会话已停止");
+            self.stop.store(true, Ordering::SeqCst);
+        }
         if platform == Platform::Xiaohongshu {
             if reason == "script-error" {
                 self.store.log(DiagnosticEntry {

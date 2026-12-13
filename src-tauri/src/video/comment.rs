@@ -936,6 +936,41 @@ pub fn build_comment_script(text: &str) -> Result<String, String> {
     Ok(COMMENT_SCRIPT_TEMPLATE.replace("__TEXT__", &literal))
 }
 
+/// 抖音评论脚本。抖音不使用 B 站 Shadow DOM/API 选择器，且只操作当前可见详情页
+/// 的语义输入框与发布按钮；验证码/风控页面直接返回风险码，不尝试绕过。
+const DOUYIN_COMMENT_TEMPLATE: &str = r#"(async function () {
+  var text = __TEXT__;
+  var sleep = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
+  function visible(el) { if (!el) return false; try { var b=el.getBoundingClientRect(), s=getComputedStyle(el); return b.width>8&&b.height>8&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05; } catch(e) { return false; } }
+  function risk() { return Array.from(document.querySelectorAll('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]')).some(visible) || /(账号存在异常|访问频繁|操作过于频繁|安全验证|滑块验证|请完成验证|risk control|verify you are human)/i.test((document.body&&document.body.innerText)||''); }
+  if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'检测到验证码或风控页面，已停止评论',detail:{}});
+  var editors = Array.from(document.querySelectorAll('[data-e2e="comment-input"], [data-e2e="comment-editor"], textarea[placeholder*="评论"], textarea[placeholder*="说点"], [contenteditable="true"][class*="comment" i], [contenteditable="true"][class*="editor" i]')).filter(visible);
+  var editor = editors[0];
+  if (!editor) return JSON.stringify({ok:false,reason:'no-editor',message:'未找到抖音评论输入框',detail:{}});
+  if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') { var p=Object.getPrototypeOf(editor), d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(editor,text);else editor.value=text; } else { editor.focus(); editor.textContent=text; }
+  try { editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text})); editor.dispatchEvent(new Event('change',{bubbles:true})); } catch(e) {}
+  await sleep(250);
+  if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'评论前检测到验证码或风控，已停止发送',detail:{}});
+  var buttons = Array.from(document.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],button,[role="button"]')).filter(function(n){ return visible(n) && !n.disabled && n.getAttribute('aria-disabled')!=='true' && /发布|发送|评论|post|send/i.test((n.textContent||'').trim()); });
+  var button=buttons[0];
+  if (!button) return JSON.stringify({ok:false,reason:'no-button',message:'未找到抖音评论发送按钮',detail:{}});
+  try { button.click(); } catch(e) { return JSON.stringify({ok:false,reason:'submit-error',message:String(e),detail:{}}); }
+  await sleep(900);
+  var current=(editor.tagName==='TEXTAREA'||editor.tagName==='INPUT'?editor.value:(editor.innerText||editor.textContent||'')).trim();
+  return JSON.stringify({ok:true,reason:'sent',message:'已提交抖音评论，等待回读确认',detail:{editorCleared:current.length===0,prefix:text.slice(0,24)}});
+})()"#;
+
+pub fn build_douyin_comment_script(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("评论不能为空".to_string());
+    }
+    if trimmed.chars().count() > MAX_COMMENT_CHARS {
+        return Err(format!("评论太长（{} 字），请控制在 {} 字以内", trimmed.chars().count(), MAX_COMMENT_CHARS));
+    }
+    Ok(DOUYIN_COMMENT_TEMPLATE.replace("__TEXT__", &js_string_literal(trimmed)))
+}
+
 /// 安全地生成 JS 字符串字面量（含引号与 U+2028/U+2029 处理，防止行分隔符打断脚本）。
 fn js_string_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -1104,6 +1139,17 @@ mod tests {
         // 点击态展开 + 写入事件 + 发送后 300ms 再点。
         assert!(script.contains("发一条友善的评论"));
         assert!(script.contains("compositionend"));
+    }
+
+    #[test]
+    fn douyin_script_is_platform_specific_and_risk_first() {
+        let script = build_douyin_comment_script("你好，抖音！").expect("script");
+        assert!(script.contains("data-e2e=\"comment-input\""));
+        assert!(script.contains("risk-control"));
+        assert!(script.contains("editorCleared"));
+        assert!(!script.contains("bili-comments"));
+        assert!(!script.contains("fetch("));
+        assert!(build_douyin_comment_script(" ").is_err());
     }
 
     #[test]
