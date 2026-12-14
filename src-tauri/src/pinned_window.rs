@@ -148,7 +148,11 @@ fn valid_plugin_id(value: &str) -> bool {
 }
 
 fn plugin_embed_reason(id: &str) -> Option<&'static str> {
-    (id == "billiards").then_some("billiards 不支持固定窗内嵌")
+    match id {
+        "billiards" => Some("billiards 不支持固定窗内嵌"),
+        "relationship" => Some("旧版 relationship 已停用，请改用 relation"),
+        _ => None,
+    }
 }
 
 fn state_from_value(value: Value) -> Option<PinnedWindowState> {
@@ -323,7 +327,7 @@ pub fn set_plugin_enabled(app: AppHandle, id: String, enabled: bool) -> Result<(
         next.page_id = FALLBACK_PAGE.to_string();
         next.plugin_id = None;
         if let Ok(mut failure) = failure_lock().lock() { *failure = Some(format!("插件 {id} 已停用")); }
-        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": format!("plugin:{id}"), "pluginId": id, "state": "disabled", "fallback": FALLBACK_PAGE }));
+        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": format!("plugin:{id}"), "pluginId": id, "state": "disabled", "fallback": FALLBACK_PAGE, "generation": next.generation, "updatedAt": next.updated_at.clone() }));
     }
     atomic_write(&state_path(), &next)?;
     *state = next;
@@ -345,7 +349,7 @@ pub fn plugin_lifecycle_changed(app: &AppHandle, id: &str, lifecycle: &str, reas
         next.page_id = FALLBACK_PAGE.to_string();
         next.plugin_id = None;
         if let Ok(mut failure) = failure_lock().lock() { *failure = Some(format!("插件 {id} {lifecycle}")); }
-        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": current, "pluginId": id, "state": lifecycle, "fallback": FALLBACK_PAGE }));
+        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": current, "pluginId": id, "state": lifecycle, "fallback": FALLBACK_PAGE, "generation": next.generation, "updatedAt": next.updated_at.clone() }));
     }
     if atomic_write(&state_path(), &next).is_ok() { *state = next; }
     emit_state(app, id, lifecycle, generation, reason);
@@ -366,12 +370,14 @@ pub fn restore_on_startup(app: &AppHandle) {
         if disabled || !installed || !embeddable || !supported {
             let reason = if let Some(reason) = plugin_embed_reason(plugin_id) { reason } else if disabled { "插件已停用" } else if !installed { "插件未安装" } else if !embeddable { "插件没有可嵌入界面" } else { "插件不可用" };
             if let Ok(mut failure) = failure_lock().lock() { *failure = Some(reason.to_string()); }
+            let mut invalidation_version = (state.generation, state.updated_at.clone());
             if let Ok(mut current) = state_lock().lock() {
                 let mut next = current.clone();
                 next.page_id = FALLBACK_PAGE.to_string();
                 next.plugin_id = None;
                 next.generation = next.generation.saturating_add(1);
                 next.updated_at = now_iso();
+                invalidation_version = (next.generation, next.updated_at.clone());
                 if atomic_write(&state_path(), &next).is_ok() { *current = next; }
             }
             let _ = app.emit("maltese-pinned-page-invalidated", json!({
@@ -380,6 +386,8 @@ pub fn restore_on_startup(app: &AppHandle) {
                 "state": if !supported || !embeddable { "unsupported" } else if disabled { "disabled" } else { "missing" },
                 "fallback": FALLBACK_PAGE,
                 "reason": reason,
+                "generation": invalidation_version.0,
+                "updatedAt": invalidation_version.1,
             }));
         }
     }
@@ -443,5 +451,10 @@ mod tests {
         assert_eq!(plugin_embed_reason("billiards"), Some("billiards 不支持固定窗内嵌"));
         assert_eq!(plugin_embed_reason("other"), None);
         assert!(normalize_page("plugin:billiards").is_ok());
+    }
+
+    #[test]
+    fn legacy_relationship_is_explicitly_not_embeddable() {
+        assert_eq!(plugin_embed_reason("relationship"), Some("旧版 relationship 已停用，请改用 relation"));
     }
 }

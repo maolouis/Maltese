@@ -8201,7 +8201,6 @@ pub fn run() {
             // 插件窗口与主岛都在这里之后才加载资产，先按真实数据根放行协议范围。
             allow_runtime_asset_scope(app);
             build_tray(app)?;
-            pinned_window::restore_on_startup(app.handle());
             // 升级 / 换目录后把自启项指回当前 exe，避免开机拉起旧路径。
             sync_startup_path();
             // 首实例才启动 show-request 监听：第二实例发现锁已存在时会写文件。
@@ -8250,6 +8249,13 @@ pub fn run() {
                 ensure_island_interactive(&window);
                 webview_recovery::attach_window(app.handle(), &window);
             }
+            // 固定窗必须从运行时线程创建。setup 回调仍在 Tauri 主线程，直接
+            // 调用 window_factory::ensure 会被明确拒绝；投递到 blocking worker
+            // 后由主线程处理创建消息，且不会阻塞 setup 的首屏初始化。
+            let startup_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                pinned_window::restore_on_startup(&startup_app);
+            });
             webview_recovery::init(app.handle());
             startup_mark("setup:island_ready");
             // 几何线程按需懒启动；这里先显式拉起一次，避免第一条窗口事件才 spawn。

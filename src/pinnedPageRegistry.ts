@@ -147,15 +147,27 @@ export function getBuiltinPinnedPageDescriptor(
 /** 与 src/plugins/pluginHostRegistry.tsx 的 renderHostPlugin 注册项一一对应。 */
 export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = {
   "video-automation": "小狗刷视频",
-  relationship: "关系",
   relation: "关系（邀请制）",
   "orca-monitor": "Orca 监控",
   "douyin-open-cli": "抖音运营",
 };
 
+/** 旧 relationship 仅保留迁移识别，不能嵌入固定窗（没有 host renderer）。 */
+export const LEGACY_RELATIONSHIP_PLUGIN_ID = "relationship";
+export const LEGACY_RELATIONSHIP_UNSUPPORTED_REASON =
+  "旧版关系插件已停用，请改用 relation 插件";
+export const LEGACY_RELATIONSHIP_PINNED_PAGE: PinnedPageDescriptor = {
+  id: pinnedPageIdOfPlugin(LEGACY_RELATIONSHIP_PLUGIN_ID),
+  kind: "special",
+  label: "关系（旧版）",
+  icon: "heart-handshake",
+  pluginId: LEGACY_RELATIONSHIP_PLUGIN_ID,
+  embeddable: false,
+  unsupportedReason: LEGACY_RELATIONSHIP_UNSUPPORTED_REASON,
+};
+
 const HOST_PLUGIN_ICONS: Readonly<Record<string, string>> = {
   "video-automation": "video",
-  relationship: "heart-handshake",
   relation: "link",
   "orca-monitor": "activity",
   "douyin-open-cli": "music-2",
@@ -330,17 +342,19 @@ function describeHostPlugin(plugin: PinnedPluginSnapshot): PinnedPageDescriptor 
   return (
     buildHostPinnedPageDescriptor(plugin.id) ?? {
       id: pinnedPageIdOfPlugin(plugin.id),
-      kind: "host",
+      kind: "special",
       label: plugin.name || plugin.id,
       icon: "puzzle",
       pluginId: plugin.id,
-      embeddable: true,
+      embeddable: false,
+      unsupportedReason: "该插件没有可用的固定窗渲染器",
     }
   );
 }
 
 /** Tab 栏用：只描述可展示的插件页，失效状态由 resolvePinnedPage 处理。 */
 function describePluginForTab(plugin: PinnedPluginSnapshot): PinnedPageDescriptor | null {
+  if (plugin.id === LEGACY_RELATIONSHIP_PLUGIN_ID) return LEGACY_RELATIONSHIP_PINNED_PAGE;
   if (plugin.id === BILLIARDS_PLUGIN_ID) return BILLIARDS_PINNED_PAGE;
   if (plugin.builtin || plugin.ui === "host") return describeHostPlugin(plugin);
   if (typeof plugin.ui !== "string" || !plugin.ui.trim()) return null;
@@ -380,6 +394,16 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
   }
   const plugins = input.plugins;
   const plugin = plugins.find((item) => item.id === pluginId) ?? null;
+
+  if (pluginId === LEGACY_RELATIONSHIP_PLUGIN_ID) {
+    return failure(
+      "unsupported",
+      pageId,
+      pluginId,
+      LEGACY_RELATIONSHIP_UNSUPPORTED_REASON,
+      LEGACY_RELATIONSHIP_PINNED_PAGE,
+    );
+  }
 
   if ((input.removedPluginIds ?? []).includes(pluginId)) {
     return failure(
@@ -423,6 +447,15 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
   const runtimeErrors = input.runtimeErrorPluginIds ?? [];
   if (plugin.builtin || plugin.ui === "host") {
     const descriptor = describeHostPlugin(plugin);
+    if (!descriptor.embeddable) {
+      return failure(
+        "unsupported",
+        pageId,
+        pluginId,
+        descriptor.unsupportedReason ?? "该插件没有可用的固定窗渲染器",
+        descriptor,
+      );
+    }
     if (runtimeErrors.includes(pluginId)) {
       return failure(
         "runtime-error",

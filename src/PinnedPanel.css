@@ -85,6 +85,13 @@ body,
   color: #475569;
 }
 
+.pinned-panel button:focus-visible,
+.pinned-panel input:focus-visible,
+.pinned-panel summary:focus-visible {
+  outline: 3px solid rgb(15 118 110 / 34%);
+  outline-offset: 2px;
+}
+
 .pinned-panel__body {
   flex: 1;
   min-height: 0;
@@ -158,6 +165,8 @@ body,
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
 }
 
 .pinned-panel__tab {
@@ -191,6 +200,11 @@ body,
   background: rgba(45, 212, 191, 0.26);
   border-color: rgba(13, 148, 136, 0.5);
   color: #0f766e;
+}
+
+.pinned-panel__tab:focus-visible {
+  outline: 3px solid rgb(15 118 110 / 38%);
+  outline-offset: 1px;
 }
 
 /* ---------- 待办 ---------- */

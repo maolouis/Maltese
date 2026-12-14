@@ -17,11 +17,12 @@ import {
   type PinnedPageResolution,
   type PinnedPluginSnapshot,
 } from "./pinnedPageRegistry";
+import { comparePinnedPageVersion, type PinnedPageVersion } from "./pinnedPageSync";
 import "./PinnedPanel.css";
 
-type RustSnapshot = { pinned?: boolean; pageId?: string; fallback?: boolean; invalidReason?: string | null };
+type RustSnapshot = { pinned?: boolean; pageId?: string; fallback?: boolean; invalidReason?: string | null; generation?: number; updatedAt?: string };
 type PluginList = { plugins?: PinnedPluginSnapshot[] };
-type EventPayload = { page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string };
+type EventPayload = { page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string; fallback?: string; snapshot?: RustSnapshot; generation?: number; updatedAt?: string };
 const BUILTIN_IDS = new Set(["builtin:chat", "builtin:todo", "builtin:music", "builtin:assistant"]);
 const FALLBACK_NOTICE_MS = 6500;
 
@@ -61,6 +62,10 @@ export default function PinnedPanel() {
   const [notice, setNotice] = useState("");
   const [runtimeErrorIds, setRuntimeErrorIds] = useState<string[]>([]);
   const fallbackHandled = useRef("");
+  const appliedVersion = useRef<PinnedPageVersion>({ generation: 0, updatedAt: "" });
+  const fallbackGuard = useRef(false);
+  const tabsRef = useRef<HTMLElement | null>(null);
+  const activeTabRef = useRef<HTMLButtonElement | null>(null);
 
   const refresh = () => {
     setLoading(true);
@@ -69,7 +74,16 @@ export default function PinnedPanel() {
       invoke<PluginList>("list_plugins").catch(() => ({ plugins: [] })),
       invoke<string[]>("get_disabled_plugins").catch(() => []),
     ]).then(([snapshot, list, disabled]) => {
-      if (snapshot?.pinned && snapshot.pageId) setPage(snapshot.pageId);
+      if (snapshot) {
+        const incoming: PinnedPageVersion = { generation: snapshot.generation, updatedAt: snapshot.updatedAt };
+        if (comparePinnedPageVersion(incoming, appliedVersion.current) >= 0) {
+          appliedVersion.current = incoming;
+          if (snapshot.pinned && snapshot.pageId) {
+            setPage(snapshot.pageId);
+            if (snapshot.pageId === PINNED_FALLBACK_PAGE_ID) fallbackGuard.current = false;
+          }
+        }
+      }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
       setDisabledIds(Array.isArray(disabled) && disabled.length ? disabled : legacyDisabledIds());
@@ -85,9 +99,30 @@ export default function PinnedPanel() {
     let stopList: (() => void) | null = null;
     let disposed = false;
     const keepStop = (assign: (stop: () => void) => void) => (stop: () => void) => { if (disposed) stop(); else assign(stop); };
-    void listen<EventPayload>("maltese-pinned-page", (event) => { const next = event.payload?.page ?? event.payload?.pageId; if (next) setPage(next); }).then(keepStop((stop) => { stopPage = stop; }));
+    void listen<EventPayload>("maltese-pinned-page", (event) => {
+      const payload = event.payload ?? {};
+      const next = payload.snapshot?.pageId ?? payload.page ?? payload.pageId;
+      const incoming: PinnedPageVersion = {
+        generation: payload.snapshot?.generation ?? payload.generation,
+        updatedAt: payload.snapshot?.updatedAt ?? payload.updatedAt,
+      };
+      if (!next || comparePinnedPageVersion(incoming, appliedVersion.current) <= 0) return;
+      // A fallback invalidation is authoritative until the persisted assistant
+      // snapshot arrives; stale plugin events must not resurrect the old view.
+      if (fallbackGuard.current && next !== PINNED_FALLBACK_PAGE_ID) return;
+      appliedVersion.current = incoming;
+      if (next === PINNED_FALLBACK_PAGE_ID) fallbackGuard.current = false;
+      setPage(next);
+    }).then(keepStop((stop) => { stopPage = stop; }));
     void listen<EventPayload>("maltese-pinned-page-invalidated", (event) => {
       const payload = event.payload ?? {};
+      fallbackGuard.current = true;
+      if (Number.isFinite(payload.generation)) {
+        appliedVersion.current = {
+          generation: Number(payload.generation),
+          updatedAt: payload.updatedAt,
+        };
+      }
       setPage(PINNED_FALLBACK_PAGE_ID);
       setNotice(`插件 ${payload.pluginId ?? ""} 已失效，已切回快捷页`);
       window.setTimeout(() => setNotice(""), FALLBACK_NOTICE_MS);
@@ -109,12 +144,20 @@ export default function PinnedPanel() {
     const fallback = decidePinnedFallback(resolution);
     if (!fallback) return;
     setPage(PINNED_FALLBACK_PAGE_ID);
+    fallbackGuard.current = true;
     setNotice(fallback.message);
     window.setTimeout(() => setNotice(""), fallback.noticeMs);
     void invoke("set_pinned_page", { page: PINNED_FALLBACK_PAGE_ID }).catch(() => undefined);
   }, [loading, resolution]);
 
+  useEffect(() => {
+    const active = activeTabRef.current;
+    if (!active) return;
+    try { active.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { active.scrollIntoView(); }
+  }, [page, tabs]);
+
   const selectTab = (next: string) => {
+    fallbackGuard.current = false;
     setPage(next);
     try { window.localStorage.setItem("maltese-pinned-page-v2", next); } catch { /* storage unavailable */ }
     void invoke("set_pinned_page", { page: next }).catch((error) => setNotice(String(error)));
@@ -132,9 +175,9 @@ export default function PinnedPanel() {
           <button type="button" className="pinned-panel__btn pinned-panel__btn--ghost" onClick={unpin} aria-label="关闭这个窗口"><X size={14} aria-hidden="true" /></button>
         </div>
       </header>
-      <nav className="pinned-panel__tabs" aria-label="固定窗口的标签页">
+      <nav ref={tabsRef} className="pinned-panel__tabs" aria-label="固定窗口的标签页">
         {tabs.map((tab) => (
-          <button key={tab.id} type="button" className={`pinned-panel__tab${page === tab.id ? " is-active" : ""}`} aria-pressed={page === tab.id} onClick={() => selectTab(tab.id)} title={descriptorLabel(tab)}>
+          <button ref={page === tab.id ? activeTabRef : undefined} key={tab.id} type="button" className={`pinned-panel__tab${page === tab.id ? " is-active" : ""}`} aria-pressed={page === tab.id} onClick={() => selectTab(tab.id)} title={descriptorLabel(tab)}>
             {tab.id === "builtin:chat" ? <MessageCircle size={15} aria-hidden="true" /> : tab.id === "builtin:todo" ? <ListTodo size={15} aria-hidden="true" /> : tab.id === "builtin:music" ? <Music size={15} aria-hidden="true" /> : tab.id === "builtin:assistant" ? <Grid2x2 size={15} aria-hidden="true" /> : null}
             <span>{descriptorLabel(tab)}</span>
           </button>

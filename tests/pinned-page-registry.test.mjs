@@ -12,6 +12,8 @@ import {
   BILLIARDS_UNSUPPORTED_REASON,
   BUILTIN_PINNED_PAGES,
   HOST_PINNED_PLUGIN_LABELS,
+  LEGACY_RELATIONSHIP_PINNED_PAGE,
+  LEGACY_RELATIONSHIP_PLUGIN_ID,
   PINNED_FALLBACK_NOTICE_MS,
   PINNED_FALLBACK_PAGE_ID,
   PINNED_IFRAME_SANDBOX,
@@ -108,7 +110,6 @@ test("builtin descriptors keep the four fixed pages and are embeddable", () => {
 test("host plugins resolve through the shared registry mapping", () => {
   const expected = [
     "video-automation",
-    "relationship",
     "relation",
     "orca-monitor",
     "douyin-open-cli",
@@ -133,6 +134,19 @@ test("host plugins resolve through the shared registry mapping", () => {
     assert.equal(resolution.descriptor.label, HOST_PINNED_PLUGIN_LABELS[pluginId]);
   }
   assert.equal(buildHostPinnedPageDescriptor("unknown-plugin"), null);
+});
+
+test("legacy relationship is explicitly unsupported and never enters a missing host renderer", () => {
+  assert.equal(buildHostPinnedPageDescriptor(LEGACY_RELATIONSHIP_PLUGIN_ID), null);
+  assert.equal(LEGACY_RELATIONSHIP_PINNED_PAGE.kind, "special");
+  assert.equal(LEGACY_RELATIONSHIP_PINNED_PAGE.embeddable, false);
+  const resolution = resolvePinnedPage({
+    pageId: "plugin:relationship",
+    plugins: [{ id: "relationship", name: "关系（旧）", ui: "host", path: "C:\\plugins\\relationship" }],
+  });
+  assert.equal(resolution.status, "unsupported");
+  assert.equal(resolution.descriptor.kind, "special");
+  assert.equal(resolution.fallbackPageId, PINNED_FALLBACK_PAGE_ID);
 });
 
 test("third-party ui plugins resolve to a sandboxed iframe descriptor", () => {
