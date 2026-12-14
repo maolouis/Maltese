@@ -119,6 +119,7 @@ export type VideoSnapshot = {
   lastCommentDryRun: boolean;
   lastCommentVerified: boolean;
   lastCommentAt: number;
+  loggedIn?: boolean | null;
   /** 小红书登录态（面板展示 / 草稿填充前置检查）。 */
   xhsLoginKnown?: boolean;
   xhsLoginOk?: boolean;
@@ -187,7 +188,7 @@ export type DiagnosticEntry = {
 export type SessionSummary = {
   sessionId: string;
   platform: Platform;
-  /** 旧版本历史没有账号归属时为 null，表示临时观看。 */
+  /** 旧版本历史没有账号归属时为 null，表示默认档案。 */
   accountId: string | null;
   startedAt: number;
   endedAt: number | null;

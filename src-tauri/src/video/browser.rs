@@ -849,6 +849,8 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(value) = std::env::var_os("MALTESE_TEST_BROWSER_PATH") {
         candidates.push(PathBuf::from(value));
+        #[cfg(test)]
+        return candidates;
     }
     for root in [
         std::env::var_os("PROGRAMFILES"),
@@ -1210,14 +1212,16 @@ mod tests {
         assert!(new_root.join("accounts").join("dog-1").join("Cookies").is_file());
         // 旧目录改名保留（不删除）
         assert!(!legacy.join("video-profile").exists());
-        assert!(!legacy.join("video-accounts").exists());
+        assert!(!legacy.join("video-accounts").join("dog-1").exists());
+        assert!(std::fs::read_dir(legacy.join("video-accounts")).unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("dog-1.migrated-")));
         let renamed: Vec<String> = std::fs::read_dir(&legacy)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(renamed.iter().any(|name| name.starts_with("video-profile.migrated-")), "{renamed:?}");
-        assert!(renamed.iter().any(|name| name.starts_with("video-accounts.migrated-")), "{renamed:?}");
         // 再跑一次：新位置已有数据 → 不重复复制、不报错
         let again = migrate_profiles(&new_root, &legacy).expect("second migrate");
         assert!(again.migrated_items.is_empty());

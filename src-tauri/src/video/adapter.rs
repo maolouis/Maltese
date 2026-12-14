@@ -21,9 +21,10 @@ pub trait PlatformAdapter: Send + Sync {
     fn candidate_nudge_script(&self) -> Option<&'static str> { None }
     fn interact_script(&self, action: InteractAction) -> Option<&'static str>;
     fn classify_page(&self, facts: &PageFacts) -> PageKind;
-    /// 登录状态探针（小红书专用）；None 表示用通用逻辑。
-    fn login_probe_script(&self) -> Option<&'static str> {
-        None
+    /// 每个平台都必须提供只读探针，且只有明确的登录态才允许采集。
+    fn login_probe_script(&self, read: &str) -> String {
+        // 同一次 JS 执行先核验身份，再按需取数据，避免导航或退出登录后沿用旧结论。
+        format!("({})('{}', () => ({}))", include_str!("login_probe.js"), self.id().as_str(), read)
     }
 }
 
@@ -78,9 +79,6 @@ const BILIBILI_EXTRACT: &str = r#"
     coinOrShare: !!pick('.video-coin.video-coin--active, .coin.active'),
     commentSeconds: 0, authorClicked: false, seekBack: false, visits: 0,
     url: location.href,
-    loginVisible: !!pick('.login-panel, .bili-login-dialog'),
-    captchaVisible: !!pick('.geetest_panel, .captcha, iframe[src*="captcha" i]'),
-    riskBanner: /(验证|风控|异常访问)/.test(document.body?.innerText?.slice(0, 2000) || ''),
     onFeed: /^\/($|index|recommend|popular)/.test(location.pathname)
   };
 })()
@@ -153,7 +151,7 @@ const DOUYIN_EXTRACT: &str = r#"
   const anyShown = (sel) => Array.from(document.querySelectorAll(sel)).some(shown);
   const images = Array.from(document.querySelectorAll('img[src], img[data-src], source[srcset]')).map((node) => node.currentSrc || node.src || node.getAttribute('data-src') || (node.getAttribute('srcset') || '').split(',')[0].trim().split(/\s+/)[0] || '').filter((url) => /^https?:/i.test(url) && !/(avatar|icon|logo|sprite|placeholder)/i.test(url)).slice(0, 18);
   const poster = video?.poster || meta('og:image') || images[0] || '';
-  return { itemId:pathMatch?.[2]||'', title, description:text('[data-e2e="note-content"]')||text('.note-content')||text('[data-e2e="video-desc"]')||meta('og:description')||meta('description'), author:text('[data-e2e="video-author"]')||text('[data-e2e="note-author"]')||text('.author-name'), durationSeconds:Number.isFinite(video?.duration)?Math.round(video.duration):0, positionSeconds:Number.isFinite(video?.currentTime)?Math.round(video.currentTime):0, playing:!!video&&!video.paused&&!video.ended, visible:document.visibilityState==='visible', tags:Array.from(document.querySelectorAll('[data-e2e="video-tag"], [data-e2e="note-tag"], .tag')).map((node)=>(node.textContent||'').trim()).filter(Boolean).slice(0,10), imageUrls:images, coverUrl:poster, noteType:pathMatch?.[1]==='note'?(video?'video':'image'):'', liked:!!pick('[data-e2e="video-like"].active'), favorited:!!pick('[data-e2e="video-collect"].active'), coinOrShare:false, commentSeconds:0, authorClicked:false, seekBack:false, visits:0, url:location.href, detailKind:pathMatch?.[1]||'', loginVisible:anyShown('[data-e2e="login-modal"], .login-modal, .login-mask, [class*="qrcode" i]')||/\u767b\u5f55\u540e(\u67e5\u770b|\u7ee7\u7eed)|\u8bf7\u5148\u767b\u5f55|\u626b\u7801\u767b\u5f55|log in to continue/i.test(body.slice(0,2500)), captchaVisible:anyShown('.captcha, [class*="captcha" i], [class*="slider" i], .verify-wrap, iframe[src*="captcha" i]'), riskBanner:/(\u8d26\u53f7\u5b58\u5728\u5f02\u5e38|\u8bbf\u95ee\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u5b89\u5168\u9a8c\u8bc1|\u6ed1\u5757\u9a8c\u8bc1|\u8bf7\u5b8c\u6210\u9a8c\u8bc1|risk control|verify you are human|too many requests)/i.test(body.slice(0,3000)), onFeed:/^\/$|^\/discover(?:\/|$)|^\/jingxuan(?:\/|$)/.test(location.pathname) };
+  return { itemId:pathMatch?.[2]||'', title, description:text('[data-e2e="note-content"]')||text('.note-content')||text('[data-e2e="video-desc"]')||meta('og:description')||meta('description'), author:text('[data-e2e="video-author"]')||text('[data-e2e="note-author"]')||text('.author-name'), durationSeconds:Number.isFinite(video?.duration)?Math.round(video.duration):0, positionSeconds:Number.isFinite(video?.currentTime)?Math.round(video.currentTime):0, playing:!!video&&!video.paused&&!video.ended, visible:document.visibilityState==='visible', tags:Array.from(document.querySelectorAll('[data-e2e="video-tag"], [data-e2e="note-tag"], .tag')).map((node)=>(node.textContent||'').trim()).filter(Boolean).slice(0,10), imageUrls:images, coverUrl:poster, noteType:pathMatch?.[1]==='note'?(video?'video':'image'):'', liked:!!pick('[data-e2e="video-like"].active'), favorited:!!pick('[data-e2e="video-collect"].active'), coinOrShare:false, commentSeconds:0, authorClicked:false, seekBack:false, visits:0, url:location.href, detailKind:pathMatch?.[1]||'', onFeed:/^\/$|^\/discover(?:\/|$)|^\/jingxuan(?:\/|$)/.test(location.pathname) };
 })()
 "#;
 
@@ -162,7 +160,6 @@ const DOUYIN_CANDIDATES: &str = r#"
 "#;
 
 const DOUYIN_CANDIDATE_NUDGE: &str = r#"(() => { if (!/^(www|m)\.douyin\.com$|^douyin\.com$/i.test(location.hostname)) return false; if (!document.hidden && (/^\/$/.test(location.pathname) || /^\/discover(?:\/|$)/.test(location.pathname) || /^\/jingxuan(?:\/|$)/.test(location.pathname))) { window.scrollBy({top:Math.min(Math.max(innerHeight*.55,240),520),left:0,behavior:'instant'}); return true; } return false; })()"#;
-const DOUYIN_LOGIN_PROBE: &str = r#"(() => { const href=location.href,body=(document.body?.innerText||'').slice(0,3000);const shown=(n)=>{try{const b=n.getBoundingClientRect(),s=getComputedStyle(n);return b.width>30&&b.height>20&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05}catch(e){return false}};const any=(s)=>Array.from(document.querySelectorAll(s)).some(shown);const redirected=/\/(login|passport)\b|redirect_uri=/i.test(location.pathname+location.search);const loginModal=any('[data-e2e="login-modal"],.login-modal,.login-mask,[class*="qrcode" i]');const loginButton=Array.from(document.querySelectorAll('button,a,[role="button"]')).some(n=>shown(n)&&/\u767b\u5f55|\u626b\u7801\u767b\u5f55|log in|sign in/i.test((n.textContent||'').trim()));const hasAvatar=any('[data-e2e="user-avatar"],[class*="avatar" i],[class*="user-info" i]');const captchaVisible=any('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]');const riskBanner=/(\u8d26\u53f7\u5b58\u5728\u5f02\u5e38|\u8bbf\u95ee\u9891\u7e41|\u64cd\u4f5c\u8fc7\u4e8e\u9891\u7e41|\u5b89\u5168\u9a8c\u8bc1|\u6ed1\u5757\u9a8c\u8bc1|\u8bf7\u5b8c\u6210\u9a8c\u8bc1|risk control|verify you are human|too many requests)/i.test(body);return {href,redirected,loginModal,loginButton,hasAvatar,loggedIn:hasAvatar&&!loginModal&&!redirected,loginWall:redirected||loginModal||/\u767b\u5f55\u540e\u67e5\u770b|\u8bf7\u5148\u767b\u5f55|\u626b\u7801\u767b\u5f55/i.test(body),captchaVisible,riskBanner} })()"#;
 
 /// 小红书笔记详情页：标题/作者/正文/标签/图片/互动数/发布时间/xsec_token。
 /// 注意：图片只记录直链，不下载、不转存（防盗链与版权见 docs/video-plugin-xiaohongshu.md）。
@@ -354,15 +351,6 @@ const XIAOHONGSHU_EXTRACT: &str = r#"
     publishedAt,
     xsecToken: tokenMatch ? decodeURIComponent(tokenMatch[1]) : '',
     coverUrl: imageUrls[0] || (/^https?:/.test(meta('og:image')) ? meta('og:image') : ''),
-    loginVisible: !!pick('.login-container, .login-mask, .sign-container') || /登录后查看|请先登录/.test(bodyText.slice(0, 800)),
-    captchaVisible: (() => {
-      const node = pick('.captcha, [class*="captcha"], .geetest_panel, iframe[src*="captcha" i]');
-      if (!node) return false;
-      const box = node.getBoundingClientRect();
-      return box.width > 0 && box.height > 0;
-    })(),
-    // 风控只认具体短语，避免正文里普通「验证」二字误判成风控。
-    riskBanner: /(当前账号存在异常|账号存在异常|访问频繁|操作过于频繁|请完成安全验证|安全验证|滑块验证|完成验证后继续)/.test(bodyText.slice(0, 2000)),
     onFeed: /^\/(explore|discovery)?\/?$/.test(location.pathname)
   };
 })()
@@ -426,6 +414,7 @@ const XIAOHONGSHU_CANDIDATES: &str = r#"
 })()
 "#;
 
+
 pub struct BilibiliAdapter;
 pub struct XiaohongshuAdapter;
 pub struct DouyinAdapter;
@@ -435,6 +424,7 @@ pub static DOUYIN: DouyinAdapter = DouyinAdapter;
 pub static XIAOHONGSHU: XiaohongshuAdapter = XiaohongshuAdapter;
 
 impl PlatformAdapter for BilibiliAdapter {
+
     fn id(&self) -> Platform {
         Platform::Bilibili
     }
@@ -482,7 +472,6 @@ impl PlatformAdapter for DouyinAdapter {
 
     fn candidate_nudge_script(&self) -> Option<&'static str> { Some(DOUYIN_CANDIDATE_NUDGE) }
 
-    fn login_probe_script(&self) -> Option<&'static str> { Some(DOUYIN_LOGIN_PROBE) }
 
     fn interact_script(&self, action: InteractAction) -> Option<&'static str> {
         // 抖音本期只做采集，不提供自动互动脚本。
@@ -495,59 +484,6 @@ impl PlatformAdapter for DouyinAdapter {
     }
 }
 
-/// 小红书登录探针：三级判定（URL 重定向 / 登录用户标识 / 登录弹窗遮罩）。
-/// 只有「无用户标识 + 弹窗可见」才算登录墙，避免把登录按钮容器误判成未登录。
-const XIAOHONGSHU_LOGIN_PROBE: &str = r#"
-(function () {
-  const href = location.href;
-  const redirected = /\/login\b|redirectPath=/i.test(href);
-  let userId = '';
-  let nickname = '';
-  try {
-    const state = window.__INITIAL_STATE__ || {};
-    const user = state.user || {};
-    userId = String(user.userId || user.user_id || (user.userInfo && user.userInfo.userId) || '');
-    nickname = String(user.nickname || user.nickName || user.name || (user.userInfo && user.userInfo.nickname) || '');
-  } catch (e) {
-    nickname = '';
-  }
-  try {
-    if (!nickname) {
-      const nameNode = document.querySelector('.user .name, .user .username, .user-info .name');
-      nickname = ((nameNode && nameNode.textContent) || '').trim();
-    }
-  } catch (e) {}
-  let hasAvatar = Boolean(userId);
-  try {
-    const avatar = document.querySelector('.user .avatar, .user .avatar img, .user-info, [class*="user-avatar"], [class*="avatar-wrapper"] img');
-    if (avatar) {
-      const box = avatar.getBoundingClientRect();
-      hasAvatar = hasAvatar || (box.width > 4 && box.height > 4);
-    }
-  } catch (e) {}
-  let loginModal = false;
-  try {
-    const nodes = Array.from(document.querySelectorAll('.login-container, .login-mask, [class*="login-modal"], .mask'));
-    for (const node of nodes) {
-      const box = node.getBoundingClientRect();
-      if (box.width <= 40 || box.height <= 40) continue;
-      const style = window.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0.05) continue;
-      const input = node.querySelector('input');
-      if (input && input.getBoundingClientRect().width > 20) { loginModal = true; break; }
-    }
-  } catch (e) {}
-  return {
-    href,
-    redirected,
-    hasAvatar,
-    userId,
-    nickname,
-    loginModal,
-    loginWall: redirected || (!hasAvatar && loginModal),
-  };
-})()
-"#;
 
 impl PlatformAdapter for XiaohongshuAdapter {
     fn id(&self) -> Platform {
@@ -576,9 +512,6 @@ impl PlatformAdapter for XiaohongshuAdapter {
         classify_hints(facts)
     }
 
-    fn login_probe_script(&self) -> Option<&'static str> {
-        Some(XIAOHONGSHU_LOGIN_PROBE)
-    }
 }
 
 #[cfg(test)]
@@ -589,7 +522,7 @@ mod tests {
     fn facts(hints: crate::video::extract::PageHints) -> PageFacts {
         let raw = RawFacts {
             title: "标题".to_string(),
-            url: "https://www.bilibili.com/video/BV1".to_string(),
+            url: "https://www.bilibili.com/video/BV1Q541167Qg".to_string(),
             on_feed: hints.on_feed,
             login_visible: hints.login_visible,
             captcha_visible: hints.captcha_visible,

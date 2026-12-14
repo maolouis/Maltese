@@ -218,9 +218,9 @@ export function VideoAutomationPanel({ onNotice }: Props) {
       }
       await video.loadBrowserStatus();
     } catch (reason) {
-      const info = describeVideoError(reason, "打开登录窗失败，请稍后再试。");
+      const info = describeVideoError(reason, "打开专用浏览器登录失败，请稍后再试。");
       setLocalError(info);
-      onNotice(`打开登录窗失败：${info.message}`);
+      onNotice(`打开专用浏览器登录失败：${info.message}`);
     } finally {
       setLoginBusy(false);
     }
@@ -311,9 +311,10 @@ export function VideoAutomationPanel({ onNotice }: Props) {
   };
 
   const selectedAccount = video.accounts.find((item) => item.id === selectedAccountId) ?? null;
-  const loginLabel = selectedAccount
-    ? `${selectedAccount.displayName} · ${accountStatusLabel(selectedAccount.status)}`
-    : "未登录（临时观看）";
+  const loginState = snapshot?.provider === provider
+    ? snapshot.loggedIn === true ? "已登录" : snapshot.loggedIn === false ? "未登录" : "登录状态待检测"
+    : "登录状态待检测";
+  const loginLabel = selectedAccount ? `${selectedAccount.displayName} · ${loginState}` : loginState;
   const statusLabel = !running && panelError
     ? "本轮失败"
     : phaseText(running, snapshot?.phase ?? "idle", snapshot?.waitingForBrowser ?? false, snapshot?.errorCode);
@@ -387,8 +388,8 @@ export function VideoAutomationPanel({ onNotice }: Props) {
             <option value="xiaohongshu">小红书（采集 · 评论 · 草稿）</option>
           </select>
         </label>
-        {provider === "douyin" && <span className="video-automation__hint">登录、验证码与风控需人工处理</span>}
-        <span className="video-automation__login" title={selectedAccount ? "使用独立浏览器 profile" : "临时观看，不绑定账号档案"}>
+        <span className="video-automation__hint">登录要求：需账号登录；请在专用浏览器扫码登录</span>
+        <span className="video-automation__login" title="所有平台都需在专用浏览器登录">
           登录：{loginLabel}
         </span>
         <button
@@ -397,7 +398,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
           disabled={loginBusy}
           onClick={() => void openLogin()}
         >
-          {loginBusy ? "等待登录…" : "打开登录窗"}
+          {loginBusy ? "等待登录…" : "打开专用浏览器登录"}
         </button>
         {selectedAccount?.status === "awaitingLogin" && (
           <button
@@ -504,7 +505,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
                   if (id) void video.setActiveAccount(id);
                 }}
               >
-                <option value="">临时观看，不绑定账号</option>
+                <option value="">默认浏览器档案（需登录）</option>
                 {video.accounts.filter((item) => item.platform === provider).map((item) => (
                   <option key={item.id} value={item.id}>{item.displayName} · {accountStatusLabel(item.status)}</option>
                 ))}

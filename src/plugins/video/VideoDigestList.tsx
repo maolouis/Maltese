@@ -417,7 +417,7 @@ export function VideoDigestList({
                       session.accountId
                         ? (accounts.find((account) => account.id === session.accountId)
                             ?.displayName ?? "已移除账号")
-                        : "临时观看"
+                        : "默认档案"
                     }
                   />
                 ))}

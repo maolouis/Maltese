@@ -1,0 +1,162 @@
+//! All reads in the collection loop use the same tab and the same login deadline.
+use super::*;
+use serde_json::Value;
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+const LOGIN_POLL: Duration = Duration::from_secs(1);
+pub(super) const LOGIN_MESSAGE: &str =
+    "当前平台需先登录账号后再开始刷视频，请在专用浏览器完成扫码登录后重试。";
+pub(super) const RISK_MESSAGE: &str =
+    "检测到验证码、滑块或平台风控，已停止采集，请人工处理后重试。";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    Allow,
+    Wait,
+    Stop(StopReason),
+}
+
+/// A missing/malformed result is never evidence of a signed-in user.
+pub(super) fn decision(probe: &Value, elapsed: Duration) -> Decision {
+    let hints = &probe["value"];
+    let flag = |name: &str| probe[name] == true || hints[name] == true;
+    if flag("captchaVisible") || flag("riskBanner") {
+        return Decision::Stop(StopReason::RiskControl);
+    }
+    if elapsed >= LOGIN_TIMEOUT {
+        return Decision::Stop(StopReason::LoginRequired);
+    }
+    if probe["loggedIn"] != true
+        || hints["loggedIn"] == false
+        || ["loginWall", "loginModal", "loginVisible", "loginButton", "redirected"]
+            .iter()
+            .any(|key| flag(key))
+    {
+        return Decision::Wait;
+    }
+    Decision::Allow
+}
+
+pub(super) fn profile_id(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|id| {
+        !id.is_empty() && !id.eq_ignore_ascii_case("guest") && !id.eq_ignore_ascii_case("temp")
+    })
+}
+
+pub(super) struct LoginGate<'a> {
+    pub engine: &'a Arc<SessionEngine>,
+    pub app: &'a AppHandle,
+    pub adapter: &'static dyn PlatformAdapter,
+    pub run_id: u64,
+    pub session_id: &'a str,
+}
+
+impl LoginGate<'_> {
+    pub fn active(&self) -> bool {
+        !self.engine.stop.load(Ordering::SeqCst)
+            && self.engine.run_id.load(Ordering::SeqCst) == self.run_id
+    }
+
+    fn update(&self, logged_in: bool, nickname: &str) -> Result<(), ()> {
+        let account_id = {
+            let mut state = lock_state(&self.engine.state);
+            if !self.active() || state.session_id != self.session_id {
+                return Err(());
+            }
+            if state.logged_in == Some(logged_in) {
+                return Ok(());
+            }
+            let phase = if logged_in { Phase::Collecting } else { Phase::AwaitingLogin };
+            if state.phase != phase && !try_transition(&mut state.phase, phase, &mut 0) {
+                return Err(());
+            }
+            state.logged_in = Some(logged_in);
+            state.waiting_for_browser = false;
+            if state.platform == Platform::Xiaohongshu {
+                state.xhs_login_known = true;
+                state.xhs_login_ok = logged_in;
+                state.xhs_login_name = if logged_in { nickname.to_owned() } else { String::new() };
+            }
+            state.account_id.clone()
+        };
+        if let Some(id) = account_id {
+            if let Ok(mut accounts) = self.engine.accounts.lock() {
+                if logged_in {
+                    let _ = accounts.mark_ready(&id);
+                } else {
+                    let _ = accounts.mark_login_started(&id);
+                }
+            }
+        }
+        self.engine.log_event(
+            Some(self.session_id),
+            Some(ChannelType::Cdp),
+            "info",
+            if logged_in { "LOGIN_CONFIRMED" } else { "AWAITING_LOGIN" },
+            format!("platform={} loggedIn={logged_in}", self.adapter.id().as_str()),
+        );
+        let _ = self.app.emit("video-session-updated", self.engine.snapshot());
+        Ok(())
+    }
+
+    /// Only the probe runs while waiting. Do not navigate, scroll, or consume candidates.
+    pub async fn read(&self, cdp: &mut CdpSession, script: &str) -> Result<Value, ()> {
+        let expression = self.adapter.login_probe_script(script);
+        let started = Instant::now();
+        loop {
+            if !self.active() {
+                return Err(());
+            }
+            if !self.engine.browser_alive() {
+                self.engine.set_runtime_error("BROWSER_CLOSED", "小狗专用浏览器已关闭，本轮已经停止。");
+                self.engine.finish(self.app, StopReason::BrowserClosed, false);
+                return Err(());
+            }
+            let remaining = LOGIN_TIMEOUT.saturating_sub(started.elapsed());
+            let mut probe = if remaining.is_zero() {
+                Value::Null
+            } else {
+                cdp.evaluate(&expression, EVALUATE_TIMEOUT.min(remaining))
+                    .await
+                    .unwrap_or(Value::Null)
+            };
+            if !self.active() {
+                return Err(());
+            }
+            match decision(&probe, started.elapsed()) {
+                Decision::Allow => {
+                    self.update(true, probe["nickname"].as_str().unwrap_or(""))?;
+                    return Ok(probe["value"].take());
+                }
+                Decision::Wait => {
+                    self.update(false, "")?;
+                    tokio::time::sleep(LOGIN_POLL.min(LOGIN_TIMEOUT.saturating_sub(started.elapsed()))).await;
+                }
+                Decision::Stop(reason) => {
+                    self.engine.stop_for_access(self.app, self.run_id, reason);
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
+impl SessionEngine {
+    pub(super) fn stop_for_access(self: &Arc<Self>, app: &AppHandle, run_id: u64, reason: StopReason) {
+        {
+            let mut state = lock_state(&self.state);
+            if self.run_id.load(Ordering::SeqCst) != run_id || self.stop.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            state.logged_in = (reason == StopReason::LoginRequired).then_some(false);
+            state.xhs_login_ok = false;
+            state.xhs_login_name.clear();
+        }
+        if reason == StopReason::RiskControl {
+            self.set_runtime_error("RISK_CONTROL", RISK_MESSAGE);
+        } else {
+            self.set_runtime_error("LOGIN_REQUIRED", LOGIN_MESSAGE);
+        }
+        self.finish(app, reason, false);
+    }
+}

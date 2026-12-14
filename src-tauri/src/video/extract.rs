@@ -625,9 +625,9 @@ mod tests {
 
     #[test]
     fn strips_query_and_fragment_from_url() {
-        let url = canonical_url("https://www.bilibili.com/video/BV1xx?spm=1#reply", Platform::Bilibili)
+        let url = canonical_url("https://www.bilibili.com/video/BV1Q541167Qg?spm=1#reply", Platform::Bilibili)
             .expect("url");
-        assert_eq!(url, "https://www.bilibili.com/video/BV1xx");
+        assert_eq!(url, "https://www.bilibili.com/video/BV1Q541167Qg");
         assert!(!url.contains('?'));
         assert!(!url.contains('#'));
         assert!(canonical_url("https://evil.com/x", Platform::Bilibili).is_none());

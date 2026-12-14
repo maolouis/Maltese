@@ -80,7 +80,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **刷视频**
 
-- 用独立浏览器 profile 登录 B 站 / 抖音，后台自动翻页；不碰你日常浏览器的登录态。
+- 用独立浏览器 profile 登录 B 站 / 抖音 / 小红书（均需登录），后台自动翻页；不碰你日常浏览器的登录态。
 - 评论默认只预演，开启后才提交并回读；遇到验证码直接停止，不绕过风控。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
 
 **Orca 监控**

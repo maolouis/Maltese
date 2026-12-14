@@ -64,10 +64,20 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// 旧版 guest/temp 等字段只作为迁移输入，运行时没有免登录分支。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum LoginMode {
+    #[default]
+    Required,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct VideoConfig {
     pub provider: Platform,
+    #[serde(skip_deserializing)]
+    pub login_mode: LoginMode,
     pub max_minutes: u64,
     pub page_interval_seconds: u64,
     pub sample_interval_seconds: u64,
@@ -91,6 +101,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         Self {
             provider: Platform::Bilibili,
+            login_mode: LoginMode::Required,
             max_minutes: 30,
             page_interval_seconds: 45,
             sample_interval_seconds: 2,
@@ -218,6 +229,25 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(validate_config(&VideoConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn legacy_modes_cannot_disable_login_on_load_or_patch() {
+        for provider in ["bilibili", "douyin", "xiaohongshu"] {
+            for mode in ["guest", "temp", "anonymous", "required"] {
+                let legacy = serde_json::json!({
+                    "provider": provider, "loginMode": mode, "accountMode": mode,
+                    "requireLogin": false, "maxMinutes": 42
+                });
+                let loaded: VideoConfig = serde_json::from_value(legacy.clone()).unwrap();
+                let patch: VideoConfigPatch = serde_json::from_value(legacy).unwrap();
+                for config in [loaded, apply_patch(&VideoConfig::default(), &patch).unwrap()] {
+                    assert_eq!(config.provider.as_str(), provider);
+                    assert_eq!(config.max_minutes, 42);
+                    assert_eq!(serde_json::to_value(config).unwrap()["loginMode"], "required");
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! CDP 不可用时降级到前台窗口标题（弱通道，只作主题线索）。
 
 use super::adapter::{adapter_for, PlatformAdapter};
-use super::accounts::{AccountStore, AccountStatus, AgentAccount};
+use super::accounts::{AccountStore, AgentAccount};
 use super::browser::{self, BrowserInstance};
 use super::cdp::{port_alive, shutdown_browser, CdpSession, EVALUATE_TIMEOUT};
 use super::channel::ChannelManager;
@@ -13,7 +13,7 @@ use super::CommentReport;
 use super::config::{apply_patch, validate_config, VideoCommentModelConfig, VideoConfig, VideoConfigPatch};
 use super::delivery::can_deliver;
 use super::digest::build_digest;
-use super::extract::{is_video_page, normalize_value, PageFacts, PageKind, RawFacts};
+use super::extract::{is_video_page, normalize_value, PageFacts, PageKind};
 use super::guard::Guard;
 use super::interest::score;
 use super::model::*;
@@ -34,6 +34,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+mod login;
+use login::LoginGate;
+
 pub const FIRST_ACTION_DELAY_SECONDS: u64 = 6;
 pub const SNAPSHOT_THROTTLE_MS: u64 = 500;
 pub const MAX_ITEMS_HARD_CAP: usize = 500;
@@ -42,19 +45,6 @@ pub const SAMPLE_BURST_LIMIT: usize = 30;
 pub const SAMPLE_BURST_KEEP: usize = 10;
 const MAX_CDP_FAILURES: u32 = 3;
 const MAX_RECONNECT_FAILURES: u32 = 3;
-
-fn classify_feed_probe(value: &serde_json::Value, adapter: &'static dyn PlatformAdapter, platform: Platform) -> Option<PageKind> {
-    let raw = serde_json::from_value::<RawFacts>(value.clone()).ok();
-    if raw.as_ref().is_some_and(|facts| facts.captcha_visible || facts.risk_banner) {
-        return Some(PageKind::RiskControl);
-    }
-    if raw.as_ref().is_some_and(|facts| facts.login_visible) {
-        return Some(PageKind::Login);
-    }
-    normalize_value(value, platform, 1.0)
-        .ok()
-        .map(|(facts, _)| adapter.classify_page(&facts))
-}
 
 /// 专用浏览器实例的现状（面板高级设置里展示，便于判断「会不会复用上次的浏览器」）。
 #[derive(Clone, Debug, Default, Serialize)]
@@ -76,6 +66,9 @@ pub struct VideoSnapshot {
     pub session_id: String,
     pub provider: String,
     pub account_id: Option<String>,
+    /// 只来自本轮平台探针。None 表示当前没有有效探测结果。
+    #[serde(default)]
+    pub logged_in: Option<bool>,
     pub auto_comment: bool,
     pub phase: Phase,
     pub running: bool,
@@ -121,6 +114,7 @@ impl Default for VideoSnapshot {
             session_id: String::new(),
             provider: "bilibili".to_string(),
             account_id: None,
+            logged_in: None,
             auto_comment: false,
             xhs_login_known: false,
             xhs_login_ok: false,
@@ -164,16 +158,24 @@ fn allowed_transition(current: Phase, next: Phase) -> bool {
         (Idle, Preparing)
             | (Preparing, AwaitingLogin)
             | (Preparing, Collecting)
+            | (Preparing, Interrupted)
+            | (Preparing, Blocked)
             | (Preparing, Stopped)
             | (Preparing, Idle)
             | (AwaitingLogin, Collecting)
+            | (AwaitingLogin, Interrupted)
+            | (AwaitingLogin, Blocked)
             | (AwaitingLogin, Stopped)
+            | (Collecting, AwaitingLogin)
             | (Collecting, UserTakeover)
             | (Collecting, Digesting)
             | (Collecting, Interrupted)
             | (Collecting, Blocked)
             | (Collecting, Stopped)
             | (UserTakeover, Collecting)
+            | (UserTakeover, AwaitingLogin)
+            | (UserTakeover, Interrupted)
+            | (UserTakeover, Blocked)
             | (UserTakeover, Digesting)
             | (UserTakeover, Stopped)
             | (Digesting, Ended)
@@ -362,6 +364,7 @@ struct RuntimeState {
     platform: Platform,
     provider: String,
     account_id: Option<String>,
+    logged_in: Option<bool>,
     /// 本轮启动时从聊天设置传入的模型配置，只保存在内存。
     comment_model: Option<VideoCommentModelConfig>,
     interval_seconds: u64,
@@ -417,6 +420,7 @@ impl Default for RuntimeState {
             platform: Platform::Bilibili,
             provider: "bilibili".to_string(),
             account_id: None,
+            logged_in: None,
             comment_model: None,
             interval_seconds: 45,
             max_minutes: 30,
@@ -892,6 +896,7 @@ impl SessionEngine {
             provider: state.provider.clone(),
             account_id: state.account_id.clone(),
             auto_comment: self.config().auto_comment,
+            logged_in: state.logged_in,
             phase: state.phase,
             running: matches!(
                 state.phase,
@@ -1135,15 +1140,11 @@ impl SessionEngine {
 
         let account = {
             let accounts = self.accounts.lock().map_err(|_| VideoError::new("ACCOUNT_ERROR", "小狗账号状态不可用。"))?;
-            let selected = requested_account_id
-                .as_deref()
+            let selected = login::profile_id(requested_account_id.as_deref())
                 .and_then(|id| accounts.list().into_iter().find(|item| item.id == id));
             if let Some(account) = selected {
                 if account.platform != provider {
                     return Err(VideoError::new("ACCOUNT_PLATFORM_MISMATCH", "小狗账号的平台和当前刷视频平台不一致。"));
-                }
-                if account.status != AccountStatus::Ready {
-                    return Err(VideoError::new("ACCOUNT_NOT_READY", "请先打开小狗账号的专用登录窗，完成注册或登录后点“我已登录”。"));
                 }
                 Some(account)
             } else {
@@ -1558,38 +1559,10 @@ impl SessionEngine {
         session_id: &str,
     ) -> usize {
         // Feed/补货阶段先做一次只读页面状态探针，验证码/风控或登录墙立即停机。
-        if let Ok(value) = cdp.evaluate(adapter.extract_script(), EVALUATE_TIMEOUT).await {
-            let kind = classify_feed_probe(&value, adapter, platform);
-            match kind {
-                Some(PageKind::RiskControl) => {
-                    self.set_runtime_error("RISK_CONTROL", "检测到验证码、滑块或风控页面，已停止采集，请人工处理后重试");
-                    self.log_event(Some(session_id), Some(ChannelType::Cdp), "error", "RISK_CONTROL", "feed_probe=true action=stop reason=验证码或风控");
-                    self.finish(app, StopReason::RiskControl, false);
-                    self.stop.store(true, Ordering::SeqCst);
-                    return 0;
-                }
-                Some(PageKind::Login) => {
-                    self.set_runtime_error("LOGIN_REQUIRED", "检测到登录墙，请先在专用浏览器中人工登录");
-                    self.log_event(Some(session_id), Some(ChannelType::Cdp), "warn", "LOGIN_REQUIRED", "feed_probe=true action=stop reason=登录墙");
-                    self.finish(app, StopReason::LoginRequired, false);
-                    self.stop.store(true, Ordering::SeqCst);
-                    return 0;
-                }
-                _ => {}
-            }
-        }
-        let value = match cdp.evaluate(adapter.candidate_script(), EVALUATE_TIMEOUT).await {
+        let gate = LoginGate { engine: self, app, adapter, run_id: self.run_id.load(Ordering::SeqCst), session_id };
+        let value = match gate.read(cdp, adapter.candidate_script()).await {
             Ok(value) => value,
-            Err(_) => {
-                self.log_event(
-                    Some(session_id),
-                    Some(ChannelType::Cdp),
-                    "warn",
-                    "CANDIDATES",
-                    "n=0 reason=script_failed",
-                );
-                return 0;
-            }
+            Err(()) => return 0,
         };
         let added = queue.push_candidates(parse_candidates(&value, platform));
         let sample = queue.sample(3).join(" ");
@@ -1672,7 +1645,8 @@ impl SessionEngine {
 
     /// 在一条视频页上停留采样：页面健康检查 + 累计观看时长，最长 page_interval 秒。
     async fn dwell_on_video(
-        &self,
+        self: &Arc<Self>,
+        app: &AppHandle,
         cdp: &mut CdpSession,
         expected_id: &str,
         session_id: &str,
@@ -1705,7 +1679,12 @@ impl SessionEngine {
                 );
                 return DwellOutcome::TargetLost;
             }
-            if let Ok(value) = cdp.evaluate(extract_script, EVALUATE_TIMEOUT).await {
+            let gate = LoginGate { engine: self, app, adapter: adapter_for(platform), run_id, session_id };
+            let value = match gate.read(cdp, extract_script).await {
+                Ok(value) => value,
+                Err(()) => return DwellOutcome::Aborted,
+            };
+            {
                 if let Ok((facts, _unknown)) = normalize_value(&value, platform, 1.0) {
                     let ended = facts
                         .duration_seconds
@@ -1792,6 +1771,8 @@ impl SessionEngine {
         if session.navigate(adapter.feed_url()).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(1800)).await;
         }
+        let gate = LoginGate { engine: &self, app: &app, adapter, run_id, session_id: &session_id };
+        if gate.read(&mut session, "null").await.is_err() { return; }
         let mut queue = CandidateQueue::new();
         let mut rounds: u64 = 0;
         let mut collected_rounds: u32 = 0;
@@ -1938,6 +1919,7 @@ impl SessionEngine {
                     &session_id,
                 )
                 .await;
+                if !gate.active() { break; }
                 if queue.remaining() == 0 {
                     // 抖音虚拟列表只允许一次受控小步滚动；脚本自身校验域名/Feed 路径，
                     // Rust 侧再校验当前 URL，避免前台已切换时触发滚动。
@@ -1949,7 +1931,7 @@ impl SessionEngine {
                             && !current.contains("/note/")
                         {
                             if let Some(script) = adapter.candidate_nudge_script() {
-                                let _ = session.evaluate(script, EVALUATE_TIMEOUT).await;
+                                if gate.read(&mut session, script).await.is_err() { break; }
                                 tokio::time::sleep(Duration::from_millis(350)).await;
                                 self.fill_candidate_queue(
                                     &app,
@@ -1980,10 +1962,12 @@ impl SessionEngine {
                             &session_id,
                         )
                         .await;
+                        if !gate.active() { break; }
                         if queue.remaining() >= REFILL_THRESHOLD {
                             break;
                         }
                     }
+                    if !gate.active() { break; }
                     if queue.remaining() == 0 {
                         empty_fills = empty_fills.saturating_add(1);
                         let url = session.current_url().await;
@@ -2037,6 +2021,7 @@ impl SessionEngine {
                 nav_error = true;
                 cdp_failures = cdp_failures.saturating_add(1);
             }
+            if !nav_error && gate.read(&mut session, "null").await.is_err() { break; }
             let ready = if nav_error {
                 None
             } else {
@@ -2120,7 +2105,7 @@ impl SessionEngine {
             // 因此对可重试的伪条目判定最多再试 3 次（约 2 秒）。
             let mut facts: Option<PageFacts> = None;
             for attempt in 0..3u32 {
-                match session.evaluate(adapter.extract_script(), EVALUATE_TIMEOUT).await {
+                match gate.read(&mut session, adapter.extract_script()).await {
                     Ok(value) => match normalize_value(&value, platform, 1.0) {
                         Ok((candidate, _unknown)) => {
                             let retryable = candidate.filtered
@@ -2160,8 +2145,9 @@ impl SessionEngine {
                 }
                 tokio::time::sleep(Duration::from_millis(800)).await;
             }
+            if !gate.active() { break; }
             let facts = facts;
-            let Some(mut facts) = facts else {
+            let Some(facts) = facts else {
                 self.record_url_failure(
                     &mut queue,
                     &target,
@@ -2173,50 +2159,6 @@ impl SessionEngine {
             };
 
             // 小红书登录判定：用三级探针覆盖 extract 的粗判，避免「已登录仍报登录墙」。
-            if matches!(platform, Platform::Xiaohongshu | Platform::Douyin) {
-                if let Some(script) = adapter.login_probe_script() {
-                    if let Ok(value) = session.evaluate(script, EVALUATE_TIMEOUT).await {
-                        let redirect = value.get("redirected").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let has_avatar = value.get("hasAvatar").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let user_id = value.get("userId").and_then(|v| v.as_str()).unwrap_or("");
-                        let modal = value.get("loginModal").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let wall = value.get("loginWall").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let probe_line = format!(
-                            "url={} hasAvatar={} userId={} loginModal={} redirected={}",
-                            target.url, has_avatar, user_id, modal, redirect
-                        );
-                        let nickname = value
-                            .get("nickname")
-                            .and_then(|item| item.as_str())
-                            .unwrap_or("");
-                        if platform == Platform::Xiaohongshu {
-                            let mut state = lock_state(&self.state);
-                            state.xhs_login_known = true;
-                            state.xhs_login_ok = !wall;
-                            state.xhs_login_name = nickname.to_string();
-                        }
-                        if platform == Platform::Douyin {
-                            facts.hints.login_visible = wall;
-                            facts.hints.captcha_visible = value.get("captchaVisible").and_then(|v| v.as_bool()).unwrap_or(false);
-                            facts.hints.risk_banner = value.get("riskBanner").and_then(|v| v.as_bool()).unwrap_or(false);
-                        }
-                        // 每次小红书页面加载都写一行（不论结论），便于面板/日志核对。
-                        self.log_event(
-                            Some(&session_id),
-                            Some(ChannelType::Cdp),
-                            if wall { "warn" } else { "info" },
-                            if platform == Platform::Douyin { "DOUYIN_LOGIN_PROBE" } else { "XHS_LOGIN_PROBE" },
-                            format!(
-                                "{probe_line} nickname={} verdict={}",
-                                nickname,
-                                if wall { "login-wall" } else { "logged-in" }
-                            ),
-                        );
-                        if platform == Platform::Xiaohongshu { facts.hints.login_visible = wall; }
-                    }
-                }
-            }
-
             if platform == Platform::Xiaohongshu && facts.image_urls.is_empty() {
                 self.log_event(
                     Some(&session_id),
@@ -2374,6 +2316,7 @@ impl SessionEngine {
             // 停留看视频（同时做 TARGET_HEALTH 自愈检查）。
             let dwell = self
                 .dwell_on_video(
+                    &app,
                     &mut session,
                     &target.id,
                     &session_id,
@@ -4147,20 +4090,16 @@ mod tests {
     use crate::video::model::Platform;
 
     #[test]
-    fn feed_probe_stops_on_risk_and_login_hints() {
-        let adapter = adapter_for(Platform::Douyin);
-        let risk = serde_json::json!({
-            "url": "https://www.douyin.com/jingxuan",
-            "title": "验证码中间页",
-            "captchaVisible": true
-        });
-        assert_eq!(classify_feed_probe(&risk, adapter, Platform::Douyin), Some(PageKind::RiskControl));
-        let login = serde_json::json!({
-            "url": "https://www.douyin.com/jingxuan",
-            "title": "登录",
-            "loginVisible": true
-        });
-        assert_eq!(classify_feed_probe(&login, adapter, Platform::Douyin), Some(PageKind::Login));
+    fn all_platforms_require_login_and_risk_has_priority() {
+        for platform in [Platform::Bilibili, Platform::Douyin, Platform::Xiaohongshu] {
+            assert!(adapter_for(platform).login_probe_script("null").contains(platform.as_str()));
+            let waiting = serde_json::json!({"loggedIn": false});
+            assert_eq!(login::decision(&waiting, Duration::ZERO), login::Decision::Wait);
+            assert_eq!(login::decision(&waiting, Duration::from_secs(120)), login::Decision::Stop(StopReason::LoginRequired));
+            let risk = serde_json::json!({"loggedIn": false, "loginWall": true, "captchaVisible": true});
+            assert_eq!(login::decision(&risk, Duration::ZERO), login::Decision::Stop(StopReason::RiskControl));
+            assert_eq!(login::decision(&serde_json::json!({"loggedIn": true}), Duration::ZERO), login::Decision::Allow);
+        }
     }
 
     #[test]
@@ -4208,7 +4147,7 @@ mod tests {
 
     fn facts(position: u64, liked: bool) -> PageFacts {
         let raw = RawFacts {
-            item_id: "BV1".to_string(),
+            item_id: "BV1Q541167Qg".to_string(),
             title: "标题".to_string(),
             author: "作者".to_string(),
             duration_seconds: 120,
@@ -4216,8 +4155,8 @@ mod tests {
             playing: true,
             visible: true,
             liked,
-            on_feed: true,
-            url: "https://www.bilibili.com/video/BV1".to_string(),
+            on_feed: false,
+            url: "https://www.bilibili.com/video/BV1Q541167Qg".to_string(),
             ..RawFacts::default()
         };
         normalize_facts(raw, Platform::Bilibili, 1.0).expect("facts")
@@ -4227,9 +4166,9 @@ mod tests {
     fn same_item_is_merged_not_duplicated() {
         let mut items = Vec::new();
         assert_eq!(merge_facts(&mut items, &facts(10, false), 10), MergeOutcome::New);
-        assert_eq!(merge_facts(&mut items, &facts(20, false), 20), MergeOutcome::Updated);
+        assert_eq!(merge_facts(&mut items, &facts(15, false), 20), MergeOutcome::Updated);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].watched_seconds, 10);
+        assert_eq!(items[0].watched_seconds, 5);
         assert_eq!(items[0].visits, 2);
     }
 
@@ -4237,8 +4176,9 @@ mod tests {
     fn seek_jump_records_signal_without_watch_time() {
         let mut items = Vec::new();
         merge_facts(&mut items, &facts(10, false), 10);
+        merge_facts(&mut items, &facts(15, false), 15);
         merge_facts(&mut items, &facts(200, false), 20);
-        assert_eq!(items[0].watched_seconds, 10);
+        assert_eq!(items[0].watched_seconds, 5);
         assert!(items[0]
             .signals
             .iter()

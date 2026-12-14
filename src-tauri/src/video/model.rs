@@ -459,7 +459,7 @@ impl Default for DigestGenerator {
 pub struct VideoSession {
     pub session_id: String,
     pub platform: Platform,
-    /// 绑定的小狗账号。旧版本会话没有这个字段，反序列化时按临时观看处理。
+    /// 小狗档案编号。旧会话可能缺失，不能用它判定平台登录态。
     #[serde(default)]
     pub account_id: Option<String>,
     pub started_at: u64,
@@ -529,7 +529,7 @@ impl Default for Platform {
 pub struct SessionSummary {
     pub session_id: String,
     pub platform: Platform,
-    /// 绑定的小狗账号。旧版本索引没有这个字段，按临时观看展示。
+    /// 小狗档案编号。旧索引没有这个字段时保留为空。
     #[serde(default)]
     pub account_id: Option<String>,
     pub started_at: u64,
