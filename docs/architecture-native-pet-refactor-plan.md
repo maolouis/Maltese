@@ -3,6 +3,8 @@
 - **文档版本**：v1.0（架构审查与分阶段落地基准）
 - **基线分支 / Commit**：`maolouis/fix-startup-webview` @ `678fba5`（含 `486f502` 串行建窗锁与 WebView2 恢复修复）
 - **设计角色**：Carbon（架构设计与框架重构）
+
+> **2026-12-14 主人拍板**：Phase 2（原生桌宠 + 按需 WebView2）纳入 **2.1.0**，同时修展开面板离桌宠过远的间距问题；对应 `docs/TODO.md` T-59 / T-60。
 - **参考文档**：
   - `docs/diagnostics/startup-autostart-and-webview-recovery.md`
   - `docs/diagnostics/test-report-startup-webview.md`（Hydrogen 二轮实测基线）
