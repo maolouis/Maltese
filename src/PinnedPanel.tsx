@@ -17,7 +17,7 @@ import {
   type PinnedPageResolution,
   type PinnedPluginSnapshot,
 } from "./pinnedPageRegistry";
-import { comparePinnedPageVersion, type PinnedPageVersion } from "./pinnedPageSync";
+import { acceptPinnedPageUpdate, comparePinnedPageVersion, type PinnedPageVersion } from "./pinnedPageSync";
 import "./PinnedPanel.css";
 
 type RustSnapshot = { pinned?: boolean; pageId?: string; fallback?: boolean; invalidReason?: string | null; generation?: number; updatedAt?: string };
@@ -47,7 +47,7 @@ function EmptyState({ resolution, onFallback }: { resolution: Exclude<PinnedPage
   return (
     <div className="pinned-panel__empty" role="status">
       <strong>{resolution.message}</strong>
-      <p>{resolution.status === "missing" ? "请先在插件中心安装并启用此插件。" : "固定页已回到快捷页，旧界面不会继续运行。"}</p>
+      {resolution.status === "missing" && <p>请先在插件中心安装并启用此插件。</p>}
       {resolution.action && <button type="button" onClick={() => void invoke(resolution.action!.command)}>{resolution.action.label}</button>}
       {resolution.status !== "unsupported" && <button type="button" onClick={onFallback}>打开快捷页</button>}
     </div>
@@ -64,6 +64,31 @@ export default function PinnedPanel() {
   const fallbackHandled = useRef("");
   const appliedVersion = useRef<PinnedPageVersion>({ generation: 0, updatedAt: "" });
   const fallbackGuard = useRef(false);
+  const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const writeSequence = useRef(0);
+  const writePending = useRef(false);
+  const persistPage = (next: string) => {
+    const sequence = ++writeSequence.current;
+    writePending.current = true;
+    writes.current = writes.current.catch(() => undefined).then(() => invoke<RustSnapshot>("set_pinned_page", { page: next })).then((snapshot) => {
+      if (sequence === writeSequence.current) {
+        writePending.current = false;
+        const version = { generation: snapshot.generation, updatedAt: snapshot.updatedAt };
+        if (comparePinnedPageVersion(version, appliedVersion.current) >= 0) {
+          appliedVersion.current = version;
+          fallbackGuard.current = false;
+          if (snapshot.pageId) setPage(snapshot.pageId);
+          if (snapshot.fallback && snapshot.invalidReason) setNotice(`${snapshot.invalidReason}，已切回快捷页`);
+        } else {
+          refresh();
+        }
+      }
+    }, (error) => {
+      if (sequence === writeSequence.current) writePending.current = false;
+      throw error;
+    });
+    return writes.current;
+  };
   const tabsRef = useRef<HTMLElement | null>(null);
   const activeTabRef = useRef<HTMLButtonElement | null>(null);
 
@@ -76,18 +101,18 @@ export default function PinnedPanel() {
     ]).then(([snapshot, list, disabled]) => {
       if (snapshot) {
         const incoming: PinnedPageVersion = { generation: snapshot.generation, updatedAt: snapshot.updatedAt };
-        if (comparePinnedPageVersion(incoming, appliedVersion.current) >= 0) {
+        if (!writePending.current && acceptPinnedPageUpdate(snapshot.pageId ?? "", incoming, appliedVersion.current, fallbackGuard.current, true)) {
           appliedVersion.current = incoming;
           if (snapshot.pinned && snapshot.pageId) {
             setPage(snapshot.pageId);
             if (snapshot.pageId === PINNED_FALLBACK_PAGE_ID) fallbackGuard.current = false;
           }
+          if (snapshot.fallback && snapshot.invalidReason) setNotice(snapshot.invalidReason);
         }
       }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
       setDisabledIds(Array.isArray(disabled) && disabled.length ? disabled : legacyDisabledIds());
-      if (snapshot?.fallback && snapshot.invalidReason) setNotice(snapshot.invalidReason);
     }).finally(() => setLoading(false));
   };
 
@@ -106,16 +131,16 @@ export default function PinnedPanel() {
         generation: payload.snapshot?.generation ?? payload.generation,
         updatedAt: payload.snapshot?.updatedAt ?? payload.updatedAt,
       };
-      if (!next || comparePinnedPageVersion(incoming, appliedVersion.current) <= 0) return;
+      if (writePending.current || !next || !acceptPinnedPageUpdate(next, incoming, appliedVersion.current, fallbackGuard.current)) return;
       // A fallback invalidation is authoritative until the persisted assistant
       // snapshot arrives; stale plugin events must not resurrect the old view.
-      if (fallbackGuard.current && next !== PINNED_FALLBACK_PAGE_ID) return;
       appliedVersion.current = incoming;
       if (next === PINNED_FALLBACK_PAGE_ID) fallbackGuard.current = false;
       setPage(next);
     }).then(keepStop((stop) => { stopPage = stop; }));
     void listen<EventPayload>("maltese-pinned-page-invalidated", (event) => {
       const payload = event.payload ?? {};
+      if (comparePinnedPageVersion(payload, appliedVersion.current) <= 0) return;
       fallbackGuard.current = true;
       if (Number.isFinite(payload.generation)) {
         appliedVersion.current = {
@@ -147,7 +172,7 @@ export default function PinnedPanel() {
     fallbackGuard.current = true;
     setNotice(fallback.message);
     window.setTimeout(() => setNotice(""), fallback.noticeMs);
-    void invoke("set_pinned_page", { page: PINNED_FALLBACK_PAGE_ID }).catch(() => undefined);
+    void persistPage(PINNED_FALLBACK_PAGE_ID).catch(() => undefined);
   }, [loading, resolution]);
 
   useEffect(() => {
@@ -158,9 +183,20 @@ export default function PinnedPanel() {
 
   const selectTab = (next: string) => {
     fallbackGuard.current = false;
+    fallbackHandled.current = "";
+    setNotice("");
+    const selected = resolvePinnedPageForWindow({ pageId: next, plugins, disabledIds, loading, runtimeErrorPluginIds: runtimeErrorIds });
+    if (selected.fallback) {
+      fallbackGuard.current = true;
+      setPage(PINNED_FALLBACK_PAGE_ID);
+      setNotice(selected.fallback.message);
+      window.setTimeout(() => setNotice(""), selected.fallback!.noticeMs);
+      void persistPage(PINNED_FALLBACK_PAGE_ID).catch((error) => setNotice(String(error)));
+      return;
+    }
     setPage(next);
     try { window.localStorage.setItem("maltese-pinned-page-v2", next); } catch { /* storage unavailable */ }
-    void invoke("set_pinned_page", { page: next }).catch((error) => setNotice(String(error)));
+    void persistPage(next).catch((error) => setNotice(String(error)));
   };
   const unpin = () => { void invoke("unpin_page_from_desktop").catch((error) => setNotice(String(error))); };
   const onRuntimeError = (pluginId: string, message: string) => { setRuntimeErrorIds((current) => current.includes(pluginId) ? current : [...current, pluginId]); setNotice(message); };

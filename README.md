@@ -6,6 +6,8 @@
 
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
+  <p>固定到桌面的台球页提供打开全屏窗口的入口；停用或卸载的插件页会回到快捷页。</p>
+
   <p>
     <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">

@@ -11,6 +11,7 @@ test("pinned assistant uses readable responsive layout", () => {
   }
   assert.match(css, /repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(css, /max-width: 399px/);
+  assert.match(css, /\.pinned-assistant__search:focus-within\s*\{[^}]*outline: 3px solid #0f766e/);
   assert.match(component, /aria-label="搜索快捷入口"/);
   assert.match(component, /拖拽排序/);
   assert.match(component, /role="status"/);

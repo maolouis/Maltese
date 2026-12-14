@@ -18,3 +18,9 @@ export function isPinnedPageVersionNewer(next: PinnedPageVersion, current: Pinne
   return comparePinnedPageVersion(next, current) > 0;
 }
 
+/** Reject stale messages and plugin snapshots while an invalidation is being persisted. */
+export function acceptPinnedPageUpdate(nextPage: string, next: PinnedPageVersion, current: PinnedPageVersion, fallbackPending: boolean, allowEqual = false): boolean {
+  const order = comparePinnedPageVersion(next, current);
+  return (allowEqual ? order >= 0 : order > 0) && (!fallbackPending || nextPage === "builtin:assistant");
+}
+

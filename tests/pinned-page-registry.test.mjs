@@ -349,8 +349,28 @@ test("resolvePinnedPageForWindow returns the active page and fallback in one cal
     pageId: "plugin:billiards",
     plugins: [{ id: BILLIARDS_PLUGIN_ID, name: "桌面图标台球", ui: "host", path: "C:\\plugins\\billiards" }],
   });
-  assert.equal(billiards.activePageId, PINNED_FALLBACK_PAGE_ID);
-  assert.equal(billiards.fallback.action.command, "open_billiards_window");
+  assert.equal(billiards.activePageId, "plugin:billiards");
+  assert.equal(billiards.fallback, null);
+  assert.equal(billiards.resolution.action.command, "open_billiards_window");
+});
+
+test("special card stays visible while invalid pages fall back", () => {
+  const cases = [
+    { pageId: "plugin:demo", plugins: [], expected: "missing" },
+    { pageId: "plugin:demo", plugins: [], disabledIds: ["demo"], expected: "disabled" },
+    { pageId: "plugin:demo", plugins: [], removedPluginIds: ["demo"], expected: "removed" },
+    { pageId: "plugin:relationship", plugins: [], expected: "unsupported" },
+  ];
+  for (const input of cases) {
+    const result = resolvePinnedPageForWindow(input);
+    assert.equal(result.resolution.status, input.expected);
+    assert.equal(result.activePageId, "builtin:assistant");
+    assert.match(result.fallback.message, /已切回快捷页/);
+  }
+  const result = resolvePinnedPageForWindow({ pageId: "plugin:billiards", plugins: [] });
+  assert.equal(result.activePageId, "plugin:billiards");
+  assert.equal(result.fallback, null);
+  assert.equal(result.resolution.action.label, "打开全屏窗口");
 });
 
 test("buildPinnedPageTabs keeps builtins first and filters unusable plugins", () => {

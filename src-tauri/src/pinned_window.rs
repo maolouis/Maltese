@@ -149,10 +149,19 @@ fn valid_plugin_id(value: &str) -> bool {
 
 fn plugin_embed_reason(id: &str) -> Option<&'static str> {
     match id {
-        "billiards" => Some("billiards 不支持固定窗内嵌"),
         "relationship" => Some("旧版 relationship 已停用，请改用 relation"),
         _ => None,
     }
+}
+
+// Billiards has a fixed-window information card rather than an embedded view.
+fn startup_invalid_reason(id: &str, disabled: bool, installed: bool, embeddable: bool) -> Option<&'static str> {
+    if let Some(reason) = plugin_embed_reason(id) { return Some(reason); }
+    if disabled { return Some("插件已停用"); }
+    if id == "billiards" { return None; }
+    if !installed { return Some("插件未安装"); }
+    if !embeddable { return Some("插件没有可嵌入界面"); }
+    None
 }
 
 fn state_from_value(value: Value) -> Option<PinnedWindowState> {
@@ -243,9 +252,19 @@ pub fn disabled_plugins() -> Vec<String> {
 }
 
 fn set_page(app: &AppHandle, page: &str, pinned: bool, _reason: &str) -> Result<PinnedPageSnapshot, String> {
-    let page_id = normalize_page(page)?;
-    let plugin_id = page_id.strip_prefix("plugin:").map(str::to_string);
+    let mut page_id = normalize_page(page)?;
+    let mut plugin_id = page_id.strip_prefix("plugin:").map(str::to_string);
+    let plugin = plugin_id.as_deref().and_then(|id| crate::plugins::list_plugins(app.clone()).ok().and_then(|list| list.plugins.into_iter().find(|plugin| plugin.id == id)));
     let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
+    let invalid_reason = plugin_id.as_deref().and_then(|id| {
+        let disabled = state.disabled_plugin_ids.iter().any(|item| item == id);
+        let embeddable = plugin.as_ref().map(|item| item.builtin || item.ui.as_deref().map(|ui| !ui.trim().is_empty()).unwrap_or(false)).unwrap_or(false);
+        startup_invalid_reason(id, disabled, plugin.is_some(), embeddable)
+    });
+    if invalid_reason.is_some() {
+        page_id = FALLBACK_PAGE.to_string();
+        plugin_id = None;
+    }
     let next = PinnedWindowState {
         schema_version: STATE_SCHEMA_VERSION,
         pinned,
@@ -257,9 +276,7 @@ fn set_page(app: &AppHandle, page: &str, pinned: bool, _reason: &str) -> Result<
     };
     atomic_write(&state_path(), &next)?;
     *state = next;
-    if !pinned {
-        if let Ok(mut failure) = failure_lock().lock() { *failure = None; }
-    }
+    if let Ok(mut failure) = failure_lock().lock() { *failure = invalid_reason.map(str::to_string); }
     let snapshot = snapshot_locked(&state);
     let _ = app.emit("maltese-pinned-page", json!({ "page": page_id, "snapshot": snapshot }));
     Ok(snapshot)
@@ -367,8 +384,7 @@ pub fn restore_on_startup(app: &AppHandle) {
         let installed = plugin.is_some();
         let embeddable = plugin.as_ref().map(|plugin| plugin.builtin || plugin.ui.as_deref().map(|ui| !ui.trim().is_empty()).unwrap_or(false)).unwrap_or(false);
         let supported = plugin_embed_reason(plugin_id).is_none();
-        if disabled || !installed || !embeddable || !supported {
-            let reason = if let Some(reason) = plugin_embed_reason(plugin_id) { reason } else if disabled { "插件已停用" } else if !installed { "插件未安装" } else if !embeddable { "插件没有可嵌入界面" } else { "插件不可用" };
+        if let Some(reason) = startup_invalid_reason(plugin_id, disabled, installed, embeddable) {
             if let Ok(mut failure) = failure_lock().lock() { *failure = Some(reason.to_string()); }
             let mut invalidation_version = (state.generation, state.updated_at.clone());
             if let Ok(mut current) = state_lock().lock() {
@@ -448,7 +464,9 @@ mod tests {
 
     #[test]
     fn billiards_is_explicitly_not_embeddable() {
-        assert_eq!(plugin_embed_reason("billiards"), Some("billiards 不支持固定窗内嵌"));
+        assert_eq!(startup_invalid_reason("billiards", false, true, false), None);
+        assert_eq!(startup_invalid_reason("billiards", false, false, false), None);
+        assert_eq!(startup_invalid_reason("billiards", true, true, false), Some("插件已停用"));
         assert_eq!(plugin_embed_reason("other"), None);
         assert!(normalize_page("plugin:billiards").is_ok());
     }
@@ -456,5 +474,8 @@ mod tests {
     #[test]
     fn legacy_relationship_is_explicitly_not_embeddable() {
         assert_eq!(plugin_embed_reason("relationship"), Some("旧版 relationship 已停用，请改用 relation"));
+        assert!(startup_invalid_reason("relationship", false, true, true).is_some());
+        assert_eq!(startup_invalid_reason("other", false, false, false), Some("插件未安装"));
+        assert_eq!(startup_invalid_reason("other", true, true, true), Some("插件已停用"));
     }
 }

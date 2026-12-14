@@ -537,6 +537,7 @@ export function decidePinnedFallback(
   resolution: PinnedPageResolution,
 ): PinnedFallbackPlan | null {
   if (resolution.status === "ready" || resolution.status === "loading") return null;
+  if (resolution.status === "unsupported" && resolution.pageId === `plugin:${BILLIARDS_PLUGIN_ID}`) return null;
   return {
     pageId: PINNED_FALLBACK_PAGE_ID,
     fromPageId: resolution.pageId,
@@ -566,10 +567,11 @@ export function resolvePinnedPageForWindow(
   if (resolution.status === "loading") {
     return { resolution, activePageId: resolution.pageId, fallback: null };
   }
+  const fallback = decidePinnedFallback(resolution);
   return {
     resolution,
-    activePageId: PINNED_FALLBACK_PAGE_ID,
-    fallback: decidePinnedFallback(resolution),
+    activePageId: fallback ? PINNED_FALLBACK_PAGE_ID : resolution.pageId as PinnedPageId,
+    fallback,
   };
 }
 
