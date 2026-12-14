@@ -12,7 +12,15 @@
   const captchaVisible = any(
     '.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,[class*="captcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i]',
   );
-  const riskBanner = /账号存在异常|访问频繁|操作过于频繁|异常访问|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests/i.test(body);
+  const riskText = /账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests/i;
+  const xhsErrorPage = platform === "xiaohongshu" && /^(www\.|m\.)?xiaohongshu\.com$/i.test(location.hostname) &&
+    /^\/website-login\/error\/?$/i.test(location.pathname);
+  let errorMessage = "";
+  if (xhsErrorPage) {
+    try { errorMessage = decodeURIComponent((/[?&]error_msg=([^&]*)/i.exec(location.search)?.[1] || "").replace(/\+/g, " ")); } catch { /* Ignore malformed query values. */ }
+  }
+  const xhsRiskError = xhsErrorPage && (/(?:^|[?&])error_code=300012(?:&|$)/i.test(location.search) || riskText.test(errorMessage));
+  const riskBanner = riskText.test(`${document.title || ""}\n${body}`) || xhsRiskError;
   if (captchaVisible || riskBanner) return { captchaVisible, riskBanner, loggedIn: false };
 
   const host = location.hostname;

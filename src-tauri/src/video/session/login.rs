@@ -56,6 +56,17 @@ fn ready_for_read(probe: &Value, settled: &mut Option<(String, Instant)>, now: I
 mod tests {
     use super::*;
     #[test]
+    fn risk_banner_stops_immediately_and_login_walls_wait() {
+        for platform in ["xiaohongshu", "douyin", "bilibili"] {
+            let waiting = serde_json::json!({"loggedIn": false, "loginWall": true, "riskBanner": false});
+            assert_eq!(decision(&waiting, Duration::ZERO), Decision::Wait, "{platform}");
+            assert_eq!(decision(&waiting, LOGIN_TIMEOUT), Decision::Stop(StopReason::LoginRequired), "{platform}");
+            let risk = serde_json::json!({"loggedIn": false, "loginWall": true, "riskBanner": true});
+            assert_eq!(decision(&risk, Duration::ZERO), Decision::Stop(StopReason::RiskControl), "{platform}");
+        }
+    }
+
+    #[test]
     fn delayed_risk_prevents_read_and_navigation() {
         let start = Instant::now();
         let mut settled = None;

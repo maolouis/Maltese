@@ -291,4 +291,4 @@ showCloudBubble 只在 mode === "collapsed" 时显示，用户操作采集时面
 Douyin feed and `video`/`note` detail extraction are supported through the dedicated adapter. Login, captcha and risk-control prompts require manual handling; comment dry-run never edits the page, and real comments use a visible Douyin editor with post-send readback. The separate `douyin-open-cli` plugin remains responsible for its own account/token workflow.
 
 
-B 站、抖音和小红书均需在隔离专用浏览器中人工扫码登录后才能采集。等待登录超时后停止；若出现验证码、滑块或风控则立即停止。
+B 站、抖音和小红书均需在隔离专用浏览器中人工扫码登录后才能采集。等待登录超时后停止；若出现验证码、滑块、安全限制或网络风险提示则立即以 `RISK_CONTROL` 停止，并由用户人工处理。小红书 `/website-login/error` 的网络风险错误码 `300012` 也会触发停止；普通扫码登录页仍等待登录。
