@@ -4,6 +4,8 @@ use serde_json::Value;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 const LOGIN_POLL: Duration = Duration::from_secs(1);
+const RISK_SETTLE: Duration = Duration::from_secs(3);
+const RISK_POLL: Duration = Duration::from_millis(250);
 pub(super) const LOGIN_MESSAGE: &str =
     "当前平台需先登录账号后再开始刷视频，请在专用浏览器完成扫码登录后重试。";
 pub(super) const RISK_MESSAGE: &str =
@@ -35,6 +37,40 @@ pub(super) fn decision(probe: &Value, elapsed: Duration) -> Decision {
         return Decision::Wait;
     }
     Decision::Allow
+}
+
+fn ready_for_read(probe: &Value, settled: &mut Option<(String, Instant)>, now: Instant) -> bool {
+    let page = probe["pageId"].as_str().unwrap_or("");
+    if probe["readyState"] != "complete" || page.is_empty() {
+        *settled = None;
+        return false;
+    }
+    if settled.as_ref().map_or(true, |(id, _)| id != page) {
+        *settled = Some((page.to_owned(), now));
+        return false;
+    }
+    settled.as_ref().is_some_and(|(_, since)| now.duration_since(*since) >= RISK_SETTLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delayed_risk_prevents_read_and_navigation() {
+        let start = Instant::now();
+        let mut settled = None;
+        let mut probe = serde_json::json!({"loggedIn":true,"readyState":"loading","pageId":"feed|1"});
+        assert!(!ready_for_read(&probe, &mut settled, start));
+        probe["readyState"] = "complete".into();
+        assert!(!ready_for_read(&probe, &mut settled, start + Duration::from_millis(500)));
+        assert!(!ready_for_read(&probe, &mut settled, start + Duration::from_millis(2500)));
+        probe["captchaVisible"] = true.into();
+        assert_eq!(decision(&probe, Duration::from_millis(2500)), Decision::Stop(StopReason::RiskControl));
+        probe["captchaVisible"] = false.into();
+        probe["pageId"] = "detail|2".into();
+        assert!(!ready_for_read(&probe, &mut settled, start + Duration::from_secs(4)));
+        assert!(ready_for_read(&probe, &mut settled, start + Duration::from_secs(7)));
+    }
 }
 
 pub(super) fn profile_id(value: Option<&str>) -> Option<&str> {
@@ -101,8 +137,9 @@ impl LoginGate<'_> {
 
     /// Only the probe runs while waiting. Do not navigate, scroll, or consume candidates.
     pub async fn read(&self, cdp: &mut CdpSession, script: &str) -> Result<Value, ()> {
-        let expression = self.adapter.login_probe_script(script);
+        let observation = self.adapter.login_probe_script("null");
         let started = Instant::now();
+        let mut settled: Option<(String, Instant)> = None;
         loop {
             if !self.active() {
                 return Err(());
@@ -116,7 +153,7 @@ impl LoginGate<'_> {
             let mut probe = if remaining.is_zero() {
                 Value::Null
             } else {
-                cdp.evaluate(&expression, EVALUATE_TIMEOUT.min(remaining))
+                cdp.evaluate(&observation, EVALUATE_TIMEOUT.min(remaining))
                     .await
                     .unwrap_or(Value::Null)
             };
@@ -125,10 +162,31 @@ impl LoginGate<'_> {
             }
             match decision(&probe, started.elapsed()) {
                 Decision::Allow => {
-                    self.update(true, probe["nickname"].as_str().unwrap_or(""))?;
-                    return Ok(probe["value"].take());
+                    let page = probe["pageId"].as_str().unwrap_or("").to_owned();
+                    if ready_for_read(&probe, &mut settled, Instant::now()) {
+                        // Recheck risk and document identity in the same evaluation as the read.
+                        let expected = serde_json::to_string(&page).unwrap_or_default();
+                        let guarded = format!("(`${{location.href}}|${{performance.timeOrigin}}` === {expected} ? ({script}) : null)");
+                        let expression = self.adapter.login_probe_script(&guarded);
+                        probe = cdp.evaluate(&expression, EVALUATE_TIMEOUT.min(remaining)).await.unwrap_or(Value::Null);
+                        if !self.active() { return Err(()); }
+                        if let Decision::Stop(reason) = decision(&probe, started.elapsed()) {
+                            self.engine.stop_for_access(self.app, self.run_id, reason);
+                            return Err(());
+                        }
+                        if decision(&probe, started.elapsed()) == Decision::Allow
+                            && probe["readyState"] == "complete"
+                            && probe["pageId"].as_str() == Some(page.as_str())
+                        {
+                            self.update(true, probe["nickname"].as_str().unwrap_or(""))?;
+                            return Ok(probe["value"].take());
+                        }
+                        settled = None;
+                    }
+                    tokio::time::sleep(RISK_POLL).await;
                 }
                 Decision::Wait => {
+                    settled = None;
                     self.update(false, "")?;
                     tokio::time::sleep(LOGIN_POLL.min(LOGIN_TIMEOUT.saturating_sub(started.elapsed()))).await;
                 }

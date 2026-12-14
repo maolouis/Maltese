@@ -1768,9 +1768,7 @@ impl SessionEngine {
         };
 
         // 初始候选：先回推荐流 / 首页，批量抓链接（之后只直接导航，不再点击卡片）。
-        if session.navigate(adapter.feed_url()).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(1800)).await;
-        }
+        let _ = session.navigate(adapter.feed_url()).await;
         let gate = LoginGate { engine: &self, app: &app, adapter, run_id, session_id: &session_id };
         if gate.read(&mut session, "null").await.is_err() { return; }
         let mut queue = CandidateQueue::new();

@@ -64,6 +64,7 @@ export type VideoStoreState = {
   activeAccount: AgentAccount | null;
   activeAccountLoaded: boolean;
   diagnostics: DiagnosticEntry[];
+  probeMatrix: { platform: Platform; channels: ChannelState[] } | null;
   sessions: SessionSummary[];
   /** 历史加载失败的可见原因（null = 正常）。 */
   sessionsError: string | null;
@@ -85,6 +86,7 @@ let state: VideoStoreState = {
   activeAccount: null,
   activeAccountLoaded: false,
   diagnostics: [],
+  probeMatrix: null,
   sessions: [],
   sessionsError: null,
   latestDigest: null,
@@ -155,7 +157,7 @@ export async function loadVideoDiagnostics() {
   if (Date.now() < diagnosticsProbeUntil) return;
   try {
     const result = await invoke<DiagnosticEntry[]>("video_diagnostics", { limit: 20 });
-    if (Array.isArray(result)) publish({ diagnostics: result });
+    if (Array.isArray(result) && Date.now() >= diagnosticsProbeUntil) publish({ diagnostics: result });
   } catch {
     // 保留上一次诊断。
   }
@@ -427,12 +429,14 @@ export async function setActiveVideoAccount(accountId: string) {
 export async function probeVideoChannels(platform?: Platform) {
   if (!isTauri()) return;
   try {
+    const selected = platform ?? state.config.provider;
     const result = await invoke<ChannelState[]>("video_probe_channels", {
-      platform: platform ?? state.config.provider,
+      platform: selected,
     });
     if (Array.isArray(result)) {
       diagnosticsProbeUntil = Date.now() + 15_000;
       publish({
+        probeMatrix: { platform: selected, channels: result },
         diagnostics: result.map((channel) => ({
           at: Date.now(),
           sessionId: null,

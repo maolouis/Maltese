@@ -389,6 +389,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
           </select>
         </label>
         <span className="video-automation__hint">登录要求：需账号登录；请在专用浏览器扫码登录</span>
+        <span className="video-automation__risk-hint">登录、验证码与风控需人工处理</span>
         <span className="video-automation__login" title="所有平台都需在专用浏览器登录">
           登录：{loginLabel}
         </span>
@@ -526,6 +527,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
           </details>
 
           <VideoChannelCard
+            matrix={video.probeMatrix?.platform === provider ? video.probeMatrix.channels : null}
             channel={video.channel}
             diagnostics={video.diagnostics}
             onProbe={() => void video.probeChannels(provider)}

@@ -10,7 +10,7 @@
   const any = (selector) => visible(selector).length > 0;
   const body = (document.body?.innerText || "").slice(0, 4000);
   const captchaVisible = any(
-    '.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,[class*="captcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i]',
+    '.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,[class*="captcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i]',
   );
   const riskBanner = /账号存在异常|访问频繁|操作过于频繁|异常访问|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests/i.test(body);
   if (captchaVisible || riskBanner) return { captchaVisible, riskBanner, loggedIn: false };
@@ -50,7 +50,7 @@
       if (account) nickname = String(info.nickname || info.nickName || "").slice(0, 64);
     }
   }
-  const probe = { loggedIn: account, loginWall, loginModal, loginButton, redirected, captchaVisible, riskBanner, nickname };
-  if (account && read) probe.value = read();
+  const probe = { loggedIn: account, loginWall, loginModal, loginButton, redirected, captchaVisible, riskBanner, nickname, readyState: document.readyState, pageId: `${location.href}|${performance.timeOrigin}` };
+  if (account && read && document.readyState === "complete") probe.value = read();
   return probe;
 }

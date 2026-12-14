@@ -35,6 +35,7 @@ export type VideoPluginState = {
   activeAccountLoaded: boolean;
   channel: ChannelState | null;
   diagnostics: DiagnosticEntry[];
+  probeMatrix: { platform: Platform; channels: ChannelState[] } | null;
   sessions: SessionSummary[];
   /** 历史加载失败时的可见原因（null = 正常）。 */
   sessionsError: string | null;
