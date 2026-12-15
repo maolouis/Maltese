@@ -81,6 +81,104 @@ test("loading document never reads candidates and visible delayed risk takes pre
   assert.equal(reads, 0);
 });
 
+test("douyin probe recognizes jingxuan and detail header self-avatar without initial state", () => {
+  const mkEl = ({
+    selectors = [],
+    href = "",
+    textContent = "",
+    rect = { width: 32, height: 32 },
+    style = { display: "block", visibility: "visible", opacity: "1" },
+    closestLink = null,
+  } = {}) => ({
+    href,
+    textContent,
+    getAttribute: (name) => (name === "href" ? href : ""),
+    getBoundingClientRect: () => rect,
+    closest: (tag) => (tag === "a" ? closestLink : null),
+    _style: style,
+    _selectors: selectors,
+  });
+  const runDouyin = ({ pathname = "/jingxuan", href = "https://www.douyin.com/jingxuan", elements = [], bodyText = "", initialState = undefined, read = null } = {}) => {
+    const context = {
+      performance: { timeOrigin: 1 },
+      location: { protocol: "https:", hostname: "www.douyin.com", origin: "https://www.douyin.com", pathname, search: "", href },
+      document: {
+        title: "抖音精选电脑版 - 抖音旗下优质视频平台",
+        readyState: "complete",
+        body: { innerText: bodyText },
+        querySelectorAll: (selector) => {
+          const parts = selector.split(",").map((part) => part.trim());
+          return elements.filter((el) => parts.some((part) => el._selectors.includes(part)));
+        },
+      },
+      getComputedStyle: (el) => el._style,
+      window: initialState === undefined ? {} : { __INITIAL_STATE__: initialState },
+      URL,
+    };
+    return runInNewContext(`(${probe})`, context)("douyin", read);
+  };
+
+  // Logged-in jingxuan: #douyin-header a[href="/user/self"] img
+  const jxLink = mkEl({ href: "/user/self" });
+  const jxAvatarImg = mkEl({
+    selectors: ['#douyin-header a[href*="/user/self"] img'],
+    closestLink: jxLink,
+  });
+  let reads = 0;
+  const jxRes = runDouyin({
+    elements: [jxAvatarImg],
+    read: () => { reads++; return { urls: ["https://www.douyin.com/video/7712460892672621989"] }; },
+  });
+  assert.equal(jxRes.loggedIn, true);
+  assert.equal(jxRes.value.urls.length, 1);
+  assert.equal(reads, 1);
+
+  // Logged-in detail page: #douyin-header a[href="//www.douyin.com/user/self"] [data-e2e="live-avatar"]
+  const detailLink = mkEl({ href: "//www.douyin.com/user/self" });
+  const detailAvatar = mkEl({
+    selectors: ['#douyin-header a[href*="/user/self"] [data-e2e="live-avatar"]'],
+    closestLink: detailLink,
+  });
+  const detailRes = runDouyin({
+    pathname: "/video/7712460892672621989",
+    href: "https://www.douyin.com/video/7712460892672621989",
+    elements: [detailAvatar],
+  });
+  assert.equal(detailRes.loggedIn, true);
+
+  // Negative 1: guest sidebar a[href="/user/self"] ("我的") is outside header -> must NOT match
+  const sidebarLink = mkEl({ href: "/user/self", textContent: "我的" });
+  reads = 0;
+  assert.equal(runDouyin({ elements: [sidebarLink], read: () => { reads++; } }).loggedIn, false);
+  assert.equal(reads, 0);
+
+  // Negative 2: guest login button + hidden hover avatar -> loggedIn=false
+  const hiddenHoverAvatar = mkEl({
+    selectors: ['#douyin-header-menuCt a[href*="/user/self"] img'],
+    closestLink: jxLink,
+    rect: { width: 0, height: 0 },
+  });
+  const guestLoginBtn = mkEl({ selectors: ["button"], textContent: "登录" });
+  assert.equal(runDouyin({ elements: [hiddenHoverAvatar, guestLoginBtn] }).loggedIn, false);
+
+  // Negative 3: video author's avatar outside header (or with /user/<uid>) -> must NOT match
+  const authorLink = mkEl({ href: "/user/MS4wLjABAAAA" });
+  const authorAvatar = mkEl({ selectors: ['[data-e2e="live-avatar"]'], closestLink: authorLink });
+  assert.equal(runDouyin({
+    pathname: "/video/7712460892672621989",
+    href: "https://www.douyin.com/video/7712460892672621989",
+    elements: [authorAvatar],
+  }).loggedIn, false);
+
+  // Negative 4: non-self / external link inside header -> must NOT match
+  const evilLink = mkEl({ href: "https://evil.com/user/self" });
+  const evilImg = mkEl({ selectors: ['#douyin-header a[href*="/user/self"] img'], closestLink: evilLink });
+  assert.equal(runDouyin({ elements: [evilImg] }).loggedIn, false);
+
+  // Negative 5: explicit isLogin=false overrides DOM avatar
+  assert.equal(runDouyin({ elements: [jxAvatarImg], initialState: { user: { isLogin: false } } }).loggedIn, false);
+});
+
 test("video panel makes login mandatory and offers a dedicated browser", () => {
   const panel = read("src/plugins/video/VideoAutomationPlugin.tsx");
   assert.doesNotMatch(panel, /临时观看/);

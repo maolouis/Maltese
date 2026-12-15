@@ -67,6 +67,38 @@ mod tests {
     }
 
     #[test]
+    fn douyin_probe_contract_checks_header_self_avatar_and_gate_decisions() {
+        let script = crate::video::adapter::adapter_for(Platform::Douyin).login_probe_script("null");
+        assert!(script.contains("Only the signed-in user's controls count, never an author's avatar."));
+        assert!(script.contains("#douyin-header a[href*=\"/user/self\"] img"));
+        assert!(script.contains("[data-e2e=\"live-avatar\"]"));
+
+        // 未登录（无登录墙但探针未看到本人头像）必须保持 Wait，不得放行。
+        let guest_no_wall = serde_json::json!({
+            "loggedIn": false,
+            "loginWall": false,
+            "loginButton": false,
+            "captchaVisible": false,
+            "riskBanner": false,
+            "readyState": "complete",
+            "pageId": "https://www.douyin.com/jingxuan|1"
+        });
+        assert_eq!(decision(&guest_no_wall, Duration::ZERO), Decision::Wait);
+
+        // 已登录探针（无登录墙、无风控）允许进入就绪等待并放行。
+        let signed_in = serde_json::json!({
+            "loggedIn": true,
+            "loginWall": false,
+            "loginButton": false,
+            "captchaVisible": false,
+            "riskBanner": false,
+            "readyState": "complete",
+            "pageId": "https://www.douyin.com/jingxuan|1"
+        });
+        assert_eq!(decision(&signed_in, Duration::ZERO), Decision::Allow);
+    }
+
+    #[test]
     fn delayed_risk_prevents_read_and_navigation() {
         let start = Instant::now();
         let mut settled = None;

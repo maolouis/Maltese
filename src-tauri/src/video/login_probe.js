@@ -44,9 +44,22 @@
       account = logged === true || (logged == null && personalSpace);
     } else if (platform === "douyin" && /^(www\.|m\.)?douyin\.com$/.test(host)) {
       const logged = state.user?.isLogin ?? state.user?.isLoggedIn;
-      account = logged === true || (logged == null && any(
+      const origin = location.origin || `${location.protocol}//${host}`;
+      const headerSelfAvatar = visible(
+        'header a[href*="/user/self"] img,#douyin-header a[href*="/user/self"] img,#douyin-header-menuCt a[href*="/user/self"] img,header a[href*="/user/self"] [data-e2e="live-avatar"],#douyin-header a[href*="/user/self"] [data-e2e="live-avatar"],#douyin-header-menuCt a[href*="/user/self"] [data-e2e="live-avatar"]',
+      ).some((el) => {
+        const link = typeof el.closest === "function" ? el.closest("a") : null;
+        if (!link) return true;
+        try {
+          const url = new URL(link.getAttribute?.("href") || link.href || "", origin);
+          return /^(www\.|m\.)?douyin\.com$/.test(url.hostname) && /^\/user\/self\/?$/.test(url.pathname);
+        } catch {
+          return false;
+        }
+      });
+      account = logged === true || (logged == null && (headerSelfAvatar || any(
         '[data-e2e="top-user-info"] img,header [data-e2e="user-avatar"],#douyin-header [data-e2e="user-avatar"],[data-e2e="user-info"] a[href="/user/self"] img',
-      ));
+      )));
     } else if (platform === "xiaohongshu" && /^(www\.|m\.)?xiaohongshu\.com$/.test(host)) {
       const user = state.user || {};
       const info = user.userInfo?.value ?? user.userInfo ?? user;

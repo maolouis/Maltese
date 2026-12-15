@@ -96,3 +96,8 @@ feed 虚拟列表与滚动采集、保守风控探针（验证弹层即停）、
 B 站、抖音和小红书均需在隔离专用浏览器中人工扫码登录后才能采集。等待登录超时后停止；若出现验证码、滑块或风控则立即停止。
 
 Feed 和详情页读取前先观察完整加载后的页面三秒，期间持续检查风控；文档切换或重新加载会重新计时，最后读取时再次检查风控和文档身份。此窗口只能覆盖观察期间出现的信号，并不保证发现任意延迟出现的风控。自检矩阵直接展示各通道名称、后端报告的能力等级及受限原因，结果与诊断轮询分开保存。
+
+## 八、精选页（`/jingxuan`）登录探针与候选适配
+
+- 登录探针（`src-tauri/src/video/login_probe.js`）：抖音新版 `/jingxuan` 与 `/video/<id>` 详情页不再暴露 `window.__INITIAL_STATE__`，顶栏已登录头像位于 `header` / `#douyin-header` / `#douyin-header-menuCt` 内的 `a[href*="/user/self"]`（`href` 为 `/user/self` 或 `//www.douyin.com/user/self`）下含可见 `img` 或 `[data-e2e="live-avatar"]`。探针严格限定在顶栏作用域且校验链接归属 `(www.|m.)?douyin.com` 的 `/user/self`，绝不把左侧栏「我的」纯文本入口或详情页视频作者头像误判为已登录。
+- 候选链接提取（`src-tauri/src/video/adapter.rs`）：`/jingxuan` 瀑布流视频卡片为带 `href="//www.douyin.com/video/..."` 属性的 `div`，而非 `<a>` 标签；`DOUYIN_CANDIDATES` 同步查询 `[href*="/video/"],[href*="/note/"]`（经域名与路径正则及 Rust 侧 `parse_detail_url` 双重校验）。
