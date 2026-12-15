@@ -7,7 +7,7 @@ import { PinnedTodo } from "./PinnedTodo";
 import { PinnedMusic } from "./PinnedMusic";
 import { PinnedAssistantPanel } from "./PinnedAssistantPanel";
 import { PinnedPluginHost } from "./PinnedPluginHost";
-import { forgetPluginDisabled, reconcileDisabledPluginIds } from "./pluginCatalog";
+import { isLegacyDisabledMigrated, markLegacyDisabledMigrated, reconcileDisabledPluginIds } from "./pluginCatalog";
 import {
   BUILTIN_PINNED_PAGES,
   buildPinnedPageTabs,
@@ -25,7 +25,7 @@ import "./PinnedPanel.css";
 
 type RustSnapshot = { pinned?: boolean; pageId?: string; fallback?: boolean; invalidReason?: string | null; generation?: number; updatedAt?: string };
 type PluginList = { plugins?: PinnedPluginSnapshot[] };
-type EventPayload = { id?: string; page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string; fallback?: string; snapshot?: RustSnapshot; generation?: number; updatedAt?: string };
+type EventPayload = { id?: string; page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string; fallback?: string; snapshot?: RustSnapshot; generation?: number; updatedAt?: string; persisted?: boolean; persistError?: string };
 const BUILTIN_IDS = new Set(["builtin:chat", "builtin:todo", "builtin:music", "builtin:assistant"]);
 const FALLBACK_NOTICE_MS = 6500;
 
@@ -201,10 +201,17 @@ function PinnedPanelInner() {
       }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
-      const { disabledIds: mergedDisabled, missingInRust } = reconcileDisabledPluginIds(disabled, legacyDisabledIds());
+      const migrated = isLegacyDisabledMigrated();
+      const { disabledIds: mergedDisabled, missingInRust } = reconcileDisabledPluginIds(disabled, legacyDisabledIds(), migrated);
       setDisabledIds(mergedDisabled);
-      if (Array.isArray(disabled) && missingInRust.length > 0) {
-        void invoke("sync_disabled_plugins", { ids: missingInRust }).catch(() => undefined);
+      if (Array.isArray(disabled) && !migrated) {
+        if (missingInRust.length > 0) {
+          void invoke("sync_disabled_plugins", { ids: missingInRust })
+            .then(() => { markLegacyDisabledMigrated(); })
+            .catch(() => undefined);
+        } else {
+          markLegacyDisabledMigrated();
+        }
       }
     }).finally(() => setLoading(false));
   };
@@ -233,16 +240,18 @@ function PinnedPanelInner() {
     }).then(keepStop((stop) => { stopPage = stop; }));
     void listen<EventPayload>("maltese-pinned-page-invalidated", (event) => {
       const payload = event.payload ?? {};
-      if (comparePinnedPageVersion(payload, appliedVersion.current) <= 0) return;
+      const forcedRemoval = payload.state === "removed" || payload.persisted === false;
+      if (!forcedRemoval && comparePinnedPageVersion(payload, appliedVersion.current) <= 0) return;
       fallbackGuard.current = true;
-      if (Number.isFinite(payload.generation)) {
+      if (payload.persisted !== false && Number.isFinite(payload.generation)) {
         appliedVersion.current = {
           generation: Number(payload.generation),
           updatedAt: payload.updatedAt,
         };
       }
       setPage(PINNED_FALLBACK_PAGE_ID);
-      setNotice(`插件 ${payload.pluginId ?? ""} 已失效，已切回快捷页`);
+      const persistHint = payload.persistError ? `（${payload.persistError}）` : "";
+      setNotice(`插件 ${payload.pluginId ?? ""} 已失效，已切回快捷页${persistHint}`);
       window.setTimeout(() => setNotice(""), FALLBACK_NOTICE_MS);
       refresh();
     }).then(keepStop((stop) => { stopInvalidated = stop; }));
@@ -250,7 +259,16 @@ function PinnedPanelInner() {
       const payload = event.payload ?? {};
       const changedId = payload.id ?? payload.pluginId;
       if (payload.state === "removed" && typeof changedId === "string" && changedId) {
-        forgetPluginDisabled(changedId);
+        setPage((current) => {
+          if (current === `plugin:${changedId}`) {
+            fallbackGuard.current = true;
+            return PINNED_FALLBACK_PAGE_ID;
+          }
+          return current;
+        });
+        if (payload.persistError) {
+          setNotice(`插件 ${changedId} 已卸载，但${payload.persistError}`);
+        }
       }
       refresh();
     }).then(keepStop((stop) => { stopState = stop; }));

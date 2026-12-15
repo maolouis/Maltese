@@ -229,10 +229,29 @@ fn snapshot_locked(state: &PinnedWindowState) -> PinnedPageSnapshot {
     }
 }
 
-fn emit_state(app: &AppHandle, id: &str, state: &str, generation: u64, reason: &str) {
-    let payload = json!({ "id": id, "state": state, "generation": generation, "reason": reason });
+fn emit_state_with_meta(
+    app: &AppHandle,
+    id: &str,
+    state: &str,
+    generation: u64,
+    reason: &str,
+    persisted: bool,
+    persist_error: Option<&str>,
+) {
+    let payload = json!({
+        "id": id,
+        "state": state,
+        "generation": generation,
+        "reason": reason,
+        "persisted": persisted,
+        "persistError": persist_error,
+    });
     let _ = app.emit("maltese-plugin-state-changed", payload.clone());
     let _ = app.emit("maltese-plugin-list-changed", payload);
+}
+
+fn emit_state(app: &AppHandle, id: &str, state: &str, generation: u64, reason: &str) {
+    emit_state_with_meta(app, id, state, generation, reason, true, None);
 }
 
 pub fn current_snapshot() -> PinnedPageSnapshot {
@@ -507,36 +526,113 @@ pub fn set_plugin_enabled(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct LifecycleOutcome {
+    persisted: bool,
+    persisted_generation: u64,
+    updated_at: String,
+    previous_page: String,
+    invalidated: bool,
+    emit_lifecycle_events: bool,
+    persist_error: Option<String>,
+}
+
+fn apply_lifecycle_with_writer<F>(
+    state: &mut PinnedWindowState,
+    last_failure: &mut Option<String>,
+    path: &Path,
+    id: &str,
+    lifecycle: &str,
+    writer: F,
+) -> LifecycleOutcome
+where
+    F: FnOnce(&Path, &PinnedWindowState) -> Result<(), String>,
+{
+    let previous_page = state.page_id.clone();
+    let persisted_generation = state.generation;
+    let previous_updated_at = state.updated_at.clone();
+    let (next, invalidated) = apply_plugin_lifecycle_state(state, id, lifecycle);
+    match writer(path, &next) {
+        Ok(()) => {
+            *state = next;
+            if invalidated {
+                *last_failure = Some(format!("插件 {id} {lifecycle}"));
+            }
+            LifecycleOutcome {
+                persisted: true,
+                persisted_generation: state.generation,
+                updated_at: state.updated_at.clone(),
+                previous_page,
+                invalidated,
+                emit_lifecycle_events: true,
+                persist_error: None,
+            }
+        }
+        Err(error) => {
+            // 写盘失败时绝不发布未落盘的假 generation；但若磁盘目录已被卸载删除，
+            // 仍必须清理内存态并广播失效通知，阻止已删插件在固定窗或独立窗继续运行。
+            let emit_lifecycle_events = matches!(lifecycle, "removed" | "installed");
+            if lifecycle == "removed" {
+                state.disabled_plugin_ids.retain(|item| item != id);
+                if invalidated {
+                    state.page_id = FALLBACK_PAGE.to_string();
+                    state.plugin_id = None;
+                    *last_failure = Some(format!("插件 {id} 已卸载，但固定页状态写入失败：{error}"));
+                } else {
+                    *last_failure = Some(format!("固定页状态写入失败：{error}"));
+                }
+            }
+            LifecycleOutcome {
+                persisted: false,
+                persisted_generation,
+                updated_at: previous_updated_at,
+                previous_page,
+                invalidated: lifecycle == "removed" && invalidated,
+                emit_lifecycle_events,
+                persist_error: Some(error),
+            }
+        }
+    }
+}
+
 /// Called by the plugin manager after install/remove.  Removal of the current
 /// page immediately falls back to the built-in assistant page.
-pub fn plugin_lifecycle_changed(app: &AppHandle, id: &str, lifecycle: &str, reason: &str) {
-    let Ok(mut state) = state_lock().lock() else { return; };
-    let current = state.page_id.clone();
-    let (next, invalidated) = apply_plugin_lifecycle_state(&state, id, lifecycle);
-    if atomic_write(&state_path(), &next).is_err() {
-        return;
-    }
-    *state = next;
-    let generation = state.generation;
-    let updated_at = state.updated_at.clone();
-    drop(state);
-    if invalidated {
-        if let Ok(mut failure) = failure_lock().lock() {
-            *failure = Some(format!("插件 {id} {lifecycle}"));
-        }
+pub fn plugin_lifecycle_changed(app: &AppHandle, id: &str, lifecycle: &str, reason: &str) -> Result<(), String> {
+    let outcome = {
+        let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
+        let mut failure = failure_lock().lock().map_err(|_| "固定页失败状态锁已损坏".to_string())?;
+        apply_lifecycle_with_writer(&mut state, &mut failure, &state_path(), id, lifecycle, atomic_write)
+    };
+    if outcome.invalidated {
         let _ = app.emit(
             "maltese-pinned-page-invalidated",
             json!({
-                "pageId": current,
+                "pageId": outcome.previous_page,
                 "pluginId": id,
                 "state": lifecycle,
                 "fallback": FALLBACK_PAGE,
-                "generation": generation,
-                "updatedAt": updated_at,
+                "generation": outcome.persisted_generation,
+                "updatedAt": outcome.updated_at,
+                "persisted": outcome.persisted,
+                "persistError": outcome.persist_error,
             }),
         );
     }
-    emit_state(app, id, lifecycle, generation, reason);
+    if outcome.emit_lifecycle_events {
+        emit_state_with_meta(
+            app,
+            id,
+            lifecycle,
+            outcome.persisted_generation,
+            reason,
+            outcome.persisted,
+            outcome.persist_error.as_deref(),
+        );
+    }
+    if let Some(error) = outcome.persist_error {
+        return Err(format!("固定页状态写入失败：{error}"));
+    }
+    Ok(())
 }
 
 /// Read state before the first webview is shown and restore a valid pinned
@@ -716,5 +812,66 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn removed_lifecycle_still_invalidates_and_notifies_when_write_fails() {
+        let mut state = PinnedWindowState {
+            pinned: true,
+            page_id: "plugin:orca-monitor".into(),
+            plugin_id: Some("orca-monitor".into()),
+            generation: 7,
+            updated_at: "2026-12-15T00:00:00.000Z".into(),
+            disabled_plugin_ids: vec!["orca-monitor".into()],
+            ..Default::default()
+        };
+        let mut last_failure = None;
+
+        let outcome = apply_lifecycle_with_writer(
+            &mut state,
+            &mut last_failure,
+            Path::new("Z:\\nonexistent\\pinned-window.json"),
+            "orca-monitor",
+            "removed",
+            |_, _| Err("disk full".to_string()),
+        );
+
+        assert!(!outcome.persisted);
+        assert_eq!(outcome.persisted_generation, 7);
+        assert_eq!(state.generation, 7);
+        assert!(outcome.invalidated);
+        assert!(outcome.emit_lifecycle_events);
+        assert_eq!(outcome.persist_error.as_deref(), Some("disk full"));
+        assert_eq!(state.page_id, FALLBACK_PAGE);
+        assert_eq!(state.plugin_id, None);
+        assert!(state.disabled_plugin_ids.is_empty());
+        assert!(last_failure.as_deref().unwrap_or("").contains("写入失败"));
+
+        // Non-active plugin B removal while A is pinned: write failure still clears B and leaves A active.
+        let mut pinned_a = PinnedWindowState {
+            pinned: true,
+            page_id: "plugin:plugin_a".into(),
+            plugin_id: Some("plugin_a".into()),
+            generation: 9,
+            updated_at: "2026-12-15T00:00:00.000Z".into(),
+            disabled_plugin_ids: vec!["plugin_b".into()],
+            ..Default::default()
+        };
+        let mut failure_a = None;
+        let outcome_b = apply_lifecycle_with_writer(
+            &mut pinned_a,
+            &mut failure_a,
+            Path::new("Z:\\nonexistent\\pinned-window.json"),
+            "plugin_b",
+            "removed",
+            |_, _| Err("read-only".to_string()),
+        );
+        assert!(!outcome_b.persisted);
+        assert_eq!(outcome_b.persisted_generation, 9);
+        assert_eq!(pinned_a.generation, 9);
+        assert!(!outcome_b.invalidated);
+        assert!(outcome_b.emit_lifecycle_events);
+        assert!(pinned_a.disabled_plugin_ids.is_empty());
+        assert_eq!(pinned_a.page_id, "plugin:plugin_a");
     }
 }

@@ -439,7 +439,7 @@ pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, Stri
     }
     if result.is_ok() {
         let _ = app.emit("maltese-plugins-changed", ());
-        crate::pinned_window::plugin_lifecycle_changed(&app, &manifest.id, "installed", "install");
+        let _ = crate::pinned_window::plugin_lifecycle_changed(&app, &manifest.id, "installed", "install");
     }
     result
 }
@@ -464,7 +464,9 @@ pub fn remove_plugin(app: AppHandle, id: String) -> Result<(), String> {
     }
     fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))?;
     let _ = app.emit("maltese-plugins-changed", ());
-    crate::pinned_window::plugin_lifecycle_changed(&app, &id, "removed", "remove");
+    if let Err(persist_error) = crate::pinned_window::plugin_lifecycle_changed(&app, &id, "removed", "remove") {
+        return Err(format!("插件目录已删除，但{persist_error}"));
+    }
     Ok(())
 }
 

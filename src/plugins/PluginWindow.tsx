@@ -10,16 +10,20 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { renderHostPlugin } from "./pluginHostRegistry";
 import { requestPluginSettings } from "./pluginSettingsRequest";
-import { DISABLED_PLUGINS_KEY, loadDisabledPlugins } from "../pluginCatalog";
+import {
+  DISABLED_PLUGINS_KEY,
+  isLegacyDisabledMigrated,
+  loadDisabledPlugins,
+  mergeDisabledPlugins,
+  PLUGINS_CHANGED_EVENT,
+} from "../pluginCatalog";
+import {
+  applyInstalledCheckToWindow,
+  applyPluginRemovedToWindow,
+  isPluginBlockedInWindow,
+  type PluginWindowPayload,
+} from "./pluginWindowState";
 import "./PluginWindow.css";
-
-type PluginPayload = {
-  id: string;
-  name: string;
-  builtin: boolean;
-  ui: string | null;
-  section?: string | null;
-};
 
 type PluginInfo = {
   id: string;
@@ -33,6 +37,12 @@ type ActivePlugin = {
   section?: string | null;
 };
 
+type PluginStateEvent = {
+  id?: string;
+  pluginId?: string;
+  state?: string;
+};
+
 const SETTINGS_HASH = "#maltese-settings=1";
 
 /** 停用状态以 `maltese-disabled-plugins` 为准；内置插件没有停用开关，永远放行。 */
@@ -41,22 +51,69 @@ function pluginDisabled(id: string, builtin: boolean): boolean {
 }
 
 export function PluginWindow() {
-  const [plugin, setPlugin] = useState<PluginPayload | null>(null);
+  const [plugin, setPlugin] = useState<PluginWindowPayload | null>(null);
   const [section, setSection] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
+  const [removedMessage, setRemovedMessage] = useState("");
   const [disabledIds, setDisabledIds] = useState<string[]>(loadDisabledPlugins);
   // 已收到并展示过首帧 `maltese-plugin-open` 的标记：迟到的 get_active_plugin
   // 只用于兜底，不能再覆盖当前分区（否则会把设置区刷掉或重复发设置意图）。
   const openedByEventRef = useRef<string | null>(null);
+  const pluginRef = useRef<PluginWindowPayload | null>(null);
+  pluginRef.current = plugin;
 
   const isHostPlugin = (info: { builtin: boolean; ui: string | null }) =>
     info.builtin || info.ui === "host";
+
+  const invalidateRemovedPlugin = useCallback(() => {
+    openedByEventRef.current = null;
+    setPlugin(null);
+    setSection(null);
+    setNotice("");
+    setRemovedMessage("插件已卸载，请关闭窗口或重新安装。");
+  }, []);
+
+  const syncDisabledAndVerifyInstalled = useCallback(async () => {
+    const localDisabled = loadDisabledPlugins();
+    if (!isTauri()) {
+      setDisabledIds(localDisabled);
+      return;
+    }
+    const rustDisabled = await invoke<string[]>("get_disabled_plugins").catch(() => null);
+    if (Array.isArray(rustDisabled)) {
+      setDisabledIds(
+        isLegacyDisabledMigrated()
+          ? rustDisabled
+          : mergeDisabledPlugins(rustDisabled, localDisabled),
+      );
+    } else {
+      setDisabledIds(localDisabled);
+    }
+    const current = pluginRef.current;
+    if (!current) return;
+    try {
+      const list = await invoke<{ plugins: PluginInfo[] }>("list_plugins");
+      const check = applyInstalledCheckToWindow(
+        pluginRef.current,
+        Array.isArray(list?.plugins) ? list.plugins.map((item) => item.id) : [],
+      );
+      if (check.invalidated) {
+        invalidateRemovedPlugin();
+      }
+    } catch {
+      // 列表临时读取失败时保持当前拦截状态。
+    }
+  }, [invalidateRemovedPlugin]);
 
   const resolvePlugin = useCallback(async (id: string, sectionValue: string | null) => {
     try {
       const list = await invoke<{ plugins: PluginInfo[] }>("list_plugins");
       const found = list.plugins.find((item) => item.id === id);
-      if (!found) return;
+      if (!found) {
+        invalidateRemovedPlugin();
+        return;
+      }
+      setRemovedMessage("");
       setPlugin({
         id: found.id,
         name: found.name,
@@ -70,31 +127,34 @@ export function PluginWindow() {
     } catch {
       // 列表读不到就保持当前内容，不让窗口变空。
     }
-  }, []);
+  }, [invalidateRemovedPlugin]);
 
-  // 停用状态是跨窗口共享的 localStorage；主窗口切换开关时同步刷新本窗口。
+  // 停用状态是跨窗口共享的 localStorage；主窗口切换开关时同步刷新本窗口并核实安装态。
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key === DISABLED_PLUGINS_KEY || event.key === null) {
         setDisabledIds(loadDisabledPlugins());
+        void syncDisabledAndVerifyInstalled();
       }
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
-  }, []);
+  }, [syncDisabledAndVerifyInstalled]);
 
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
-    const unlisten = listen<PluginPayload>("maltese-plugin-open", (event) => {
+    const unlistenOpen = listen<PluginWindowPayload>("maltese-plugin-open", (event) => {
       if (disposed) return;
       const payload = event.payload;
       openedByEventRef.current = payload.id;
       setNotice("");
+      setRemovedMessage("");
       setPlugin(payload);
       const nextSection = payload.section ?? null;
       setSection(nextSection);
       setDisabledIds(loadDisabledPlugins());
+      void syncDisabledAndVerifyInstalled();
       if (
         nextSection
         && isHostPlugin(payload)
@@ -102,6 +162,22 @@ export function PluginWindow() {
       ) {
         requestPluginSettings(payload.id, nextSection);
       }
+    });
+    const unlistenState = listen<PluginStateEvent>("maltese-plugin-state-changed", (event) => {
+      if (disposed) return;
+      const payload = event.payload ?? {};
+      const targetId = payload.id ?? payload.pluginId;
+      if (payload.state === "removed" && targetId) {
+        const next = applyPluginRemovedToWindow(pluginRef.current, targetId);
+        if (next.invalidated) {
+          invalidateRemovedPlugin();
+        }
+      }
+      void syncDisabledAndVerifyInstalled();
+    });
+    const unlistenList = listen(PLUGINS_CHANGED_EVENT, () => {
+      if (disposed) return;
+      void syncDisabledAndVerifyInstalled();
     });
     // 窗口可能比 emit 晚一步创建，主动问一次当前该显示哪个插件与分区。
     void invoke<ActivePlugin | null>("get_active_plugin")
@@ -114,16 +190,18 @@ export function PluginWindow() {
       .catch(() => undefined);
     return () => {
       disposed = true;
-      void unlisten.then((stop) => stop());
+      void unlistenOpen.then((stop) => stop());
+      void unlistenState.then((stop) => stop());
+      void unlistenList.then((stop) => stop());
     };
-  }, [resolvePlugin]);
+  }, [invalidateRemovedPlugin, resolvePlugin, syncDisabledAndVerifyInstalled]);
 
   const hide = () => {
     if (!isTauri()) return;
     void getCurrentWindow().hide();
   };
 
-  const blocked = plugin ? !plugin.builtin && disabledIds.includes(plugin.id) : false;
+  const blocked = isPluginBlockedInWindow(plugin, disabledIds);
   const hostContent = plugin && !blocked && isHostPlugin(plugin)
     ? renderHostPlugin(plugin.id, setNotice)
     : null;
@@ -166,7 +244,9 @@ export function PluginWindow() {
             </p>
           )
         ) : (
-          <p className="plugin-window__empty">正在加载插件…</p>
+          <p className="plugin-window__empty" role="status">
+            {removedMessage || "正在加载插件…"}
+          </p>
         )}
       </main>
       {notice && (

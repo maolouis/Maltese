@@ -13,7 +13,9 @@ import { emit } from "@tauri-apps/api/event";
 import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
+  isLegacyDisabledMigrated,
   loadDisabledPlugins,
+  markLegacyDisabledMigrated,
   mergeDisabledPlugins,
   setPluginDisabled,
   forgetPluginDisabled,
@@ -213,11 +215,7 @@ export function PluginsPanel() {
       return;
     }
     setRemoveArmed("");
-    const wasDisabled = mergeDisabledPlugins(
-      catalog.disabledIds,
-      loadDisabledPlugins(),
-    ).includes(plugin.id);
-    if (wasDisabled) forgetPluginDisabled(plugin.id);
+    // 卸载执行期间保持原停用状态；只有目录卸载确认发生后再清理重装默认标记。
     try {
       await invoke("remove_plugin", { id: plugin.id });
       // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
@@ -229,8 +227,15 @@ export function PluginsPanel() {
       notifyPluginsChanged();
       await refresh();
     } catch (error) {
-      if (wasDisabled) setPluginDisabled(plugin.id, true);
-      setNotice(String(error));
+      const message = String(error);
+      if (message.includes("插件目录已删除")) {
+        forgetPluginTabPreference(plugin.id);
+        clearPluginUiSettings(plugin.id);
+        forgetPluginDisabled(plugin.id);
+        notifyPluginsChanged();
+        await refresh();
+      }
+      setNotice(message);
     }
   };
 
@@ -238,7 +243,8 @@ export function PluginsPanel() {
     if (plugin.builtin) return;
     const wasDisabled = catalog.disabledIds.includes(plugin.id);
     const legacyBefore = loadDisabledPlugins();
-    setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    const localSave = setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    const shouldSyncLegacy = localSave.ok && !isLegacyDisabledMigrated();
     const nextDisabledIds = wasDisabled
       ? legacyBefore.filter((item) => item !== plugin.id)
       : mergeDisabledPlugins(legacyBefore, [plugin.id]);
@@ -246,8 +252,12 @@ export function PluginsPanel() {
       await invoke("set_plugin_enabled", {
         id: plugin.id,
         enabled: wasDisabled,
-        disabledIds: nextDisabledIds,
+        ...(shouldSyncLegacy ? { disabledIds: nextDisabledIds } : {}),
       });
+      if (shouldSyncLegacy) markLegacyDisabledMigrated();
+      if (!localSave.ok) {
+        setNotice(`状态已同步到桌面端，但本地存储写入失败（${localSave.error}）`);
+      }
       notifyPluginsChanged();
     } catch (error) {
       // 同步失败时回滚本地停用标记，保证主窗与固定窗状态一致。
