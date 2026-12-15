@@ -11,18 +11,27 @@ import { RelationPlugin } from "./relation/RelationPlugin";
 
 type NoticeSink = (notice: string) => void;
 
-const HOST_PLUGIN_RENDERERS: Record<string, (onNotice: NoticeSink) => ReactNode> = {
-  "video-automation": (onNotice) => <VideoPage onNotice={onNotice} />,
-  "orca-monitor": (onNotice) => <OrcaMonitor onNotice={onNotice} />,
-  relation: () => <RelationPlugin />,
-  "douyin-open-cli": (onNotice) => <DouyinOpenCliPanel onNotice={onNotice} />,
-};
+const HOST_PLUGIN_RENDERERS: Record<string, (onNotice: NoticeSink) => ReactNode> = Object.assign(
+  Object.create(null) as Record<string, (onNotice: NoticeSink) => ReactNode>,
+  {
+    "video-automation": (onNotice) => <VideoPage onNotice={onNotice} />,
+    "orca-monitor": (onNotice) => <OrcaMonitor onNotice={onNotice} />,
+    relation: () => <RelationPlugin />,
+    "douyin-open-cli": (onNotice) => <DouyinOpenCliPanel onNotice={onNotice} />,
+  } satisfies Record<string, (onNotice: NoticeSink) => ReactNode>,
+);
+
+function getHostRenderer(id: string): ((onNotice: NoticeSink) => ReactNode) | null {
+  if (typeof id !== "string" || !id || !Object.prototype.hasOwnProperty.call(HOST_PLUGIN_RENDERERS, id)) return null;
+  const renderer = HOST_PLUGIN_RENDERERS[id];
+  return typeof renderer === "function" ? renderer : null;
+}
 
 /** 未注册的 host 插件返回 null，由调用方决定空态文案。 */
 export function renderHostPlugin(id: string, onNotice: NoticeSink): ReactNode {
-  return HOST_PLUGIN_RENDERERS[id]?.(onNotice) ?? null;
+  return getHostRenderer(id)?.(onNotice) ?? null;
 }
 
 export function hasHostPluginUi(id: string): boolean {
-  return id in HOST_PLUGIN_RENDERERS;
+  return getHostRenderer(id) !== null;
 }

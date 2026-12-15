@@ -1,7 +1,7 @@
 // 视频插件状态入口。真正的轮询、事件订阅和跨窗口共享状态位于 videoStateStore.ts。
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { AgentAccount, ChannelState, DiagnosticEntry, DigestDraft, Platform, SessionSummary, TasteProfile, VideoConfig } from "./types";
+import type { AgentAccount, ChannelState, DiagnosticEntry, DigestDraft, LiveCommentConfirmation, Platform, SessionSummary, TasteProfile, VideoConfig } from "./types";
 import type { BrowserStatus } from "./videoPanelLogic";
 import {
   clearVideoData,
@@ -35,6 +35,7 @@ export type VideoPluginState = {
   activeAccountLoaded: boolean;
   channel: ChannelState | null;
   diagnostics: DiagnosticEntry[];
+  probeMatrix: { platform: Platform; channels: ChannelState[] } | null;
   sessions: SessionSummary[];
   /** 历史加载失败时的可见原因（null = 正常）。 */
   sessionsError: string | null;
@@ -49,6 +50,7 @@ export type VideoPluginState = {
   start: (provider: Platform, accountId?: string, options?: {
     autoComment?: boolean;
     commentDryRun?: boolean;
+    liveCommentConfirmation?: LiveCommentConfirmation;
     commentModel?: VideoCommentModelOptions;
   }) => Promise<void>;
   stop: () => Promise<void>;
@@ -63,7 +65,7 @@ export type VideoPluginState = {
   openAccountLogin: (account: AgentAccount) => Promise<void>;
   markAccountReady: (accountId: string) => Promise<void>;
   setActiveAccount: (accountId: string) => Promise<void>;
-  probeChannels: () => Promise<void>;
+  probeChannels: (platform?: Platform) => Promise<void>;
   loadSessions: () => Promise<void>;
   resetTaste: () => Promise<void>;
   takePending: () => Promise<void>;
@@ -90,7 +92,7 @@ export function useVideoPluginState(): VideoPluginState {
   const openAccountLogin = useCallback((account: AgentAccount) => openVideoAccountLogin(account), []);
   const markAccountReady = useCallback((accountId: string) => markVideoAccountReady(accountId).then(() => undefined), []);
   const setActiveAccount = useCallback((accountId: string) => setActiveVideoAccount(accountId).then(() => undefined), []);
-  const probeChannels = useCallback(() => probeVideoChannels(), []);
+  const probeChannels = useCallback((platform?: Platform) => probeVideoChannels(platform), []);
   const loadSessions = useCallback(() => loadVideoSessions(), []);
   const resetTaste = useCallback(() => resetVideoTaste(), []);
   const takePending = useCallback(() => takeVideoPending(), []);
@@ -101,6 +103,7 @@ export function useVideoPluginState(): VideoPluginState {
     options?: {
       autoComment?: boolean;
       commentDryRun?: boolean;
+      liveCommentConfirmation?: LiveCommentConfirmation;
       commentModel?: VideoCommentModelOptions;
     },
   ) => {
@@ -109,7 +112,13 @@ export function useVideoPluginState(): VideoPluginState {
       autoComment: options?.autoComment ?? shared.config.autoComment,
       commentDryRun: options?.commentDryRun ?? shared.config.commentDryRun,
     };
-    await startVideoSession(provider, config, accountId, options?.commentModel);
+    await startVideoSession(
+      provider,
+      config,
+      accountId,
+      options?.commentModel,
+      options?.liveCommentConfirmation,
+    );
   }, [shared.config]);
 
   return {

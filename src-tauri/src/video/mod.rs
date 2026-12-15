@@ -1,7 +1,10 @@
 //! 刷视频插件（小狗自主刷视频）。
 //!
-//! 分层：纯逻辑（rules/extract/queue/interest/profile/digest/delivery/store）→
+//! 分层：纯逻辑（rules/extract/queue/douyin/interest/profile/digest/delivery/store）→
 //! 适配（browser/cdp/channel）→ 编排（session）与命令导出。
+//!
+//! 平台差异只允许落在适配层与纯逻辑边界模块：抖音的详情 URL / 作品 ID /
+//! 详情类型（video·note）集中在 `douyin`，B 站与小红书的规则不经过它。
 
 pub mod adapter;
 pub mod accounts;
@@ -12,6 +15,7 @@ pub mod comment;
 pub mod config;
 pub mod delivery;
 pub mod digest;
+pub mod douyin;
 pub mod external;
 pub mod extract;
 pub mod guard;
@@ -134,7 +138,7 @@ pub struct CommentReport {
 #[tauri::command]
 pub async fn video_post_comment(app: AppHandle, text: String) -> VideoResult<CommentReport> {
     let _guard = command_guard(&app, "video_post_comment");
-    session::engine(&app).post_comment(&text).await
+    session::engine(&app).post_comment_with_app(Some(&app), &text).await
 }
 #[tauri::command]
 pub async fn video_start_session(
@@ -237,9 +241,10 @@ pub fn video_comment_selftest(app: AppHandle, text: Option<String>) -> Result<()
 }
 
 #[tauri::command]
-pub fn video_probe_channels(app: AppHandle) -> Vec<ChannelState> {
+pub fn video_probe_channels(app: AppHandle, platform: Option<String>) -> Vec<ChannelState> {
     let _guard = command_guard(&app, "video_probe_channels");
-    session::engine(&app).probe_channels()
+    let selected = platform.as_deref().and_then(|value| parse_provider(value).ok());
+    session::engine(&app).probe_channels(selected)
 }
 
 #[tauri::command]

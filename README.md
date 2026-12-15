@@ -6,8 +6,10 @@
 
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
+  <p>固定到桌面的台球页提供打开全屏窗口的入口；停用或卸载的插件页会回到快捷页。</p>
+
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.12-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -80,8 +82,8 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **刷视频**
 
-- 用独立浏览器 profile 登录 B 站 / 抖音，后台自动翻页；不碰你日常浏览器的登录态。
-- 评论默认只预演，开启后才提交并回读；遇到验证码直接停止，不绕过风控。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+- 用独立浏览器 profile 登录 B 站 / 抖音 / 小红书（均需登录），后台自动翻页；不碰你日常浏览器的登录态。
+- 评论默认只预演，开启后才提交并回读；登录、验证码与风控由人工处理，遇到安全限制或网络风险等风控提示直接停止。自检显示各通道实际能力。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
 
 **Orca 监控**
 
@@ -96,7 +98,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.11.md](docs/releases/v2.0.11.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.12.md](docs/releases/v2.0.12.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |

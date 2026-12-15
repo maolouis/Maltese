@@ -544,7 +544,7 @@ fn handle_request_inner(
             let engine = engine().ok_or_else(|| {
                 ApiResponse::error(503, "APP_NOT_READY", "Maltese 尚未就绪。")
             })?;
-            serde_json::to_value(engine.probe_channels()).unwrap_or_else(|_| json!([]))
+            serde_json::to_value(engine.probe_channels(None)).unwrap_or_else(|_| json!([]))
         }
         ("POST", "/api/video/profile") => {
             let engine = engine().ok_or_else(|| {

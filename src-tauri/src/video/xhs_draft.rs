@@ -911,6 +911,7 @@ mod tests {
             canonical_url: Some(format!("https://www.xiaohongshu.com/explore/{id}")),
             image_urls: vec!["https://sns-webpic-qc.xhscdn.com/a.jpg".to_string()],
             note_type: Some(NoteType::Image),
+            detail_kind: None,
             like_count: Some(10),
             collect_count: Some(3),
             published_at: None,

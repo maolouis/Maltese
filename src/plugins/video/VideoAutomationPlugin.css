@@ -235,6 +235,13 @@
   font-weight: 600;
 }
 
+.video-automation__risk-hint, .video-automation__matrix {
+  color: #263d34;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.video-automation__matrix { margin: 6px 0; padding-left: 18px; }
+
 .video-automation__history ul {
   margin: 6px 0 0;
   padding-left: 18px;
