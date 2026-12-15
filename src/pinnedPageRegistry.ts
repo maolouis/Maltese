@@ -144,13 +144,30 @@ export function getBuiltinPinnedPageDescriptor(
   return BUILTIN_PINNED_PAGES.find((page) => page.id === id) ?? null;
 }
 
+function nullProtoRecord(entries: Record<string, string>): Readonly<Record<string, string>> {
+  return Object.freeze(Object.assign(Object.create(null) as Record<string, string>, entries));
+}
+
+function ownNonEmptyString(
+  map: Readonly<Record<string, unknown>>,
+  key: unknown,
+): string | null {
+  if (typeof key !== "string" || !key || !Object.prototype.hasOwnProperty.call(map, key)) return null;
+  const value = map[key];
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function safeText(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? value : fallback;
+}
+
 /** 与 src/plugins/pluginHostRegistry.tsx 的 renderHostPlugin 注册项一一对应。 */
-export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = {
+export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = nullProtoRecord({
   "video-automation": "小狗刷视频",
   relation: "关系（邀请制）",
   "orca-monitor": "Orca 监控",
   "douyin-open-cli": "抖音运营",
-};
+});
 
 /** 旧 relationship 仅保留迁移识别，不能嵌入固定窗（没有 host renderer）。 */
 export const LEGACY_RELATIONSHIP_PLUGIN_ID = "relationship";
@@ -166,21 +183,21 @@ export const LEGACY_RELATIONSHIP_PINNED_PAGE: PinnedPageDescriptor = {
   unsupportedReason: LEGACY_RELATIONSHIP_UNSUPPORTED_REASON,
 };
 
-const HOST_PLUGIN_ICONS: Readonly<Record<string, string>> = {
+const HOST_PLUGIN_ICONS: Readonly<Record<string, string>> = nullProtoRecord({
   "video-automation": "video",
   relation: "link",
   "orca-monitor": "activity",
   "douyin-open-cli": "music-2",
-};
+});
 
 export function buildHostPinnedPageDescriptor(pluginId: string): PinnedPageDescriptor | null {
-  const label = HOST_PINNED_PLUGIN_LABELS[pluginId];
+  const label = ownNonEmptyString(HOST_PINNED_PLUGIN_LABELS, pluginId);
   if (!label) return null;
   return {
     id: pinnedPageIdOfPlugin(pluginId),
     kind: "host",
     label,
-    icon: HOST_PLUGIN_ICONS[pluginId] ?? "puzzle",
+    icon: ownNonEmptyString(HOST_PLUGIN_ICONS, pluginId) ?? "puzzle",
     pluginId,
     embeddable: true,
   };
@@ -329,7 +346,7 @@ function iframeDescriptorFor(
   return {
     id: pinnedPageIdOfPlugin(plugin.id),
     kind: "iframe",
-    label: plugin.name || plugin.id,
+    label: safeText(plugin.name, safeText(plugin.id, "未命名插件")),
     icon: "app-window",
     pluginId: plugin.id,
     embeddable: true,
@@ -343,7 +360,7 @@ function describeHostPlugin(plugin: PinnedPluginSnapshot): PinnedPageDescriptor 
     buildHostPinnedPageDescriptor(plugin.id) ?? {
       id: pinnedPageIdOfPlugin(plugin.id),
       kind: "special",
-      label: plugin.name || plugin.id,
+      label: safeText(plugin.name, safeText(plugin.id, "未命名插件")),
       icon: "puzzle",
       pluginId: plugin.id,
       embeddable: false,
@@ -354,11 +371,12 @@ function describeHostPlugin(plugin: PinnedPluginSnapshot): PinnedPageDescriptor 
 
 /** Tab 栏用：只描述可展示的插件页，失效状态由 resolvePinnedPage 处理。 */
 function describePluginForTab(plugin: PinnedPluginSnapshot): PinnedPageDescriptor | null {
+  if (!plugin || typeof plugin.id !== "string" || !plugin.id) return null;
   if (plugin.id === LEGACY_RELATIONSHIP_PLUGIN_ID) return LEGACY_RELATIONSHIP_PINNED_PAGE;
   if (plugin.id === BILLIARDS_PLUGIN_ID) return BILLIARDS_PINNED_PAGE;
-  if (plugin.builtin || plugin.ui === "host") return describeHostPlugin(plugin);
+  if (plugin.builtin || plugin.ui === "host") return buildHostPinnedPageDescriptor(plugin.id);
   if (typeof plugin.ui !== "string" || !plugin.ui.trim()) return null;
-  if (!plugin.path || !plugin.path.trim()) return null;
+  if (typeof plugin.path !== "string" || !plugin.path.trim()) return null;
   const checked = validateManifestUiPath(plugin.ui, plugin.path);
   return checked.ok ? iframeDescriptorFor(plugin, checked.path) : null;
 }
@@ -410,7 +428,7 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       "removed",
       pageId,
       pluginId,
-      `插件「${plugin?.name || pluginId}」已卸载`,
+      `插件「${safeText(plugin?.name, pluginId)}」已卸载`,
       buildHostPinnedPageDescriptor(pluginId),
     );
   }
@@ -419,7 +437,7 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       "disabled",
       pageId,
       pluginId,
-      `插件「${plugin?.name || pluginId}」已停用`,
+      `插件「${safeText(plugin?.name, pluginId)}」已停用`,
       pluginId === BILLIARDS_PLUGIN_ID
         ? BILLIARDS_PINNED_PAGE
         : buildHostPinnedPageDescriptor(pluginId),
@@ -473,17 +491,17 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       "unsupported",
       pageId,
       pluginId,
-      `插件「${plugin.name || pluginId}」没有自带界面，无法固定到桌面`,
+      `插件「${safeText(plugin.name, pluginId)}」没有自带界面，无法固定到桌面`,
       buildHostPinnedPageDescriptor(pluginId),
     );
   }
   const checked = validateManifestUiPath(plugin.ui, plugin.path ?? null);
-  if (!plugin.path || !plugin.path.trim()) {
+  if (typeof plugin.path !== "string" || !plugin.path.trim()) {
     return failure(
       "runtime-error",
       pageId,
       pluginId,
-      `插件「${plugin.name || pluginId}」缺少目录信息，无法校验界面路径`,
+      `插件「${safeText(plugin.name, pluginId)}」缺少目录信息，无法校验界面路径`,
     );
   }
   if (!checked.ok) {
@@ -491,7 +509,7 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       "runtime-error",
       pageId,
       pluginId,
-      `插件「${plugin.name || pluginId}」的界面不可用：${checked.reason}`,
+      `插件「${safeText(plugin.name, pluginId)}」的界面不可用：${checked.reason}`,
     );
   }
   const descriptor = iframeDescriptorFor(plugin, checked.path);
@@ -599,7 +617,9 @@ export function buildPinnedPageTabs(input: PinnedPageTabsInput = {}): PinnedPage
   const plugins = Array.isArray(input.plugins) ? input.plugins : [];
   const disabled = new Set(input.disabledIds ?? []);
   for (const plugin of plugins) {
-    if (plugin.id && !disabled.has(plugin.id)) push(describePluginForTab(plugin));
+    if (plugin && typeof plugin.id === "string" && plugin.id && !disabled.has(plugin.id)) {
+      push(describePluginForTab(plugin));
+    }
   }
   for (const extra of input.extraPageIds ?? []) {
     const normalized = normalizePinnedPageId(extra);

@@ -88,6 +88,37 @@ export function saveDisabledPlugins(
   }
 }
 
+export function mergeDisabledPlugins(
+  primary: readonly string[],
+  secondary: readonly string[],
+): string[] {
+  return [
+    ...new Set(
+      [...primary, ...secondary].filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      ),
+    ),
+  ];
+}
+
+export function reconcileDisabledPluginIds(
+  rustDisabledIds: readonly string[] | null | undefined,
+  legacyDisabledIds: readonly string[] | null | undefined,
+): { disabledIds: string[]; missingInRust: string[] } {
+  const rust = Array.isArray(rustDisabledIds)
+    ? mergeDisabledPlugins(rustDisabledIds, [])
+    : [];
+  const legacy = Array.isArray(legacyDisabledIds)
+    ? mergeDisabledPlugins(legacyDisabledIds, [])
+    : [];
+  const rustSet = new Set(rust);
+  const missingInRust = legacy.filter((id) => !rustSet.has(id));
+  return {
+    disabledIds: mergeDisabledPlugins(rust, legacy),
+    missingInRust,
+  };
+}
+
 let snapshot: PluginCatalogSnapshot = {
   directory: "",
   plugins: [],
@@ -100,6 +131,7 @@ let snapshot: PluginCatalogSnapshot = {
 const listeners = new Set<() => void>();
 let listening = false;
 let refreshPromise: Promise<void> | null = null;
+let legacyRustSynced = false;
 
 function notify() {
   for (const listener of listeners) listener();
@@ -133,6 +165,13 @@ function ensureListeners() {
       updateDisabled(loadDisabledPlugins());
       void refreshPluginCatalog();
     });
+    void listen<{ id?: string; state?: string }>("maltese-plugin-state-changed", (event) => {
+      const id = event.payload?.id;
+      const state = event.payload?.state;
+      if (state === "removed" && typeof id === "string" && id) {
+        forgetPluginDisabled(id);
+      }
+    });
   }
 }
 
@@ -164,6 +203,15 @@ export function refreshPluginCatalog(): Promise<void> {
     return Promise.resolve();
   }
   if (refreshPromise) return refreshPromise;
+  if (!legacyRustSynced) {
+    legacyRustSynced = true;
+    const localDisabled = loadDisabledPlugins();
+    if (localDisabled.length > 0) {
+      void invoke("sync_disabled_plugins", { ids: localDisabled }).catch(() => {
+        legacyRustSynced = false;
+      });
+    }
+  }
   snapshot = { ...snapshot, loading: true };
   notify();
   refreshPromise = invoke<PluginList>("list_plugins")
@@ -194,9 +242,10 @@ export function refreshPluginCatalog(): Promise<void> {
 
 /** 停用/启用只写 `maltese-disabled-plugins`，不碰 Tab 显隐偏好。 */
 export function setPluginDisabled(id: string, disabled: boolean) {
+  const base = mergeDisabledPlugins(snapshot.disabledIds, loadDisabledPlugins());
   const next = disabled
-    ? [...new Set([...snapshot.disabledIds, id])]
-    : snapshot.disabledIds.filter((item) => item !== id);
+    ? mergeDisabledPlugins(base, [id])
+    : base.filter((item) => item !== id);
   saveDisabledPlugins(next);
   snapshot = { ...snapshot, disabledIds: next };
   notify();

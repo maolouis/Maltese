@@ -18,3 +18,7 @@ enable, disable, and removal increment `generation` and emit
 disabling the active plugin writes `builtin:assistant` and emits
 `maltese-pinned-page-invalidated` with the original page, plugin, state, and
 fallback. `billiards` remains explicitly unsupported inside the pinned window.
+Legacy `maltese-disabled-plugins` entries are merged into `disabledPluginIds`
+via `sync_disabled_plugins` and `set_plugin_enabled`, and plugin removal
+(`Removed`) clears the plugin id from `disabledPluginIds` so reinstalled
+plugins start enabled consistently.

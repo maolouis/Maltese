@@ -13,6 +13,8 @@ import { emit } from "@tauri-apps/api/event";
 import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
+  loadDisabledPlugins,
+  mergeDisabledPlugins,
   setPluginDisabled,
   forgetPluginDisabled,
   notifyPluginsChanged,
@@ -211,6 +213,11 @@ export function PluginsPanel() {
       return;
     }
     setRemoveArmed("");
+    const wasDisabled = mergeDisabledPlugins(
+      catalog.disabledIds,
+      loadDisabledPlugins(),
+    ).includes(plugin.id);
+    if (wasDisabled) forgetPluginDisabled(plugin.id);
     try {
       await invoke("remove_plugin", { id: plugin.id });
       // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
@@ -222,17 +229,29 @@ export function PluginsPanel() {
       notifyPluginsChanged();
       await refresh();
     } catch (error) {
+      if (wasDisabled) setPluginDisabled(plugin.id, true);
       setNotice(String(error));
     }
   };
 
   const toggle = async (plugin: PluginInfo) => {
     if (plugin.builtin) return;
+    const wasDisabled = catalog.disabledIds.includes(plugin.id);
+    const legacyBefore = loadDisabledPlugins();
     setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    const nextDisabledIds = wasDisabled
+      ? legacyBefore.filter((item) => item !== plugin.id)
+      : mergeDisabledPlugins(legacyBefore, [plugin.id]);
     try {
-      await invoke("set_plugin_enabled", { id: plugin.id, enabled: catalog.disabledIds.includes(plugin.id) });
+      await invoke("set_plugin_enabled", {
+        id: plugin.id,
+        enabled: wasDisabled,
+        disabledIds: nextDisabledIds,
+      });
       notifyPluginsChanged();
     } catch (error) {
+      // 同步失败时回滚本地停用标记，保证主窗与固定窗状态一致。
+      setPluginDisabled(plugin.id, wasDisabled);
       setNotice(`同步插件状态失败：${String(error)}`);
     }
   };

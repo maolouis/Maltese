@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Grid2x2, ListTodo, MessageCircle, Music, PinOff, X } from "lucide-react";
@@ -7,12 +7,15 @@ import { PinnedTodo } from "./PinnedTodo";
 import { PinnedMusic } from "./PinnedMusic";
 import { PinnedAssistantPanel } from "./PinnedAssistantPanel";
 import { PinnedPluginHost } from "./PinnedPluginHost";
+import { forgetPluginDisabled, reconcileDisabledPluginIds } from "./pluginCatalog";
 import {
+  BUILTIN_PINNED_PAGES,
   buildPinnedPageTabs,
   decidePinnedFallback,
   normalizePinnedPageId,
   PINNED_FALLBACK_PAGE_ID,
   resolvePinnedPageForWindow,
+  type BuiltinPinnedPageId,
   type PinnedPageDescriptor,
   type PinnedPageResolution,
   type PinnedPluginSnapshot,
@@ -22,7 +25,7 @@ import "./PinnedPanel.css";
 
 type RustSnapshot = { pinned?: boolean; pageId?: string; fallback?: boolean; invalidReason?: string | null; generation?: number; updatedAt?: string };
 type PluginList = { plugins?: PinnedPluginSnapshot[] };
-type EventPayload = { page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string; fallback?: string; snapshot?: RustSnapshot; generation?: number; updatedAt?: string };
+type EventPayload = { id?: string; page?: string; pageId?: string; pluginId?: string; state?: string; reason?: string; fallback?: string; snapshot?: RustSnapshot; generation?: number; updatedAt?: string };
 const BUILTIN_IDS = new Set(["builtin:chat", "builtin:todo", "builtin:music", "builtin:assistant"]);
 const FALLBACK_NOTICE_MS = 6500;
 
@@ -41,20 +44,106 @@ function legacyDisabledIds(): string[] {
   } catch { return []; }
 }
 
-function descriptorLabel(descriptor: PinnedPageDescriptor) { return descriptor.label || descriptor.pluginId || descriptor.id; }
+function safeText(value: unknown, fallback = ""): string {
+  return typeof value === "string" && value.trim().length > 0 ? value : fallback;
+}
+
+function descriptorLabel(descriptor: PinnedPageDescriptor): string {
+  return safeText(descriptor?.label) || safeText(descriptor?.pluginId) || safeText(descriptor?.id) || "未命名页面";
+}
+
+function TabIcon({ id }: { id: string }) {
+  if (id === "builtin:chat") return <MessageCircle size={15} aria-hidden="true" />;
+  if (id === "builtin:todo") return <ListTodo size={15} aria-hidden="true" />;
+  if (id === "builtin:music") return <Music size={15} aria-hidden="true" />;
+  if (id === "builtin:assistant") return <Grid2x2 size={15} aria-hidden="true" />;
+  return null;
+}
+
+function PinnedPanelHeader({ onUnpin }: { onUnpin: () => void }) {
+  return (
+    <header className="pinned-panel__head" data-tauri-drag-region>
+      <span className="pinned-panel__badge" data-tauri-drag-region>📌 已固定在桌面</span>
+      <div className="pinned-panel__actions">
+        <button type="button" className="pinned-panel__btn" onClick={onUnpin} title="取消固定"><PinOff size={14} aria-hidden="true" />取消固定</button>
+        <button type="button" className="pinned-panel__btn pinned-panel__btn--ghost" onClick={onUnpin} aria-label="关闭这个窗口"><X size={14} aria-hidden="true" /></button>
+      </div>
+    </header>
+  );
+}
+
+function BuiltinPageView({ pageId }: { pageId: string }) {
+  if (pageId === "builtin:chat") return <PetChat />;
+  if (pageId === "builtin:todo") return <PinnedTodo />;
+  if (pageId === "builtin:music") return <PinnedMusic />;
+  if (pageId === "builtin:assistant") return <PinnedAssistantPanel />;
+  return null;
+}
 
 function EmptyState({ resolution, onFallback }: { resolution: Exclude<PinnedPageResolution, { status: "ready" | "loading" }>; onFallback: () => void }) {
+  const message = safeText(resolution.message, "当前固定页暂不可用");
+  const actionCommand = safeText(resolution.action?.command);
+  const actionLabel = safeText(resolution.action?.label);
   return (
     <div className="pinned-panel__empty" role="status">
-      <strong>{resolution.message}</strong>
+      <strong>{message}</strong>
       {resolution.status === "missing" && <p>请先在插件中心安装并启用此插件。</p>}
-      {resolution.action && <button type="button" onClick={() => void invoke(resolution.action!.command)}>{resolution.action.label}</button>}
+      {actionCommand && actionLabel && <button type="button" onClick={() => void invoke(actionCommand)}>{actionLabel}</button>}
       {resolution.status !== "unsupported" && <button type="button" onClick={onFallback}>打开快捷页</button>}
     </div>
   );
 }
 
-export default function PinnedPanel() {
+class PinnedTabsBoundary extends Component<{ children: ReactNode; activePage: string; onSelect: (id: string) => void }, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError() { return { hasError: true }; }
+  componentDidCatch(_error: unknown, _info: ErrorInfo) { /* 降级到内置标签栏，阻止单条插件元数据异常弄崩固定窗 */ }
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    return (
+      <nav className="pinned-panel__tabs" aria-label="固定窗口的标签页">
+        {BUILTIN_PINNED_PAGES.map((tab) => (
+          <button key={tab.id} type="button" className={`pinned-panel__tab${this.props.activePage === tab.id ? " is-active" : ""}`} aria-pressed={this.props.activePage === tab.id} onClick={() => this.props.onSelect(tab.id)} title={tab.label}>
+            <TabIcon id={tab.id} />
+            <span>{tab.label}</span>
+          </button>
+        ))}
+      </nav>
+    );
+  }
+}
+
+class PinnedPanelBoundary extends Component<{ children: ReactNode }, { hasError: boolean; activeBuiltin: BuiltinPinnedPageId }> {
+  state: { hasError: boolean; activeBuiltin: BuiltinPinnedPageId } = { hasError: false, activeBuiltin: PINNED_FALLBACK_PAGE_ID };
+  static getDerivedStateFromError() { return { hasError: true }; }
+  componentDidCatch(_error: unknown, _info: ErrorInfo) { /* 顶层错误隔离：保留内置页与取消固定入口 */ }
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    const unpin = () => { void invoke("unpin_page_from_desktop").catch(() => undefined); };
+    return (
+      <div className="pinned-panel">
+        <PinnedPanelHeader onUnpin={unpin} />
+        <nav className="pinned-panel__tabs" aria-label="固定窗口的标签页">
+          {BUILTIN_PINNED_PAGES.map((tab) => (
+            <button key={tab.id} type="button" className={`pinned-panel__tab${this.state.activeBuiltin === tab.id ? " is-active" : ""}`} aria-pressed={this.state.activeBuiltin === tab.id} onClick={() => this.setState({ activeBuiltin: tab.id })} title={tab.label}>
+              <TabIcon id={tab.id} />
+              <span>{tab.label}</span>
+            </button>
+          ))}
+        </nav>
+        <p className="pinned-panel__notice" role="status">
+          固定窗部分视图渲染异常，已切回内置安全模式。
+          <button type="button" className="pinned-panel__btn" style={{ marginLeft: 8 }} onClick={() => this.setState({ hasError: false })}>重试</button>
+        </p>
+        <main className="pinned-panel__body">
+          <BuiltinPageView pageId={this.state.activeBuiltin} />
+        </main>
+      </div>
+    );
+  }
+}
+
+function PinnedPanelInner() {
   const [page, setPage] = useState(legacyPage);
   const [plugins, setPlugins] = useState<PinnedPluginSnapshot[] | null>(null);
   const [disabledIds, setDisabledIds] = useState<string[]>([]);
@@ -97,7 +186,7 @@ export default function PinnedPanel() {
     void Promise.all([
       invoke<RustSnapshot>("get_pinned_page_snapshot").catch(() => null),
       invoke<PluginList>("list_plugins").catch(() => ({ plugins: [] })),
-      invoke<string[]>("get_disabled_plugins").catch(() => []),
+      invoke<string[]>("get_disabled_plugins").catch(() => null),
     ]).then(([snapshot, list, disabled]) => {
       if (snapshot) {
         const incoming: PinnedPageVersion = { generation: snapshot.generation, updatedAt: snapshot.updatedAt };
@@ -112,7 +201,11 @@ export default function PinnedPanel() {
       }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
-      setDisabledIds(Array.isArray(disabled) && disabled.length ? disabled : legacyDisabledIds());
+      const { disabledIds: mergedDisabled, missingInRust } = reconcileDisabledPluginIds(disabled, legacyDisabledIds());
+      setDisabledIds(mergedDisabled);
+      if (Array.isArray(disabled) && missingInRust.length > 0) {
+        void invoke("sync_disabled_plugins", { ids: missingInRust }).catch(() => undefined);
+      }
     }).finally(() => setLoading(false));
   };
 
@@ -153,12 +246,27 @@ export default function PinnedPanel() {
       window.setTimeout(() => setNotice(""), FALLBACK_NOTICE_MS);
       refresh();
     }).then(keepStop((stop) => { stopInvalidated = stop; }));
-    void listen<EventPayload>("maltese-plugin-state-changed", () => refresh()).then(keepStop((stop) => { stopState = stop; }));
+    void listen<EventPayload>("maltese-plugin-state-changed", (event) => {
+      const payload = event.payload ?? {};
+      const changedId = payload.id ?? payload.pluginId;
+      if (payload.state === "removed" && typeof changedId === "string" && changedId) {
+        forgetPluginDisabled(changedId);
+      }
+      refresh();
+    }).then(keepStop((stop) => { stopState = stop; }));
     void listen<EventPayload>("maltese-plugin-list-changed", () => refresh()).then(keepStop((stop) => { stopList = stop; }));
     return () => { disposed = true; stopPage?.(); stopInvalidated?.(); stopState?.(); stopList?.(); };
   }, []);
 
-  const tabs = useMemo(() => buildPinnedPageTabs({ plugins, disabledIds, extraPageIds: [page] }), [plugins, disabledIds, page]);
+  const tabs = useMemo(() => {
+    try {
+      return buildPinnedPageTabs({ plugins, disabledIds, extraPageIds: [page] }).filter(
+        (tab): tab is PinnedPageDescriptor => Boolean(tab && typeof tab.id === "string" && tab.id),
+      );
+    } catch {
+      return [...BUILTIN_PINNED_PAGES];
+    }
+  }, [plugins, disabledIds, page]);
   const outcome = useMemo(() => resolvePinnedPageForWindow({ pageId: page, plugins, disabledIds, loading, runtimeErrorPluginIds: runtimeErrorIds }), [page, plugins, disabledIds, loading, runtimeErrorIds]);
   const resolution = outcome.resolution;
   useEffect(() => {
@@ -204,31 +312,35 @@ export default function PinnedPanel() {
 
   return (
     <div className="pinned-panel">
-      <header className="pinned-panel__head" data-tauri-drag-region>
-        <span className="pinned-panel__badge" data-tauri-drag-region>📌 已固定在桌面</span>
-        <div className="pinned-panel__actions">
-          <button type="button" className="pinned-panel__btn" onClick={unpin} title="取消固定"><PinOff size={14} aria-hidden="true" />取消固定</button>
-          <button type="button" className="pinned-panel__btn pinned-panel__btn--ghost" onClick={unpin} aria-label="关闭这个窗口"><X size={14} aria-hidden="true" /></button>
-        </div>
-      </header>
-      <nav ref={tabsRef} className="pinned-panel__tabs" aria-label="固定窗口的标签页">
-        {tabs.map((tab) => (
-          <button ref={page === tab.id ? activeTabRef : undefined} key={tab.id} type="button" className={`pinned-panel__tab${page === tab.id ? " is-active" : ""}`} aria-pressed={page === tab.id} onClick={() => selectTab(tab.id)} title={descriptorLabel(tab)}>
-            {tab.id === "builtin:chat" ? <MessageCircle size={15} aria-hidden="true" /> : tab.id === "builtin:todo" ? <ListTodo size={15} aria-hidden="true" /> : tab.id === "builtin:music" ? <Music size={15} aria-hidden="true" /> : tab.id === "builtin:assistant" ? <Grid2x2 size={15} aria-hidden="true" /> : null}
-            <span>{descriptorLabel(tab)}</span>
-          </button>
-        ))}
-      </nav>
+      <PinnedPanelHeader onUnpin={unpin} />
+      <PinnedTabsBoundary activePage={page} onSelect={selectTab}>
+        <nav ref={tabsRef} className="pinned-panel__tabs" aria-label="固定窗口的标签页">
+          {tabs.map((tab) => {
+            const label = descriptorLabel(tab);
+            return (
+              <button ref={page === tab.id ? activeTabRef : undefined} key={tab.id} type="button" className={`pinned-panel__tab${page === tab.id ? " is-active" : ""}`} aria-pressed={page === tab.id} onClick={() => selectTab(tab.id)} title={label}>
+                <TabIcon id={tab.id} />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </PinnedTabsBoundary>
       {notice && <p className="pinned-panel__notice" role="status">{notice}</p>}
       <main className="pinned-panel__body">
         {resolution.status === "loading" && <div className="pinned-panel__empty" role="status">正在加载插件列表…</div>}
-        {resolution.status === "ready" && !activePluginResolution && resolution.pageId === "builtin:chat" && <PetChat />}
-        {resolution.status === "ready" && !activePluginResolution && resolution.pageId === "builtin:todo" && <PinnedTodo />}
-        {resolution.status === "ready" && !activePluginResolution && resolution.pageId === "builtin:music" && <PinnedMusic />}
-        {resolution.status === "ready" && !activePluginResolution && resolution.pageId === "builtin:assistant" && <PinnedAssistantPanel />}
+        {resolution.status === "ready" && !activePluginResolution && <BuiltinPageView pageId={resolution.pageId} />}
         {activePluginResolution && <PinnedPluginHost resolution={activePluginResolution} onRuntimeError={onRuntimeError} />}
         {resolution.status !== "ready" && resolution.status !== "loading" && <EmptyState resolution={resolution} onFallback={() => selectTab(PINNED_FALLBACK_PAGE_ID)} />}
       </main>
     </div>
+  );
+}
+
+export default function PinnedPanel() {
+  return (
+    <PinnedPanelBoundary>
+      <PinnedPanelInner />
+    </PinnedPanelBoundary>
   );
 }

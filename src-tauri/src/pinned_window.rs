@@ -323,31 +323,186 @@ pub fn unpin_page_from_desktop(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_disabled_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut normalized: Vec<String> = ids
+        .into_iter()
+        .map(str::trim)
+        .filter(|id| valid_plugin_id(id))
+        .map(str::to_string)
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn apply_plugin_enabled_state(
+    state: &PinnedWindowState,
+    id: &str,
+    enabled: bool,
+    extra_disabled: Option<&[String]>,
+) -> Result<(PinnedWindowState, Option<String>), String> {
+    if !valid_plugin_id(id) {
+        return Err("插件 id 无效".to_string());
+    }
+    let mut merged: Vec<&str> = state.disabled_plugin_ids.iter().map(String::as_str).collect();
+    if let Some(extra) = extra_disabled {
+        merged.extend(extra.iter().map(String::as_str));
+    }
+    let mut disabled = normalize_disabled_ids(merged);
+    if enabled {
+        disabled.retain(|item| item != id);
+    } else if !disabled.iter().any(|item| item == id) {
+        disabled.push(id.to_string());
+        disabled.sort();
+    }
+    let mut next = state.clone();
+    next.disabled_plugin_ids = disabled;
+    next.generation = state.generation.saturating_add(1);
+    next.updated_at = now_iso();
+    let invalidated = if next.pinned {
+        next.plugin_id
+            .as_deref()
+            .filter(|active| next.disabled_plugin_ids.iter().any(|item| item == active))
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if invalidated.is_some() {
+        next.page_id = FALLBACK_PAGE.to_string();
+        next.plugin_id = None;
+    }
+    Ok((next, invalidated))
+}
+
+fn apply_sync_disabled_plugins_state(
+    state: &PinnedWindowState,
+    ids: &[String],
+) -> Option<(PinnedWindowState, Option<String>)> {
+    let mut merged: Vec<&str> = state.disabled_plugin_ids.iter().map(String::as_str).collect();
+    merged.extend(ids.iter().map(String::as_str));
+    let disabled = normalize_disabled_ids(merged);
+    let invalidated = if state.pinned {
+        state
+            .plugin_id
+            .as_deref()
+            .filter(|active| disabled.iter().any(|item| item == active))
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let mut current_sorted = state.disabled_plugin_ids.clone();
+    current_sorted.sort();
+    current_sorted.dedup();
+    if disabled == current_sorted && invalidated.is_none() {
+        return None;
+    }
+    let mut next = state.clone();
+    next.disabled_plugin_ids = disabled;
+    next.generation = state.generation.saturating_add(1);
+    next.updated_at = now_iso();
+    if invalidated.is_some() {
+        next.page_id = FALLBACK_PAGE.to_string();
+        next.plugin_id = None;
+    }
+    Some((next, invalidated))
+}
+
+fn apply_plugin_lifecycle_state(
+    state: &PinnedWindowState,
+    id: &str,
+    lifecycle: &str,
+) -> (PinnedWindowState, bool) {
+    let mut next = state.clone();
+    next.generation = state.generation.saturating_add(1);
+    next.updated_at = now_iso();
+    match lifecycle {
+        "removed" => {
+            next.disabled_plugin_ids.retain(|item| item != id);
+        }
+        "disabled" if valid_plugin_id(id) => {
+            let mut merged: Vec<&str> = next.disabled_plugin_ids.iter().map(String::as_str).collect();
+            merged.push(id);
+            next.disabled_plugin_ids = normalize_disabled_ids(merged);
+        }
+        _ => {}
+    }
+    let hit = state.pinned && state.plugin_id.as_deref() == Some(id);
+    let invalidated = hit && matches!(lifecycle, "removed" | "disabled");
+    if invalidated {
+        next.page_id = FALLBACK_PAGE.to_string();
+        next.plugin_id = None;
+    }
+    (next, invalidated)
+}
+
 #[tauri::command]
 pub fn get_disabled_plugins() -> Vec<String> {
     disabled_plugins()
 }
 
 #[tauri::command]
-pub fn set_plugin_enabled(app: AppHandle, id: String, enabled: bool) -> Result<(), String> {
-    if !valid_plugin_id(&id) { return Err("插件 id 无效".to_string()); }
+pub fn sync_disabled_plugins(app: AppHandle, ids: Vec<String>) -> Result<Vec<String>, String> {
     let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
-    let mut disabled = state.disabled_plugin_ids.clone();
-    if enabled { disabled.retain(|item| item != &id); } else if !disabled.contains(&id) { disabled.push(id.clone()); }
-    disabled.sort();
-    let generation = state.generation.saturating_add(1);
-    let mut next = state.clone();
-    next.disabled_plugin_ids = disabled;
-    next.generation = generation;
-    next.updated_at = now_iso();
-    if !enabled && next.pinned && next.plugin_id.as_deref() == Some(id.as_str()) {
-        next.page_id = FALLBACK_PAGE.to_string();
-        next.plugin_id = None;
-        if let Ok(mut failure) = failure_lock().lock() { *failure = Some(format!("插件 {id} 已停用")); }
-        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": format!("plugin:{id}"), "pluginId": id, "state": "disabled", "fallback": FALLBACK_PAGE, "generation": next.generation, "updatedAt": next.updated_at.clone() }));
-    }
+    let Some((next, invalidated)) = apply_sync_disabled_plugins_state(&state, &ids) else {
+        return Ok(state.disabled_plugin_ids.clone());
+    };
     atomic_write(&state_path(), &next)?;
     *state = next;
+    let disabled = state.disabled_plugin_ids.clone();
+    let generation = state.generation;
+    let updated_at = state.updated_at.clone();
+    drop(state);
+    if let Some(plugin_id) = invalidated {
+        if let Ok(mut failure) = failure_lock().lock() {
+            *failure = Some(format!("插件 {plugin_id} 已停用"));
+        }
+        let _ = app.emit(
+            "maltese-pinned-page-invalidated",
+            json!({
+                "pageId": format!("plugin:{plugin_id}"),
+                "pluginId": plugin_id,
+                "state": "disabled",
+                "fallback": FALLBACK_PAGE,
+                "generation": generation,
+                "updatedAt": updated_at,
+            }),
+        );
+        emit_state(&app, &plugin_id, "disabled", generation, "sync");
+    }
+    Ok(disabled)
+}
+
+#[tauri::command]
+pub fn set_plugin_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+    disabled_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
+    let (next, invalidated) =
+        apply_plugin_enabled_state(&state, &id, enabled, disabled_ids.as_deref())?;
+    atomic_write(&state_path(), &next)?;
+    *state = next;
+    let generation = state.generation;
+    let updated_at = state.updated_at.clone();
+    drop(state);
+    if let Some(plugin_id) = invalidated {
+        if let Ok(mut failure) = failure_lock().lock() {
+            *failure = Some(format!("插件 {plugin_id} 已停用"));
+        }
+        let _ = app.emit(
+            "maltese-pinned-page-invalidated",
+            json!({
+                "pageId": format!("plugin:{plugin_id}"),
+                "pluginId": plugin_id,
+                "state": "disabled",
+                "fallback": FALLBACK_PAGE,
+                "generation": generation,
+                "updatedAt": updated_at,
+            }),
+        );
+    }
     emit_state(&app, &id, if enabled { "enabled" } else { "disabled" }, generation, "user");
     Ok(())
 }
@@ -356,19 +511,31 @@ pub fn set_plugin_enabled(app: AppHandle, id: String, enabled: bool) -> Result<(
 /// page immediately falls back to the built-in assistant page.
 pub fn plugin_lifecycle_changed(app: &AppHandle, id: &str, lifecycle: &str, reason: &str) {
     let Ok(mut state) = state_lock().lock() else { return; };
-    let generation = state.generation.saturating_add(1);
     let current = state.page_id.clone();
-    let hit = state.pinned && state.plugin_id.as_deref() == Some(id);
-    let mut next = state.clone();
-    next.generation = generation;
-    next.updated_at = now_iso();
-    if hit && matches!(lifecycle, "removed" | "disabled") {
-        next.page_id = FALLBACK_PAGE.to_string();
-        next.plugin_id = None;
-        if let Ok(mut failure) = failure_lock().lock() { *failure = Some(format!("插件 {id} {lifecycle}")); }
-        let _ = app.emit("maltese-pinned-page-invalidated", json!({ "pageId": current, "pluginId": id, "state": lifecycle, "fallback": FALLBACK_PAGE, "generation": next.generation, "updatedAt": next.updated_at.clone() }));
+    let (next, invalidated) = apply_plugin_lifecycle_state(&state, id, lifecycle);
+    if atomic_write(&state_path(), &next).is_err() {
+        return;
     }
-    if atomic_write(&state_path(), &next).is_ok() { *state = next; }
+    *state = next;
+    let generation = state.generation;
+    let updated_at = state.updated_at.clone();
+    drop(state);
+    if invalidated {
+        if let Ok(mut failure) = failure_lock().lock() {
+            *failure = Some(format!("插件 {id} {lifecycle}"));
+        }
+        let _ = app.emit(
+            "maltese-pinned-page-invalidated",
+            json!({
+                "pageId": current,
+                "pluginId": id,
+                "state": lifecycle,
+                "fallback": FALLBACK_PAGE,
+                "generation": generation,
+                "updatedAt": updated_at,
+            }),
+        );
+    }
     emit_state(app, id, lifecycle, generation, reason);
 }
 
@@ -477,5 +644,77 @@ mod tests {
         assert!(startup_invalid_reason("relationship", false, true, true).is_some());
         assert_eq!(startup_invalid_reason("other", false, false, false), Some("插件未安装"));
         assert_eq!(startup_invalid_reason("other", true, true, true), Some("插件已停用"));
+    }
+
+    #[test]
+    fn legacy_disabled_a_plus_disable_b_merges_and_persists_both() {
+        let initial = PinnedWindowState {
+            pinned: true,
+            page_id: "plugin:plugin_a".into(),
+            plugin_id: Some("plugin_a".into()),
+            generation: 1,
+            disabled_plugin_ids: Vec::new(),
+            ..Default::default()
+        };
+
+        // Case 1: disabling B while supplying legacy [A, B] preserves A and invalidates pinned A.
+        let (next, invalidated) = apply_plugin_enabled_state(
+            &initial,
+            "plugin_b",
+            false,
+            Some(&["plugin_a".to_string(), "plugin_b".to_string(), "../evil".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(next.disabled_plugin_ids, vec!["plugin_a", "plugin_b"]);
+        assert_eq!(invalidated.as_deref(), Some("plugin_a"));
+        assert_eq!(next.page_id, FALLBACK_PAGE);
+        assert_eq!(next.plugin_id, None);
+        assert_eq!(next.generation, 2);
+
+        // Case 2: sync_disabled_plugins merges legacy ids into empty/partial Rust state and is idempotent.
+        let (synced, sync_invalidated) =
+            apply_sync_disabled_plugins_state(&initial, &["plugin_a".to_string()]).unwrap();
+        assert_eq!(synced.disabled_plugin_ids, vec!["plugin_a"]);
+        assert_eq!(sync_invalidated.as_deref(), Some("plugin_a"));
+        assert_eq!(synced.page_id, FALLBACK_PAGE);
+        assert!(apply_sync_disabled_plugins_state(&synced, &["plugin_a".to_string()]).is_none());
+    }
+
+    #[test]
+    fn disable_remove_reinstall_clears_disabled_state() {
+        let initial = PinnedWindowState {
+            pinned: true,
+            page_id: "plugin:demo_plugin".into(),
+            plugin_id: Some("demo_plugin".into()),
+            generation: 3,
+            disabled_plugin_ids: Vec::new(),
+            ..Default::default()
+        };
+
+        let (disabled_state, invalidated_on_disable) =
+            apply_plugin_enabled_state(&initial, "demo_plugin", false, None).unwrap();
+        assert_eq!(disabled_state.disabled_plugin_ids, vec!["demo_plugin"]);
+        assert_eq!(invalidated_on_disable.as_deref(), Some("demo_plugin"));
+        assert_eq!(disabled_state.page_id, FALLBACK_PAGE);
+
+        // Uninstall clears disabled_plugin_ids for the removed plugin.
+        let (removed_state, invalidated_on_remove) =
+            apply_plugin_lifecycle_state(&disabled_state, "demo_plugin", "removed");
+        assert!(removed_state.disabled_plugin_ids.is_empty());
+        assert!(!invalidated_on_remove);
+
+        // Reinstall keeps it enabled in both startup check and state.
+        let (reinstalled_state, _) =
+            apply_plugin_lifecycle_state(&removed_state, "demo_plugin", "installed");
+        assert!(reinstalled_state.disabled_plugin_ids.is_empty());
+        assert_eq!(
+            startup_invalid_reason(
+                "demo_plugin",
+                reinstalled_state.disabled_plugin_ids.iter().any(|id| id == "demo_plugin"),
+                true,
+                true
+            ),
+            None
+        );
     }
 }

@@ -528,3 +528,51 @@ test("pinned-window serialization is stable and round-trips", () => {
   const invalid = serializePinnedWindowState({ ...created.state, schemaVersion: 9 });
   assert.equal(invalid.ok, false);
 });
+
+test("prototype keys and unregistered ui=host plugins never resolve as host or non-string labels", () => {
+  const protoKeys = ["__proto__", "constructor", "toString", "valueOf", "hasOwnProperty"];
+  for (const key of protoKeys) {
+    assert.equal(buildHostPinnedPageDescriptor(key), null, `应拒绝原型键 ${key}`);
+
+    const resolution = resolvePinnedPage({
+      pageId: `plugin:${key}`,
+      plugins: [{ id: key, name: `Plugin ${key}`, ui: "host", path: `C:\\plugins\\${key}` }],
+    });
+    assert.equal(resolution.status, "unsupported");
+    assert.equal(resolution.descriptor.kind, "special");
+    assert.equal(resolution.descriptor.embeddable, false);
+    assert.equal(typeof resolution.descriptor.label, "string");
+    assert.equal(resolution.descriptor.label, `Plugin ${key}`);
+
+    const outcome = resolvePinnedPageForWindow({
+      pageId: `plugin:${key}`,
+      plugins: [{ id: key, name: `Plugin ${key}`, ui: "host", path: `C:\\plugins\\${key}` }],
+    });
+    assert.equal(outcome.activePageId, PINNED_FALLBACK_PAGE_ID);
+    assert.equal(outcome.fallback?.status, "unsupported");
+  }
+
+  const unregistered = resolvePinnedPage({
+    pageId: "plugin:custom_host_plugin",
+    plugins: [{ id: "custom_host_plugin", name: "Custom Host", ui: "host", path: "C:\\plugins\\custom" }],
+  });
+  assert.equal(unregistered.status, "unsupported");
+  assert.equal(unregistered.descriptor.embeddable, false);
+
+  const tabs = buildPinnedPageTabs({
+    plugins: [
+      ...protoKeys.map((key) => ({ id: key, name: `Proto ${key}`, ui: "host", path: `C:\\plugins\\${key}` })),
+      { id: "custom_host_plugin", name: "Custom Host", ui: "host", path: "C:\\plugins\\custom" },
+      { id: "orca-monitor", name: "Orca 监控", ui: "host", path: "C:\\plugins\\orca-monitor" },
+    ],
+    extraPageIds: ["plugin:__proto__", "plugin:constructor", "plugin:toString", "plugin:custom_host_plugin"],
+  });
+  assert.deepEqual(
+    tabs.map((tab) => tab.id),
+    ["builtin:chat", "builtin:todo", "builtin:music", "builtin:assistant", "plugin:orca-monitor"],
+  );
+  for (const tab of tabs) {
+    assert.equal(typeof tab.label, "string");
+    assert.ok(tab.label.length > 0);
+  }
+});
