@@ -2628,7 +2628,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
     var editor = editors[editors.length - 1];
     out.editorText = (editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '')).trim();
   }
-  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"]');
+  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"], [data-e2e="comment-item"]');
   out.replyCount = items.length;
   if (items.length > 0) {
     out.firstReply = (items[0].innerText || items[0].textContent || '').trim().slice(0, 240);
@@ -2667,7 +2667,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
   var words = ['发布', '发送', '评论'];
   var best = null;
   var bestScore = -1;
-  var buttons = deepAll('button, [role=button], .reply-send');
+  var buttons = deepAll('button, [role=button], .reply-send, [data-e2e="comment-post"], [data-e2e="comment-submit"], .commentInput-right-ct .jfGCpJo0, .commentInput-right-ct .wchsYBpK');
   for (var i = 0; i < buttons.length; i += 1) {
     var node = buttons[i];
     var box = node.getBoundingClientRect();
@@ -2676,7 +2676,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
     if (/bpx-player|sending-area|danmaku|player-|search/i.test(className)) continue;
     var label = (node.textContent || '').trim();
     var labelMatches = words.some(function (word) { return label.indexOf(word) >= 0 && label.length <= 8; });
-    var sendClass = /reply-send/i.test(className);
+    var sendClass = /reply-send|jfGCpJo0|wchsYBpK/i.test(className) || /^(comment-post|comment-submit)$/.test(node.getAttribute && node.getAttribute('data-e2e') || '');
     if (!labelMatches && !sendClass) continue;
     var score = (labelMatches ? 2 : 0) + (sendClass ? 3 : 0);
     if (score > bestScore) { bestScore = score; best = node; }
@@ -3344,7 +3344,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
                     let _ = cdp
                         .evaluate(
-                            "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment');if(s){s.scrollIntoView({block:'center'});}return true;})()",
+                            "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment,[data-e2e=\"comment-list\"],#comment-input-container');if(s){s.scrollIntoView({block:'center'});}return true;})()",
                             std::time::Duration::from_secs(3),
                         )
                         .await;
@@ -3565,6 +3565,126 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         });
     }
 
+    /// 抖音 Draft.js 编辑器走 CDP 可信点击 + Input.insertText，避免强改 DOM 导致状态失步。
+    async fn douyin_trusted_comment(
+        session: &mut CdpSession,
+        text: &str,
+        reason: &str,
+        detail: &serde_json::Value,
+    ) -> Option<CommentReport> {
+        let point = detail
+            .get("editorPoint")
+            .filter(|pt| pt.get("x").is_some() && pt.get("y").is_some())
+            .or_else(|| detail.get("placeholderPoint"))?;
+        let x = point.get("x").and_then(|item| item.as_f64())?;
+        let y = point.get("y").and_then(|item| item.as_f64())?;
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        session.click_at(x, y).await.ok()?;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        if reason != "needs-trusted-input" {
+            let _ = session.select_all_and_backspace().await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        session.insert_text(text).await.ok()?;
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+
+        const SEND_PROBE_JS: &str = r#"(function () {
+  function vis(el) {
+    if (!el) return false;
+    try {
+      var b = el.getBoundingClientRect(), s = getComputedStyle(el);
+      return b.width > 8 && b.height > 8 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || 1) > 0.05;
+    } catch (e) { return false; }
+  }
+  var risk = Array.from(document.querySelectorAll('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]')).some(vis)
+    || /(账号存在异常|访问频繁|操作过于频繁|安全验证|滑块验证|请完成验证|risk control|verify you are human)/i.test((document.body && document.body.innerText) || '');
+  var ed = Array.from(document.querySelectorAll('[data-e2e="comment-input"], .comment-input-inner-container [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], textarea[placeholder*="评论"]')).filter(vis)[0] || null;
+  var edText = ed ? (ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT' ? ed.value : (ed.innerText || ed.textContent || '')).trim() : '';
+  var btn = Array.from(document.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],.commentInput-right-ct .jfGCpJo0,.commentInput-right-ct .wchsYBpK')).filter(vis)[0] || null;
+  if (!btn) {
+    var rightCt = document.querySelector('.commentInput-right-ct');
+    if (rightCt) {
+      var spans = Array.from(rightCt.querySelectorAll('span')).filter(function (sp) { return vis(sp) && (!sp.querySelector || !sp.querySelector('input[type="file"]')); });
+      if (spans.length >= 2) btn = spans[spans.length - 1];
+    }
+  }
+  if (!btn) {
+    btn = Array.from(document.querySelectorAll('button,[role="button"]')).filter(function (n) {
+      return vis(n) && !n.disabled && n.getAttribute('aria-disabled') !== 'true' && /发布|发送|评论|post|send/i.test((n.textContent || '').trim());
+    })[0] || null;
+  }
+  var pt = null;
+  if (btn) {
+    var r = btn.getBoundingClientRect();
+    pt = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+  return { risk: risk, editorText: edText, sendPoint: pt };
+})()"#;
+
+        let probed = session
+            .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+            .await
+            .ok()?;
+        if probed.get("risk").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "risk-control".to_string(),
+                message: "评论前检测到验证码或风控，已停止发送".to_string(),
+                platform: "douyin".to_string(),
+                detail: detail.clone(),
+            });
+        }
+        if let Some(send_pt) = probed.get("sendPoint").filter(|pt| !pt.is_null()) {
+            if let (Some(bx), Some(by)) = (
+                send_pt.get("x").and_then(|v| v.as_f64()),
+                send_pt.get("y").and_then(|v| v.as_f64()),
+            ) {
+                let _ = session.click_at(bx, by).await;
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+        }
+        let mut after = session
+            .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+            .await
+            .ok()?;
+        let mut cleared = after
+            .get("editorText")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false);
+        if !cleared {
+            let _ = session.press_enter().await;
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            after = session
+                .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+                .await
+                .ok()?;
+            cleared = after
+                .get("editorText")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(false);
+        }
+        let prefix: String = text.trim().chars().take(24).collect();
+        Some(CommentReport {
+            ok: cleared,
+            reason: if cleared { "sent" } else { "COMMENT_NOT_SUBMITTED" }.to_string(),
+            message: if cleared {
+                "已提交抖音评论（可信输入），等待回读确认".to_string()
+            } else {
+                "抖音评论编辑器未清空，未确认发送成功".to_string()
+            },
+            platform: "douyin".to_string(),
+            detail: serde_json::json!({
+                "editorCleared": cleared,
+                "trusted": true,
+                "prefix": prefix,
+            }),
+        })
+    }
+
     /// 在当前视频页面里发一条评论（只有用户点发送时才会调用）。
     pub async fn post_comment(&self, text: &str) -> VideoResult<CommentReport> {
         let (port, platform, phase) = {
@@ -3628,6 +3748,17 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             .get("detail")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        if platform == Platform::Douyin && !ok
+            && matches!(reason.as_str(), "needs-trusted-input" | "no-button" | "no-editor")
+        {
+            if let Some(report) = Self::douyin_trusted_comment(&mut session, text, &reason, &detail).await {
+                if report.reason == "risk-control" {
+                    self.set_runtime_error("RISK_CONTROL", "检测到验证码或风控，评论与本轮会话已停止");
+                    self.stop.store(true, Ordering::SeqCst);
+                }
+                return Ok(report);
+            }
+        }
         if platform == Platform::Douyin && ok {
             let cleared = detail.get("editorCleared").and_then(|item| item.as_bool()).unwrap_or(false);
             if !cleared {
@@ -4216,6 +4347,7 @@ mod tests {
         let id = new_session_id(Platform::Bilibili);
         assert!(id.starts_with("bili-"));
         assert!(id.rsplit('-').next().unwrap_or("").len() == 6);
+        assert!(SessionEngine::COMMENT_SUBMIT_PROBE_JS.contains("[data-e2e=\"comment-item\"]"));
     }
 }
 

@@ -376,17 +376,38 @@ impl CdpSession {
 
     /// 用 CDP Input 派发可信 Ctrl+Enter（B 站评论快捷键）。
     pub async fn press_ctrl_enter(&mut self) -> Result<(), FailureReason> {
+        self.dispatch_key_combo("Enter", "Enter", 13, 2).await
+    }
+
+    /// 用 CDP Input 派发可信 Enter（抖音评论兜底提交）。
+    pub async fn press_enter(&mut self) -> Result<(), FailureReason> {
+        self.dispatch_key_combo("Enter", "Enter", 13, 0).await
+    }
+
+    /// 清空当前聚焦编辑器中的残留文本（Ctrl+A + Backspace）。
+    pub async fn select_all_and_backspace(&mut self) -> Result<(), FailureReason> {
+        self.dispatch_key_combo("a", "KeyA", 65, 2).await?;
+        self.dispatch_key_combo("Backspace", "Backspace", 8, 0).await
+    }
+
+    async fn dispatch_key_combo(
+        &mut self,
+        key: &str,
+        code: &str,
+        key_code: u32,
+        modifiers: u32,
+    ) -> Result<(), FailureReason> {
         for event_type in ["keyDown", "keyUp"] {
             let _ = self
                 .request(
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": event_type,
-                        "key": "Enter",
-                        "code": "Enter",
-                        "windowsVirtualKeyCode": 13,
-                        "nativeVirtualKeyCode": 13,
-                        "modifiers": 2
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": key_code,
+                        "nativeVirtualKeyCode": key_code,
+                        "modifiers": modifiers
                     }),
                     KEY_TIMEOUT,
                 )

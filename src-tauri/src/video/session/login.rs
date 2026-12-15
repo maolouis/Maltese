@@ -39,9 +39,13 @@ pub(super) fn decision(probe: &Value, elapsed: Duration) -> Decision {
     Decision::Allow
 }
 
+fn page_ready_state(probe: &Value) -> bool {
+    matches!(probe["readyState"].as_str(), Some("complete") | Some("interactive"))
+}
+
 fn ready_for_read(probe: &Value, settled: &mut Option<(String, Instant)>, now: Instant) -> bool {
     let page = probe["pageId"].as_str().unwrap_or("");
-    if probe["readyState"] != "complete" || page.is_empty() {
+    if decision(probe, Duration::ZERO) != Decision::Allow || !page_ready_state(probe) || page.is_empty() {
         *settled = None;
         return false;
     }
@@ -113,6 +117,44 @@ mod tests {
         probe["pageId"] = "detail|2".into();
         assert!(!ready_for_read(&probe, &mut settled, start + Duration::from_secs(4)));
         assert!(ready_for_read(&probe, &mut settled, start + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn interactive_ready_state_allows_signed_in_after_settle_and_blocks_unsafe_states() {
+        let start = Instant::now();
+        let mut settled = None;
+        let mut probe = serde_json::json!({
+            "loggedIn": true,
+            "loginWall": false,
+            "captchaVisible": false,
+            "riskBanner": false,
+            "readyState": "interactive",
+            "pageId": "https://www.douyin.com/jingxuan|100"
+        });
+        assert!(!ready_for_read(&probe, &mut settled, start));
+        assert!(settled.is_some());
+        assert!(!ready_for_read(&probe, &mut settled, start + Duration::from_secs(2)));
+        assert!(ready_for_read(&probe, &mut settled, start + Duration::from_secs(3)));
+
+        // interactive -> complete on the same pageId keeps the settle window without resetting.
+        probe["readyState"] = "complete".into();
+        assert!(ready_for_read(&probe, &mut settled, start + Duration::from_secs(3)));
+
+        // Unsafe states must reset settled and never pass ready_for_read even at interactive/complete.
+        for (field, value) in [
+            ("loggedIn", serde_json::json!(false)),
+            ("loginWall", serde_json::json!(true)),
+            ("captchaVisible", serde_json::json!(true)),
+            ("riskBanner", serde_json::json!(true)),
+            ("readyState", serde_json::json!("loading")),
+        ] {
+            let mut s = Some(("https://www.douyin.com/jingxuan|100".to_string(), start));
+            let mut bad = probe.clone();
+            bad["readyState"] = "interactive".into();
+            bad[field] = value;
+            assert!(!ready_for_read(&bad, &mut s, start + Duration::from_secs(5)), "{field}");
+            assert!(s.is_none(), "{field} must clear settle state");
+        }
     }
 }
 
@@ -218,7 +260,7 @@ impl LoginGate<'_> {
                             return Err(());
                         }
                         if decision(&probe, started.elapsed()) == Decision::Allow
-                            && probe["readyState"] == "complete"
+                            && page_ready_state(&probe)
                             && probe["pageId"].as_str() == Some(page.as_str())
                         {
                             self.update(true, probe["nickname"].as_str().unwrap_or(""))?;

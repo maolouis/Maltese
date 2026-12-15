@@ -72,6 +72,6 @@
     }
   }
   const probe = { loggedIn: account, loginWall, loginModal, loginButton, redirected, captchaVisible, riskBanner, nickname, readyState: document.readyState, pageId: `${location.href}|${performance.timeOrigin}` };
-  if (account && read && document.readyState === "complete") probe.value = read();
+  if (account && read && (document.readyState === "complete" || document.readyState === "interactive")) probe.value = read();
   return probe;
 }

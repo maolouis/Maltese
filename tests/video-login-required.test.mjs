@@ -75,10 +75,15 @@ test("loading document never reads candidates and visible delayed risk takes pre
   const fn = runInNewContext(`(${probe})`, context);
   assert.equal(fn("douyin", () => { reads++; }).readyState, "loading");
   assert.equal(reads, 0);
+  context.document.readyState = "interactive";
+  const interactiveRes = fn("douyin", () => { reads++; return 7; });
+  assert.equal(interactiveRes.readyState, "interactive");
+  assert.equal(interactiveRes.value, 7);
+  assert.equal(reads, 1);
   context.document.readyState = "complete";
   context.document.body.innerText = "请完成验证";
   assert.equal(fn("douyin", () => { reads++; }).riskBanner, true);
-  assert.equal(reads, 0);
+  assert.equal(reads, 1);
 });
 
 test("douyin probe recognizes jingxuan and detail header self-avatar without initial state", () => {

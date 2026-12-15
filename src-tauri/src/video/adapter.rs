@@ -138,28 +138,30 @@ const BILIBILI_FAVORITE: &str = r#"
 })()
 "#;
 
-const DOUYIN_EXTRACT: &str = r#"
-(() => {
-  const pick = (sel) => document.querySelector(sel);
-  const text = (sel) => (pick(sel)?.textContent || '').trim();
-  const meta = (name) => (document.querySelector(`meta[property="${name}"], meta[name="${name}"]`)?.content || '').trim();
-  const body = document.body?.innerText || '';
-  const title = text('[data-e2e="video-desc"]') || text('.video-desc') || document.title;
-  const video = document.querySelector('video');
-  const pathMatch = location.pathname.match(/\/(video|note)\/(\d+)/);
-  const shown = (node) => { try { const b=node.getBoundingClientRect(), s=getComputedStyle(node); return b.width>20 && b.height>20 && s.display!=='none' && s.visibility!=='hidden'; } catch(e) { return false; } };
-  const anyShown = (sel) => Array.from(document.querySelectorAll(sel)).some(shown);
-  const images = Array.from(document.querySelectorAll('img[src], img[data-src], source[srcset]')).map((node) => node.currentSrc || node.src || node.getAttribute('data-src') || (node.getAttribute('srcset') || '').split(',')[0].trim().split(/\s+/)[0] || '').filter((url) => /^https?:/i.test(url) && !/(avatar|icon|logo|sprite|placeholder)/i.test(url)).slice(0, 18);
-  const poster = video?.poster || meta('og:image') || images[0] || '';
-  return { itemId:pathMatch?.[2]||'', title, description:text('[data-e2e="note-content"]')||text('.note-content')||text('[data-e2e="video-desc"]')||meta('og:description')||meta('description'), author:text('[data-e2e="video-author"]')||text('[data-e2e="note-author"]')||text('.author-name'), durationSeconds:Number.isFinite(video?.duration)?Math.round(video.duration):0, positionSeconds:Number.isFinite(video?.currentTime)?Math.round(video.currentTime):0, playing:!!video&&!video.paused&&!video.ended, visible:document.visibilityState==='visible', tags:Array.from(document.querySelectorAll('[data-e2e="video-tag"], [data-e2e="note-tag"], .tag')).map((node)=>(node.textContent||'').trim()).filter(Boolean).slice(0,10), imageUrls:images, coverUrl:poster, noteType:pathMatch?.[1]==='note'?(video?'video':'image'):'', liked:!!pick('[data-e2e="video-like"].active'), favorited:!!pick('[data-e2e="video-collect"].active'), coinOrShare:false, commentSeconds:0, authorClicked:false, seekBack:false, visits:0, url:location.href, detailKind:pathMatch?.[1]||'', onFeed:/^\/$|^\/discover(?:\/|$)|^\/jingxuan(?:\/|$)/.test(location.pathname) };
-})()
-"#;
+const DOUYIN_EXTRACT: &str = r#"(() => {
+  const q=(s)=>document.querySelector(s), t=(s)=>(q(s)?.textContent||'').trim(), m=(n)=>(q(`meta[property="${n}"], meta[name="${n}"]`)?.content||'').trim();
+  const title=t('[data-e2e="video-desc"]')||t('.video-desc')||document.title;
+  const description=t('[data-e2e="note-content"]')||t('.note-content')||t('[data-e2e="video-desc"]')||m('og:description')||m('description');
+  const v=q('video'), pm=location.pathname.match(/\/(video|note)\/(\d+)/);
+  const sh=(n)=>{try{const b=n.getBoundingClientRect(),s=getComputedStyle(n);return b.width>0&&b.height>0&&s.display!=='none'&&s.visibility!=='hidden'}catch(e){return false}};
+  const pc=(r)=>{const s=(r||'').replace(/[,+＋\s]/g,'').trim();if(!s||!/\d/.test(s))return 0;const n=parseFloat(s);if(!Number.isFinite(n)||n<0)return 0;if(/[wW万]/.test(s))return Math.round(n*1e4);if(/[kK千]/.test(s))return Math.round(n*1e3);if(/亿/.test(s))return Math.round(n*1e8);return Math.round(n)};
+  const an=Array.from(document.querySelectorAll('[data-e2e="user-info"] a[href*="/user/"], [data-e2e="detail-video-info"] a[href*="/user/"]')).find((el)=>sh(el)&&!/^(作者|关注|)$/.test((el.textContent||'').trim()));
+  const author=t('[data-e2e="video-author"]')||t('[data-e2e="note-author"]')||t('.author-name')||(an?.textContent||'').trim()||((description.match(/\s-\s([^-\n]{1,30}?)于\d{8}发布在抖音/)||[])[1]||'').trim();
+  const dvi=(()=>{const sp=Array.from(document.querySelectorAll('[data-e2e="detail-video-info"] span.hIpNkUXt'));return sp.length?sp:Array.from(document.querySelectorAll('[data-e2e="detail-video-info"] div.o2tLobnl')).filter((el)=>!el.closest('[data-e2e="video-share-icon-container"]'))})();
+  const likeCount=pc(t('[data-e2e="video-player-digg"]')||t('[data-e2e="video-like"]')||dvi[0]?.textContent||(description.match(/已经收获了([0-9.]+[万w千k]?)\s*个喜欢/)||[])[1]||'');
+  const collectCount=pc(t('[data-e2e="video-player-collect"]')||t('[data-e2e="video-collect"]')||dvi[2]?.textContent||'');
+  const ui=/(avatar|aweme-avatar|icon|logo|sprite|placeholder|twemoji|emblem|weakbtn|btnbg|download-guide|declaration|douyin-pc-web\/ies\/douyin_web\/media)/i;
+  const images=Array.from(document.querySelectorAll('img[src], img[data-src], source[srcset]')).filter((n)=>!(n.tagName==='IMG'&&n.complete&&n.naturalWidth>0&&(n.naturalWidth<120||n.naturalHeight<120))).map((n)=>n.currentSrc||n.src||n.getAttribute('data-src')||(n.getAttribute('srcset')||'').split(',')[0].trim().split(/\s+/)[0]||'').filter((u)=>/^https?:/i.test(u)&&!ui.test(u)).slice(0,18);
+  const rp=v?.poster||m('og:image')||m('lark:url:video_cover_image_url')||m('twitter:image')||'';
+  const poster=(rp&&!ui.test(rp)?rp:'')||images[0]||'';
+  return {itemId:pm?.[2]||'',title,description,author,durationSeconds:Number.isFinite(v?.duration)?Math.round(v.duration):0,positionSeconds:Number.isFinite(v?.currentTime)?Math.round(v.currentTime):0,playing:!!v&&!v.paused&&!v.ended,visible:document.visibilityState==='visible',tags:Array.from(document.querySelectorAll('[data-e2e="video-tag"], [data-e2e="note-tag"], .tag')).map((n)=>(n.textContent||'').trim()).filter(Boolean).slice(0,10),imageUrls:images,coverUrl:poster,noteType:pm?.[1]==='note'?(v?'video':'image'):'',liked:!!q('[data-e2e="video-like"].active'),favorited:!!q('[data-e2e="video-collect"].active'),likeCount,collectCount,coinOrShare:false,commentSeconds:0,authorClicked:false,seekBack:false,visits:0,url:location.href,detailKind:pm?.[1]||'',onFeed:/^\/$|^\/discover(?:\/|$)|^\/jingxuan(?:\/|$)/.test(location.pathname)};
+})()"#;
 
 const DOUYIN_CANDIDATES: &str = r#"
 (() => { const out={state:[],urls:[],hrefs:[]}; const add=(raw)=>{if(out.urls.length>=50||typeof raw!=='string'||!raw)return;try{const url=new URL(raw,location.origin);url.hash='';if(!/^(?:www|m)\.douyin\.com$|^douyin\.com$/i.test(url.hostname)||!/^\/(video|note)\/\d+\/?$/.test(url.pathname))return;const full=url.toString();if(!out.urls.includes(full))out.urls.push(full)}catch(e){}}; const visible=(n)=>{try{const b=n.getBoundingClientRect(),s=getComputedStyle(n);return b.width>2&&b.height>2&&b.bottom>=0&&b.top<=innerHeight&&s.display!=='none'&&s.visibility!=='hidden'}catch(e){return false}}; try{for(const link of document.querySelectorAll('a[href*="/video/"],a[href*="/note/"],[href*="/video/"],[href*="/note/"]')){if(out.urls.length>=50)break;if(visible(link))add(link.getAttribute('href')||'')}}catch(e){} try{const state=window.__INITIAL_STATE__||window.__NEXT_DATA__||{};const walk=(node,d)=>{if(!node||d>6||out.urls.length>=50)return;if(typeof node==='string'){if(node.includes('/video/')||node.includes('/note/'))add(node);return}if(Array.isArray(node)){for(const item of node.slice(0,80))walk(item,d+1);return}if(typeof node!=='object')return;for(const key of ['url','href','detailUrl','detail_url','videoUrl','noteUrl'])add(String(node[key]||''));for(const key of ['videoId','video_id','awemeId','aweme_id']){const id=String(node[key]||'');if(/^\d{5,32}$/.test(id))add('/video/'+id)}for(const key of ['noteId','note_id']){const id=String(node[key]||'');if(/^\d{5,32}$/.test(id))add('/note/'+id)}for(const key of Object.keys(node))if(/^(video|note|aweme|item|feed|recommend|list|card|data|props|page)/i.test(key))walk(node[key],d+1)};walk(state,0)}catch(e){} out.hrefs=out.urls.slice();return out })()
 "#;
 
-const DOUYIN_CANDIDATE_NUDGE: &str = r#"(() => { if (!/^(www|m)\.douyin\.com$|^douyin\.com$/i.test(location.hostname)) return false; if (!document.hidden && (/^\/$/.test(location.pathname) || /^\/discover(?:\/|$)/.test(location.pathname) || /^\/jingxuan(?:\/|$)/.test(location.pathname))) { window.scrollBy({top:Math.min(Math.max(innerHeight*.55,240),520),left:0,behavior:'instant'}); return true; } return false; })()"#;
+const DOUYIN_CANDIDATE_NUDGE: &str = r#"(() => { if (!/^(www|m)\.douyin\.com$|^douyin\.com$/i.test(location.hostname)) return false; if (document.hidden || !(/^\/$/.test(location.pathname) || /^\/discover(?:\/|$)/.test(location.pathname) || /^\/jingxuan(?:\/|$)/.test(location.pathname))) return false; const isScrollable = (el) => { try { if (!el || el === document.body || el === document.documentElement) return false; const s = getComputedStyle(el); return /(auto|scroll|overlay)/i.test(s.overflowY) && el.scrollHeight > el.clientHeight + 20; } catch (e) { return false; } }; let target = null; for (const card of document.querySelectorAll('[href*="/video/"],[href*="/note/"]')) { let cur = card.parentElement; while (cur && cur !== document.body && cur !== document.documentElement) { if (isScrollable(cur)) { target = cur; break; } cur = cur.parentElement; } if (target) break; } if (!target) { for (const el of document.querySelectorAll('main,[role="main"],[class*="feed" i],[class*="waterfall" i],div')) { if (isScrollable(el) && el.clientWidth > innerWidth * 0.4) { target = el; break; } } } if (target) { const d = Math.min(Math.max((target.clientHeight || innerHeight) * 0.65, 240), 520); const b = target.scrollTop || 0; if (typeof target.scrollBy === 'function') target.scrollBy({ top: d, left: 0, behavior: 'instant' }); if ((target.scrollTop || 0) === b) target.scrollTop = b + d; return true; } window.scrollBy({ top: Math.min(Math.max(innerHeight * 0.55, 240), 520), left: 0, behavior: 'instant' }); return true; })()"#;
 
 /// 小红书笔记详情页：标题/作者/正文/标签/图片/互动数/发布时间/xsec_token。
 /// 注意：图片只记录直链，不下载、不转存（防盗链与版权见 docs/video-plugin-xiaohongshu.md）。
@@ -614,8 +616,17 @@ mod tests {
     #[test]
     fn douyin_feed_scripts_cover_jingxuan_redirect() {
         let adapter = adapter_for(Platform::Douyin);
-        assert!(adapter.extract_script().contains("jingxuan"));
-        assert!(adapter.candidate_nudge_script().unwrap().contains("jingxuan"));
+        let extract = adapter.extract_script();
+        assert!(extract.contains("jingxuan"));
+        assert!(extract.contains("likeCount"));
+        assert!(extract.contains("collectCount"));
+        assert!(extract.contains("user-info"));
+        assert!(extract.contains("video_cover_image_url"));
+        assert!(extract.contains("weakbtn"));
+        let nudge = adapter.candidate_nudge_script().unwrap();
+        assert!(nudge.contains("jingxuan"));
+        assert!(nudge.contains("scrollHeight"));
+        assert!(nudge.contains("scrollTop"));
         // 精选页卡片容器使用 <div href="//www.douyin.com/video/..."> 而非 <a>，候选脚本必须兼容。
         let candidates = adapter.candidate_script();
         assert!(candidates.contains("[href*=\"/video/\"]"));

@@ -936,25 +936,65 @@ pub fn build_comment_script(text: &str) -> Result<String, String> {
     Ok(COMMENT_SCRIPT_TEMPLATE.replace("__TEXT__", &literal))
 }
 
-/// 抖音评论脚本。抖音不使用 B 站 Shadow DOM/API 选择器，且只操作当前可见详情页
-/// 的语义输入框与发布按钮；验证码/风控页面直接返回风险码，不尝试绕过。
+/// 抖音评论脚本。先点击占位容器（`.comment-input-inner-container`）展开编辑器；
+/// 对 Draft.js 编辑器不强改 DOM，返回 `needs-trusted-input` 坐标交由 `session.rs` 走 CDP 可信输入与点击。
 const DOUYIN_COMMENT_TEMPLATE: &str = r#"(async function () {
   var text = __TEXT__;
   var sleep = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
   function visible(el) { if (!el) return false; try { var b=el.getBoundingClientRect(), s=getComputedStyle(el); return b.width>8&&b.height>8&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity||1)>.05; } catch(e) { return false; } }
+  function pointOf(el) { if (!el) return null; try { var b=el.getBoundingClientRect(); return b.width>0&&b.height>0?{x:b.left+b.width/2,y:b.top+b.height/2}:null; } catch(e) { return null; } }
+  function clickTrigger(el) {
+    if (!el) return;
+    try { el.scrollIntoView({block:'center'}); } catch(e) {}
+    var pt=pointOf(el)||{x:0,y:0};
+    var events=['pointerdown','mousedown','pointerup','mouseup'];
+    for (var i=0;i<events.length;i+=1) { try { var ctor=events[i].indexOf('pointer')===0&&typeof PointerEvent==='function'?PointerEvent:MouseEvent; el.dispatchEvent(new ctor(events[i],{bubbles:true,cancelable:true,clientX:pt.x,clientY:pt.y,button:0})); } catch(e) {} }
+    try { if (typeof el.click==='function') el.click(); } catch(e) {}
+  }
   function risk() { return Array.from(document.querySelectorAll('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]')).some(visible) || /(账号存在异常|访问频繁|操作过于频繁|安全验证|滑块验证|请完成验证|risk control|verify you are human)/i.test((document.body&&document.body.innerText)||''); }
   if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'检测到验证码或风控页面，已停止评论',detail:{}});
-  var editors = Array.from(document.querySelectorAll('[data-e2e="comment-input"], [data-e2e="comment-editor"], textarea[placeholder*="评论"], textarea[placeholder*="说点"], [contenteditable="true"][class*="comment" i], [contenteditable="true"][class*="editor" i]')).filter(visible);
-  var editor = editors[0];
-  if (!editor) return JSON.stringify({ok:false,reason:'no-editor',message:'未找到抖音评论输入框',detail:{}});
-  if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') { var p=Object.getPrototypeOf(editor), d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(editor,text);else editor.value=text; } else { editor.focus(); editor.textContent=text; }
+  var EDITOR_SEL='[data-e2e="comment-input"], [data-e2e="comment-editor"], .comment-input-inner-container [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], textarea[placeholder*="评论"], textarea[placeholder*="说点"], [contenteditable="true"][class*="comment" i], [contenteditable="true"][class*="editor" i]';
+  var PH_SEL='.comment-input-inner-container, [data-e2e="comment-input-container"], #comment-input-container, [class*="comment-input-inner"]';
+  function findEditor() { return Array.from(document.querySelectorAll(EDITOR_SEL)).filter(visible)[0]||null; }
+  function findPlaceholder() {
+    var list=Array.from(document.querySelectorAll(PH_SEL)).filter(visible);
+    if (list.length>0) return list[0];
+    var all=Array.from(document.querySelectorAll('[class*="comment" i] div, [class*="comment" i] span')).filter(visible);
+    for (var i=0;i<all.length;i+=1) { if (/留下你的精彩评论|说点什么|写评论|评论一下/.test((all[i].textContent||'').trim())) return all[i]; }
+    return null;
+  }
+  var placeholder=findPlaceholder();
+  var placeholderPoint=pointOf(placeholder);
+  var editor=findEditor();
+  if (!editor && placeholder) {
+    clickTrigger(placeholder);
+    placeholderPoint=pointOf(placeholder)||placeholderPoint;
+    for (var w=0;w<8;w+=1) { await sleep(200); editor=findEditor(); if (editor) break; }
+  }
+  if (!editor) return JSON.stringify({ok:false,reason:'no-editor',message:'未找到抖音评论输入框',detail:{placeholderPoint:placeholderPoint}});
+  var editorPoint=pointOf(editor);
+  var isDraft=Boolean((editor.classList&&editor.classList.contains('public-DraftEditor-content'))||(editor.closest&&editor.closest('.DraftEditor-root')));
+  if (isDraft) return JSON.stringify({ok:false,reason:'needs-trusted-input',message:'抖音 Draft 编辑器需通过可信输入写入',detail:{placeholderPoint:placeholderPoint,editorPoint:editorPoint,isDraft:true}});
+  if (editor.tagName==='TEXTAREA'||editor.tagName==='INPUT') { var p=Object.getPrototypeOf(editor), d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(editor,text);else editor.value=text; } else { if(typeof editor.focus==='function')editor.focus(); var ins=false; try{ins=!!document.execCommand('insertText',false,text);}catch(e){} if(!ins)editor.textContent=text; }
   try { editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text})); editor.dispatchEvent(new Event('change',{bubbles:true})); } catch(e) {}
   await sleep(250);
   if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'评论前检测到验证码或风控，已停止发送',detail:{}});
-  var buttons = Array.from(document.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],button,[role="button"]')).filter(function(n){ return visible(n) && !n.disabled && n.getAttribute('aria-disabled')!=='true' && /发布|发送|评论|post|send/i.test((n.textContent||'').trim()); });
-  var button=buttons[0];
-  if (!button) return JSON.stringify({ok:false,reason:'no-button',message:'未找到抖音评论发送按钮',detail:{}});
-  try { button.click(); } catch(e) { return JSON.stringify({ok:false,reason:'submit-error',message:String(e),detail:{}}); }
+  function findSubmitButton() {
+    var buttons=Array.from(document.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],button,[role="button"]')).filter(function(n){ return visible(n) && !n.disabled && n.getAttribute('aria-disabled')!=='true' && /发布|发送|评论|post|send/i.test((n.textContent||'').trim()); });
+    if (buttons.length>0) return buttons[0];
+    var container=editor.closest&&editor.closest('.comment-input-inner-container');
+    var rightCt=(container&&container.querySelector('.commentInput-right-ct'))||document.querySelector('.commentInput-right-ct');
+    if (rightCt) {
+      var active=rightCt.querySelector('.jfGCpJo0, [class*="send" i], [class*="submit" i]');
+      if (visible(active)) return active;
+      var spans=Array.from(rightCt.querySelectorAll('span')).filter(function(sp){ return visible(sp)&&(!sp.querySelector||!sp.querySelector('input[type="file"]')); });
+      if (spans.length>=2) return spans[spans.length-1];
+    }
+    return null;
+  }
+  var button=findSubmitButton();
+  if (!button) return JSON.stringify({ok:false,reason:'no-button',message:'未找到抖音评论发送按钮',detail:{placeholderPoint:placeholderPoint,editorPoint:editorPoint}});
+  try { clickTrigger(button); } catch(e) { return JSON.stringify({ok:false,reason:'submit-error',message:String(e),detail:{}}); }
   await sleep(900);
   var current=(editor.tagName==='TEXTAREA'||editor.tagName==='INPUT'?editor.value:(editor.innerText||editor.textContent||'')).trim();
   return JSON.stringify({ok:true,reason:'sent',message:'已提交抖音评论，等待回读确认',detail:{editorCleared:current.length===0,prefix:text.slice(0,24)}});
@@ -1145,6 +1185,11 @@ mod tests {
     fn douyin_script_is_platform_specific_and_risk_first() {
         let script = build_douyin_comment_script("你好，抖音！").expect("script");
         assert!(script.contains("data-e2e=\"comment-input\""));
+        assert!(script.contains(".comment-input-inner-container"));
+        assert!(script.contains("public-DraftEditor-content"));
+        assert!(script.contains("needs-trusted-input"));
+        assert!(script.contains(".commentInput-right-ct"));
+        assert!(script.contains(".jfGCpJo0"));
         assert!(script.contains("risk-control"));
         assert!(script.contains("editorCleared"));
         assert!(!script.contains("bili-comments"));
