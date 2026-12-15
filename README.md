@@ -9,7 +9,7 @@
   <p>固定到桌面的台球页提供打开全屏窗口的入口；停用或卸载的插件页会回到快捷页。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.0.12-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -98,7 +98,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.11.md](docs/releases/v2.0.11.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.12.md](docs/releases/v2.0.12.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
