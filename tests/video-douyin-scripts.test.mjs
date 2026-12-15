@@ -18,6 +18,8 @@ function extractRustRawString(source, name) {
 const DOUYIN_EXTRACT = extractRustRawString(adapterRs, "DOUYIN_EXTRACT");
 const DOUYIN_CANDIDATE_NUDGE = extractRustRawString(adapterRs, "DOUYIN_CANDIDATE_NUDGE");
 const DOUYIN_COMMENT_TEMPLATE = extractRustRawString(commentRs, "DOUYIN_COMMENT_TEMPLATE");
+const sessionRs = read("src-tauri/src/video/session.rs");
+const COMMENT_SUBMIT_PROBE_JS = extractRustRawString(sessionRs, "COMMENT_SUBMIT_PROBE_JS");
 
 test("DOUYIN_CANDIDATE_NUDGE scrolls inner feed container carrying cards instead of sidebar", () => {
   const sidebar = {
@@ -269,4 +271,41 @@ test("DOUYIN_COMMENT_TEMPLATE clicks placeholder first and handles both direct e
   assert.equal(res2.reason, "needs-trusted-input");
   assert.equal(draftEditor.textContent, "", "Draft.js DOM must not be mutated");
   assert.ok(res2.detail.editorPoint.x > 0 && res2.detail.placeholderPoint.x > 0);
+});
+
+test("COMMENT_SUBMIT_PROBE_JS collects all visible [data-e2e=comment-item] items including index 6", () => {
+  const mkItem = (text, { width = 790, height = 100, inInput = false, display = "block" } = {}) => ({
+    innerText: text,
+    textContent: text,
+    getBoundingClientRect: () => ({ width, height }),
+    closest: (sel) => (inInput && sel.includes("comment-input-container") ? {} : null),
+    _style: { display, visibility: "visible" },
+  });
+  const items = [
+    mkItem("CT.Ryan 21小时前"),
+    mkItem("尘 厉害的"),
+    mkItem("古雨 怎么解决"),
+    mkItem("路人甲 收藏了"),
+    mkItem("路人乙 学到了"),
+    mkItem("路人丙 打卡"),
+    mkItem("一只小鸡毛\n我趴在脚边看到现在，其实好多都没看懂，但尾巴一直摇～感觉好厉害呀！"),
+    mkItem("隐藏占位", { width: 0, height: 0 }),
+    mkItem("输入框草稿误匹配", { inInput: true }),
+  ];
+  const probeOut = runInNewContext(COMMENT_SUBMIT_PROBE_JS, {
+    getComputedStyle: (el) => el._style || { display: "block", visibility: "visible" },
+    document: {
+      innerText: "",
+      querySelectorAll: (sel) => {
+        if (sel.includes("comment-item")) return items;
+        return [];
+      },
+    },
+  });
+  assert.equal(probeOut.totalItems, 7);
+  assert.equal(probeOut.replyCount, 7);
+  assert.equal(probeOut.replyItems.length, 7);
+  assert.equal(probeOut.replyItems[6].index, 6);
+  assert.match(probeOut.replyItems[6].text, /一只小鸡毛/);
+  assert.match(probeOut.replyItems[6].text, /我趴在脚边看到现在/);
 });

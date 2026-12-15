@@ -19,8 +19,8 @@ use super::interest::score;
 use super::model::*;
 use super::profile::learn_from_session;
 use super::queue::{
-    fallback_candidate_pages, parse_candidates, url_matches_video_id, CandidateQueue,
-    FailureOutcome, PageProbe, QueuedCandidate, REFILL_THRESHOLD,
+    fallback_candidate_pages, parse_candidates, url_matches_video_id, video_id_from_url,
+    CandidateQueue, FailureOutcome, PageProbe, QueuedCandidate, REFILL_THRESHOLD,
 };
 use super::store::StoreHandle;
 use super::{VideoError, VideoResult};
@@ -724,6 +724,121 @@ pub fn comment_in_text(page_text: &str, comment: &str) -> bool {
     page.contains(&probe)
 }
 
+struct FinishSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for FinishSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn wait_for_comment_signal(
+    stop: &AtomicBool,
+    run_id_ref: &AtomicU64,
+    run_id: u64,
+    done_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) || run_id_ref.load(Ordering::SeqCst) != run_id {
+            return false;
+        }
+        tokio::select! {
+            _ = &mut *done_rx => {
+                return !stop.load(Ordering::SeqCst) && run_id_ref.load(Ordering::SeqCst) == run_id;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
+fn page_matches_target(url: &str, platform: Platform, expected_id: &str) -> bool {
+    let route_ok = if platform == Platform::Xiaohongshu {
+        url.contains("/explore/") || url.contains("/discovery/item/")
+    } else if platform == Platform::Douyin {
+        url.contains("/video/") || url.contains("/note/")
+    } else {
+        url.contains("/video/")
+    };
+    if !route_ok {
+        return false;
+    }
+    expected_id.is_empty() || url_matches_video_id(url, expected_id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadbackVerdict {
+    verified: bool,
+    editor_cleared: bool,
+    still_editing: bool,
+    list_delta: i64,
+    total_items: usize,
+    matched_index: Option<usize>,
+    already_present_before: bool,
+}
+
+fn find_comment_match_index(probe: &serde_json::Value, comment: &str) -> Option<usize> {
+    if let Some(items) = probe.get("replyItems").and_then(|value| value.as_array()) {
+        for (fallback_idx, item) in items.iter().enumerate() {
+            let text = item.get("text").and_then(|value| value.as_str()).unwrap_or("");
+            if comment_in_text(text, comment) {
+                let idx = item
+                    .get("index")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as usize)
+                    .unwrap_or(fallback_idx);
+                return Some(idx);
+            }
+        }
+        return None;
+    }
+    let first_reply = probe
+        .get("firstReply")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    comment_in_text(first_reply, comment).then_some(0)
+}
+
+fn verify_comment_readback(
+    before: Option<&serde_json::Value>,
+    after: &serde_json::Value,
+    comment: &str,
+) -> ReadbackVerdict {
+    let editor_text = after
+        .get("editorText")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    let editor_cleared = editor_text.is_empty();
+    let still_editing = comment_in_text(editor_text, comment);
+    let pre_reply_count = before
+        .and_then(|value| value.get("totalItems").or_else(|| value.get("replyCount")))
+        .and_then(|item| item.as_u64())
+        .unwrap_or(0) as i64;
+    let total_items = after
+        .get("totalItems")
+        .or_else(|| after.get("replyCount"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as usize;
+    let list_delta = total_items as i64 - pre_reply_count;
+    let matched_index = find_comment_match_index(after, comment);
+    let already_present_before = before
+        .and_then(|probe| find_comment_match_index(probe, comment))
+        .is_some();
+    let verified =
+        editor_cleared && !still_editing && matched_index.is_some() && !already_present_before;
+    ReadbackVerdict {
+        verified,
+        editor_cleared,
+        still_editing,
+        list_delta,
+        total_items,
+        matched_index,
+        already_present_before,
+    }
+}
+
 /// 启动时兜底：把上次异常退出（崩溃/被重启）留下的「未结束」会话补成 crash，
 /// 有 items 就补算摘要。保证历史里永远不是「有内容但显示空白」。
 fn recover_interrupted_sessions(store: &StoreHandle) {
@@ -1013,7 +1128,7 @@ impl SessionEngine {
         self.store.log(DiagnosticEntry {
             at: now_seconds(),
             session_id: {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 if state.session_id.is_empty() {
                     None
                 } else {
@@ -1158,7 +1273,7 @@ impl SessionEngine {
 
         {
             let already_running = {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 matches!(
                     state.phase,
                     Phase::Preparing
@@ -1311,7 +1426,7 @@ impl SessionEngine {
         self.store.log(DiagnosticEntry {
             at: now_seconds(),
             session_id: {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 if state.session_id.is_empty() {
                     None
                 } else {
@@ -1332,7 +1447,7 @@ impl SessionEngine {
         self.run_id.fetch_add(1, Ordering::SeqCst);
         let stop_reason = reason.unwrap_or(StopReason::UserStop);
         let running = {
-            let state = lock_state(&self.state);
+            let mut state = lock_state(&self.state);
             matches!(
                 state.phase,
                 Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
@@ -1793,7 +1908,7 @@ impl SessionEngine {
             }
             let config = self.config();
             let (phase, started_at, item_count) = {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 (state.phase, state.started_at, state.items.len())
             };
             if !matches!(
@@ -2358,7 +2473,7 @@ impl SessionEngine {
                 .map(|facts| facts.title.clone())
                 .unwrap_or_else(|| probe.title.clone());
             let collected_distinct = {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 state.collected_ids.len()
             };
             last_progress_at = now_seconds();
@@ -2429,12 +2544,25 @@ impl SessionEngine {
                         commented_urls.insert(url);
                         last_comment_at = now_seconds();
                         comment_count = comment_count.saturating_add(1);
-                        self.spawn_auto_comment(
+                        let mut comment_done = self.spawn_auto_comment(
                             app.clone(),
                             facts,
                             run_id,
                             config.comment_dry_run,
                         );
+                        // 非预演的真实评论会在同一标签页操作并回读：必须等它完成（或收到停止信号）
+                        // 后才允许继续跳转下一条视频，避免抢先切页导致跨页回读失败。
+                        if !config.comment_dry_run
+                            && !wait_for_comment_signal(
+                                &self.stop,
+                                &self.run_id,
+                                run_id,
+                                &mut comment_done,
+                            )
+                            .await
+                        {
+                            break;
+                        }
                     } else {
                         let reason = if !config.auto_comment {
                             "disabled"
@@ -2471,7 +2599,7 @@ impl SessionEngine {
 
         // 兜底收尾：异常 break 时 phase 不能卡在 Collecting。
         let still_collecting = {
-            let mut state = lock_state(&self.state);
+            let state = lock_state(&self.state);
             matches!(
                 state.phase,
                 Phase::Collecting | Phase::AwaitingLogin | Phase::UserTakeover
@@ -2598,13 +2726,13 @@ impl SessionEngine {
     }
 
 
-/// 评论提交校验探针：穿透 Shadow DOM 读编辑器内容、列表数量、首条评论与正文。
+/// 评论提交校验探针：穿透 Shadow DOM 读编辑器内容、全部可见评论条目（含抖音 `[data-e2e="comment-item"]`）与正文。
 const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 (function () {
-  var out = { editorText: '', replyCount: 0, firstReply: '', bodyText: '' };
-  var roots = [];
+  var out = { editorText: '', replyCount: 0, totalItems: 0, firstReply: '', replyItems: [], bodyText: '' };
   function deepAll(selector) {
     var list = [];
+    var roots = [];
     (function walk(root) {
       if (!root || roots.indexOf(root) >= 0) return;
       roots.push(root);
@@ -2620,7 +2748,9 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
   function visible(el) {
     try {
       var box = el.getBoundingClientRect();
-      return box.width > 10 && box.height > 10;
+      if (box.width <= 10 || box.height <= 10) return false;
+      var style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      return !style || (style.display !== 'none' && style.visibility !== 'hidden');
     } catch (e) { return false; }
   }
   var editors = deepAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"]').filter(visible);
@@ -2628,10 +2758,19 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
     var editor = editors[editors.length - 1];
     out.editorText = (editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '')).trim();
   }
-  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"], [data-e2e="comment-item"]');
+  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"], [data-e2e="comment-item"]').filter(function (el) {
+    if (!visible(el)) return false;
+    if (el.closest && el.closest('#comment-input-container, .comment-input-inner-container')) return false;
+    return true;
+  });
   out.replyCount = items.length;
-  if (items.length > 0) {
-    out.firstReply = (items[0].innerText || items[0].textContent || '').trim().slice(0, 240);
+  out.totalItems = items.length;
+  for (var i = 0; i < items.length && out.replyItems.length < 50; i += 1) {
+    var itemText = (items[i].innerText || items[i].textContent || '').trim().slice(0, 320);
+    if (itemText) out.replyItems.push({ index: i, text: itemText });
+  }
+  if (out.replyItems.length > 0) {
+    out.firstReply = out.replyItems[0].text.slice(0, 240);
   }
   var text = '';
   (function walk(root) {
@@ -2730,7 +2869,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         self.store.log(DiagnosticEntry {
             at: now,
             session_id: {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 if state.session_id.is_empty() {
                     None
                 } else {
@@ -2745,7 +2884,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         self.store.log(DiagnosticEntry {
             at: now,
             session_id: {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 if state.session_id.is_empty() {
                     None
                 } else {
@@ -3055,17 +3194,19 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 
     /// 在独立任务中完成模型生成、预演/发送和回读验证。
     ///
-    /// 评论不能占住采集循环：模型服务可能需要几十秒，CDP 发送后还要等待页面
-    /// 渲染。这里通过 run_id 复核会话生命周期，停止或切换会话后不会再写页面。
+    /// 返回完成通知通道；真实评论模式下主循环会等待该通道（或 `stop` 信号）再切页，
+    /// 保证生成、发送与独立回读全部落在当前目标视频页上。
     fn spawn_auto_comment(
         self: &Arc<Self>,
         app: AppHandle,
         facts: PageFacts,
         run_id: u64,
         dry_run: bool,
-    ) {
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
+            let _finish_signal = FinishSignal(Some(done_tx));
             if !engine.comment_run_active(run_id) {
                 return;
             }
@@ -3230,7 +3371,9 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 return;
             }
 
-            // 模型生成期间页面可能已经翻页；再次确认当前 target 仍是视频详情页。
+            // 模型生成期间页面可能已经翻页；再次确认当前 target 仍属于本条目标视频页。
+            let expected_url = facts.canonical_url.clone().unwrap_or_default();
+            let expected_id = video_id_from_url(&expected_url).unwrap_or_default();
             let (port, platform) = {
                 let state = lock_state(&engine.state);
                 (state.cdp_port, state.platform)
@@ -3239,27 +3382,21 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 false
             } else if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
                 let url = cdp.current_url().await;
-                if platform == Platform::Xiaohongshu {
-                    url.contains("/explore/") || url.contains("/discovery/item/")
-                } else if platform == Platform::Douyin {
-                    url.contains("/video/") || url.contains("/note/")
-                } else {
-                    url.contains("/video/")
-                }
+                page_matches_target(&url, platform, &expected_id)
             } else {
                 false
             };
             if !page_ready || !engine.comment_run_active(run_id) {
                 engine.comment_failure_notice(
                     &app,
-                    facts.canonical_url.as_deref().unwrap_or(""),
+                    &expected_url,
                     "page-changed",
                     "视频页面已经切走",
                 );
                 return;
             }
 
-            // 提交前记录评论列表数量与编辑器内容（用于发送后差异化校验）。
+            // 提交前记录评论列表数量与内容（用于发送后差异化校验）。
             let probe_before = if port != 0 {
                 match CdpSession::connect(port, platform).await {
                     Ok(mut cdp) => cdp
@@ -3271,10 +3408,6 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             } else {
                 None
             };
-            let pre_reply_count = probe_before
-                .as_ref()
-                .and_then(|value| value.get("replyCount").and_then(|item| item.as_u64()))
-                .unwrap_or(0) as i64;
 
             let report = match engine.post_comment(&comment).await {
                 Ok(report) if report.ok => report,
@@ -3286,7 +3419,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     };
                     engine.comment_failure_notice(
                         &app,
-                        facts.canonical_url.as_deref().unwrap_or(""),
+                        &expected_url,
                         &reason,
                         &report.message,
                     );
@@ -3295,7 +3428,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 Err(error) => {
                     engine.comment_failure_notice(
                         &app,
-                        facts.canonical_url.as_deref().unwrap_or(""),
+                        &expected_url,
                         &error.code,
                         &error.message,
                     );
@@ -3306,9 +3439,13 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             // 回读验证：B 站评论区在 Shadow DOM 里，document.body.innerText 看不到，
             // 合成 click 在 B 站可能不触发提交：编辑器还留着评论时，用 CDP 可信点击 / Ctrl+Enter。
             let mut trusted = String::new();
+            let mut page_changed = false;
             if port != 0 {
                 if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
-                    if Self::comment_editor_holds(&mut cdp, &comment).await {
+                    let current = cdp.current_url().await;
+                    if !current.is_empty() && !page_matches_target(&current, platform, &expected_id) {
+                        page_changed = true;
+                    } else if Self::comment_editor_holds(&mut cdp, &comment).await {
                         if let Some((x, y)) = Self::comment_submit_point(&mut cdp).await {
                             let _ = cdp.click_at(x, y).await;
                             trusted = "trusted-click".to_string();
@@ -3323,11 +3460,11 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 }
             }
 
-            // 发送后校验（三重）：① 编辑器清空 ② 评论列表新增/首条含内容 ③ 回读 ≠ 输入框原文。
-            // 旧 bug：回读匹配到了输入框里的草稿文字，误报 verified=true。
+            // 发送后校验：必须在同一目标视频页上扫描全部可见评论条目（不止 items[0]），
+            // 且确认编辑器已清空、非旧有重复评论、非仍在草稿态。
             let mut verified = false;
             let mut submit_line = format!(
-                "clicked={} disabled={} trusted={}",
+                "clicked={} disabled={} trusted={} pageChanged={}",
                 report
                     .detail
                     .get("clicked")
@@ -3338,59 +3475,89 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     .get("disabled")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false),
-                trusted
+                trusted,
+                page_changed
             );
-            if port != 0 {
+            if port != 0 && !page_changed {
                 if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
-                    let _ = cdp
-                        .evaluate(
-                            "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment,[data-e2e=\"comment-list\"],#comment-input-container');if(s){s.scrollIntoView({block:'center'});}return true;})()",
-                            std::time::Duration::from_secs(3),
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    if let Ok(after) = cdp
-                        .evaluate(Self::COMMENT_SUBMIT_PROBE_JS, std::time::Duration::from_secs(6))
-                        .await
+                    let before_probe_url = cdp.current_url().await;
+                    if !before_probe_url.is_empty()
+                        && !page_matches_target(&before_probe_url, platform, &expected_id)
                     {
-                        let editor_text = after
-                            .get("editorText")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let reply_count = after
-                            .get("replyCount")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0) as i64;
-                        let first_reply = after
-                            .get("firstReply")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("");
-                        let editor_cleared = editor_text.is_empty();
-                        let list_delta = reply_count - pre_reply_count;
-                        let list_hit = list_delta > 0 || comment_in_text(first_reply, &comment);
-                        // 输入框里还是原文 → 说明仍在草稿态，不能算发送成功。
-                        let still_editing = comment_in_text(&editor_text, &comment);
-                        verified = editor_cleared && list_hit && !still_editing;
-                        submit_line = format!(
-                            "clicked={} disabled={} trusted={} editorCleared={} listDelta={}",
-                            report
-                                .detail
-                                .get("clicked")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or(""),
-                            report
-                                .detail
-                                .get("disabled")
-                                .and_then(|value| value.as_bool())
-                                .unwrap_or(false),
-                            trusted,
-                            editor_cleared,
-                            list_delta
-                        );
+                        page_changed = true;
+                    } else {
+                        let _ = cdp
+                            .evaluate(
+                                "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment,[data-e2e=\"comment-list\"],#comment-input-container');if(s){s.scrollIntoView({block:'center'});}return true;})()",
+                                std::time::Duration::from_secs(3),
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        for attempt in 0..2u8 {
+                            let probe_url = cdp.current_url().await;
+                            if !probe_url.is_empty()
+                                && !page_matches_target(&probe_url, platform, &expected_id)
+                            {
+                                page_changed = true;
+                                verified = false;
+                                break;
+                            }
+                            if let Ok(after) = cdp
+                                .evaluate(Self::COMMENT_SUBMIT_PROBE_JS, std::time::Duration::from_secs(6))
+                                .await
+                            {
+                                let verdict = verify_comment_readback(
+                                    probe_before.as_ref(),
+                                    &after,
+                                    &comment,
+                                );
+                                verified = verdict.verified;
+                                submit_line = format!(
+                                    "clicked={} disabled={} trusted={} editorCleared={} listDelta={} totalItems={} matchedIndex={:?} pageChanged={}",
+                                    report
+                                        .detail
+                                        .get("clicked")
+                                        .and_then(|value| value.as_str())
+                                        .unwrap_or(""),
+                                    report
+                                        .detail
+                                        .get("disabled")
+                                        .and_then(|value| value.as_bool())
+                                        .unwrap_or(false),
+                                    trusted,
+                                    verdict.editor_cleared,
+                                    verdict.list_delta,
+                                    verdict.total_items,
+                                    verdict.matched_index,
+                                    page_changed
+                                );
+                                if verified || attempt == 1 || !engine.comment_run_active(run_id) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                            } else {
+                                break;
+                            }
+                        }
                     }
                 }
+            }
+            if page_changed {
+                verified = false;
+                submit_line = format!(
+                    "clicked={} disabled={} trusted={} pageChanged=true",
+                    report
+                        .detail
+                        .get("clicked")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or(""),
+                    report
+                        .detail
+                        .get("disabled")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    trusted
+                );
             }
             // 诊断：记录按钮/命中元素/验证码/API 兜底结果；API code=0 且列表回读命中则算发送成功。
             let diag = report
@@ -3459,18 +3626,26 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     "评论没发出去：点了发送但没生效，可能被审核或按钮禁用。",
                 );
                 let api_code = diag.get("apiCode").and_then(|value| value.as_i64());
-                let fail_reason = match api_code {
-                    Some(code) => format!("api-{code}"),
-                    None => "not-submitted".to_string(),
+                let fail_reason = if page_changed {
+                    "page-changed".to_string()
+                } else {
+                    match api_code {
+                        Some(code) => format!("api-{code}"),
+                        None => "not-submitted".to_string(),
+                    }
                 };
-                let fail_hint = match api_code {
-                    Some(-101) => "接口返回 -101：未登录",
-                    Some(-111) => "接口返回 -111：csrf 失效（重新登录试试）",
-                    Some(-107) => "接口返回 -107：账号未转正，需先在 B 站答题/转正才能评论",
-                    Some(12002) => "接口返回 12002：评论太频繁",
-                    Some(412) => "接口返回 412：触发风控",
-                    Some(_) => "接口返回错误，评论没发出去",
-                    None => "点了发送但没生效，可能被审核或按钮禁用",
+                let fail_hint = if page_changed {
+                    "回读前视频页面已切走"
+                } else {
+                    match api_code {
+                        Some(-101) => "接口返回 -101：未登录",
+                        Some(-111) => "接口返回 -111：csrf 失效（重新登录试试）",
+                        Some(-107) => "接口返回 -107：账号未转正，需先在 B 站答题/转正才能评论",
+                        Some(12002) => "接口返回 12002：评论太频繁",
+                        Some(412) => "接口返回 412：触发风控",
+                        Some(_) => "接口返回错误，评论没发出去",
+                        None => "点了发送但没生效，可能被审核或按钮禁用",
+                    }
                 };
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
@@ -3563,6 +3738,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             let _ = app.emit("video-session-updated", engine.snapshot());
             let _ = report;
         });
+        done_rx
     }
 
     /// 抖音 Draft.js 编辑器走 CDP 可信点击 + Input.insertText，避免强改 DOM 导致状态失步。
@@ -3776,7 +3952,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 self.store.log(DiagnosticEntry {
                     at: now_seconds(),
                     session_id: {
-                        let state = lock_state(&self.state);
+                        let mut state = lock_state(&self.state);
                         if state.session_id.is_empty() {
                             None
                         } else {
@@ -3796,7 +3972,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     self.store.log(DiagnosticEntry {
                         at: now_seconds(),
                         session_id: {
-                            let state = lock_state(&self.state);
+                            let mut state = lock_state(&self.state);
                             if state.session_id.is_empty() { None } else { Some(state.session_id.clone()) }
                         },
                         channel: Some(ChannelType::Cdp),
@@ -3831,7 +4007,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                             self.store.log(DiagnosticEntry {
                                 at: now_seconds(),
                                 session_id: {
-                                    let state = lock_state(&self.state);
+                                    let mut state = lock_state(&self.state);
                                     if state.session_id.is_empty() { None } else { Some(state.session_id.clone()) }
                                 },
                                 channel: Some(ChannelType::Cdp),
@@ -3946,7 +4122,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 
     pub fn clear_data(&self, scope: ClearScope, include_browser_profile: bool) -> VideoResult<ClearReport> {
         {
-            let state = lock_state(&self.state);
+            let mut state = lock_state(&self.state);
             if matches!(
                 state.phase,
                 Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover | Phase::Digesting
@@ -4353,7 +4529,13 @@ mod tests {
 
 #[cfg(test)]
 mod comment_match_tests {
-    use super::{comment_in_text, sanitize_comment};
+    use super::{
+        comment_in_text, page_matches_target, sanitize_comment, verify_comment_readback,
+        wait_for_comment_signal, FinishSignal, Platform,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn empty_model_output_is_rejected_without_template() {
@@ -4373,5 +4555,132 @@ mod comment_match_tests {
         assert!(comment_in_text("\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{5148}\u{7801}\u{4f4f}", "\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{ff0c}\u{5148}\u{7801}\u{4f4f}\u{3002}"));
         assert!(!comment_in_text("\u{5b8c}\u{5168}\u{4e0d}\u{540c}\u{7684}\u{8bc4}\u{8bba}", "\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{ff0c}\u{5148}\u{7801}\u{4f4f}\u{3002}"));
         assert!(!comment_in_text("", "x"));
+    }
+
+    #[test]
+    fn douyin_readback_verifies_non_first_comment_item_and_rejects_false_positives() {
+        let comment = "我趴在脚边看到现在，其实好多都没看懂，但尾巴一直摇～感觉好厉害呀！";
+        let before = serde_json::json!({
+            "editorText": "",
+            "replyCount": 7,
+            "totalItems": 7,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 1, "text": "尘 厉害的，总结的很到位"},
+                {"index": 2, "text": "古雨 手机验证无法用大陆的啊"},
+                {"index": 3, "text": "路人甲 收藏了"},
+                {"index": 4, "text": "路人乙 学到了"},
+                {"index": 5, "text": "路人丙 打卡"},
+                {"index": 6, "text": "路人丁 赞"}
+            ]
+        });
+
+        // 1) 真机场景：listDelta=0（总 slot 仍为 7），新评论位于第 7 条 (index=6) -> 必须 verified=true。
+        let after_at_index_6 = serde_json::json!({
+            "editorText": "",
+            "replyCount": 7,
+            "totalItems": 7,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 1, "text": "尘 厉害的，总结的很到位"},
+                {"index": 2, "text": "古雨 手机验证无法用大陆的啊"},
+                {"index": 3, "text": "路人甲 收藏了"},
+                {"index": 4, "text": "路人乙 学到了"},
+                {"index": 5, "text": "路人丙 打卡"},
+                {"index": 6, "text": "一只小鸡毛\n...\n我趴在脚边看到现在，其实好多都没看懂，但尾巴一直摇～感觉好厉害呀！\n1分钟前·广东"}
+            ]
+        });
+        let ok = verify_comment_readback(Some(&before), &after_at_index_6, comment);
+        assert!(ok.verified);
+        assert_eq!(ok.matched_index, Some(6));
+        assert_eq!(ok.total_items, 7);
+        assert_eq!(ok.list_delta, 0);
+
+        // 2) 列表总数增加（例如懒加载），但新评论根本不在列表里 -> 严格 verified=false，禁止假阳性。
+        let after_missing = serde_json::json!({
+            "editorText": "",
+            "replyCount": 9,
+            "totalItems": 9,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 6, "text": "无关评论"},
+                {"index": 7, "text": "另一条无关评论"}
+            ]
+        });
+        let missing = verify_comment_readback(Some(&before), &after_missing, comment);
+        assert!(!missing.verified);
+        assert_eq!(missing.matched_index, None);
+
+        // 3) 编辑器里还留着草稿内容 -> 严格 verified=false。
+        let mut still_draft = after_at_index_6.clone();
+        still_draft["editorText"] = serde_json::json!(comment);
+        let draft = verify_comment_readback(Some(&before), &still_draft, comment);
+        assert!(!draft.verified);
+        assert!(draft.still_editing);
+
+        // 4) 发送前就已经存在于评论区（非本次新发） -> 严格 verified=false。
+        let duplicate = verify_comment_readback(Some(&after_at_index_6), &after_at_index_6, comment);
+        assert!(!duplicate.verified);
+        assert!(duplicate.already_present_before);
+    }
+
+    #[test]
+    fn cross_page_target_guard_rejects_different_douyin_video() {
+        assert!(page_matches_target(
+            "https://www.douyin.com/video/7718717543917178139?previous_page=1",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+        assert!(!page_matches_target(
+            "https://www.douyin.com/video/7699055723167361523",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+        assert!(!page_matches_target(
+            "https://www.douyin.com/jingxuan",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+    }
+
+    #[test]
+    fn comment_wait_boundary_blocks_until_done_and_aborts_on_stop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1) 未收到 stop 时，必须等异步评论任务完成才返回 true（阻止抢先切页）。
+            let stop = Arc::new(AtomicBool::new(false));
+            let run_id_ref = Arc::new(AtomicU64::new(1));
+            let completed = Arc::new(AtomicBool::new(false));
+            let completed_task = completed.clone();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _sig = FinishSignal(Some(tx));
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                completed_task.store(true, Ordering::SeqCst);
+            });
+            let ok = wait_for_comment_signal(&stop, &run_id_ref, 1, &mut rx).await;
+            assert!(ok);
+            assert!(completed.load(Ordering::SeqCst));
+
+            // 2) 收到 stop 信号时，必须立即退出返回 false，绝不卡死。
+            let stop2 = Arc::new(AtomicBool::new(false));
+            let stop2_bg = stop2.clone();
+            let (_tx2, mut rx2) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                stop2_bg.store(true, Ordering::SeqCst);
+            });
+            let started = std::time::Instant::now();
+            let stopped_ok = wait_for_comment_signal(&stop2, &run_id_ref, 1, &mut rx2).await;
+            assert!(!stopped_ok);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
     }
 }
