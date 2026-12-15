@@ -11,14 +11,17 @@ import {
   markLegacyDisabledMigrated,
   mergeDisabledPlugins,
   reconcileDisabledPluginIds,
+  resolveAuthoritativeCatalogDisabled,
   saveDisabledPlugins,
   setPluginDisabled,
 } from "../src/pluginCatalog.ts";
+import { selectUiTabPlugins } from "../src/tabPreferences.ts";
 import { resolvePinnedPageForWindow } from "../src/pinnedPageRegistry.ts";
 import {
   applyInstalledCheckToWindow,
   applyPluginRemovedToWindow,
   isPluginBlockedInWindow,
+  resolveVerifiedPluginWindowState,
 } from "../src/plugins/pluginWindowState.ts";
 
 function withMockWindow(initialDisabled, fn, options = {}) {
@@ -42,7 +45,6 @@ function withMockWindow(initialDisabled, fn, options = {}) {
   try {
     return fn(win.localStorage, values);
   } finally {
-    // Clear in-memory snapshot without letting cleanup fail on throwOnWrite mocks.
     const writableValues = new Map();
     win.localStorage = {
       getItem: (key) => (writableValues.has(key) ? writableValues.get(key) : null),
@@ -62,7 +64,6 @@ test("P1-1: legacy disabled [A] + disable [B] keeps both locally and reports mis
     assert.deepEqual(loadDisabledPlugins(storage), ["plugin-a", "plugin-b"]);
     assert.deepEqual(getPluginCatalogSnapshot().disabledIds, ["plugin-a", "plugin-b"]);
 
-    // 未完成迁移前，即使 Rust 只收到了 B 或为空，合并对账也保留 A 且标出需要补同步给 Rust 的 id。
     assert.deepEqual(
       reconcileDisabledPluginIds([], loadDisabledPlugins(storage), false),
       { disabledIds: ["plugin-a", "plugin-b"], missingInRust: ["plugin-a", "plugin-b"] },
@@ -76,7 +77,6 @@ test("P1-1: legacy disabled [A] + disable [B] keeps both locally and reports mis
 
 test("P1-1 Astra 4-step sequence: enable A then uninstall B across independent WebView state keeps A enabled and pinned", () => {
   withMockWindow(["plugin-a", "plugin-b"], (storage) => {
-    // 1. 首次打开固定窗，初始停用 A、B，完成一次性 Rust 迁移标记。
     let rustDisabled = ["plugin-a", "plugin-b"];
     const step1 = reconcileDisabledPluginIds(
       rustDisabled,
@@ -84,23 +84,19 @@ test("P1-1 Astra 4-step sequence: enable A then uninstall B across independent W
       isLegacyDisabledMigrated(storage),
     );
     assert.deepEqual(step1.disabledIds, ["plugin-a", "plugin-b"]);
-    assert.equal(markLegacyDisabledMigrated(storage), true);
+    assert.equal(markLegacyDisabledMigrated(storage).ok, true);
     assert.equal(isLegacyDisabledMigrated(storage), true);
 
-    // 2. 主窗启用 A 并固定 A：模拟主窗模块快照先存在 [A,B]，启用 A 后两端只剩 B。
     setPluginDisabled("plugin-a", false);
     rustDisabled = rustDisabled.filter((id) => id !== "plugin-a");
     assert.deepEqual(loadDisabledPlugins(storage), ["plugin-b"]);
     assert.deepEqual(rustDisabled, ["plugin-b"]);
 
-    // 3. 主窗确认卸载 B：Rust 与本地依次移除 B。
     rustDisabled = rustDisabled.filter((id) => id !== "plugin-b");
     forgetPluginDisabled("plugin-b");
     assert.deepEqual(loadDisabledPlugins(storage), []);
     assert.deepEqual(rustDisabled, []);
 
-    // 4. 固定窗处理 removed(B) 并刷新：即使存在旧存储差异，迁移已完成不再反向复活 A，
-    // 且固定窗不再调用 forgetPluginDisabled 拿旧快照回写 localStorage。
     const step4 = reconcileDisabledPluginIds(
       rustDisabled,
       loadDisabledPlugins(storage),
@@ -108,7 +104,6 @@ test("P1-1 Astra 4-step sequence: enable A then uninstall B across independent W
     );
     assert.deepEqual(step4, { disabledIds: [], missingInRust: [] });
 
-    // 验证即使本地残留未清理的 A（例如另一窗口写盘失败），迁移完成后仍以 Rust 已提交态为准。
     assert.deepEqual(
       reconcileDisabledPluginIds([], ["plugin-a"], true),
       { disabledIds: [], missingInRust: [] },
@@ -122,22 +117,118 @@ test("P1-1 Astra 4-step sequence: enable A then uninstall B across independent W
     assert.equal(outcome.activePageId, "plugin:plugin-a");
     assert.equal(outcome.fallback, null);
 
-    // 额外校验：forgetPluginDisabled 在本地只剩 [] 时不会把旧模块快照里的 plugin-a 写回 localStorage。
     assert.deepEqual(loadDisabledPlugins(storage), []);
     forgetPluginDisabled("plugin-b");
     assert.deepEqual(loadDisabledPlugins(storage), []);
   });
 });
 
-test("P1-1: localStorage write failure returns explicit error instead of silently swallowing", () => {
-  withMockWindow(["plugin-a"], (storage) => {
-    const failed = saveDisabledPlugins(["plugin-a", "plugin-b"], storage);
-    assert.equal(failed.ok, false);
-    assert.match(failed.error, /QuotaExceededError/);
+test("P1-1: storage unavailable or persistent write failure never returns ok and keeps Rust authority across reloads", () => {
+  // 1. storage 不可获取时写操作绝不伪报成功。
+  const unavailableSave = saveDisabledPlugins(["plugin-a"], null);
+  assert.equal(unavailableSave.ok, false);
+  assert.match(unavailableSave.error, /不可用/);
+  const unavailableMark = markLegacyDisabledMigrated(null);
+  assert.equal(unavailableMark.ok, false);
+  assert.match(unavailableMark.error, /不可用/);
 
-    const toggleResult = setPluginDisabled("plugin-b", true);
+  // 2. 已迁移状态下 localStorage 写入及修复持续失败，停用已入主栏且独立窗已打开的 A：
+  //    分别验证独立窗重载/恢复、主窗重载刷新、重启三条路径持续拦截 A 直至显式启用。
+  withMockWindow([], (storage) => {
+    const pluginA = {
+      id: "orca-monitor",
+      name: "Orca 监控",
+      builtin: false,
+      ui: "host",
+      section: "settings",
+    };
+
+    const writeErr = saveDisabledPlugins(["orca-monitor"], storage);
+    assert.equal(writeErr.ok, false);
+    const toggleResult = setPluginDisabled("orca-monitor", true);
     assert.equal(toggleResult.ok, false);
-    assert.deepEqual(getPluginCatalogSnapshot().disabledIds, ["plugin-a", "plugin-b"]);
+    assert.deepEqual(loadDisabledPlugins(storage), []);
+
+    // 路径一：独立窗同进程重载后通过 get_active_plugin 恢复，本地镜像为空但 Rust 权威表含 A。
+    const standaloneReload = resolveVerifiedPluginWindowState({
+      targetId: "orca-monitor",
+      section: "settings",
+      installedPlugins: [pluginA],
+      rustDisabledIds: ["orca-monitor"],
+      rustMigrated: true,
+      localDisabledIds: loadDisabledPlugins(storage),
+      fallbackDisabledIds: [],
+    });
+    assert.equal(standaloneReload.blocked, true);
+    assert.equal(standaloneReload.shouldRequestSettings, false);
+    assert.deepEqual(standaloneReload.disabledIds, ["orca-monitor"]);
+
+    // 路径二 & 三：主窗重载刷新 / 应用重启后，即使内存变量重置且修复 localStorage 继续失败，
+    // 仍以 Rust 权威停用表为准，主栏 tab 与 PluginsPanel 均持续拦截 A。
+    const mainReload = resolveAuthoritativeCatalogDisabled({
+      rustState: { disabledIds: ["orca-monitor"], migrated: true },
+      localDisabled: loadDisabledPlugins(storage),
+      currentSnapshotDisabled: [],
+      localMigrated: true,
+      saveMirror: (ids) => saveDisabledPlugins(ids, storage),
+      markMigrated: () => markLegacyDisabledMigrated(storage),
+    });
+    assert.deepEqual(mainReload.disabledIds, ["orca-monitor"]);
+    assert.match(mainReload.repairError ?? "", /本地镜像修复失败/);
+    assert.deepEqual(selectUiTabPlugins([pluginA], mainReload.disabledIds), []);
+
+    // 显式启用 A 后，Rust 清空，主窗和独立窗恢复可用。
+    const afterEnableMain = resolveAuthoritativeCatalogDisabled({
+      rustState: { disabledIds: [], migrated: true },
+      localDisabled: loadDisabledPlugins(storage),
+      currentSnapshotDisabled: mainReload.disabledIds,
+      localMigrated: true,
+      saveMirror: (ids) => saveDisabledPlugins(ids, storage),
+      markMigrated: () => markLegacyDisabledMigrated(storage),
+    });
+    assert.deepEqual(afterEnableMain.disabledIds, []);
+    assert.equal(selectUiTabPlugins([pluginA], afterEnableMain.disabledIds).length, 1);
+
+    const afterEnableWindow = resolveVerifiedPluginWindowState({
+      targetId: "orca-monitor",
+      section: "settings",
+      installedPlugins: [pluginA],
+      rustDisabledIds: [],
+      rustMigrated: true,
+      localDisabledIds: [],
+      fallbackDisabledIds: ["orca-monitor"],
+    });
+    assert.equal(afterEnableWindow.blocked, false);
+    assert.equal(afterEnableWindow.shouldRequestSettings, true);
+  }, { migrated: true, throwOnWrite: true });
+});
+
+test("P1-1: local migration flag write failure followed by enable A never lets PinnedPanel re-submit stale A", () => {
+  withMockWindow(["plugin-a"], (storage) => {
+    // 模拟本地标记写入失败，本地旧镜像仍保留 ["plugin-a"]，但 Rust 已记录 migrated=true 并已显式启用 A（disabledIds=[]）。
+    const markFailed = markLegacyDisabledMigrated(storage);
+    assert.equal(markFailed.ok, false);
+    assert.equal(isLegacyDisabledMigrated(storage), false);
+    assert.deepEqual(loadDisabledPlugins(storage), ["plugin-a"]);
+
+    // 固定窗后续刷新拿到 Rust { disabledIds: [], migrated: true } 时，不得再将旧 A 提交/写回 Rust。
+    const pinnedReconciled = reconcileDisabledPluginIds(
+      [],
+      loadDisabledPlugins(storage),
+      true,
+    );
+    assert.deepEqual(pinnedReconciled, { disabledIds: [], missingInRust: [] });
+
+    const catalogResolved = resolveAuthoritativeCatalogDisabled({
+      rustState: { disabledIds: [], migrated: true },
+      localDisabled: loadDisabledPlugins(storage),
+      currentSnapshotDisabled: [],
+      localMigrated: isLegacyDisabledMigrated(storage),
+      saveMirror: (ids) => saveDisabledPlugins(ids, storage),
+      markMigrated: () => markLegacyDisabledMigrated(storage),
+    });
+    assert.deepEqual(catalogResolved.disabledIds, []);
+    assert.match(catalogResolved.repairError ?? "", /迁移标记写入失败/);
   }, { throwOnWrite: true });
 });
 
@@ -163,8 +254,8 @@ test("P1-1: PluginsPanel keeps disabled during remove_plugin and PluginWindow in
   const pluginsPanel = readFileSync(new URL("../src/PluginsPanel.tsx", import.meta.url), "utf8");
   const pinnedPanel = readFileSync(new URL("../src/PinnedPanel.tsx", import.meta.url), "utf8");
   const pluginWindow = readFileSync(new URL("../src/plugins/PluginWindow.tsx", import.meta.url), "utf8");
+  const pluginCatalog = readFileSync(new URL("../src/pluginCatalog.ts", import.meta.url), "utf8");
 
-  // 卸载前绝不能调用 forgetPluginDisabled；必须放在 invoke("remove_plugin") 之后。
   const removeStart = pluginsPanel.indexOf("const remove = async");
   const toggleStart = pluginsPanel.indexOf("const toggle = async");
   const removeBody = pluginsPanel.slice(removeStart, toggleStart);
@@ -174,17 +265,20 @@ test("P1-1: PluginsPanel keeps disabled during remove_plugin and PluginWindow in
 
   assert.match(pluginsPanel, /setPluginDisabled\(plugin\.id,\s*wasDisabled\)/);
   assert.match(pluginsPanel, /!localSave\.ok/);
+  assert.match(pluginsPanel, /catalog\.disabledError/);
 
-  // 固定窗不得再调用 forgetPluginDisabled 拿未订阅快照回写共享存储。
   assert.doesNotMatch(pinnedPanel, /forgetPluginDisabled/);
-  assert.match(pinnedPanel, /reconcileDisabledPluginIds\(disabled,\s*legacyDisabledIds\(\),\s*migrated\)/);
-  assert.match(pinnedPanel, /markLegacyDisabledMigrated/);
+  assert.match(pinnedPanel, /get_disabled_plugin_state/);
+  assert.match(pinnedPanel, /reconcileDisabledPluginIds\(rustState\.disabledIds,\s*legacy,\s*migrated\)/);
   assert.match(pinnedPanel, /payload\.state === "removed" \|\| payload\.persisted === false/);
 
-  // 独立插件窗必须监听卸载事件并核实安装态。
+  assert.match(pluginCatalog, /get_disabled_plugin_state/);
+  assert.match(pluginCatalog, /resolveAuthoritativeCatalogDisabled/);
+
+  assert.match(pluginWindow, /verifyAndOpenPlugin/);
+  assert.match(pluginWindow, /get_disabled_plugin_state/);
   assert.match(pluginWindow, /maltese-plugin-state-changed/);
   assert.match(pluginWindow, /PLUGINS_CHANGED_EVENT/);
-  assert.match(pluginWindow, /get_disabled_plugins/);
   assert.match(pluginWindow, /applyPluginRemovedToWindow/);
   assert.match(pluginWindow, /applyInstalledCheckToWindow/);
 

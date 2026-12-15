@@ -7,7 +7,14 @@ import { PinnedTodo } from "./PinnedTodo";
 import { PinnedMusic } from "./PinnedMusic";
 import { PinnedAssistantPanel } from "./PinnedAssistantPanel";
 import { PinnedPluginHost } from "./PinnedPluginHost";
-import { isLegacyDisabledMigrated, markLegacyDisabledMigrated, reconcileDisabledPluginIds } from "./pluginCatalog";
+import {
+  isLegacyDisabledMigrated,
+  markLegacyDisabledMigrated,
+  mergeDisabledPlugins,
+  reconcileDisabledPluginIds,
+  saveDisabledPlugins,
+  type DisabledPluginState,
+} from "./pluginCatalog";
 import {
   BUILTIN_PINNED_PAGES,
   buildPinnedPageTabs,
@@ -183,11 +190,19 @@ function PinnedPanelInner() {
 
   const refresh = () => {
     setLoading(true);
+    const fetchRustDisabledState = (): Promise<DisabledPluginState | null> =>
+      invoke<DisabledPluginState>("get_disabled_plugin_state")
+        .then((state) => (state && Array.isArray(state.disabledIds) ? state : null))
+        .catch(() =>
+          invoke<string[]>("get_disabled_plugins")
+            .then((ids) => (Array.isArray(ids) ? { disabledIds: ids, migrated: isLegacyDisabledMigrated() } : null))
+            .catch(() => null),
+        );
     void Promise.all([
       invoke<RustSnapshot>("get_pinned_page_snapshot").catch(() => null),
       invoke<PluginList>("list_plugins").catch(() => ({ plugins: [] })),
-      invoke<string[]>("get_disabled_plugins").catch(() => null),
-    ]).then(([snapshot, list, disabled]) => {
+      fetchRustDisabledState(),
+    ]).then(async ([snapshot, list, initialRustState]) => {
       if (snapshot) {
         const incoming: PinnedPageVersion = { generation: snapshot.generation, updatedAt: snapshot.updatedAt };
         if (!writePending.current && acceptPinnedPageUpdate(snapshot.pageId ?? "", incoming, appliedVersion.current, fallbackGuard.current, true)) {
@@ -201,16 +216,43 @@ function PinnedPanelInner() {
       }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
-      const migrated = isLegacyDisabledMigrated();
-      const { disabledIds: mergedDisabled, missingInRust } = reconcileDisabledPluginIds(disabled, legacyDisabledIds(), migrated);
+      const legacy = legacyDisabledIds();
+      if (!initialRustState) {
+        // 读不到 Rust 权威态时保留已知拦截，绝不放行。
+        setDisabledIds((current) => mergeDisabledPlugins(current, legacy));
+        return;
+      }
+      let rustState = initialRustState;
+      if (!rustState.migrated) {
+        try {
+          const syncedIds = await invoke<string[]>("sync_disabled_plugins", { ids: legacy });
+          rustState = {
+            disabledIds: Array.isArray(syncedIds) ? syncedIds : mergeDisabledPlugins(rustState.disabledIds, legacy),
+            migrated: true,
+          };
+        } catch {
+          // 同步失败时保守合并，不丢弃既有拦截。
+        }
+      }
+      const migrated = Boolean(rustState.migrated);
+      const { disabledIds: mergedDisabled } = reconcileDisabledPluginIds(rustState.disabledIds, legacy, migrated);
       setDisabledIds(mergedDisabled);
-      if (Array.isArray(disabled) && !migrated) {
-        if (missingInRust.length > 0) {
-          void invoke("sync_disabled_plugins", { ids: missingInRust })
-            .then(() => { markLegacyDisabledMigrated(); })
-            .catch(() => undefined);
-        } else {
-          markLegacyDisabledMigrated();
+      if (migrated) {
+        if (!isLegacyDisabledMigrated()) {
+          const markResult = markLegacyDisabledMigrated();
+          if (!markResult.ok) {
+            setNotice((current) => current || `本地迁移标记写入失败（${markResult.error}）`);
+          }
+        }
+        const localUnique = mergeDisabledPlugins(legacy, []);
+        const needsRepair =
+          mergedDisabled.length !== localUnique.length ||
+          mergedDisabled.some((id) => !localUnique.includes(id));
+        if (needsRepair) {
+          const repairResult = saveDisabledPlugins(mergedDisabled);
+          if (!repairResult.ok) {
+            setNotice((current) => current || `本地停用镜像修复失败（${repairResult.error}）`);
+          }
         }
       }
     }).finally(() => setLoading(false));

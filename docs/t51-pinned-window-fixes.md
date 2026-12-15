@@ -14,7 +14,7 @@
 快捷页在窄窗口中使用单列和内部纵向滚动，搜索焦点环使用不透明高对比色。
 
 P1 架构复审修复补充：
-- 停用名单同步（P1-1）：新增 `sync_disabled_plugins` 命令与一次性迁移标记（`maltese-disabled-plugins-rust-migrated-v1`），仅在首次迁移完成前合并旧版 `maltese-disabled-plugins` 到 Rust `disabledPluginIds`，迁移后以 Rust 已提交态为准；固定窗不再用未订阅缓存调用 `forgetPluginDisabled` 回写存储；`saveDisabledPlugins` 写盘失败时显式上报并由 Rust 状态修复内存镜像。
-- 卸载期间停用隔离与独立插件窗失效（P1-1）：`PluginsPanel` 仅在 `remove_plugin` 确认卸载后才清理重装默认停用标记；`PluginWindow` 监听 `maltese-plugin-state-changed`（`removed`）与 `maltese-plugins-changed` 并核实 `list_plugins`，插件卸载后立即清空缓存对象并拒绝挂载。
+- 停用名单同步（P1-1）：在 Rust `pinned-window.json` 持久化 `disabledMigrated` 迁移完成标记并新增 `get_disabled_plugin_state` 命令；主窗 `pluginCatalog` 每次初始化刷新均查询 Rust 权威名单并按需修复本地镜像，迁移完成后 Rust 端拒绝旧镜像重复回插；`localStorage` 不可用或写入/标记写入失败时返回显式错误并提示用户，不再误报成功或覆盖权威态。
+- 卸载期间停用隔离与独立插件窗恢复（P1-1）：`PluginsPanel` 仅在 `remove_plugin` 确认卸载后才清理重装默认停用标记；`PluginWindow` 统一在打开事件和 `get_active_plugin` 重载恢复路径先核实 `list_plugins` 与 Rust 权威停用表后再挂载或派发设置意图，插件卸载后立即清空缓存对象并拒绝挂载。
 - 写盘失败时的卸载通知兜底（新 P1）：`plugins::remove_plugin` 删除目录后若 `pinned_window::plugin_lifecycle_changed` 写盘失败，不递增持久化 `generation`，但仍清理内存停用表/活动页并广播带 `persisted: false` 与 `persistError` 的失效/状态事件，同时向主窗返回部分失败提示。
 - 宿主注册表与标签栏隔离（P1-2）：`HOST_PINNED_PLUGIN_LABELS`、`HOST_PLUGIN_ICONS` 与 `HOST_PLUGIN_RENDERERS` 改用无原型对象（`Object.create(null)`）配合 `Object.prototype.hasOwnProperty.call` 和值类型校验，未注册的 `ui: "host"` 与原型链键名规范降级为 `unsupported`；固定窗标签栏与根视图增加文本归一化与 React ErrorBoundary 兜底，确保单个坏清单无法拖垮内置固定页。

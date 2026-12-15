@@ -8335,6 +8335,7 @@ pub fn run() {
             pinned_window::get_pinned_page_snapshot,
             pinned_window::unpin_page_from_desktop,
             pinned_window::get_disabled_plugins,
+            pinned_window::get_disabled_plugin_state,
             pinned_window::sync_disabled_plugins,
             pinned_window::set_plugin_enabled,
             set_island_overlay,

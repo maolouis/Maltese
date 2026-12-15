@@ -222,8 +222,12 @@ export function PluginsPanel() {
       // 不会残留可见页签，也不会继承上一次的“已停用”或旧设置。
       forgetPluginTabPreference(plugin.id);
       clearPluginUiSettings(plugin.id);
-      forgetPluginDisabled(plugin.id);
-      setNotice(`${plugin.name} 已卸载`);
+      const forgetResult = forgetPluginDisabled(plugin.id);
+      setNotice(
+        forgetResult.ok
+          ? `${plugin.name} 已卸载`
+          : `${plugin.name} 已卸载，但本地停用清理失败（${forgetResult.error}）`,
+      );
       notifyPluginsChanged();
       await refresh();
     } catch (error) {
@@ -231,9 +235,15 @@ export function PluginsPanel() {
       if (message.includes("插件目录已删除")) {
         forgetPluginTabPreference(plugin.id);
         clearPluginUiSettings(plugin.id);
-        forgetPluginDisabled(plugin.id);
+        const forgetResult = forgetPluginDisabled(plugin.id);
         notifyPluginsChanged();
         await refresh();
+        setNotice(
+          forgetResult.ok
+            ? message
+            : `${message}；本地停用清理失败（${forgetResult.error}）`,
+        );
+        return;
       }
       setNotice(message);
     }
@@ -254,15 +264,29 @@ export function PluginsPanel() {
         enabled: wasDisabled,
         ...(shouldSyncLegacy ? { disabledIds: nextDisabledIds } : {}),
       });
-      if (shouldSyncLegacy) markLegacyDisabledMigrated();
+      const warnings: string[] = [];
       if (!localSave.ok) {
-        setNotice(`状态已同步到桌面端，但本地存储写入失败（${localSave.error}）`);
+        warnings.push(`本地存储写入失败（${localSave.error}）`);
+      }
+      if (shouldSyncLegacy) {
+        const markResult = markLegacyDisabledMigrated();
+        if (!markResult.ok) {
+          warnings.push(`迁移标记写入失败（${markResult.error}）`);
+        }
+      }
+      if (warnings.length > 0) {
+        setNotice(`状态已同步到桌面端，但${warnings.join("；")}`);
       }
       notifyPluginsChanged();
+      await refresh();
     } catch (error) {
       // 同步失败时回滚本地停用标记，保证主窗与固定窗状态一致。
-      setPluginDisabled(plugin.id, wasDisabled);
-      setNotice(`同步插件状态失败：${String(error)}`);
+      const rollback = setPluginDisabled(plugin.id, wasDisabled);
+      setNotice(
+        rollback.ok
+          ? `同步插件状态失败：${String(error)}`
+          : `同步插件状态失败：${String(error)}；本地回滚也失败（${rollback.error}）`,
+      );
     }
   };
 
@@ -410,6 +434,11 @@ export function PluginsPanel() {
       </div>
 
       {notice && <p className="plugins-panel__notice" role="status">{notice}</p>}
+      {catalog.disabledError && (
+        <p className="plugins-panel__notice plugins-panel__notice--warn" role="status">
+          {catalog.disabledError}
+        </p>
+      )}
       {catalog.errors.map((error) => (
         <p className="plugins-panel__notice plugins-panel__notice--warn" key={error}>{error}</p>
       ))}

@@ -19,10 +19,13 @@ disabling the active plugin writes `builtin:assistant` and emits
 `maltese-pinned-page-invalidated` with the original page, plugin, state, and
 fallback. `billiards` remains explicitly unsupported inside the pinned window.
 Legacy `maltese-disabled-plugins` entries are migrated once into `disabledPluginIds`
-via `sync_disabled_plugins` and `set_plugin_enabled` (tracked by
-`maltese-disabled-plugins-rust-migrated-v1`), and plugin removal (`Removed`)
-clears the plugin id from `disabledPluginIds` so reinstalled plugins start
-enabled consistently. If `pinned-window.json` fails to persist during
-`Removed`, Rust keeps the persisted `generation` unbumped while still clearing
-the active in-memory page/disabled entry and emitting `persisted: false`
-invalidation/state events so windows immediately unmount the deleted plugin.
+via `sync_disabled_plugins` and `set_plugin_enabled` (persisted in Rust as
+`disabledMigrated: true` and queried via `get_disabled_plugin_state`). Once
+`disabledMigrated` is true in `pinned-window.json`, Rust ignores stale legacy
+re-sync attempts and both main/standalone windows reconcile against Rust's
+authoritative list on reload/recovery. Plugin removal (`Removed`) clears the
+plugin id from `disabledPluginIds` so reinstalled plugins start enabled
+consistently. If `pinned-window.json` fails to persist during `Removed`, Rust
+keeps the persisted `generation` unbumped while still clearing the active
+in-memory page/disabled entry and emitting `persisted: false` invalidation/state
+events so windows immediately unmount the deleted plugin.

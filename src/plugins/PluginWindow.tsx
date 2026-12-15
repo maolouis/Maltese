@@ -16,11 +16,13 @@ import {
   loadDisabledPlugins,
   mergeDisabledPlugins,
   PLUGINS_CHANGED_EVENT,
+  type DisabledPluginState,
 } from "../pluginCatalog";
 import {
   applyInstalledCheckToWindow,
   applyPluginRemovedToWindow,
   isPluginBlockedInWindow,
+  resolveVerifiedPluginWindowState,
   type PluginWindowPayload,
 } from "./pluginWindowState";
 import "./PluginWindow.css";
@@ -45,9 +47,30 @@ type PluginStateEvent = {
 
 const SETTINGS_HASH = "#maltese-settings=1";
 
-/** 停用状态以 `maltese-disabled-plugins` 为准；内置插件没有停用开关，永远放行。 */
-function pluginDisabled(id: string, builtin: boolean): boolean {
-  return !builtin && loadDisabledPlugins().includes(id);
+async function fetchRustDisabledState(): Promise<DisabledPluginState | null> {
+  try {
+    const state = await invoke<DisabledPluginState>("get_disabled_plugin_state");
+    if (state && Array.isArray(state.disabledIds)) {
+      return {
+        disabledIds: mergeDisabledPlugins(state.disabledIds, []),
+        migrated: Boolean(state.migrated),
+      };
+    }
+  } catch {
+    // 兼容只注册了 get_disabled_plugins 的环境。
+  }
+  try {
+    const ids = await invoke<string[]>("get_disabled_plugins");
+    if (Array.isArray(ids)) {
+      return {
+        disabledIds: mergeDisabledPlugins(ids, []),
+        migrated: isLegacyDisabledMigrated(),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function PluginWindow() {
@@ -61,6 +84,10 @@ export function PluginWindow() {
   const openedByEventRef = useRef<string | null>(null);
   const pluginRef = useRef<PluginWindowPayload | null>(null);
   pluginRef.current = plugin;
+  const disabledIdsRef = useRef<string[]>(disabledIds);
+  disabledIdsRef.current = disabledIds;
+  const openSeqRef = useRef(0);
+  const disposedRef = useRef(false);
 
   const isHostPlugin = (info: { builtin: boolean; ui: string | null }) =>
     info.builtin || info.ui === "host";
@@ -79,20 +106,22 @@ export function PluginWindow() {
       setDisabledIds(localDisabled);
       return;
     }
-    const rustDisabled = await invoke<string[]>("get_disabled_plugins").catch(() => null);
-    if (Array.isArray(rustDisabled)) {
+    const rustState = await fetchRustDisabledState();
+    if (disposedRef.current) return;
+    if (rustState) {
       setDisabledIds(
-        isLegacyDisabledMigrated()
-          ? rustDisabled
-          : mergeDisabledPlugins(rustDisabled, localDisabled),
+        rustState.migrated
+          ? rustState.disabledIds
+          : mergeDisabledPlugins(rustState.disabledIds, localDisabled),
       );
     } else {
-      setDisabledIds(localDisabled);
+      setDisabledIds((current) => mergeDisabledPlugins(current, localDisabled));
     }
     const current = pluginRef.current;
     if (!current) return;
     try {
       const list = await invoke<{ plugins: PluginInfo[] }>("list_plugins");
+      if (disposedRef.current) return;
       const check = applyInstalledCheckToWindow(
         pluginRef.current,
         Array.isArray(list?.plugins) ? list.plugins.map((item) => item.id) : [],
@@ -105,35 +134,58 @@ export function PluginWindow() {
     }
   }, [invalidateRemovedPlugin]);
 
-  const resolvePlugin = useCallback(async (id: string, sectionValue: string | null) => {
-    try {
-      const list = await invoke<{ plugins: PluginInfo[] }>("list_plugins");
-      const found = list.plugins.find((item) => item.id === id);
-      if (!found) {
-        invalidateRemovedPlugin();
-        return;
+  // 统一打开与恢复路径：必须同时核实 list_plugins 安装态与 Rust 权威停用表，再挂载渲染或发送设置意图。
+  const verifyAndOpenPlugin = useCallback(
+    async (id: string, sectionValue: string | null) => {
+      const seq = ++openSeqRef.current;
+      try {
+        const [list, rustState] = await Promise.all([
+          invoke<{ plugins: PluginInfo[] }>("list_plugins"),
+          fetchRustDisabledState(),
+        ]);
+        if (disposedRef.current || seq !== openSeqRef.current) return;
+        const verified = resolveVerifiedPluginWindowState({
+          targetId: id,
+          section: sectionValue,
+          installedPlugins: Array.isArray(list?.plugins) ? list.plugins : [],
+          rustDisabledIds: rustState ? rustState.disabledIds : null,
+          rustMigrated: rustState ? rustState.migrated : isLegacyDisabledMigrated(),
+          localDisabledIds: loadDisabledPlugins(),
+          fallbackDisabledIds: disabledIdsRef.current,
+        });
+        setDisabledIds(verified.disabledIds);
+        if (verified.removed || !verified.plugin) {
+          invalidateRemovedPlugin();
+          return;
+        }
+        setRemovedMessage("");
+        setPlugin(verified.plugin);
+        setSection(sectionValue);
+        if (verified.shouldRequestSettings && sectionValue) {
+          requestPluginSettings(verified.plugin.id, sectionValue);
+        }
+      } catch {
+        // 无法读取插件目录时不放行未校验插件，同步保留已知拦截名单。
+        if (disposedRef.current || seq !== openSeqRef.current) return;
+        const rustState = await fetchRustDisabledState();
+        if (disposedRef.current || seq !== openSeqRef.current) return;
+        if (rustState) {
+          setDisabledIds(
+            rustState.migrated
+              ? rustState.disabledIds
+              : mergeDisabledPlugins(rustState.disabledIds, loadDisabledPlugins()),
+          );
+        }
       }
-      setRemovedMessage("");
-      setPlugin({
-        id: found.id,
-        name: found.name,
-        builtin: found.builtin,
-        ui: found.ui ?? null,
-      });
-      setSection(sectionValue);
-      if (sectionValue && isHostPlugin(found) && !pluginDisabled(found.id, found.builtin)) {
-        requestPluginSettings(found.id, sectionValue);
-      }
-    } catch {
-      // 列表读不到就保持当前内容，不让窗口变空。
-    }
-  }, [invalidateRemovedPlugin]);
+    },
+    [invalidateRemovedPlugin],
+  );
 
   // 停用状态是跨窗口共享的 localStorage；主窗口切换开关时同步刷新本窗口并核实安装态。
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key === DISABLED_PLUGINS_KEY || event.key === null) {
-        setDisabledIds(loadDisabledPlugins());
+        setDisabledIds((current) => mergeDisabledPlugins(current, loadDisabledPlugins()));
         void syncDisabledAndVerifyInstalled();
       }
     };
@@ -143,31 +195,24 @@ export function PluginWindow() {
 
   useEffect(() => {
     if (!isTauri()) return;
-    let disposed = false;
+    disposedRef.current = false;
     const unlistenOpen = listen<PluginWindowPayload>("maltese-plugin-open", (event) => {
-      if (disposed) return;
+      if (disposedRef.current) return;
       const payload = event.payload;
       openedByEventRef.current = payload.id;
       setNotice("");
       setRemovedMessage("");
-      setPlugin(payload);
-      const nextSection = payload.section ?? null;
-      setSection(nextSection);
-      setDisabledIds(loadDisabledPlugins());
-      void syncDisabledAndVerifyInstalled();
-      if (
-        nextSection
-        && isHostPlugin(payload)
-        && !pluginDisabled(payload.id, payload.builtin)
-      ) {
-        requestPluginSettings(payload.id, nextSection);
-      }
+      // 先清空旧插件对象避免在异步核实期间闪挂未授权界面，等核实安装与 Rust 停用表后再挂载。
+      setPlugin(null);
+      setSection(null);
+      void verifyAndOpenPlugin(payload.id, payload.section ?? null);
     });
     const unlistenState = listen<PluginStateEvent>("maltese-plugin-state-changed", (event) => {
-      if (disposed) return;
+      if (disposedRef.current) return;
       const payload = event.payload ?? {};
       const targetId = payload.id ?? payload.pluginId;
       if (payload.state === "removed" && targetId) {
+        openSeqRef.current += 1;
         const next = applyPluginRemovedToWindow(pluginRef.current, targetId);
         if (next.invalidated) {
           invalidateRemovedPlugin();
@@ -176,25 +221,25 @@ export function PluginWindow() {
       void syncDisabledAndVerifyInstalled();
     });
     const unlistenList = listen(PLUGINS_CHANGED_EVENT, () => {
-      if (disposed) return;
+      if (disposedRef.current) return;
       void syncDisabledAndVerifyInstalled();
     });
-    // 窗口可能比 emit 晚一步创建，主动问一次当前该显示哪个插件与分区。
+    // 窗口可能比 emit 晚一步创建（或进程内 WebView 重载），主动问一次当前该显示哪个插件与分区。
     void invoke<ActivePlugin | null>("get_active_plugin")
       .then((active) => {
-        if (!active?.id || disposed) return;
+        if (!active?.id || disposedRef.current) return;
         // 首帧事件已经展示过插件时忽略迟到快照，避免重复弹出设置区。
         if (openedByEventRef.current !== null) return;
-        void resolvePlugin(active.id, active.section ?? null);
+        void verifyAndOpenPlugin(active.id, active.section ?? null);
       })
       .catch(() => undefined);
     return () => {
-      disposed = true;
+      disposedRef.current = true;
       void unlistenOpen.then((stop) => stop());
       void unlistenState.then((stop) => stop());
       void unlistenList.then((stop) => stop());
     };
-  }, [invalidateRemovedPlugin, resolvePlugin, syncDisabledAndVerifyInstalled]);
+  }, [invalidateRemovedPlugin, syncDisabledAndVerifyInstalled, verifyAndOpenPlugin]);
 
   const hide = () => {
     if (!isTauri()) return;
