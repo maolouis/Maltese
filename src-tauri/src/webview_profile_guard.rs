@@ -17,12 +17,19 @@ use std::{
     fs::{self, OpenOptions},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
 
 const BACKOFF_MS: [u64; 3] = [150, 350, 700];
 const FALLBACK_SLOTS: usize = 4;
+static USING_FALLBACK_PROFILE: AtomicBool = AtomicBool::new(false);
+
+/// 当前进程是否因主 WebView2 配置目录被占用/不可写而切换到了备用目录。
+pub fn is_fallback_webview_profile() -> bool {
+    USING_FALLBACK_PROFILE.load(Ordering::Acquire)
+}
 
 /// 解析默认（未覆盖时）主窗口使用的 WebView2 用户数据根目录。
 pub fn default_webview2_user_data_dir(identifier: &str) -> PathBuf {
@@ -111,6 +118,7 @@ pub fn ensure_main_webview2_profile(identifier: &str, data_root: &Path) -> PathB
                         primary.display()
                     );
                 }
+                USING_FALLBACK_PROFILE.store(false, Ordering::Release);
                 return primary;
             }
             Err(error) => {
@@ -128,6 +136,7 @@ pub fn ensure_main_webview2_profile(identifier: &str, data_root: &Path) -> PathB
         }
         if probe_webview2_dir_available(&candidate).is_ok() {
             std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &candidate);
+            USING_FALLBACK_PROFILE.store(true, Ordering::Release);
             crate::paths::startup_log(&format!(
                 "MAIN_WEBVIEW2_PROFILE status=fallback slot={} primary={} fallback={} reason={last_error}",
                 index + 1,
@@ -138,6 +147,7 @@ pub fn ensure_main_webview2_profile(identifier: &str, data_root: &Path) -> PathB
         }
     }
 
+    USING_FALLBACK_PROFILE.store(false, Ordering::Release);
     crate::paths::startup_log(&format!(
         "MAIN_WEBVIEW2_PROFILE status=exhausted dir={} reason={last_error}",
         primary.display()

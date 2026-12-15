@@ -12,11 +12,11 @@ import { renderHostPlugin } from "./pluginHostRegistry";
 import { requestPluginSettings } from "./pluginSettingsRequest";
 import {
   DISABLED_PLUGINS_KEY,
+  fetchRustDisabledState,
   isLegacyDisabledMigrated,
   loadDisabledPlugins,
   mergeDisabledPlugins,
   PLUGINS_CHANGED_EVENT,
-  type DisabledPluginState,
 } from "../pluginCatalog";
 import {
   applyInstalledCheckToWindow,
@@ -46,32 +46,6 @@ type PluginStateEvent = {
 };
 
 const SETTINGS_HASH = "#maltese-settings=1";
-
-async function fetchRustDisabledState(): Promise<DisabledPluginState | null> {
-  try {
-    const state = await invoke<DisabledPluginState>("get_disabled_plugin_state");
-    if (state && Array.isArray(state.disabledIds)) {
-      return {
-        disabledIds: mergeDisabledPlugins(state.disabledIds, []),
-        migrated: Boolean(state.migrated),
-      };
-    }
-  } catch {
-    // 兼容只注册了 get_disabled_plugins 的环境。
-  }
-  try {
-    const ids = await invoke<string[]>("get_disabled_plugins");
-    if (Array.isArray(ids)) {
-      return {
-        disabledIds: mergeDisabledPlugins(ids, []),
-        migrated: isLegacyDisabledMigrated(),
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 export function PluginWindow() {
   const [plugin, setPlugin] = useState<PluginWindowPayload | null>(null);

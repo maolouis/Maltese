@@ -8,12 +8,13 @@ import { PinnedMusic } from "./PinnedMusic";
 import { PinnedAssistantPanel } from "./PinnedAssistantPanel";
 import { PinnedPluginHost } from "./PinnedPluginHost";
 import {
+  fetchRustDisabledState,
   isLegacyDisabledMigrated,
   markLegacyDisabledMigrated,
   mergeDisabledPlugins,
+  readLegacyDisabledPlugins,
   reconcileDisabledPluginIds,
   saveDisabledPlugins,
-  type DisabledPluginState,
 } from "./pluginCatalog";
 import {
   BUILTIN_PINNED_PAGES,
@@ -44,11 +45,10 @@ function legacyPage(): string {
   } catch { return "builtin:chat"; }
 }
 
-function legacyDisabledIds(): string[] {
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem("maltese-disabled-plugins") ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-  } catch { return []; }
+function legacyDisabledRead() {
+  return readLegacyDisabledPlugins(
+    typeof window !== "undefined" ? window.localStorage : null,
+  );
 }
 
 function safeText(value: unknown, fallback = ""): string {
@@ -190,14 +190,6 @@ function PinnedPanelInner() {
 
   const refresh = () => {
     setLoading(true);
-    const fetchRustDisabledState = (): Promise<DisabledPluginState | null> =>
-      invoke<DisabledPluginState>("get_disabled_plugin_state")
-        .then((state) => (state && Array.isArray(state.disabledIds) ? state : null))
-        .catch(() =>
-          invoke<string[]>("get_disabled_plugins")
-            .then((ids) => (Array.isArray(ids) ? { disabledIds: ids, migrated: isLegacyDisabledMigrated() } : null))
-            .catch(() => null),
-        );
     void Promise.all([
       invoke<RustSnapshot>("get_pinned_page_snapshot").catch(() => null),
       invoke<PluginList>("list_plugins").catch(() => ({ plugins: [] })),
@@ -216,36 +208,50 @@ function PinnedPanelInner() {
       }
       else if (!snapshot) setPage(legacyPage());
       setPlugins(Array.isArray(list?.plugins) ? list.plugins : []);
-      const legacy = legacyDisabledIds();
+      const legacyRead = legacyDisabledRead();
       if (!initialRustState) {
         // 读不到 Rust 权威态时保留已知拦截，绝不放行。
-        setDisabledIds((current) => mergeDisabledPlugins(current, legacy));
+        setDisabledIds((current) => mergeDisabledPlugins(current, legacyRead.ids));
         return;
       }
       let rustState = initialRustState;
-      if (!rustState.migrated) {
+      const fallbackProfile = Boolean(rustState.fallbackProfile);
+      if (!rustState.migrated && !fallbackProfile && legacyRead.ok) {
         try {
-          const syncedIds = await invoke<string[]>("sync_disabled_plugins", { ids: legacy });
+          const syncedIds = await invoke<string[]>("sync_disabled_plugins", {
+            ids: legacyRead.ids,
+            finalizeMigration: true,
+          });
           rustState = {
-            disabledIds: Array.isArray(syncedIds) ? syncedIds : mergeDisabledPlugins(rustState.disabledIds, legacy),
+            disabledIds: Array.isArray(syncedIds) ? syncedIds : mergeDisabledPlugins(rustState.disabledIds, legacyRead.ids),
             migrated: true,
+            fallbackProfile: false,
           };
         } catch {
           // 同步失败时保守合并，不丢弃既有拦截。
         }
       }
       const migrated = Boolean(rustState.migrated);
-      const { disabledIds: mergedDisabled } = reconcileDisabledPluginIds(rustState.disabledIds, legacy, migrated);
+      const { disabledIds: mergedDisabled } = reconcileDisabledPluginIds(rustState.disabledIds, legacyRead.ids, migrated);
       setDisabledIds(mergedDisabled);
-      if (migrated) {
+      if (!migrated) {
+        if (fallbackProfile) {
+          setNotice((current) => current || "当前使用临时备用配置启动，暂不标记旧版停用名单迁移完成");
+        } else if (!legacyRead.ok) {
+          setNotice((current) => current || `本地停用名单读取失败（${legacyRead.error}），暂保持待迁移状态`);
+        }
+        return;
+      }
+      if (!fallbackProfile) {
         if (!isLegacyDisabledMigrated()) {
           const markResult = markLegacyDisabledMigrated();
           if (!markResult.ok) {
             setNotice((current) => current || `本地迁移标记写入失败（${markResult.error}）`);
           }
         }
-        const localUnique = mergeDisabledPlugins(legacy, []);
+        const localUnique = mergeDisabledPlugins(legacyRead.ids, []);
         const needsRepair =
+          !legacyRead.ok ||
           mergedDisabled.length !== localUnique.length ||
           mergedDisabled.some((id) => !localUnique.includes(id));
         if (needsRepair) {

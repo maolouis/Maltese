@@ -55,6 +55,7 @@ impl Default for PinnedWindowState {
 pub struct DisabledPluginState {
     pub disabled_ids: Vec<String>,
     pub migrated: bool,
+    pub fallback_profile: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -370,6 +371,7 @@ fn apply_plugin_enabled_state(
     id: &str,
     enabled: bool,
     extra_disabled: Option<&[String]>,
+    finalize_migration: bool,
 ) -> Result<(PinnedWindowState, Option<String>), String> {
     if !valid_plugin_id(id) {
         return Err("插件 id 无效".to_string());
@@ -389,7 +391,9 @@ fn apply_plugin_enabled_state(
     }
     let mut next = state.clone();
     next.disabled_plugin_ids = disabled;
-    next.disabled_migrated = true;
+    // 只有旧来源确认可读且处于主配置时才把 disabled_migrated 置为 true；
+    // 备用配置或旧来源读取异常下的一次停用/启用绝不能永久跳过原主配置迁移。
+    next.disabled_migrated = state.disabled_migrated || finalize_migration;
     next.generation = state.generation.saturating_add(1);
     next.updated_at = now_iso();
     let invalidated = if next.pinned {
@@ -410,10 +414,22 @@ fn apply_plugin_enabled_state(
 fn apply_sync_disabled_plugins_state(
     state: &PinnedWindowState,
     ids: &[String],
+    finalize_migration: bool,
 ) -> Option<(PinnedWindowState, Option<String>)> {
     if state.disabled_migrated {
         // 迁移一旦在 Rust 权威状态落盘完成，后续任何窗口重传历史镜像都不得覆盖或插回。
         return None;
+    }
+    if !finalize_migration {
+        // 备用配置或本地旧键不可读时禁止以空表完成迁移；也不改写 disabled_migrated。
+        let incoming = normalize_disabled_ids(ids.iter().map(String::as_str));
+        let mut current_sorted = state.disabled_plugin_ids.clone();
+        current_sorted.sort();
+        current_sorted.dedup();
+        let has_new = incoming.iter().any(|id| !current_sorted.contains(id));
+        if !has_new {
+            return None;
+        }
     }
     let mut merged: Vec<&str> = state.disabled_plugin_ids.iter().map(String::as_str).collect();
     merged.extend(ids.iter().map(String::as_str));
@@ -429,7 +445,7 @@ fn apply_sync_disabled_plugins_state(
     };
     let mut next = state.clone();
     next.disabled_plugin_ids = disabled;
-    next.disabled_migrated = true;
+    next.disabled_migrated = finalize_migration;
     next.generation = state.generation.saturating_add(1);
     next.updated_at = now_iso();
     if invalidated.is_some() {
@@ -474,22 +490,32 @@ pub fn get_disabled_plugins() -> Vec<String> {
 
 #[tauri::command]
 pub fn get_disabled_plugin_state() -> DisabledPluginState {
+    let fallback_profile = crate::webview_profile_guard::is_fallback_webview_profile();
     state_lock()
         .lock()
         .map(|state| DisabledPluginState {
             disabled_ids: state.disabled_plugin_ids.clone(),
             migrated: state.disabled_migrated,
+            fallback_profile,
         })
         .unwrap_or(DisabledPluginState {
             disabled_ids: Vec::new(),
             migrated: false,
+            fallback_profile,
         })
 }
 
 #[tauri::command]
-pub fn sync_disabled_plugins(app: AppHandle, ids: Vec<String>) -> Result<Vec<String>, String> {
+pub fn sync_disabled_plugins(
+    app: AppHandle,
+    ids: Vec<String>,
+    finalize_migration: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let can_finalize =
+        !crate::webview_profile_guard::is_fallback_webview_profile()
+            && finalize_migration.unwrap_or(false);
     let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
-    let Some((next, invalidated)) = apply_sync_disabled_plugins_state(&state, &ids) else {
+    let Some((next, invalidated)) = apply_sync_disabled_plugins_state(&state, &ids, can_finalize) else {
         return Ok(state.disabled_plugin_ids.clone());
     };
     atomic_write(&state_path(), &next)?;
@@ -524,10 +550,19 @@ pub fn set_plugin_enabled(
     id: String,
     enabled: bool,
     disabled_ids: Option<Vec<String>>,
+    finalize_migration: Option<bool>,
 ) -> Result<(), String> {
+    let can_finalize =
+        !crate::webview_profile_guard::is_fallback_webview_profile()
+            && finalize_migration.unwrap_or(false);
     let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
-    let (next, invalidated) =
-        apply_plugin_enabled_state(&state, &id, enabled, disabled_ids.as_deref())?;
+    let (next, invalidated) = apply_plugin_enabled_state(
+        &state,
+        &id,
+        enabled,
+        disabled_ids.as_deref(),
+        can_finalize,
+    )?;
     atomic_write(&state_path(), &next)?;
     *state = next;
     let generation = state.generation;
@@ -786,9 +821,11 @@ mod tests {
             "plugin_b",
             false,
             Some(&["plugin_a".to_string(), "plugin_b".to_string(), "../evil".to_string()]),
+            true,
         )
         .unwrap();
         assert_eq!(next.disabled_plugin_ids, vec!["plugin_a", "plugin_b"]);
+        assert!(next.disabled_migrated);
         assert_eq!(invalidated.as_deref(), Some("plugin_a"));
         assert_eq!(next.page_id, FALLBACK_PAGE);
         assert_eq!(next.plugin_id, None);
@@ -796,12 +833,12 @@ mod tests {
 
         // Case 2: sync_disabled_plugins merges legacy ids into empty/partial Rust state and is idempotent.
         let (synced, sync_invalidated) =
-            apply_sync_disabled_plugins_state(&initial, &["plugin_a".to_string()]).unwrap();
+            apply_sync_disabled_plugins_state(&initial, &["plugin_a".to_string()], true).unwrap();
         assert_eq!(synced.disabled_plugin_ids, vec!["plugin_a"]);
         assert!(synced.disabled_migrated);
         assert_eq!(sync_invalidated.as_deref(), Some("plugin_a"));
         assert_eq!(synced.page_id, FALLBACK_PAGE);
-        assert!(apply_sync_disabled_plugins_state(&synced, &["plugin_a".to_string()]).is_none());
+        assert!(apply_sync_disabled_plugins_state(&synced, &["plugin_a".to_string()], true).is_none());
     }
 
     #[test]
@@ -818,20 +855,25 @@ mod tests {
 
         // 首次迁移写入 Rust 权威态（含 disabled_migrated=true）。
         let (migrated, _) =
-            apply_sync_disabled_plugins_state(&legacy_state, &["plugin_a".to_string()]).unwrap();
+            apply_sync_disabled_plugins_state(&legacy_state, &["plugin_a".to_string()], true).unwrap();
         assert!(migrated.disabled_migrated);
         assert_eq!(migrated.disabled_plugin_ids, vec!["plugin_a"]);
 
         // 显式启用 A，即便本地镜像未清除也传入 extra_disabled=["plugin_a"]，已迁移后必须忽略旧镜像。
-        let (enabled_a, invalidated) =
-            apply_plugin_enabled_state(&migrated, "plugin_a", true, Some(&["plugin_a".to_string()]))
-                .unwrap();
+        let (enabled_a, invalidated) = apply_plugin_enabled_state(
+            &migrated,
+            "plugin_a",
+            true,
+            Some(&["plugin_a".to_string()]),
+            true,
+        )
+        .unwrap();
         assert!(enabled_a.disabled_plugin_ids.is_empty());
         assert!(enabled_a.disabled_migrated);
         assert_eq!(invalidated, None);
 
         // 本地迁移标记写失败导致固定窗再次以 ["plugin_a"] 调 sync_disabled_plugins，Rust 必须拒绝回插。
-        assert!(apply_sync_disabled_plugins_state(&enabled_a, &["plugin_a".to_string()]).is_none());
+        assert!(apply_sync_disabled_plugins_state(&enabled_a, &["plugin_a".to_string()], true).is_none());
 
         // 后续停用 B 时就算旧镜像仍带 A，也不会把 A 重新停用。
         let (disabled_b, _) = apply_plugin_enabled_state(
@@ -839,9 +881,49 @@ mod tests {
             "plugin_b",
             false,
             Some(&["plugin_a".to_string(), "plugin_b".to_string()]),
+            true,
         )
         .unwrap();
         assert_eq!(disabled_b.disabled_plugin_ids, vec!["plugin_b"]);
+    }
+
+    #[test]
+    fn fallback_profile_sync_and_toggle_do_not_finalize_migration_before_primary_read() {
+        let initial = PinnedWindowState {
+            pinned: false,
+            page_id: FALLBACK_PAGE.into(),
+            plugin_id: None,
+            generation: 1,
+            disabled_plugin_ids: Vec::new(),
+            disabled_migrated: false,
+            ..Default::default()
+        };
+
+        // 首次升级误入空备用配置或本地读失败：finalize_migration=false 时空列表不得标记完成迁移。
+        assert!(apply_sync_disabled_plugins_state(&initial, &[], false).is_none());
+
+        // 备用配置期间停用/启用 plugin_b 也不得误将 disabled_migrated 置为 true。
+        let (during_fallback, _) =
+            apply_plugin_enabled_state(&initial, "plugin_b", false, None, false).unwrap();
+        assert!(!during_fallback.disabled_migrated);
+        assert_eq!(during_fallback.disabled_plugin_ids, vec!["plugin_b"]);
+
+        // 回到正常主配置并读出原配置中的 plugin_a：此时完成一次性迁移并持久化 disabled_migrated=true。
+        let (migrated_primary, _) = apply_sync_disabled_plugins_state(
+            &during_fallback,
+            &["plugin_a".to_string()],
+            true,
+        )
+        .unwrap();
+        assert!(migrated_primary.disabled_migrated);
+        assert_eq!(migrated_primary.disabled_plugin_ids, vec!["plugin_a", "plugin_b"]);
+
+        // 显式启用 A 后即使再遇到备用配置同步也不得回插 A，且 disabled_migrated 保持 true。
+        let (enabled_a, _) =
+            apply_plugin_enabled_state(&migrated_primary, "plugin_a", true, None, false).unwrap();
+        assert!(enabled_a.disabled_migrated);
+        assert_eq!(enabled_a.disabled_plugin_ids, vec!["plugin_b"]);
+        assert!(apply_sync_disabled_plugins_state(&enabled_a, &["plugin_a".to_string()], false).is_none());
     }
 
     #[test]
@@ -856,7 +938,7 @@ mod tests {
         };
 
         let (disabled_state, invalidated_on_disable) =
-            apply_plugin_enabled_state(&initial, "demo_plugin", false, None).unwrap();
+            apply_plugin_enabled_state(&initial, "demo_plugin", false, None, true).unwrap();
         assert_eq!(disabled_state.disabled_plugin_ids, vec!["demo_plugin"]);
         assert_eq!(invalidated_on_disable.as_deref(), Some("demo_plugin"));
         assert_eq!(disabled_state.page_id, FALLBACK_PAGE);

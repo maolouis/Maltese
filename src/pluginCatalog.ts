@@ -45,6 +45,7 @@ export type PluginCatalogSnapshot = {
   errors: string[];
   disabledIds: string[];
   disabledError: string | null;
+  fallbackProfile: boolean;
   loading: boolean;
   loaded: boolean;
 };
@@ -52,6 +53,13 @@ export type PluginCatalogSnapshot = {
 export type DisabledPluginState = {
   disabledIds: string[];
   migrated: boolean;
+  fallbackProfile?: boolean;
+};
+
+export type LegacyDisabledReadResult = {
+  ok: boolean;
+  ids: string[];
+  error: string | null;
 };
 
 type DisabledStorage = {
@@ -68,19 +76,41 @@ function browserStorage(): DisabledStorage | null {
   }
 }
 
+export function readLegacyDisabledPlugins(
+  storage: DisabledStorage | null = browserStorage(),
+): LegacyDisabledReadResult {
+  if (!storage) {
+    return { ok: false, ids: [], error: "localStorage 不可用" };
+  }
+  try {
+    const raw = storage.getItem(DISABLED_PLUGINS_KEY);
+    if (raw === null || raw === "") {
+      return { ok: true, ids: [], error: null };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return { ok: false, ids: [], error: "本地停用名单格式损坏" };
+    }
+    return {
+      ok: true,
+      ids: [
+        ...new Set(
+          parsed.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          ),
+        ),
+      ],
+      error: null,
+    };
+  } catch (error) {
+    return { ok: false, ids: [], error: String(error) };
+  }
+}
+
 export function loadDisabledPlugins(
   storage: DisabledStorage | null = browserStorage(),
 ): string[] {
-  if (!storage) return [];
-  try {
-    const raw = storage.getItem(DISABLED_PLUGINS_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.filter((item): item is string => typeof item === "string"))];
-  } catch {
-    return [];
-  }
+  return readLegacyDisabledPlugins(storage).ids;
 }
 
 export type SaveDisabledPluginsResult =
@@ -171,12 +201,13 @@ export function reconcileDisabledPluginIds(
 export type ResolveCatalogDisabledResult = {
   disabledIds: string[];
   migrated: boolean;
+  fallbackProfile: boolean;
   repairError: string | null;
 };
 
 export function resolveAuthoritativeCatalogDisabled(input: {
   rustState: DisabledPluginState | null;
-  localDisabled: readonly string[];
+  localRead: LegacyDisabledReadResult;
   currentSnapshotDisabled: readonly string[];
   localMigrated: boolean;
   saveMirror: (ids: readonly string[]) => SaveDisabledPluginsResult;
@@ -184,36 +215,56 @@ export function resolveAuthoritativeCatalogDisabled(input: {
 }): ResolveCatalogDisabledResult {
   if (!input.rustState) {
     return {
-      disabledIds: mergeDisabledPlugins(input.currentSnapshotDisabled, input.localDisabled),
+      disabledIds: mergeDisabledPlugins(input.currentSnapshotDisabled, input.localRead.ids),
       migrated: input.localMigrated,
-      repairError: "无法读取桌面端停用状态，已保留已知拦截名单",
+      fallbackProfile: false,
+      repairError: input.localRead.error
+        ? `无法读取桌面端停用状态，且本地镜像读取失败：${input.localRead.error}`
+        : "无法读取桌面端停用状态，已保留已知拦截名单",
     };
   }
   const rustIds = mergeDisabledPlugins(input.rustState.disabledIds, []);
+  const fallbackProfile = Boolean(input.rustState.fallbackProfile);
   if (input.rustState.migrated) {
     let repairError: string | null = null;
-    if (!input.localMigrated) {
+    if (!fallbackProfile && !input.localMigrated) {
       const marked = input.markMigrated();
       if (!marked.ok) repairError = `迁移标记写入失败：${marked.error}`;
     }
-    const localUnique = mergeDisabledPlugins(input.localDisabled, []);
-    const sameSet =
-      rustIds.length === localUnique.length &&
-      rustIds.every((id) => localUnique.includes(id));
-    if (!sameSet) {
-      const repaired = input.saveMirror(rustIds);
-      if (!repaired.ok) {
+    if (!fallbackProfile) {
+      if (!input.localRead.ok) {
         repairError = repairError
-          ? `${repairError}；本地镜像修复失败：${repaired.error}`
-          : `本地镜像修复失败：${repaired.error}`;
+          ? `${repairError}；本地镜像读取失败：${input.localRead.error}`
+          : `本地镜像读取失败：${input.localRead.error}`;
+      }
+      const localUnique = mergeDisabledPlugins(input.localRead.ids, []);
+      const sameSet =
+        rustIds.length === localUnique.length &&
+        rustIds.every((id) => localUnique.includes(id));
+      if (!input.localRead.ok || !sameSet) {
+        const repaired = input.saveMirror(rustIds);
+        if (!repaired.ok) {
+          repairError = repairError
+            ? `${repairError}；本地镜像修复失败：${repaired.error}`
+            : `本地镜像修复失败：${repaired.error}`;
+        }
       }
     }
-    return { disabledIds: rustIds, migrated: true, repairError };
+    return { disabledIds: rustIds, migrated: true, fallbackProfile, repairError };
   }
+  const pendingError = fallbackProfile
+    ? "当前使用临时备用配置启动，暂不标记旧版停用名单迁移完成"
+    : !input.localRead.ok
+      ? `本地停用名单读取失败（${input.localRead.error}），暂保持待迁移状态`
+      : null;
   return {
-    disabledIds: mergeDisabledPlugins(rustIds, input.localDisabled),
+    disabledIds: mergeDisabledPlugins(
+      mergeDisabledPlugins(rustIds, input.currentSnapshotDisabled),
+      input.localRead.ids,
+    ),
     migrated: false,
-    repairError: null,
+    fallbackProfile,
+    repairError: pendingError,
   };
 }
 
@@ -223,6 +274,7 @@ let snapshot: PluginCatalogSnapshot = {
   errors: [],
   disabledIds: loadDisabledPlugins(),
   disabledError: null,
+  fallbackProfile: false,
   loading: false,
   loaded: false,
 };
@@ -236,7 +288,8 @@ function currentAuthoritativeDisabledIds(
   storage: DisabledStorage | null = browserStorage(),
 ): string[] {
   if (!storage || storageWriteFailed) return snapshot.disabledIds;
-  return loadDisabledPlugins(storage);
+  const read = readLegacyDisabledPlugins(storage);
+  return read.ok ? read.ids : snapshot.disabledIds;
 }
 
 function notify() {
@@ -260,16 +313,24 @@ function ensureListeners() {
   window.addEventListener("storage", (event) => {
     if (event.key !== DISABLED_PLUGINS_KEY && event.key !== null) return;
     storageWriteFailed = false;
-    updateDisabled(loadDisabledPlugins());
+    const read = readLegacyDisabledPlugins();
+    if (read.ok) updateDisabled(read.ids);
+    if (isTauri()) void refreshPluginCatalog();
   });
   // 同窗口安装/卸载后直接广播；跨窗口由 Rust emit 的同名事件兜底。
   window.addEventListener(PLUGINS_CHANGED_EVENT, () => {
-    if (!storageWriteFailed) updateDisabled(loadDisabledPlugins());
+    if (!storageWriteFailed) {
+      const read = readLegacyDisabledPlugins();
+      if (read.ok) updateDisabled(read.ids);
+    }
     void refreshPluginCatalog();
   });
   if (isTauri()) {
     void listen(PLUGINS_CHANGED_EVENT, () => {
-      if (!storageWriteFailed) updateDisabled(loadDisabledPlugins());
+      if (!storageWriteFailed) {
+        const read = readLegacyDisabledPlugins();
+        if (read.ok) updateDisabled(read.ids);
+      }
       void refreshPluginCatalog();
     });
     void listen<{ id?: string; state?: string }>("maltese-plugin-state-changed", (event) => {
@@ -303,13 +364,14 @@ export function usePluginCatalog(): PluginCatalogSnapshot {
   );
 }
 
-async function fetchRustDisabledState(): Promise<DisabledPluginState | null> {
+export async function fetchRustDisabledState(): Promise<DisabledPluginState | null> {
   try {
     const state = await invoke<DisabledPluginState>("get_disabled_plugin_state");
     if (state && Array.isArray(state.disabledIds)) {
       return {
         disabledIds: mergeDisabledPlugins(state.disabledIds, []),
         migrated: Boolean(state.migrated),
+        fallbackProfile: Boolean(state.fallbackProfile),
       };
     }
   } catch {
@@ -321,6 +383,7 @@ async function fetchRustDisabledState(): Promise<DisabledPluginState | null> {
       return {
         disabledIds: mergeDisabledPlugins(ids, []),
         migrated: isLegacyDisabledMigrated(),
+        fallbackProfile: false,
       };
     }
   } catch {
@@ -349,19 +412,21 @@ export function refreshPluginCatalog(): Promise<void> {
     fetchRustDisabledState(),
   ])
     .then(async ([listResult, initialRustState]) => {
-      const localDisabled = loadDisabledPlugins();
+      const localRead = readLegacyDisabledPlugins();
       let rustState = initialRustState;
       let syncError: string | null = null;
-      if (rustState && !rustState.migrated) {
+      if (rustState && !rustState.migrated && !rustState.fallbackProfile && localRead.ok) {
         try {
           const syncedIds = await invoke<string[]>("sync_disabled_plugins", {
-            ids: localDisabled,
+            ids: localRead.ids,
+            finalizeMigration: true,
           });
           rustState = {
             disabledIds: Array.isArray(syncedIds)
               ? mergeDisabledPlugins(syncedIds, [])
-              : mergeDisabledPlugins(rustState.disabledIds, localDisabled),
+              : mergeDisabledPlugins(rustState.disabledIds, localRead.ids),
             migrated: true,
+            fallbackProfile: false,
           };
         } catch (error) {
           syncError = `停用状态同步桌面端失败：${String(error)}`;
@@ -369,7 +434,7 @@ export function refreshPluginCatalog(): Promise<void> {
       }
       const resolved = resolveAuthoritativeCatalogDisabled({
         rustState,
-        localDisabled,
+        localRead,
         currentSnapshotDisabled: snapshot.disabledIds,
         localMigrated: isLegacyDisabledMigrated(),
         saveMirror: (ids) => saveDisabledPlugins(ids),
@@ -384,6 +449,7 @@ export function refreshPluginCatalog(): Promise<void> {
           errors: Array.isArray(listResult.list?.errors) ? listResult.list.errors : [],
           disabledIds: resolved.disabledIds,
           disabledError,
+          fallbackProfile: resolved.fallbackProfile,
           loading: false,
           loaded: true,
         };
@@ -393,6 +459,7 @@ export function refreshPluginCatalog(): Promise<void> {
           errors: [`插件列表读取失败：${String(listResult.error)}`],
           disabledIds: resolved.disabledIds,
           disabledError,
+          fallbackProfile: resolved.fallbackProfile,
           loading: false,
           loaded: true,
         };
@@ -445,7 +512,10 @@ export function forgetPluginDisabled(id: string): SaveDisabledPluginsResult {
 
 /** 安装/卸载后兜底广播一次；Rust 侧也会 emit 同名事件。 */
 export function notifyPluginsChanged() {
-  if (!storageWriteFailed) updateDisabled(loadDisabledPlugins());
+  if (!storageWriteFailed) {
+    const read = readLegacyDisabledPlugins();
+    if (read.ok) updateDisabled(read.ids);
+  }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(PLUGINS_CHANGED_EVENT));
   } else {

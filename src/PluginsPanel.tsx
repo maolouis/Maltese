@@ -14,9 +14,9 @@ import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
   isLegacyDisabledMigrated,
-  loadDisabledPlugins,
   markLegacyDisabledMigrated,
   mergeDisabledPlugins,
+  readLegacyDisabledPlugins,
   setPluginDisabled,
   forgetPluginDisabled,
   notifyPluginsChanged,
@@ -252,23 +252,26 @@ export function PluginsPanel() {
   const toggle = async (plugin: PluginInfo) => {
     if (plugin.builtin) return;
     const wasDisabled = catalog.disabledIds.includes(plugin.id);
-    const legacyBefore = loadDisabledPlugins();
+    const legacyRead = readLegacyDisabledPlugins();
     const localSave = setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
-    const shouldSyncLegacy = localSave.ok && !isLegacyDisabledMigrated();
+    const shouldFinalizeMigration =
+      !catalog.fallbackProfile && legacyRead.ok && localSave.ok && !isLegacyDisabledMigrated();
     const nextDisabledIds = wasDisabled
-      ? legacyBefore.filter((item) => item !== plugin.id)
-      : mergeDisabledPlugins(legacyBefore, [plugin.id]);
+      ? legacyRead.ids.filter((item) => item !== plugin.id)
+      : mergeDisabledPlugins(legacyRead.ids, [plugin.id]);
     try {
       await invoke("set_plugin_enabled", {
         id: plugin.id,
         enabled: wasDisabled,
-        ...(shouldSyncLegacy ? { disabledIds: nextDisabledIds } : {}),
+        ...(shouldFinalizeMigration
+          ? { disabledIds: nextDisabledIds, finalizeMigration: true }
+          : { finalizeMigration: false }),
       });
       const warnings: string[] = [];
       if (!localSave.ok) {
         warnings.push(`本地存储写入失败（${localSave.error}）`);
       }
-      if (shouldSyncLegacy) {
+      if (shouldFinalizeMigration) {
         const markResult = markLegacyDisabledMigrated();
         if (!markResult.ok) {
           warnings.push(`迁移标记写入失败（${markResult.error}）`);
