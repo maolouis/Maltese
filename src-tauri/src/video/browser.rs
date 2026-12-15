@@ -284,6 +284,106 @@ fn query_profile_browsers(profile: &Path) -> Vec<ProfileBrowser> {
     browsers
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugBrowserProcess {
+    pub pid: u32,
+    pub port: u16,
+    pub user_data_dir: String,
+}
+
+fn extract_cmd_flag_value(command_line: &str, flag_prefix: &str) -> Option<String> {
+    let lower = command_line.to_ascii_lowercase();
+    let needle = flag_prefix.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    let rest = &command_line[idx + flag_prefix.len()..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        return Some(quoted[..end].to_string());
+    }
+    let end = rest
+        .find(|ch: char| ch.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(rest[..end].trim_matches('"').to_string())
+}
+
+/// 解析 CIM JSON 返回的带 `--remote-debugging-port` 的浏览器主进程列表（纯函数，便于单测）。
+pub fn parse_browser_debug_processes(raw_json: &str) -> Vec<DebugBrowserProcess> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let items: Vec<&serde_json::Value> = match &parsed {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(command_line) = item.get("CommandLine").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Some(pid) = item.get("ProcessId").and_then(|value| value.as_u64()) else {
+            continue;
+        };
+        let Some(port) = extract_cmd_flag_value(command_line, "--remote-debugging-port=")
+            .and_then(|value| value.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        let user_data_dir = extract_cmd_flag_value(command_line, "--user-data-dir=").unwrap_or_default();
+        out.push(DebugBrowserProcess {
+            pid: pid as u32,
+            port,
+            user_data_dir,
+        });
+    }
+    out
+}
+
+/// 判断给定调试端口上的浏览器是否明确属于当前隔离 `expected_profile`。
+/// 任何未知占用进程或其它 profile 的浏览器一律返回 `false`，绝不盲杀。
+pub fn port_belongs_to_profile(
+    port: u16,
+    expected_profile: &Path,
+    marker: Option<&BrowserMarker>,
+    processes: &[DebugBrowserProcess],
+) -> bool {
+    let matching_procs: Vec<&DebugBrowserProcess> =
+        processes.iter().filter(|proc| proc.port == port).collect();
+    if !matching_procs.is_empty() {
+        return matching_procs.iter().any(|proc| {
+            !proc.user_data_dir.is_empty() && same_profile(&proc.user_data_dir, expected_profile)
+        });
+    }
+    if let Some(marker) = marker {
+        if marker.port == port
+            && same_profile(&marker.profile_dir, expected_profile)
+            && pid_alive_browser(marker.pid)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 列出当前机器上所有带 `--remote-debugging-port=` 的 Chrome/Edge 主进程。
+pub fn list_debug_browsers() -> Vec<DebugBrowserProcess> {
+    let output = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", BROWSER_QUERY_SCRIPT])
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_browser_debug_processes(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// 关掉同 profile 的所有残留实例（优先用标记，标记缺失时用命令行匹配）。
 /// 返回关掉的实例数；只杀「确实是浏览器且带调试端口」的进程树。
 pub fn close_profile_instance(profile: &Path) -> usize {
@@ -849,6 +949,8 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(value) = std::env::var_os("MALTESE_TEST_BROWSER_PATH") {
         candidates.push(PathBuf::from(value));
+        #[cfg(test)]
+        return candidates;
     }
     for root in [
         std::env::var_os("PROGRAMFILES"),
@@ -1210,14 +1312,16 @@ mod tests {
         assert!(new_root.join("accounts").join("dog-1").join("Cookies").is_file());
         // 旧目录改名保留（不删除）
         assert!(!legacy.join("video-profile").exists());
-        assert!(!legacy.join("video-accounts").exists());
+        assert!(!legacy.join("video-accounts").join("dog-1").exists());
+        assert!(std::fs::read_dir(legacy.join("video-accounts")).unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("dog-1.migrated-")));
         let renamed: Vec<String> = std::fs::read_dir(&legacy)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(renamed.iter().any(|name| name.starts_with("video-profile.migrated-")), "{renamed:?}");
-        assert!(renamed.iter().any(|name| name.starts_with("video-accounts.migrated-")), "{renamed:?}");
         // 再跑一次：新位置已有数据 → 不重复复制、不报错
         let again = migrate_profiles(&new_root, &legacy).expect("second migrate");
         assert!(again.migrated_items.is_empty());

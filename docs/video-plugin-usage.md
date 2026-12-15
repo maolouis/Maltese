@@ -52,7 +52,7 @@
 - 首屏「最近小结」：有小结就显示主题 + 最多 3 条；没有就写「还没有攒到小结」。
 - 打开面板会自动加载历史，也可以点「刷新历史」重新读取；展开「历史会话」后，每条都写明
   **真实结束原因**（浏览器没准备好 / 需要登录 / 页面没解析到内容 / 平台风控 / 手动停止 …），
-  并标出来源账号或「临时观看」，不再统一显示「异常崩溃」。
+  并标出来源账号或默认档案，不再统一显示「异常崩溃」。
 
 ### 第 5 步：停
 
@@ -78,7 +78,7 @@
 | 状态条 | 一行：状态（已暂停 / 正在准备小狗浏览器 / 小狗正在看 / 本轮失败 …）+ 条目数 + 强兴趣数 |
 | 开始看 / 停下 | 唯一主按钮：开始一轮 / 中止本轮 |
 | 平台 | B站推荐流 / 抖音推荐流（实验）；运行中禁用 |
-| 登录：xxx | 当前使用的身份（未登录（临时观看）或某个账号 + 状态）；上次选中的小狗账号会在重开面板后恢复；点「打开登录窗」登录 |
+| 登录：xxx | B 站、抖音、小红书均须登录；点「打开专用浏览器登录」扫码登录 |
 | 打开登录窗 | 打开/复用专用浏览器并停在平台首页；失败会直接报中文原因 |
 | 最近小结 | 待投递数量 +「查看待投递小结」+ 小结内容 + 历史会话折叠 |
 | 错误条 | **常驻**：任何失败都会留在这里，收起浮层、重开面板后仍然可见 |
@@ -138,7 +138,7 @@ DSH `GET /api/video/diagnostics` 也能读到）。
 
 | 用途 | 路径 |
 | --- | --- |
-| 临时观看（不绑定账号） | `%LOCALAPPDATA%\Maltese\video-profile` |
+| 默认浏览器档案（必须登录） | `%LOCALAPPDATA%\Maltese\video-profile` |
 | 每个小狗账号 | `%LOCALAPPDATA%\Maltese\video-accounts\<account-id>` |
 
 这些就是 Chrome/Edge 的 `--user-data-dir`，包含平台 Cookie。插件**不读取、不上传**。
@@ -164,7 +164,7 @@ pid / 调试端口 / profile 路径。应用重启后靠它认出上次留下的
 
 ## 五、已知限制
 
-- **抖音是实验特性**（虚拟列表 + experimental 选择器），优先用 B 站。
+- **抖音推荐流为正式采集能力**（受控虚拟列表 + 专用详情/评论选择器）；登录、验证码和风控必须由人工处理。
 - **必须本机有 Chrome/Edge ≥120**；插件自己启动浏览器，没有内置内核。
 - **依赖页面结构**：平台改版后可能解析不到内容/翻不动页/发不出评论；诊断日志会写明。
 - **专用浏览器不要最小化**（Chromium 会节流后台页）。
@@ -282,7 +282,13 @@ showCloudBubble 只在 mode === "collapsed" 时显示，用户操作采集时面
 
 ### 抖音（douyin）现状
 
-抖音目前仍是**通用适配**（走同一套 feed 导航/采集/评论），尚未补齐专用能力：
-is_video_page 未支持 /note/<id>；首页瀑布流/登录弹窗/验证码的选择器没有专门处理；
-评论输入框/发送按钮选择器仍是 B 站为主；channelCapability 未按抖音给出真实能力说明。
-当前行为：能打开抖音首页并尝试导航/采集，但稳定性与评论不支持，UI 仍标注为实验特性。
+抖音使用独立 feed/详情抽取与评论链路；登录、验证码和风控状态由人工处理，channelCapability 按实际通道能力报告。
+详情支持 `/video/<id>` 与 `/note/<id>`，评论回读不到唯一回执时保持未验证并写入诊断。
+当前行为：抖音使用独立详情抽取与评论脚本；预演不触碰页面，真实发送只使用可见编辑器并等待回读确认。
+
+### Douyin supported path
+
+Douyin feed and `video`/`note` detail extraction are supported through the dedicated adapter. Login, captcha and risk-control prompts require manual handling; comment dry-run never edits the page, and real comments use a visible Douyin editor with post-send readback. The separate `douyin-open-cli` plugin remains responsible for its own account/token workflow.
+
+
+B 站、抖音和小红书均需在隔离专用浏览器中人工扫码登录后才能采集。等待登录超时后停止；若出现验证码、滑块、安全限制或网络风险提示则立即以 `RISK_CONTROL` 停止，并由用户人工处理。小红书 `/website-login/error` 的网络风险错误码 `300012` 也会触发停止；普通扫码登录页仍等待登录。

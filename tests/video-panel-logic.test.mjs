@@ -244,4 +244,29 @@ test("账号状态一律中文", () => {
   assert.equal(accountStatusLabel("somethingElse"), "somethingElse");
 });
 
+// ---------------------------------------------------------------------------
+// P1-01：预演复选框 label 归属与实发二次确认/撤销约束
+// ---------------------------------------------------------------------------
+
+import { readFileSync } from "node:fs";
+
+test("P1-01 预演复选框与深度思考复选框各自拥有正确 label 且包含实发二次确认与即时撤权", () => {
+  const src = readFileSync(
+    new URL("../src/plugins/video/VideoAutomationPlugin.tsx", import.meta.url),
+    "utf8",
+  );
+  const dryRunBlock = src.match(/<label className="video-automation__permission">\s*<input[\s\S]*?checked=\{commentDryRun\}[\s\S]*?<\/label>/);
+  assert.ok(dryRunBlock, "commentDryRun label block exists");
+  assert.match(dryRunBlock[0], /仅预演评论（不真正发送）/);
+
+  const thinkingBlock = src.match(/<label className="video-automation__check">\s*<input[\s\S]*?checked=\{commentThinking\}[\s\S]*?<\/label>/);
+  assert.ok(thinkingBlock, "commentThinking label block exists");
+  assert.match(thinkingBlock[0], /深度思考（质量优先，较慢）/);
+  assert.doesNotMatch(thinkingBlock[0], /仅预演评论/);
+
+  assert.match(src, /checked=\{confirmedLiveComment\}/);
+  assert.match(src, /liveCommentConfirmation/);
+  assert.match(src, /if\s*\(running\)\s*\{\s*void video\.updateConfig\(\{\s*commentDryRun:\s*true\s*\}\)/);
+});
+
 console.log("video panel logic tests passed");

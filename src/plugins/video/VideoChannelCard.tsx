@@ -3,10 +3,12 @@
 
 import type { ChannelState, DiagnosticEntry } from "./types";
 import { failureReasonText } from "./videoPanelLogic";
+import { channelMatrixLabel } from "./videoChannelLabels";
 
 type Props = {
   channel: ChannelState | null;
   diagnostics: DiagnosticEntry[];
+  matrix: ChannelState[] | null;
   onProbe: () => void;
 };
 
@@ -17,10 +19,10 @@ const CAPABILITY_LABEL: Record<string, string> = {
 };
 
 const CHANNEL_LABEL: Record<string, string> = {
-  cdp: "调试通道",
-  extension: "浏览器扩展",
-  uia: "可访问性树",
-  smtc: "系统媒体会话",
+  cdp: "CDP",
+  extension: "扩展",
+  uia: "UIA",
+  smtc: "SMTC",
   windowTitle: "窗口标题",
 };
 
@@ -40,7 +42,7 @@ function diagnosticText(entry: DiagnosticEntry): string {
   return `${level} · ${entry.message}`;
 }
 
-export function VideoChannelCard({ channel, diagnostics, onProbe }: Props) {
+export function VideoChannelCard({ channel, diagnostics, matrix, onProbe }: Props) {
   return (
     <div className="video-automation__channel">
       <div className="video-automation__summary-head">
@@ -62,6 +64,12 @@ export function VideoChannelCard({ channel, diagnostics, onProbe }: Props) {
       ) : (
         <p className="video-automation__muted">还没有会话，点「重新自检」查看通道可用性。</p>
       )}
+      {matrix && <ul className="video-automation__matrix">
+        {matrix.map((item) => <li key={item.type}>
+          <strong>{channelMatrixLabel(item)}</strong>
+          {" · "}{item.failureReason ? failureReasonText(item.failureReason) : item.degradedReason ?? "可用"}
+        </li>)}
+      </ul>}
       {diagnostics.length > 0 && (
         <details className="video-automation__diagnostics">
           <summary>诊断日志（最近 {Math.min(diagnostics.length, 20)} 条）</summary>

@@ -115,6 +115,7 @@ export const STOP_REASON_LABEL: Record<string, string> = {
   takeoverTimeout: "用户接管超时",
   browserUnavailable: "浏览器没准备好",
   loginRequired: "需要登录",
+  noCandidates: "\u65e0\u5019\u9009\u89c6\u9891\uff0c\u672c\u8f6e\u5df2\u505c\u6b62",
   parseFailed: "页面没解析到内容",
 };
 
@@ -128,6 +129,7 @@ export function sessionReason(session: {
   if (reason === "browserUnavailable") return "专用浏览器没启动起来（调试接口不可用）";
   if (reason === "loginRequired") return "需要先在专用浏览器里登录一次";
   if (reason === "parseFailed") return "页面没有解析到内容（可能未登录或页面结构变了）";
+  if (reason === "noCandidates") return "\u65e0\u5019\u9009\u89c6\u9891\uff0c\u672c\u8f6e\u5df2\u505c\u6b62";
   if (reason === "riskControl") return "平台要求验证，狗已经停下来了";
   if (session.errorCode) {
     return errorMessageForCode(session.errorCode, STOP_REASON_LABEL[reason] ?? "已结束");

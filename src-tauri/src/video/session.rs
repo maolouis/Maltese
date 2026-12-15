@@ -4,13 +4,16 @@
 //! CDP 不可用时降级到前台窗口标题（弱通道，只作主题线索）。
 
 use super::adapter::{adapter_for, PlatformAdapter};
-use super::accounts::{AccountStore, AccountStatus, AgentAccount};
+use super::accounts::{AccountStore, AgentAccount};
 use super::browser::{self, BrowserInstance};
 use super::cdp::{port_alive, shutdown_browser, CdpSession, EVALUATE_TIMEOUT};
 use super::channel::ChannelManager;
 use super::comment::generate_quality_comment;
 use super::CommentReport;
-use super::config::{apply_patch, validate_config, VideoCommentModelConfig, VideoConfig, VideoConfigPatch};
+use super::config::{
+    apply_patch, patch_grants_live_comment, validate_config, VideoCommentModelConfig,
+    VideoConfig, VideoConfigPatch,
+};
 use super::delivery::can_deliver;
 use super::digest::build_digest;
 use super::extract::{is_video_page, normalize_value, PageFacts, PageKind};
@@ -19,8 +22,9 @@ use super::interest::score;
 use super::model::*;
 use super::profile::learn_from_session;
 use super::queue::{
-    fallback_candidate_pages, parse_candidates, url_matches_video_id, CandidateQueue,
-    FailureOutcome, PageProbe, QueuedCandidate, REFILL_THRESHOLD,
+    fallback_candidate_pages, is_safe_fallback_url, is_safe_navigation_url, parse_candidates,
+    url_matches_video_id_strict, video_id_from_url, CandidateQueue, FailureOutcome, PageProbe,
+    QueuedCandidate, REFILL_THRESHOLD,
 };
 use super::store::StoreHandle;
 use super::{VideoError, VideoResult};
@@ -32,7 +36,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
+
+mod login;
+use login::LoginGate;
 
 pub const FIRST_ACTION_DELAY_SECONDS: u64 = 6;
 pub const SNAPSHOT_THROTTLE_MS: u64 = 500;
@@ -42,6 +49,8 @@ pub const SAMPLE_BURST_LIMIT: usize = 30;
 pub const SAMPLE_BURST_KEEP: usize = 10;
 const MAX_CDP_FAILURES: u32 = 3;
 const MAX_RECONNECT_FAILURES: u32 = 3;
+const COMMENT_TOTAL_DEADLINE: Duration = Duration::from_secs(120);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 专用浏览器实例的现状（面板高级设置里展示，便于判断「会不会复用上次的浏览器」）。
 #[derive(Clone, Debug, Default, Serialize)]
@@ -63,6 +72,9 @@ pub struct VideoSnapshot {
     pub session_id: String,
     pub provider: String,
     pub account_id: Option<String>,
+    /// 只来自本轮平台探针。None 表示当前没有有效探测结果。
+    #[serde(default)]
+    pub logged_in: Option<bool>,
     pub auto_comment: bool,
     pub phase: Phase,
     pub running: bool,
@@ -108,6 +120,7 @@ impl Default for VideoSnapshot {
             session_id: String::new(),
             provider: "bilibili".to_string(),
             account_id: None,
+            logged_in: None,
             auto_comment: false,
             xhs_login_known: false,
             xhs_login_ok: false,
@@ -151,16 +164,24 @@ fn allowed_transition(current: Phase, next: Phase) -> bool {
         (Idle, Preparing)
             | (Preparing, AwaitingLogin)
             | (Preparing, Collecting)
+            | (Preparing, Interrupted)
+            | (Preparing, Blocked)
             | (Preparing, Stopped)
             | (Preparing, Idle)
             | (AwaitingLogin, Collecting)
+            | (AwaitingLogin, Interrupted)
+            | (AwaitingLogin, Blocked)
             | (AwaitingLogin, Stopped)
+            | (Collecting, AwaitingLogin)
             | (Collecting, UserTakeover)
             | (Collecting, Digesting)
             | (Collecting, Interrupted)
             | (Collecting, Blocked)
             | (Collecting, Stopped)
             | (UserTakeover, Collecting)
+            | (UserTakeover, AwaitingLogin)
+            | (UserTakeover, Interrupted)
+            | (UserTakeover, Blocked)
             | (UserTakeover, Digesting)
             | (UserTakeover, Stopped)
             | (Digesting, Ended)
@@ -234,6 +255,7 @@ pub fn merge_facts(items: &mut Vec<ContentItem>, facts: &PageFacts, now: u64) ->
         item.author = facts.author.clone();
         item.tags = facts.tags.clone();
         item.canonical_url = facts.canonical_url.clone();
+        item.detail_kind = facts.detail_kind;
         item.source_confidence = facts.confidence;
         item.last_seen_at = now;
         item.visits = item.visits.saturating_add(1);
@@ -280,10 +302,11 @@ pub fn merge_facts(items: &mut Vec<ContentItem>, facts: &PageFacts, now: u64) ->
         canonical_url: facts.canonical_url.clone(),
         image_urls: facts.image_urls.clone(),
         note_type: facts.note_type,
+        detail_kind: facts.detail_kind,
         like_count: facts.like_count,
         collect_count: facts.collect_count,
         published_at: facts.published_at,
-        xsec_token: facts.xsec_token.clone(),
+        xsec_token: None,
         cover_url: facts.cover_url.clone(),
         source_confidence: facts.confidence,
         filtered: false,
@@ -331,7 +354,10 @@ fn new_session_id(platform: Platform) -> String {
         let month = if mp < 10 { mp + 3 } else { mp - 9 };
         format!("{year:04}{month:02}{day:02}")
     };
-    let random = (now_seconds() ^ ((std::process::id() as u64) << 17) ^ 0x9e37_79b9_7f4a_7c15)
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let random = (now_seconds()
+        ^ ((std::process::id() as u64) << 17)
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         & 0xff_ffff;
     let prefix = match platform {
         Platform::Bilibili => "bili",
@@ -342,11 +368,18 @@ fn new_session_id(platform: Platform) -> String {
 }
 
 struct RuntimeState {
+    run_id: u64,
+    finalized: bool,
     session_id: String,
     phase: Phase,
     platform: Platform,
     provider: String,
     account_id: Option<String>,
+    profile_dir: std::path::PathBuf,
+    active_target_id: String,
+    live_comment_authorized: bool,
+    live_comment_revoked: bool,
+    logged_in: Option<bool>,
     /// 本轮启动时从聊天设置传入的模型配置，只保存在内存。
     comment_model: Option<VideoCommentModelConfig>,
     interval_seconds: u64,
@@ -397,11 +430,18 @@ struct RuntimeState {
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
+            run_id: 0,
+            finalized: false,
             session_id: String::new(),
             phase: Phase::Idle,
             platform: Platform::Bilibili,
             provider: "bilibili".to_string(),
             account_id: None,
+            profile_dir: std::path::PathBuf::new(),
+            active_target_id: String::new(),
+            live_comment_authorized: false,
+            live_comment_revoked: false,
+            logged_in: None,
             comment_model: None,
             interval_seconds: 45,
             max_minutes: 30,
@@ -445,6 +485,11 @@ impl Default for RuntimeState {
     }
 }
 
+struct OwnedBrowser {
+    run_id: u64,
+    instance: BrowserInstance,
+}
+
 pub struct SessionEngine {
     store: StoreHandle,
     accounts: Mutex<AccountStore>,
@@ -452,7 +497,10 @@ pub struct SessionEngine {
     config: Mutex<VideoConfig>,
     channel: Mutex<ChannelManager>,
     guard: Mutex<Guard>,
-    browser: Mutex<Option<BrowserInstance>>,
+    browser: Mutex<Option<OwnedBrowser>>,
+    comment_task: Mutex<Option<(u64, tauri::async_runtime::JoinHandle<()>)>>,
+    comment_exec_lock: tokio::sync::Mutex<()>,
+    stop_notify: Arc<tokio::sync::Notify>,
     stop: AtomicBool,
     run_id: AtomicU64,
 }
@@ -478,6 +526,9 @@ pub fn engine(app: &AppHandle) -> Arc<SessionEngine> {
                 channel: Mutex::new(ChannelManager::new()),
                 guard: Mutex::new(Guard::default_guard()),
                 browser: Mutex::new(None),
+                comment_task: Mutex::new(None),
+                comment_exec_lock: tokio::sync::Mutex::new(()),
+                stop_notify: Arc::new(tokio::sync::Notify::new()),
                 stop: AtomicBool::new(false),
                 run_id: AtomicU64::new(0),
             })
@@ -686,23 +737,329 @@ fn comment_bubble(title: &str, comment: &str, platform: Platform) -> String {
     }
 }
 
-/// 评论回读匹配：去掉空白与标点后做子串匹配（容忍页面截断/换行差异）。
+fn normalize_comment_match_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !ch.is_ascii_punctuation())
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '，' | '。' | '！' | '？' | '：' | '；' | '、' | '…' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》'
+            )
+        })
+        .collect::<String>()
+}
+
+/// 评论回读匹配：去掉空白与标点后要求完整评论正文匹配（不再用 60% 前缀匹配他人相近评论）。
 pub fn comment_in_text(page_text: &str, comment: &str) -> bool {
-    fn normalize(value: &str) -> String {
-        value
-            .chars()
-            .filter(|ch| !ch.is_whitespace() && !ch.is_ascii_punctuation())
-            .filter(|ch| !matches!(ch, '，' | '。' | '！' | '？' | '：' | '；' | '、' | '…' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》'))
-            .collect::<String>()
-    }
-    let page = normalize(page_text);
-    let target = normalize(comment);
+    let page = normalize_comment_match_text(page_text);
+    let target = normalize_comment_match_text(comment);
     if target.is_empty() || page.is_empty() {
         return false;
     }
-    // 页面可能显示不全：取评论前 60% 做匹配，兼顾短评论。
-    let probe: String = target.chars().take((target.chars().count() * 3 / 5).max(4)).collect();
-    page.contains(&probe)
+    page.contains(&target)
+}
+
+pub(super) fn comment_exact_normalized_match(editor_text: &str, comment: &str) -> bool {
+    let left = normalize_comment_match_text(editor_text);
+    let right = normalize_comment_match_text(comment);
+    !right.is_empty() && left == right
+}
+
+struct FinishSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for FinishSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommentWaitOutcome {
+    Completed,
+    Aborted,
+    TimedOut,
+}
+
+async fn wait_for_comment_signal_with_deadline(
+    stop: &AtomicBool,
+    run_id_ref: &AtomicU64,
+    run_id: u64,
+    done_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    stop_notify: &tokio::sync::Notify,
+    deadline: Duration,
+) -> CommentWaitOutcome {
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    loop {
+        if stop.load(Ordering::SeqCst) || run_id_ref.load(Ordering::SeqCst) != run_id {
+            return CommentWaitOutcome::Aborted;
+        }
+        let notified = stop_notify.notified();
+        tokio::pin!(notified);
+        tokio::select! {
+            _ = &mut *done_rx => {
+                return if !stop.load(Ordering::SeqCst) && run_id_ref.load(Ordering::SeqCst) == run_id {
+                    CommentWaitOutcome::Completed
+                } else {
+                    CommentWaitOutcome::Aborted
+                };
+            }
+            _ = &mut notified => {
+                if stop.load(Ordering::SeqCst) || run_id_ref.load(Ordering::SeqCst) != run_id {
+                    return CommentWaitOutcome::Aborted;
+                }
+            }
+            _ = &mut sleep => {
+                return CommentWaitOutcome::TimedOut;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_comment_signal(
+    stop: &AtomicBool,
+    run_id_ref: &AtomicU64,
+    run_id: u64,
+    done_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    let notify = tokio::sync::Notify::new();
+    let deadline = Duration::from_secs(5);
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::SeqCst) || run_id_ref.load(Ordering::SeqCst) != run_id {
+            return false;
+        }
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::select! {
+            _ = &mut *done_rx => {
+                return !stop.load(Ordering::SeqCst) && run_id_ref.load(Ordering::SeqCst) == run_id;
+            }
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(50).min(remaining)) => {}
+        }
+    }
+}
+
+fn page_matches_target(url: &str, platform: Platform, expected_id: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !platform.matches_url(trimmed) || !is_video_page(trimmed, platform) {
+        return false;
+    }
+    expected_id.is_empty() || url_matches_video_id_strict(trimmed, expected_id, platform)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadbackVerdict {
+    verified: bool,
+    editor_found: bool,
+    editor_cleared: bool,
+    still_editing: bool,
+    page_changed: bool,
+    identity_ok: bool,
+    list_delta: i64,
+    total_items: usize,
+    matched_index: Option<usize>,
+    matched_comment_id: Option<String>,
+    already_present_before: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReadbackContext<'a> {
+    pub platform: Option<Platform>,
+    pub expected_id: &'a str,
+    pub bound_doc_id: &'a str,
+    pub expected_nickname: &'a str,
+    pub unique_receipt_id: &'a str,
+    pub veto_reason: bool,
+}
+
+fn item_time_clearly_stale(time_text: &str) -> bool {
+    let t = time_text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.contains("天前")
+        || t.contains("小时前")
+        || t.contains("周前")
+        || t.contains("月前")
+        || t.contains("年前")
+        || t.contains("昨天")
+        || t.contains("前天")
+}
+
+fn matching_comment_indices(
+    probe: &serde_json::Value,
+    comment: &str,
+    expected_nickname: &str,
+) -> Vec<(usize, Option<String>)> {
+    let mut out = Vec::new();
+    let expected_nick = expected_nickname.trim().to_ascii_lowercase();
+    if let Some(items) = probe.get("replyItems").and_then(|value| value.as_array()) {
+        for (fallback_idx, item) in items.iter().enumerate() {
+            let text = item.get("text").and_then(|value| value.as_str()).unwrap_or("");
+            if !comment_in_text(text, comment) {
+                continue;
+            }
+            let author = item
+                .get("author")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_self = item
+                .get("isSelf")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if !expected_nick.is_empty()
+                && !author.is_empty()
+                && !is_self
+                && !author.contains(&expected_nick)
+                && !expected_nick.contains(&author)
+            {
+                continue;
+            }
+            let time_text = item
+                .get("timeText")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if item_time_clearly_stale(time_text) {
+                continue;
+            }
+            let idx = item
+                .get("index")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as usize)
+                .unwrap_or(fallback_idx);
+            let cid = item
+                .get("commentId")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push((idx, cid));
+        }
+        return out;
+    }
+    let first_reply = probe
+        .get("firstReply")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if comment_in_text(first_reply, comment) {
+        out.push((0, None));
+    }
+    out
+}
+
+fn find_comment_match_index(probe: &serde_json::Value, comment: &str) -> Option<usize> {
+    matching_comment_indices(probe, comment, "")
+        .first()
+        .map(|(idx, _)| *idx)
+}
+
+fn verify_comment_readback_with_context(
+    ctx: &ReadbackContext<'_>,
+    before: Option<&serde_json::Value>,
+    after: &serde_json::Value,
+    comment: &str,
+) -> ReadbackVerdict {
+    let risk = after.get("risk").and_then(|v| v.as_bool()).unwrap_or(false);
+    let logged_in = after.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(true);
+    let doc_id = after.get("docId").and_then(|v| v.as_str()).unwrap_or("");
+    let href = after.get("href").and_then(|v| v.as_str()).unwrap_or("");
+
+    let doc_mismatch = !ctx.bound_doc_id.is_empty() && doc_id != ctx.bound_doc_id;
+    let url_mismatch = match ctx.platform {
+        Some(platform) => href.is_empty() || !page_matches_target(href, platform, ctx.expected_id),
+        None => false,
+    };
+    let page_changed = ctx.veto_reason || doc_mismatch || url_mismatch;
+    let identity_ok = logged_in && !risk;
+
+    let editor_found = after
+        .get("editorFound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let editor_text = after
+        .get("editorText")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    let editor_cleared = editor_found && editor_text.is_empty();
+    let still_editing = editor_found && comment_in_text(editor_text, comment);
+    let pre_reply_count = before
+        .and_then(|value| value.get("totalItems").or_else(|| value.get("replyCount")))
+        .and_then(|item| item.as_u64())
+        .unwrap_or(0) as i64;
+    let total_items = after
+        .get("totalItems")
+        .or_else(|| after.get("replyCount"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as usize;
+    let list_delta = total_items as i64 - pre_reply_count;
+
+    let before_matches = before
+        .map(|probe| matching_comment_indices(probe, comment, ctx.expected_nickname))
+        .unwrap_or_default();
+    let after_matches = matching_comment_indices(after, comment, ctx.expected_nickname);
+    let already_present_before = !before_matches.is_empty() && after_matches.len() <= before_matches.len();
+
+    let (matched_index, matched_comment_id) = if !ctx.unique_receipt_id.is_empty() {
+        after_matches
+            .iter()
+            .find(|(_, cid)| cid.as_deref() == Some(ctx.unique_receipt_id))
+            .cloned()
+            .unwrap_or_else(|| after_matches.first().cloned().unwrap_or((usize::MAX, None)))
+    } else {
+        after_matches.first().cloned().unwrap_or((usize::MAX, None))
+    };
+    let matched_index = if matched_index == usize::MAX {
+        None
+    } else {
+        Some(matched_index)
+    };
+    let has_baseline_or_receipt = before.is_some()
+        || (!ctx.unique_receipt_id.is_empty()
+            && matched_comment_id.as_deref() == Some(ctx.unique_receipt_id));
+
+    let verified = !page_changed
+        && identity_ok
+        && has_baseline_or_receipt
+        && editor_found
+        && editor_cleared
+        && !still_editing
+        && matched_index.is_some()
+        && !already_present_before;
+    ReadbackVerdict {
+        verified,
+        editor_found,
+        editor_cleared,
+        still_editing,
+        page_changed,
+        identity_ok,
+        list_delta,
+        total_items,
+        matched_index,
+        matched_comment_id,
+        already_present_before,
+    }
+}
+
+fn verify_comment_readback(
+    before: Option<&serde_json::Value>,
+    after: &serde_json::Value,
+    comment: &str,
+) -> ReadbackVerdict {
+    verify_comment_readback_with_context(&ReadbackContext::default(), before, after, comment)
 }
 
 /// 启动时兜底：把上次异常退出（崩溃/被重启）留下的「未结束」会话补成 crash，
@@ -871,17 +1228,30 @@ impl SessionEngine {
     }
 
     pub fn snapshot(&self) -> VideoSnapshot {
+        let cfg = self.config();
         let state = lock_state(&self.state);
+        let running = matches!(
+            state.phase,
+            Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+        );
+        let effective_dry_run = if running {
+            cfg.comment_dry_run || !state.live_comment_authorized || state.live_comment_revoked
+        } else {
+            cfg.comment_dry_run
+        };
+        let effective_auto_comment = if running {
+            cfg.auto_comment && !state.live_comment_revoked
+        } else {
+            cfg.auto_comment
+        };
         VideoSnapshot {
             session_id: state.session_id.clone(),
             provider: state.provider.clone(),
             account_id: state.account_id.clone(),
-            auto_comment: self.config().auto_comment,
+            auto_comment: effective_auto_comment,
+            logged_in: state.logged_in,
             phase: state.phase,
-            running: matches!(
-                state.phase,
-                Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
-            ),
+            running,
             interval_seconds: state.interval_seconds,
             max_minutes: state.max_minutes,
             steps: state.steps,
@@ -895,7 +1265,7 @@ impl SessionEngine {
                 })
                 .count() as u32,
             filtered_count: state.filtered_count,
-            comment_dry_run: self.config().comment_dry_run,
+            comment_dry_run: effective_dry_run,
             comment_count: state.comment_count,
             comment_dry_run_count: state.comment_dry_run_count,
             last_comment_text: state.last_comment_text.clone(),
@@ -927,39 +1297,84 @@ impl SessionEngine {
 
     fn browser_alive(&self) -> bool {
         match self.browser.lock() {
-            Ok(mut browser) => browser.as_mut().map(|process| process.is_alive()).unwrap_or(false),
-            Err(poisoned) => poisoned.into_inner().as_mut().map(|process| process.is_alive()).unwrap_or(false),
+            Ok(mut browser) => browser
+                .as_mut()
+                .map(|owned| owned.instance.is_alive())
+                .unwrap_or(false),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_mut()
+                .map(|owned| owned.instance.is_alive())
+                .unwrap_or(false),
+        }
+    }
+
+    pub(super) fn browser_alive_for_run(&self, run_id: u64) -> bool {
+        match self.browser.lock() {
+            Ok(mut browser) => browser
+                .as_mut()
+                .filter(|owned| owned.run_id == run_id)
+                .map(|owned| owned.instance.is_alive())
+                .unwrap_or(false),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_mut()
+                .filter(|owned| owned.run_id == run_id)
+                .map(|owned| owned.instance.is_alive())
+                .unwrap_or(false),
         }
     }
 
     /// 取出（并关闭）内存里记录的专用浏览器实例。
-    fn take_browser(&self) -> Option<BrowserInstance> {
+    fn take_browser(&self) -> Option<OwnedBrowser> {
         match self.browser.lock() {
             Ok(mut browser) => browser.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         }
     }
 
+    fn take_browser_for_run(&self, run_id: u64) -> Option<BrowserInstance> {
+        let mut browser = match self.browser.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if browser.as_ref().map(|owned| owned.run_id) == Some(run_id) {
+            browser.take().map(|owned| owned.instance)
+        } else {
+            None
+        }
+    }
+
     fn close_browser_instance(&self) {
-        if let Some(mut instance) = self.take_browser() {
-            instance.close();
+        if let Some(mut owned) = self.take_browser() {
+            owned.instance.close();
         }
         browser::clear_marker();
     }
 
+    fn close_browser_for_run(&self, run_id: u64) {
+        if let Some(mut instance) = self.take_browser_for_run(run_id) {
+            instance.close();
+            browser::clear_marker();
+        }
+    }
+
     /// 装上本次要用的实例；同时把 CDP 端口写进运行态（评论等一次性操作要用）。
-    fn install_browser(&self, instance: BrowserInstance) -> u16 {
+    fn install_browser(&self, run_id: u64, instance: BrowserInstance) -> u16 {
         let handle = instance.handle().clone();
         if let Some(mut previous) = self.take_browser() {
-            previous.close();
+            previous.instance.close();
         }
         match self.browser.lock() {
-            Ok(mut browser) => *browser = Some(instance),
-            Err(poisoned) => *poisoned.into_inner() = Some(instance),
+            Ok(mut browser) => *browser = Some(OwnedBrowser { run_id, instance }),
+            Err(poisoned) => *poisoned.into_inner() = Some(OwnedBrowser { run_id, instance }),
         }
         browser::write_marker(&handle);
-        if let Ok(mut state) = self.state.lock() {
-            state.cdp_port = handle.port;
+        if run_id != 0 {
+            let mut state = lock_state(&self.state);
+            if state.run_id == run_id {
+                state.cdp_port = handle.port;
+            }
         }
         handle.port
     }
@@ -968,45 +1383,251 @@ impl SessionEngine {
     fn owned_reusable(&self, profile: &std::path::Path) -> bool {
         match self.browser.lock() {
             Ok(mut browser) => match browser.as_mut() {
-                Some(instance) => {
-                    instance.is_alive()
-                        && browser::same_profile(&instance.handle().profile_dir, profile)
-                        && browser::cdp_ready(instance.handle().port)
+                Some(owned) => {
+                    owned.instance.is_alive()
+                        && browser::same_profile(&owned.instance.handle().profile_dir, profile)
+                        && browser::cdp_ready(owned.instance.handle().port)
                 }
                 None => false,
             },
             Err(poisoned) => match poisoned.into_inner().as_mut() {
-                Some(instance) => {
-                    instance.is_alive()
-                        && browser::same_profile(&instance.handle().profile_dir, profile)
-                        && browser::cdp_ready(instance.handle().port)
+                Some(owned) => {
+                    owned.instance.is_alive()
+                        && browser::same_profile(&owned.instance.handle().profile_dir, profile)
+                        && browser::cdp_ready(owned.instance.handle().port)
                 }
                 None => false,
             },
         }
     }
 
-    /// 启动失败时把本次启动的浏览器关掉，并落一条诊断日志（QA U1/U4）。
-    fn fail_start(self: &Arc<Self>, app: &AppHandle, code: &str, message: &str, detail: &str) -> VideoError {
-        self.close_browser_instance();
-        self.set_runtime_error(code, message);
+    fn cancel_comment_task(&self, target_run_id: Option<u64>) {
+        let mut guard = match self.comment_task.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let matches = match (guard.as_ref(), target_run_id) {
+            (Some((task_run, _)), Some(expected)) => *task_run == expected,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            if let Some((_, handle)) = guard.take() {
+                handle.abort();
+            }
+        }
+        self.stop_notify.notify_waiters();
+    }
+
+    fn set_channel_platform(&self, platform: Platform) -> ChannelState {
+        let mut channels = match self.channel.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        channels.set_platform(platform);
+        channels.active()
+    }
+
+    fn record_channel_success(&self, now: u64, run_id: u64) {
+        let active = {
+            let mut channels = match self.channel.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            channels.record_success(now);
+            channels.active()
+        };
+        let mut state = lock_state(&self.state);
+        if state.run_id == run_id {
+            state.channel = active;
+        }
+    }
+
+    fn record_channel_failure(&self, reason: FailureReason, now: u64, run_id: u64) {
+        let active = {
+            let mut channels = match self.channel.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            channels.record_failure(reason, now);
+            channels.active()
+        };
+        let mut state = lock_state(&self.state);
+        if state.run_id == run_id {
+            state.channel = active;
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(root: &std::path::Path) -> Arc<Self> {
+        Arc::new(SessionEngine {
+            store: StoreHandle::memory(),
+            accounts: Mutex::new(AccountStore::load(root)),
+            state: Mutex::new(RuntimeState::default()),
+            config: Mutex::new(VideoConfig::default()),
+            channel: Mutex::new(ChannelManager::new()),
+            guard: Mutex::new(Guard::default_guard()),
+            browser: Mutex::new(None),
+            comment_task: Mutex::new(None),
+            comment_exec_lock: tokio::sync::Mutex::new(()),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            stop: AtomicBool::new(false),
+            run_id: AtomicU64::new(0),
+        })
+    }
+
+    fn begin_terminate_state(
+        &self,
+        run_id: u64,
+        reason: StopReason,
+        error_code: &str,
+        error_message: &str,
+    ) -> Option<(Option<String>, ChannelType)> {
+        let mut state = lock_state(&self.state);
+        if state.run_id != run_id || state.finalized {
+            return None;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        if self.run_id.load(Ordering::SeqCst) == run_id {
+            self.run_id.fetch_add(1, Ordering::SeqCst);
+        }
+        if reason == StopReason::LoginRequired {
+            state.logged_in = Some(false);
+        }
+        if matches!(reason, StopReason::RiskControl | StopReason::LoginRequired) {
+            state.xhs_login_ok = false;
+            state.xhs_login_name.clear();
+        }
+        state.error_code = Some(error_code.to_string());
+        state.error_message = Some(error_message.to_string());
+        state.waiting_for_browser = false;
+        let channel = state.channel.channel_type;
+        let session_id = if state.session_id.is_empty() {
+            None
+        } else {
+            Some(state.session_id.clone())
+        };
+        Some((session_id, channel))
+    }
+
+    /// 统一生命周期终态仲裁（风控 / 登录墙 / 浏览器关闭 / 人工停止）。
+    /// 按 `run_id` 幂等：取消评论子任务、置停止、写错误与原因，并立即进入终态与释放浏览器。
+    pub(super) fn terminate_run_with_reason(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        run_id: u64,
+        reason: StopReason,
+        error_code: &str,
+        error_message: &str,
+        produce_digest: bool,
+    ) -> bool {
+        let Some((session_id, channel)) =
+            self.begin_terminate_state(run_id, reason, error_code, error_message)
+        else {
+            return false;
+        };
+        self.cancel_comment_task(Some(run_id));
         self.store.log(DiagnosticEntry {
             at: now_seconds(),
-            session_id: {
-                let state = lock_state(&self.state);
-                if state.session_id.is_empty() {
+            session_id,
+            channel: Some(channel),
+            level: "error".to_string(),
+            code: error_code.to_string(),
+            message: error_message.to_string(),
+        });
+        self.finish_run(app, run_id, reason, produce_digest);
+        true
+    }
+
+    fn terminate_active_run_for_risk(self: &Arc<Self>, app: &AppHandle) {
+        let active_run = {
+            let state = lock_state(&self.state);
+            if matches!(
+                state.phase,
+                Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+            ) {
+                Some(state.run_id)
+            } else {
+                None
+            }
+        };
+        if let Some(run_id) = active_run {
+            self.terminate_run_with_reason(
+                app,
+                run_id,
+                StopReason::RiskControl,
+                "RISK_CONTROL",
+                login::RISK_MESSAGE,
+                false,
+            );
+        } else {
+            self.stop.store(true, Ordering::SeqCst);
+            self.set_runtime_error("RISK_CONTROL", login::RISK_MESSAGE);
+        }
+    }
+
+    /// 启动失败时把本次启动的浏览器关掉，并落一条诊断日志（QA U1/U4）。
+    fn fail_start_for_run(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        run_id: u64,
+        code: &str,
+        message: &str,
+        detail: &str,
+    ) -> VideoError {
+        self.close_browser_for_run(run_id);
+        let entry = {
+            let mut state = lock_state(&self.state);
+            if state.run_id == run_id {
+                state.error_code = Some(code.to_string());
+                state.error_message = Some(message.to_string());
+                state.waiting_for_browser = false;
+                Some(DiagnosticEntry {
+                    at: now_seconds(),
+                    session_id: if state.session_id.is_empty() {
+                        None
+                    } else {
+                        Some(state.session_id.clone())
+                    },
+                    channel: Some(state.channel.channel_type),
+                    level: "error".to_string(),
+                    code: code.to_string(),
+                    message: format!("{message}{detail}"),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = entry {
+            self.store.log(entry);
+        }
+        self.finish_run(app, run_id, StopReason::BrowserUnavailable, false);
+        VideoError::with_detail(code, message, detail)
+    }
+
+    fn set_runtime_error_for_run(&self, run_id: u64, code: &str, message: &str) {
+        let entry = {
+            let mut state = lock_state(&self.state);
+            if state.run_id != run_id {
+                return;
+            }
+            state.error_code = Some(code.to_string());
+            state.error_message = Some(message.to_string());
+            state.waiting_for_browser = false;
+            DiagnosticEntry {
+                at: now_seconds(),
+                session_id: if state.session_id.is_empty() {
                     None
                 } else {
                     Some(state.session_id.clone())
-                }
-            },
-            channel: None,
-            level: "error".to_string(),
-            code: code.to_string(),
-            message: format!("{message}{detail}"),
-        });
-        self.finish(app, StopReason::BrowserUnavailable, false);
-        VideoError::with_detail(code, message, detail)
+                },
+                channel: Some(state.channel.channel_type),
+                level: "error".to_string(),
+                code: code.to_string(),
+                message: message.to_string(),
+            }
+        };
+        self.store.log(entry);
     }
 
     fn set_runtime_error(&self, code: &str, message: &str) {
@@ -1087,14 +1708,225 @@ impl SessionEngine {
     }
 
     pub fn update_config(&self, patch: &VideoConfigPatch) -> VideoResult<VideoConfig> {
-        let base = self.config();
-        let next = apply_patch(&base, patch)
-            .map_err(|message| VideoError::new("INVALID_CONFIG", message))?;
-        match self.config.lock() {
-            Ok(mut config) => *config = next.clone(),
-            Err(poisoned) => *poisoned.into_inner() = next.clone(),
+        let (mut next, running_session) = {
+            let mut config = match self.config.lock() {
+                Ok(config) => config,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let base = config.clone();
+            let candidate = apply_patch(&base, patch)
+                .map_err(|message| VideoError::new("INVALID_CONFIG", message))?;
+            let state = lock_state(&self.state);
+            let running = matches!(
+                state.phase,
+                Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+            );
+            let mut next = candidate;
+            if running {
+                let wants_live_upgrade = (patch.comment_dry_run == Some(false)
+                    && (!state.live_comment_authorized || state.live_comment_revoked))
+                    || (patch.auto_comment == Some(true)
+                        && (!base.auto_comment || state.live_comment_revoked || !state.live_comment_authorized));
+                if wants_live_upgrade {
+                    return Err(VideoError::new(
+                        "SESSION_RUNNING",
+                        "运行中的会话不能升级自动评论实发权限。",
+                    ));
+                }
+                // 普通配置更新绝不能升级已有在跑会话的实发授权。
+                if !state.live_comment_authorized || state.live_comment_revoked {
+                    next.comment_dry_run = true;
+                }
+            }
+            *config = next.clone();
+            (next, running)
+        };
+        if running_session {
+            let mut state = lock_state(&self.state);
+            let still_running = matches!(
+                state.phase,
+                Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+            );
+            if still_running {
+                let revokes = patch.comment_dry_run == Some(true)
+                    || patch.auto_comment == Some(false)
+                    || patch
+                        .provider
+                        .map(|provider| provider != state.platform)
+                        .unwrap_or(false);
+                if revokes {
+                    state.live_comment_revoked = true;
+                    next.comment_dry_run = true;
+                }
+            }
         }
         Ok(next)
+    }
+
+    fn live_comment_permitted(
+        &self,
+        run_id: u64,
+        platform: Platform,
+        account_id: Option<&str>,
+    ) -> bool {
+        if !self.comment_run_active(run_id) {
+            return false;
+        }
+        let config = self.config();
+        if !config.auto_comment || config.comment_dry_run {
+            return false;
+        }
+        let state = lock_state(&self.state);
+        state.run_id == run_id
+            && !state.finalized
+            && state.live_comment_authorized
+            && !state.live_comment_revoked
+            && state.platform == platform
+            && state.account_id.as_deref() == account_id
+    }
+
+    fn try_prepare_start(
+        &self,
+        provider: Platform,
+        patch: Option<&VideoConfigPatch>,
+        requested_account_id: Option<&str>,
+    ) -> VideoResult<(VideoConfig, Option<AgentAccount>, Option<VideoCommentModelConfig>, bool)> {
+        let comment_model = patch.and_then(|value| value.comment_model.clone());
+        let account = {
+            let accounts = self
+                .accounts
+                .lock()
+                .map_err(|_| VideoError::new("ACCOUNT_ERROR", "小狗账号状态不可用。"))?;
+            let requested_raw = requested_account_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if let Some(raw_id) = requested_raw {
+                let valid_id = login::profile_id(Some(raw_id))
+                    .ok_or_else(|| VideoError::new("ACCOUNT_NOT_FOUND", "找不到这个小狗账号。"))?;
+                let account = accounts
+                    .list()
+                    .into_iter()
+                    .find(|item| item.id == valid_id)
+                    .ok_or_else(|| VideoError::new("ACCOUNT_NOT_FOUND", "找不到这个小狗账号。"))?;
+                if account.platform != provider {
+                    return Err(VideoError::new(
+                        "ACCOUNT_PLATFORM_MISMATCH",
+                        "小狗账号的平台和当前刷视频平台不一致。",
+                    ));
+                }
+                Some(account)
+            } else {
+                None
+            }
+        };
+        let account_id_ref = account.as_ref().map(|item| item.id.as_str());
+        let (candidate_config, live_authorized) = {
+            let base = self.config();
+            let mut next = if let Some(patch) = patch {
+                apply_patch(&base, patch)
+                    .map_err(|message| VideoError::new("INVALID_CONFIG", message))?
+            } else {
+                base
+            };
+            let live_authorized = patch_grants_live_comment(patch, &next, provider, account_id_ref);
+            if !live_authorized {
+                // 缺少绑定平台与账号的显式确认时，强制保持预演。
+                next.comment_dry_run = true;
+            }
+            validate_config(&next)
+                .map_err(|message| VideoError::new("INVALID_CONFIG", message))?;
+            (next, live_authorized)
+        };
+        Ok((candidate_config, account, comment_model, live_authorized))
+    }
+
+    fn claim_start_slot(
+        &self,
+        provider: Platform,
+        account_id: Option<String>,
+        profile: std::path::PathBuf,
+        candidate_config: &VideoConfig,
+        comment_model: Option<VideoCommentModelConfig>,
+        live_authorized: bool,
+    ) -> Result<(u64, String, u64), VideoSnapshot> {
+        let effective_live = live_authorized
+            && candidate_config.auto_comment
+            && !candidate_config.comment_dry_run;
+        let mut start_config = candidate_config.clone();
+        if !effective_live {
+            start_config.comment_dry_run = true;
+        }
+        let claimed = {
+            let mut state = lock_state(&self.state);
+            if matches!(
+                state.phase,
+                Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+            ) {
+                drop(state);
+                return Err(self.snapshot());
+            }
+            let next_run_id = self.run_id.fetch_add(1, Ordering::SeqCst) + 1;
+            self.stop.store(false, Ordering::SeqCst);
+            let session_id = new_session_id(provider);
+            let started_at = now_seconds();
+            *state = RuntimeState {
+                run_id: next_run_id,
+                finalized: false,
+                session_id: session_id.clone(),
+                phase: Phase::Preparing,
+                platform: provider,
+                provider: provider.as_str().to_string(),
+                account_id: account_id.clone(),
+                profile_dir: profile,
+                live_comment_authorized: effective_live,
+                live_comment_revoked: false,
+                interval_seconds: start_config.page_interval_seconds,
+                max_minutes: start_config.max_minutes,
+                sample_interval_seconds: start_config.sample_interval_seconds,
+                comment_model,
+                started_at,
+                ..RuntimeState::default()
+            };
+            (next_run_id, session_id, started_at)
+        };
+        self.cancel_comment_task(None);
+        {
+            let mut cfg = match self.config.lock() {
+                Ok(config) => config,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *cfg = start_config.clone();
+        }
+        let channel_state = self.set_channel_platform(provider);
+        {
+            let mut state = lock_state(&self.state);
+            if state.run_id != claimed.0 {
+                return Err(self.snapshot());
+            }
+            state.channel = channel_state.clone();
+            let mut diagnostics = 0;
+            try_transition(&mut state.phase, Phase::Collecting, &mut diagnostics);
+            state.diagnostics = diagnostics;
+        }
+        let mut session = VideoSession::new(claimed.1.clone(), provider, claimed.2);
+        session.account_id = account_id;
+        session.channel_capability = channel_state.capability;
+        self.store.save_session(&session);
+        self.store.log(DiagnosticEntry {
+            at: claimed.2,
+            session_id: Some(claimed.1.clone()),
+            channel: None,
+            level: "info".to_string(),
+            code: "SESSION_STARTED".to_string(),
+            message: format!(
+                "provider={} interval={}s max={}min liveAuthorized={}",
+                provider.as_str(),
+                start_config.page_interval_seconds,
+                start_config.max_minutes,
+                effective_live
+            ),
+        });
+        Ok(claimed)
     }
 
     pub async fn start(
@@ -1104,116 +1936,55 @@ impl SessionEngine {
         patch: Option<VideoConfigPatch>,
         requested_account_id: Option<String>,
     ) -> VideoResult<VideoSnapshot> {
-        let comment_model = patch.as_ref().and_then(|value| value.comment_model.clone());
-        if let Some(patch) = patch.as_ref() {
-            self.update_config(patch)?;
-        }
-        let config = self.config();
-        validate_config(&config)
-            .map_err(|message| VideoError::new("INVALID_CONFIG", message))?;
-
-        let account = {
-            let accounts = self.accounts.lock().map_err(|_| VideoError::new("ACCOUNT_ERROR", "小狗账号状态不可用。"))?;
-            let selected = requested_account_id
-                .as_deref()
-                .and_then(|id| accounts.list().into_iter().find(|item| item.id == id));
-            if let Some(account) = selected {
-                if account.platform != provider {
-                    return Err(VideoError::new("ACCOUNT_PLATFORM_MISMATCH", "小狗账号的平台和当前刷视频平台不一致。"));
-                }
-                if account.status != AccountStatus::Ready {
-                    return Err(VideoError::new("ACCOUNT_NOT_READY", "请先打开小狗账号的专用登录窗，完成注册或登录后点“我已登录”。"));
-                }
-                Some(account)
-            } else {
-                None
-            }
-        };
+        // 1) 纯无副作用校验：禁止在确认抢占运行权前改写 config / channel / state。
+        let (candidate_config, account, comment_model, live_authorized) = self.try_prepare_start(
+            provider,
+            patch.as_ref(),
+            requested_account_id.as_deref(),
+        )?;
         let account_id = account.as_ref().map(|item| item.id.clone());
         let profile = account
             .as_ref()
-            .map(|item| browser::resolve_profile(&item.profile_dir));
+            .map(|item| browser::resolve_profile(&item.profile_dir))
+            .unwrap_or_else(browser::profile_dir);
 
-        {
-            let already_running = {
-                let state = lock_state(&self.state);
-                matches!(
-                    state.phase,
-                    Phase::Preparing
-                        | Phase::AwaitingLogin
-                        | Phase::Collecting
-                        | Phase::UserTakeover
-                )
-            };
-            if already_running {
-                return Ok(self.snapshot());
-            }
-            let mut state = lock_state(&self.state);
-            let session_id = new_session_id(provider);
-            let started_at = now_seconds();
-            *state = RuntimeState {
-                session_id: session_id.clone(),
-                phase: Phase::Preparing,
-                platform: provider,
-                provider: provider.as_str().to_string(),
-                account_id: account_id.clone(),
-                interval_seconds: config.page_interval_seconds,
-                max_minutes: config.max_minutes,
-                sample_interval_seconds: config.sample_interval_seconds,
-                comment_model: comment_model.clone(),
-                started_at,
-                ..RuntimeState::default()
-            };
-            let mut diagnostics = 0;
-            try_transition(&mut state.phase, Phase::Collecting, &mut diagnostics);
-            state.diagnostics = diagnostics;
-
-            let mut session = VideoSession::new(session_id.clone(), provider, started_at);
-            session.account_id = account_id.clone();
-            self.store.save_session(&session);
-            // N3：每次运行开始必须落日志（启动事件）。
-            self.store.log(DiagnosticEntry {
-                at: started_at,
-                session_id: Some(session_id.clone()),
-                channel: None,
-                level: "info".to_string(),
-                code: "SESSION_STARTED".to_string(),
-                message: format!("provider={} interval={}s max={}min", provider.as_str(), config.page_interval_seconds, config.max_minutes),
-            });
-        }
-
-        let run_id = self.run_id.fetch_add(1, Ordering::SeqCst) + 1;
-        self.stop.store(false, Ordering::SeqCst);
-
-        let profile = profile.unwrap_or_else(browser::profile_dir);
+        // 2) 原子检查并发并抢占启动权（无嵌套锁，already_running 时零污染）。
+        let (run_id, _session_id, _started_at) = match self.claim_start_slot(
+            provider,
+            account_id.clone(),
+            profile.clone(),
+            &candidate_config,
+            comment_model,
+            live_authorized,
+        ) {
+            Ok(claimed) => claimed,
+            Err(existing_snapshot) => return Ok(existing_snapshot),
+        };
 
         // U1：专用浏览器只允许「一个 profile 一个实例」。
-        // 顺序：内存里还活着 → 复用；上次运行留下的同 profile 实例（应用重启后 handle 丢了）
-        // → 接管它的端口；都没有 → 先清掉残留实例再启动，端口和 profile 始终绑在同一个实例上。
         let port = if self.owned_reusable(&profile) {
-            let port = match self.browser.lock() {
-                Ok(browser) => browser
-                    .as_ref()
-                    .map(|instance| instance.handle().port)
-                    .unwrap_or(0),
-                Err(poisoned) => poisoned
-                    .into_inner()
-                    .as_ref()
-                    .map(|instance| instance.handle().port)
-                    .unwrap_or(0),
+            let port = {
+                let mut browser = match self.browser.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(owned) = browser.as_mut() {
+                    owned.run_id = run_id;
+                    owned.instance.handle().port
+                } else {
+                    0
+                }
             };
-            if let Ok(mut state) = self.state.lock() {
+            let mut state = lock_state(&self.state);
+            if state.run_id == run_id {
                 state.cdp_port = port;
             }
             port
         } else if let Some(handle) = browser::find_reusable(&profile) {
-            // 接管上次留下的实例：它的端口已经在监听，不再开新进程（以前会换端口再 launch，
-            // 结果新进程被转交给旧实例，端口永远不监听 → 15s 后 CDP_UNAVAILABLE）。
             let port = handle.port;
-            self.install_browser(BrowserInstance::External(handle));
+            self.install_browser(run_id, BrowserInstance::External(handle));
             port
         } else {
-            // 残留实例还占着 profile/端口但 CDP 不通：先关掉，否则新进程拿不到 profile。
             let closed = browser::close_profile_instance(&profile);
             if closed > 0 {
                 self.store.log(DiagnosticEntry {
@@ -1227,39 +1998,43 @@ impl SessionEngine {
                     ),
                 });
             }
-            self.close_browser_instance();
+            self.close_browser_for_run(run_id);
             let port = match browser::pick_port(browser::DEFAULT_PORT) {
                 Ok(port) => port,
                 Err(error) => {
-                    self.abort_start(Phase::Stopped, &error.code, &error.message);
-                    // 失败也要落一条会话，历史里才能看到真实原因（QA U5）。
-                    self.finish(&app, StopReason::BrowserUnavailable, false);
+                    self.abort_start_for_run(run_id, Phase::Stopped, &error.code, &error.message);
+                    self.finish_run(&app, run_id, StopReason::BrowserUnavailable, false);
                     return Err(error);
                 }
             };
             let process = match browser::launch(provider, port, &profile, false) {
                 Ok(process) => process,
                 Err(error) => {
-                    self.abort_start(Phase::Stopped, &error.code, &error.message);
-                    self.finish(&app, StopReason::BrowserUnavailable, false);
+                    self.abort_start_for_run(run_id, Phase::Stopped, &error.code, &error.message);
+                    self.finish_run(&app, run_id, StopReason::BrowserUnavailable, false);
                     return Err(error);
                 }
             };
             let handle = process.handle.clone();
             if !browser::wait_for_cdp_async(port, browser::CDP_READY_TIMEOUT).await {
-                // 本次启动的进程必须关掉，不能留下占着 profile 的孤儿实例（U1/U10）。
                 let mut process = process;
                 process.close();
-                let error = self.fail_start(
+                let error = self.fail_start_for_run(
                     &app,
+                    run_id,
                     "CDP_UNAVAILABLE",
                     "小狗专用浏览器启动后没有打开调试端口，本轮已停止。",
                     &format!("port={port} profile={}", profile.display()),
                 );
                 return Err(error);
             }
+            if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+                let mut process = process;
+                process.close();
+                return Ok(self.snapshot());
+            }
             browser::write_marker(&handle);
-            self.install_browser(BrowserInstance::Owned(process));
+            self.install_browser(run_id, BrowserInstance::Owned(process));
             port
         };
         if let Some(account_id) = account_id.as_deref() {
@@ -1275,23 +2050,46 @@ impl SessionEngine {
         Ok(self.snapshot())
     }
 
+    fn abort_start_for_run(&self, run_id: u64, phase: Phase, code: &str, message: &str) {
+        let session_id = {
+            let mut state = lock_state(&self.state);
+            if state.run_id != run_id {
+                return;
+            }
+            state.phase = phase;
+            state.error_code = Some(code.to_string());
+            state.error_message = Some(message.to_string());
+            if state.session_id.is_empty() {
+                None
+            } else {
+                Some(state.session_id.clone())
+            }
+        };
+        self.store.log(DiagnosticEntry {
+            at: now_seconds(),
+            session_id,
+            channel: None,
+            level: "error".to_string(),
+            code: code.to_string(),
+            message: message.to_string(),
+        });
+    }
+
     fn abort_start(&self, phase: Phase, code: &str, message: &str) {
-        {
+        let session_id = {
             let mut state = lock_state(&self.state);
             state.phase = phase;
             state.error_code = Some(code.to_string());
             state.error_message = Some(message.to_string());
-        }
+            if state.session_id.is_empty() {
+                None
+            } else {
+                Some(state.session_id.clone())
+            }
+        };
         self.store.log(DiagnosticEntry {
             at: now_seconds(),
-            session_id: {
-                let state = lock_state(&self.state);
-                if state.session_id.is_empty() {
-                    None
-                } else {
-                    Some(state.session_id.clone())
-                }
-            },
+            session_id,
             channel: None,
             level: "error".to_string(),
             code: code.to_string(),
@@ -1305,52 +2103,52 @@ impl SessionEngine {
         self.stop.store(true, Ordering::SeqCst);
         self.run_id.fetch_add(1, Ordering::SeqCst);
         let stop_reason = reason.unwrap_or(StopReason::UserStop);
-        let running = {
-            let state = lock_state(&self.state);
-            matches!(
+        let target_run = {
+            let mut state = lock_state(&self.state);
+            let running = matches!(
                 state.phase,
                 Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
-            )
-        };
-        if running {
-            {
-                let mut state = lock_state(&self.state);
-                self.store.log(DiagnosticEntry {
-                    at: now_seconds(),
-                    session_id: Some(state.session_id.clone()),
-                    channel: None,
-                    level: "info".to_string(),
-                    code: "SESSION_STOPPED".to_string(),
-                    message: format!(
-                        "reason={:?} items={} filtered={}",
-                        stop_reason,
-                        state.items.len(),
-                        state.filtered_count
-                    ),
-                });
-                // 立刻把 phase 置为 stopped：采集循环看到就退出，不会重复收尾。
+            );
+            if running {
+                let target_run_id = state.run_id;
+                let session_id = state.session_id.clone();
+                let items_len = state.items.len();
+                let filtered = state.filtered_count;
                 state.phase = Phase::Stopped;
                 state.stop_reason = Some(stop_reason);
+                Some((target_run_id, session_id, items_len, filtered))
+            } else {
+                let mut diagnostics = 0;
+                if try_transition(&mut state.phase, Phase::Stopped, &mut diagnostics) {
+                    state.stop_reason = Some(stop_reason);
+                    state.ended_at = Some(now_seconds());
+                }
+                None
             }
+        };
+        self.cancel_comment_task(None);
+        if let Some((target_run_id, session_id, items_len, filtered)) = target_run {
+            self.store.log(DiagnosticEntry {
+                at: now_seconds(),
+                session_id: Some(session_id),
+                channel: None,
+                level: "info".to_string(),
+                code: "SESSION_STOPPED".to_string(),
+                message: format!(
+                    "reason={:?} items={} filtered={}",
+                    stop_reason, items_len, filtered
+                ),
+            });
             let engine = self.clone();
             let app_for_cleanup = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                // 同一把状态锁保证 finish 不会和采集循环打架（循环已因 stop 退出）。
-                engine.finish(&app_for_cleanup, stop_reason, true);
+                engine.finish_run(&app_for_cleanup, target_run_id, stop_reason, true);
             });
             let snapshot = self.snapshot();
-            let _ = app.emit("video-session-updated", snapshot);
-            return self.snapshot();
+            let _ = app.emit("video-session-updated", snapshot.clone());
+            return snapshot;
         }
 
-        {
-            let mut state = lock_state(&self.state);
-            let mut diagnostics = 0;
-            if try_transition(&mut state.phase, Phase::Stopped, &mut diagnostics) {
-                state.stop_reason = Some(stop_reason);
-                state.ended_at = Some(now_seconds());
-            }
-        }
         let engine = self.clone();
         tauri::async_runtime::spawn_blocking(move || engine.close_browser_instance());
         self.snapshot()
@@ -1395,19 +2193,92 @@ impl SessionEngine {
         });
     }
 
-    fn browser_port(&self) -> Option<u16> {
+    /// 清理同 `expected_profile` 占用在调试端口 9333..=9338 上的其它实例；外部/未知浏览器只记冲突绝不盲杀。
+    async fn enforce_single_profile_browser(
+        &self,
+        kept_port: u16,
+        expected_profile: &std::path::Path,
+        session_id: &str,
+    ) -> usize {
+        let mut alive: Vec<u16> = Vec::new();
+        for candidate in 9333u16..=9338 {
+            if port_alive(candidate).await {
+                alive.push(candidate);
+            }
+        }
+        if alive.len() <= 1 {
+            return 0;
+        }
+        let marker = browser::read_marker();
+        let processes = browser::list_debug_browsers();
+        let mut closed = 0usize;
+        let mut conflicts: Vec<u16> = Vec::new();
+        for candidate in alive.iter().copied() {
+            if candidate == kept_port {
+                continue;
+            }
+            if browser::port_belongs_to_profile(
+                candidate,
+                expected_profile,
+                marker.as_ref(),
+                &processes,
+            ) {
+                if shutdown_browser(candidate).await {
+                    closed += 1;
+                }
+            } else {
+                conflicts.push(candidate);
+            }
+        }
+        if closed > 0 {
+            self.log_event(
+                Some(session_id),
+                None,
+                "warn",
+                "BROWSER_ENFORCED_SINGLE",
+                format!("closed={} kept_port={} alive={:?}", closed, kept_port, alive),
+            );
+        }
+        if !conflicts.is_empty() {
+            self.log_event(
+                Some(session_id),
+                None,
+                "warn",
+                "PORT_CONFLICT",
+                format!(
+                    "kept_port={} external_ports={:?} action=kept",
+                    kept_port, conflicts
+                ),
+            );
+        }
+        closed
+    }
+
+    fn browser_port_for_run(&self, run_id: u64) -> Option<u16> {
         match self.browser.lock() {
-            Ok(browser) => browser.as_ref().map(|instance| instance.handle().port),
+            Ok(browser) => browser
+                .as_ref()
+                .filter(|owned| owned.run_id == run_id)
+                .map(|owned| owned.instance.handle().port),
             Err(poisoned) => poisoned
                 .into_inner()
                 .as_ref()
-                .map(|instance| instance.handle().port),
+                .filter(|owned| owned.run_id == run_id)
+                .map(|owned| owned.instance.handle().port),
         }
     }
 
     /// CDP 完全不可用时才走的唯一重启路径：
     /// 关旧实例 → 重新 launch → wait_for_cdp → 连新端口。端口可能变化。
-    async fn restart_browser(&self, platform: Platform, session_id: &str) -> Option<CdpSession> {
+    async fn restart_browser(
+        &self,
+        platform: Platform,
+        session_id: &str,
+        run_id: u64,
+    ) -> Option<CdpSession> {
+        if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+            return None;
+        }
         self.log_event(
             Some(session_id),
             None,
@@ -1415,15 +2286,22 @@ impl SessionEngine {
             "BROWSER_RESTART",
             "step=close reason=cdp_unavailable",
         );
-        self.close_browser_instance();
+        self.close_browser_for_run(run_id);
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let profile = self
-            .accounts
-            .lock()
-            .ok()
-            .and_then(|accounts| accounts.active())
-            .map(|account| browser::resolve_profile(&account.profile_dir))
-            .unwrap_or_else(browser::profile_dir);
+        if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+            return None;
+        }
+        let profile = {
+            let state = lock_state(&self.state);
+            if state.run_id != run_id {
+                return None;
+            }
+            if !state.profile_dir.as_os_str().is_empty() {
+                state.profile_dir.clone()
+            } else {
+                browser::profile_dir()
+            }
+        };
         let port = match browser::pick_port(browser::DEFAULT_PORT) {
             Ok(port) => port,
             Err(error) => {
@@ -1451,7 +2329,7 @@ impl SessionEngine {
             }
         };
         let handle = process.handle.clone();
-        if !browser::wait_for_cdp(port, browser::CDP_READY_TIMEOUT) {
+        if !browser::wait_for_cdp_async(port, browser::CDP_READY_TIMEOUT).await {
             let mut process = process;
             process.close();
             self.log_event(
@@ -1463,10 +2341,19 @@ impl SessionEngine {
             );
             return None;
         }
+        if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+            let mut process = process;
+            process.close();
+            return None;
+        }
         browser::write_marker(&handle);
-        self.install_browser(BrowserInstance::Owned(process));
+        self.install_browser(run_id, BrowserInstance::Owned(process));
         match CdpSession::connect(port, platform).await {
             Ok(session) => {
+                if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+                    self.close_browser_for_run(run_id);
+                    return None;
+                }
                 self.log_event(
                     Some(session_id),
                     None,
@@ -1474,9 +2361,6 @@ impl SessionEngine {
                     "BROWSER_RESTART",
                     format!("ok=true port={port}"),
                 );
-                if let Ok(mut state) = self.state.lock() {
-                    state.cdp_port = port;
-                }
                 Some(session)
             }
             Err(_) => {
@@ -1498,15 +2382,25 @@ impl SessionEngine {
         platform: Platform,
         port: &mut u16,
         session_id: &str,
+        run_id: u64,
     ) -> Option<CdpSession> {
         for _ in 0..MAX_RECONNECT_FAILURES {
-            if self.stop.load(Ordering::SeqCst) {
+            if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
                 return None;
             }
             match CdpSession::connect(*port, platform).await {
-                Ok(session) => return Some(session),
+                Ok(session) => {
+                    let mut state = lock_state(&self.state);
+                    if state.run_id == run_id {
+                        state.active_target_id = session.page_id().to_string();
+                    }
+                    return Some(session);
+                }
                 Err(_) => tokio::time::sleep(Duration::from_millis(700)).await,
             }
+        }
+        if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
+            return None;
         }
         self.log_event(
             Some(session_id),
@@ -1515,50 +2409,55 @@ impl SessionEngine {
             "CDP_UNAVAILABLE",
             format!("connect_failures={} port={}", MAX_RECONNECT_FAILURES, port),
         );
-        let session = self.restart_browser(platform, session_id).await?;
-        if let Some(new_port) = self.browser_port() {
+        let session = self.restart_browser(platform, session_id, run_id).await?;
+        if let Some(new_port) = self.browser_port_for_run(run_id) {
             *port = new_port;
+        }
+        {
+            let mut state = lock_state(&self.state);
+            if state.run_id == run_id {
+                state.active_target_id = session.page_id().to_string();
+            }
         }
         Some(session)
     }
 
-    /// 从当前页面批量抓候选链接入队，写 `CANDIDATES n=… sample=…`。
+    /// 从当前页面批量抓候选链接入队，写 `CANDIDATES n=… sample=…`（URL 自动剥离 query 参数防令牌写盘）。
+    /// 返回 `Err(())` 表示门禁终止或会话已停止，调用方不得继续导航兜底页。
     async fn fill_candidate_queue(
-        &self,
+        self: &Arc<Self>,
+        app: &AppHandle,
         cdp: &mut CdpSession,
         adapter: &'static dyn PlatformAdapter,
         platform: Platform,
         queue: &mut CandidateQueue,
         session_id: &str,
-    ) -> usize {
-        let value = match cdp.evaluate(adapter.candidate_script(), EVALUATE_TIMEOUT).await {
-            Ok(value) => value,
-            Err(_) => {
-                self.log_event(
-                    Some(session_id),
-                    Some(ChannelType::Cdp),
-                    "warn",
-                    "CANDIDATES",
-                    "n=0 reason=script_failed",
-                );
-                return 0;
-            }
-        };
+        run_id: u64,
+    ) -> Result<usize, ()> {
+        // Feed/补货阶段先做一次只读页面状态探针，验证码/风控或登录墙立即停机。
+        let gate = LoginGate { engine: self, app, adapter, run_id, session_id };
+        let value = gate.read(cdp, adapter.candidate_script()).await?;
         let added = queue.push_candidates(parse_candidates(&value, platform));
-        let sample = queue.sample(3).join(" ");
+        let sample = queue
+            .sample(3)
+            .into_iter()
+            .map(|url| sanitize_url_for_storage(&url))
+            .collect::<Vec<_>>()
+            .join(" ");
         self.log_event(
             Some(session_id),
             Some(ChannelType::Cdp),
             "info",
             "CANDIDATES",
             format!(
-                "n={} queue={} sample={}",
+                "platform={} n={} queue={} sample={}",
+                platform.as_str(),
                 added,
                 queue.remaining(),
                 sample
             ),
         );
-        added
+        Ok(added)
     }
 
     /// 记录一次 URL 失败：连败 2 次拉黑并写 `URL_BLACKLIST`，同时落一条 `ROUND`。
@@ -1571,6 +2470,7 @@ impl SessionEngine {
         failed_urls: &mut u32,
     ) {
         *failed_urls = failed_urls.saturating_add(1);
+        let safe_url = sanitize_url_for_storage(&target.url);
         match queue.record_failure(&target.id) {
             FailureOutcome::Retry(count) => self.log_event(
                 Some(session_id),
@@ -1579,7 +2479,7 @@ impl SessionEngine {
                 "URL_FAILED",
                 format!(
                     "url={} id={} count={} queue={}",
-                    target.url,
+                    safe_url,
                     target.id,
                     count,
                     queue.remaining()
@@ -1592,7 +2492,7 @@ impl SessionEngine {
                 "URL_BLACKLIST",
                 format!(
                     "url={} id={} failures={} blacklist={}",
-                    target.url,
+                    safe_url,
                     target.id,
                     count,
                     queue.blacklist_len()
@@ -1613,9 +2513,9 @@ impl SessionEngine {
             "warn",
             "ROUND",
             format!(
-                "n={} url={} title= items={} queue={} failed={}",
+                "n={} url={} items={} queue={} failed={}",
                 rounds,
-                target.url,
+                safe_url,
                 items,
                 queue.remaining(),
                 failed_urls
@@ -1625,7 +2525,8 @@ impl SessionEngine {
 
     /// 在一条视频页上停留采样：页面健康检查 + 累计观看时长，最长 page_interval 秒。
     async fn dwell_on_video(
-        &self,
+        self: &Arc<Self>,
+        app: &AppHandle,
         cdp: &mut CdpSession,
         expected_id: &str,
         session_id: &str,
@@ -1644,8 +2545,13 @@ impl SessionEngine {
             if self.stop.load(Ordering::SeqCst) || self.run_id.load(Ordering::SeqCst) != run_id {
                 return DwellOutcome::Aborted;
             }
+            let gate = LoginGate { engine: self, app, adapter: adapter_for(platform), run_id, session_id };
             let href = cdp.current_url().await;
-            if !href.is_empty() && !url_matches_video_id(&href, expected_id) {
+            if !href.is_empty() && !page_matches_target(&href, platform, expected_id) {
+                // 先仲裁是否跳转到风控或登录页，禁止将风控重定向归类成普通 TargetLost。
+                if gate.probe_access(cdp).await.is_err() {
+                    return DwellOutcome::Aborted;
+                }
                 self.log_event(
                     Some(session_id),
                     Some(ChannelType::Cdp),
@@ -1653,12 +2559,17 @@ impl SessionEngine {
                     "TARGET_HEALTH",
                     format!(
                         "url={} expect={} ok=false action=next_candidate",
-                        href, expected_id
+                        sanitize_url_for_storage(&href),
+                        expected_id
                     ),
                 );
                 return DwellOutcome::TargetLost;
             }
-            if let Ok(value) = cdp.evaluate(extract_script, EVALUATE_TIMEOUT).await {
+            let value = match gate.read(cdp, extract_script).await {
+                Ok(value) => value,
+                Err(()) => return DwellOutcome::Aborted,
+            };
+            {
                 if let Ok((facts, _unknown)) = normalize_value(&value, platform, 1.0) {
                     let ended = facts
                         .duration_seconds
@@ -1695,56 +2606,48 @@ impl SessionEngine {
         let platform = self.snapshot().provider;
         let platform = Platform::parse(&platform).unwrap_or(Platform::Bilibili);
         let adapter = adapter_for(platform);
-        let session_id = self.snapshot().session_id;
+        let (session_id, account_id, active_profile) = {
+            let state = lock_state(&self.state);
+            let profile = if !state.profile_dir.as_os_str().is_empty() {
+                state.profile_dir.clone()
+            } else {
+                browser::profile_dir()
+            };
+            (state.session_id.clone(), state.account_id.clone(), profile)
+        };
         let mut last_emit = Instant::now() - Duration::from_millis(SNAPSHOT_THROTTLE_MS);
 
-        // P0：清掉同 profile 的多余浏览器实例，只保留当前端口。
+        // P0：仅清理同 profile 占用的多余浏览器实例，外部未知浏览器只报冲突绝不盲杀。
+        if self
+            .enforce_single_profile_browser(port, &active_profile, &session_id)
+            .await
+            > 0
         {
-            let mut alive: Vec<u16> = Vec::new();
-            for candidate in 9333u16..=9338 {
-                if port_alive(candidate).await {
-                    alive.push(candidate);
-                }
-            }
-            if alive.len() > 1 {
-                let mut closed = 0usize;
-                for candidate in alive.iter().copied() {
-                    if candidate == port {
-                        continue;
-                    }
-                    if shutdown_browser(candidate).await {
-                        closed += 1;
-                    }
-                }
-                self.log_event(
-                    Some(&session_id),
-                    None,
-                    "warn",
-                    "BROWSER_ENFORCED_SINGLE",
-                    format!("closed={} kept_port={} alive={:?}", closed, port, alive),
-                );
-                tokio::time::sleep(Duration::from_millis(600)).await;
-            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
         }
 
         let mut port = port;
-        let mut session = match self.open_session(platform, &mut port, &session_id).await {
+        let mut session = match self.open_session(platform, &mut port, &session_id, run_id).await {
             Some(session) => session,
             None => {
-                self.set_runtime_error(
-                    "CDP_UNAVAILABLE",
-                    "小狗专用浏览器调试接口连不上（重连 3 次、重启浏览器也没成功），本轮已停止。",
-                );
-                self.close_browser_instance();
-                self.finish(&app, StopReason::BrowserUnavailable, false);
+                if !self.stop.load(Ordering::SeqCst) && self.run_id.load(Ordering::SeqCst) == run_id {
+                    self.terminate_run_with_reason(
+                        &app,
+                        run_id,
+                        StopReason::BrowserUnavailable,
+                        "CDP_UNAVAILABLE",
+                        "小狗专用浏览器调试接口连不上（重连 3 次、重启浏览器也没成功），本轮已停止。",
+                        false,
+                    );
+                }
                 return;
             }
         };
 
         // 初始候选：先回推荐流 / 首页，批量抓链接（之后只直接导航，不再点击卡片）。
-        if session.navigate(adapter.feed_url()).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(1800)).await;
-        }
+        let _ = session.navigate(adapter.feed_url()).await;
+        let gate = LoginGate { engine: &self, app: &app, adapter, run_id, session_id: &session_id };
+        if gate.read(&mut session, "null").await.is_err() { return; }
         let mut queue = CandidateQueue::new();
         let mut rounds: u64 = 0;
         let mut collected_rounds: u32 = 0;
@@ -1767,7 +2670,7 @@ impl SessionEngine {
             }
             let config = self.config();
             let (phase, started_at, item_count) = {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 (state.phase, state.started_at, state.items.len())
             };
             if !matches!(
@@ -1776,20 +2679,23 @@ impl SessionEngine {
             ) {
                 break;
             }
-            if !self.browser_alive() {
-                self.set_runtime_error(
+            if !self.browser_alive_for_run(run_id) {
+                self.terminate_run_with_reason(
+                    &app,
+                    run_id,
+                    StopReason::BrowserClosed,
                     "BROWSER_CLOSED",
                     "小狗浏览器已关闭，已停止本轮并保留已采集内容。",
+                    false,
                 );
-                self.finish(&app, StopReason::BrowserClosed, false);
                 break;
             }
             if now_seconds().saturating_sub(started_at) >= config.max_minutes.saturating_mul(60) {
-                self.finish(&app, StopReason::DurationLimit, true);
+                self.finish_run(&app, run_id, StopReason::DurationLimit, true);
                 break;
             }
             if item_count >= config.max_items as usize {
-                self.finish(&app, StopReason::ItemLimit, true);
+                self.finish_run(&app, run_id, StopReason::ItemLimit, true);
                 break;
             }
 
@@ -1798,7 +2704,7 @@ impl SessionEngine {
             // （清空会丢掉本轮已采集合与黑名单，导致 ROUND 计数回退）。
             if now.saturating_sub(last_progress_at) >= 30 && !stall_logged {
                 stall_logged = true;
-                let url = self.snapshot().current_url;
+                let url = sanitize_url_for_storage(&self.snapshot().current_url);
                 self.log_event(
                     Some(&session_id),
                     None,
@@ -1812,33 +2718,12 @@ impl SessionEngine {
                     ),
                 );
             }
-            // A1：每 10s 一次单实例体检（运行中也可能被拉起第二个实例）。
+            // A1：每 10s 一次同 profile 单实例体检；绝不盲杀其它 profile 或外部浏览器。
             if now.saturating_sub(last_housekeeping_at) >= 10 {
                 last_housekeeping_at = now;
-                let mut alive: Vec<u16> = Vec::new();
-                for candidate in 9333u16..=9338 {
-                    if port_alive(candidate).await {
-                        alive.push(candidate);
-                    }
-                }
-                if alive.len() > 1 {
-                    let mut closed = 0usize;
-                    for candidate in alive.iter().copied() {
-                        if candidate == port {
-                            continue;
-                        }
-                        if shutdown_browser(candidate).await {
-                            closed += 1;
-                        }
-                    }
-                    self.log_event(
-                        Some(&session_id),
-                        None,
-                        "warn",
-                        "BROWSER_ENFORCED_SINGLE",
-                        format!("closed={} kept_port={} alive={:?}", closed, port, alive),
-                    );
-                }
+                let _ = self
+                    .enforce_single_profile_browser(port, &active_profile, &session_id)
+                    .await;
             }
 
             // CDP 坏了先重连；重连 3 次仍失败才重启浏览器（restart 里会重建队列）。
@@ -1851,29 +2736,43 @@ impl SessionEngine {
                     "CDP_RECOVER",
                     format!("port={} action=reconnect", port),
                 );
-                match self.open_session(platform, &mut port, &session_id).await {
+                match self.open_session(platform, &mut port, &session_id, run_id).await {
                     Some(next) => {
                         session = next;
                         // 重启 / 重连后必须重建候选队列。
                         queue = CandidateQueue::new();
                         let _ = session.navigate(adapter.feed_url()).await;
                         tokio::time::sleep(Duration::from_millis(1500)).await;
-                        self.fill_candidate_queue(
-                            &mut session,
-                            adapter,
-                            platform,
-                            &mut queue,
-                            &session_id,
-                        )
-                        .await;
+                        if self
+                            .fill_candidate_queue(
+                                &app,
+                                &mut session,
+                                adapter,
+                                platform,
+                                &mut queue,
+                                &session_id,
+                                run_id,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
                     None => {
-                        self.set_runtime_error(
-                            "CDP_UNAVAILABLE",
-                            "小狗专用浏览器调试接口连不上，本轮已停止。",
-                        );
-                        self.finish(&app, StopReason::BrowserUnavailable, true);
+                        if !self.stop.load(Ordering::SeqCst)
+                            && self.run_id.load(Ordering::SeqCst) == run_id
+                        {
+                            self.terminate_run_with_reason(
+                                &app,
+                                run_id,
+                                StopReason::BrowserUnavailable,
+                                "CDP_UNAVAILABLE",
+                                "小狗专用浏览器调试接口连不上，本轮已停止。",
+                                true,
+                            );
+                        }
                         break;
                     }
                 }
@@ -1881,36 +2780,85 @@ impl SessionEngine {
 
             // 队列见底就补货；补不到就回热门/排行榜兜底。
             if queue.remaining() < REFILL_THRESHOLD {
-                self.fill_candidate_queue(
-                    &mut session,
-                    adapter,
-                    platform,
-                    &mut queue,
-                    &session_id,
-                )
-                .await;
+                if self
+                    .fill_candidate_queue(
+                        &app,
+                        &mut session,
+                        adapter,
+                        platform,
+                        &mut queue,
+                        &session_id,
+                        run_id,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if !gate.active() { break; }
+                if queue.remaining() == 0 {
+                    // 抖音虚拟列表只允许一次受控小步滚动；脚本自身校验域名/Feed 路径，
+                    // Rust 侧再校验当前 URL，避免前台已切换时触发滚动。
+                    if platform == Platform::Douyin {
+                        let current = session.current_url().await;
+                        if platform.matches_url(&current) && !is_video_page(&current, platform) {
+                            if let Some(script) = adapter.candidate_nudge_script() {
+                                if gate.read(&mut session, script).await.is_err() { break; }
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                if self
+                                    .fill_candidate_queue(
+                                        &app,
+                                        &mut session,
+                                        adapter,
+                                        platform,
+                                        &mut queue,
+                                        &session_id,
+                                        run_id,
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if queue.remaining() == 0 {
                     for fallback in fallback_candidate_pages(platform) {
+                        if !self.comment_run_active(run_id) { break; }
+                        if !is_safe_fallback_url(fallback, platform) {
+                            continue;
+                        }
                         if session.navigate(fallback).await.is_err() {
                             cdp_failures = cdp_failures.saturating_add(1);
                             continue;
                         }
                         tokio::time::sleep(Duration::from_millis(1600)).await;
-                        self.fill_candidate_queue(
-                            &mut session,
-                            adapter,
-                            platform,
-                            &mut queue,
-                            &session_id,
-                        )
-                        .await;
+                        if self
+                            .fill_candidate_queue(
+                                &app,
+                                &mut session,
+                                adapter,
+                                platform,
+                                &mut queue,
+                                &session_id,
+                                run_id,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if !gate.active() { break; }
                         if queue.remaining() >= REFILL_THRESHOLD {
                             break;
                         }
                     }
+                    if !gate.active() { break; }
                     if queue.remaining() == 0 {
                         empty_fills = empty_fills.saturating_add(1);
-                        let url = session.current_url().await;
+                        let url = sanitize_url_for_storage(&session.current_url().await);
                         self.log_event(
                             Some(&session_id),
                             Some(ChannelType::Cdp),
@@ -1921,16 +2869,21 @@ impl SessionEngine {
                         // 弱通道：只读前台窗口标题，让面板显示「在等浏览器」。
                         if let Some((title, process)) = foreground_title_process() {
                             let mut state = lock_state(&self.state);
-                            state.foreground_title = title;
-                            state.foreground_process = process;
-                            state.waiting_for_browser = true;
+                            if state.run_id == run_id {
+                                state.foreground_title = title;
+                                state.foreground_process = process;
+                                state.waiting_for_browser = true;
+                            }
                         }
                         if empty_fills >= 3 {
-                            self.set_runtime_error(
+                            self.terminate_run_with_reason(
+                                &app,
+                                run_id,
+                                StopReason::NoCandidates,
                                 "NO_CANDIDATES",
                                 "连续 3 次抓不到候选视频链接（页面结构可能变了），本轮已停止。",
+                                false,
                             );
-                            self.finish(&app, StopReason::Crash, false);
                             break;
                         }
                         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1944,6 +2897,24 @@ impl SessionEngine {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 continue;
             };
+            let safe_target_url = sanitize_url_for_storage(&target.url);
+            if !is_safe_navigation_url(&target.url, platform, &target.id) {
+                self.log_event(
+                    Some(&session_id),
+                    Some(ChannelType::Cdp),
+                    "warn",
+                    "TARGET_BLOCKED",
+                    format!("url={} id={} reason=unsafe_navigation_url", safe_target_url, target.id),
+                );
+                self.record_url_failure(
+                    &mut queue,
+                    &target,
+                    &session_id,
+                    &mut rounds,
+                    &mut failed_urls,
+                );
+                continue;
+            }
             self.log_event(
                 Some(&session_id),
                 Some(ChannelType::Cdp),
@@ -1951,7 +2922,7 @@ impl SessionEngine {
                 "NAV_ATTEMPT",
                 format!(
                     "url={} id={} queue={}",
-                    target.url,
+                    safe_target_url,
                     target.id,
                     queue.remaining()
                 ),
@@ -1961,6 +2932,7 @@ impl SessionEngine {
                 nav_error = true;
                 cdp_failures = cdp_failures.saturating_add(1);
             }
+            if !nav_error && gate.read(&mut session, "null").await.is_err() { break; }
             let ready = if nav_error {
                 None
             } else {
@@ -1975,9 +2947,12 @@ impl SessionEngine {
                             Some(ChannelType::Cdp),
                             "warn",
                             "NAV_FAILED",
-                            format!("url={} reason=cdp_navigate_error", target.url),
+                            format!("url={} reason=cdp_navigate_error", safe_target_url),
                         );
                     } else {
+                        if gate.probe_access(&mut session).await.is_err() {
+                            break;
+                        }
                         let href = session.current_url().await;
                         let title = session
                             .evaluate("document.title", EVALUATE_TIMEOUT)
@@ -1989,6 +2964,9 @@ impl SessionEngine {
                         if href.contains("passport.bilibili.com") || title.contains("登录") {
                             {
                                 let mut state = lock_state(&self.state);
+                                if state.run_id != run_id {
+                                    break;
+                                }
                                 let mut diagnostics = 0;
                                 try_transition(
                                     &mut state.phase,
@@ -2004,7 +2982,7 @@ impl SessionEngine {
                                 Some(ChannelType::Cdp),
                                 "warn",
                                 "LOGIN_REQUIRED",
-                                format!("url={} action=wait_login", href),
+                                format!("url={} action=wait_login", sanitize_url_for_storage(&href)),
                             );
                             queue.requeue(target.clone());
                             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2017,7 +2995,11 @@ impl SessionEngine {
                             "NAV_TIMEOUT",
                             format!(
                                 "url={} expect={} actual={} title={} wait={}s",
-                                target.url, target.id, href, title, PAGE_READY_WAIT_SECONDS
+                                safe_target_url,
+                                target.id,
+                                sanitize_url_for_storage(&href),
+                                title,
+                                PAGE_READY_WAIT_SECONDS
                             ),
                         );
                     }
@@ -2044,7 +3026,7 @@ impl SessionEngine {
             // 因此对可重试的伪条目判定最多再试 3 次（约 2 秒）。
             let mut facts: Option<PageFacts> = None;
             for attempt in 0..3u32 {
-                match session.evaluate(adapter.extract_script(), EVALUATE_TIMEOUT).await {
+                match gate.read(&mut session, adapter.extract_script()).await {
                     Ok(value) => match normalize_value(&value, platform, 1.0) {
                         Ok((candidate, _unknown)) => {
                             let retryable = candidate.filtered
@@ -2063,7 +3045,7 @@ impl SessionEngine {
                                 Some(ChannelType::Cdp),
                                 "warn",
                                 "EXTRACT_FAILED",
-                                format!("url={} issue={} attempt={}", target.url, issue, attempt),
+                                format!("url={} issue={} attempt={}", safe_target_url, issue, attempt),
                             );
                         }
                     },
@@ -2076,7 +3058,7 @@ impl SessionEngine {
                             "EXTRACT_FAILED",
                             format!(
                                 "url={} issue=cdp_evaluate attempt={}",
-                                target.url, attempt
+                                safe_target_url, attempt
                             ),
                         );
                         break;
@@ -2084,8 +3066,9 @@ impl SessionEngine {
                 }
                 tokio::time::sleep(Duration::from_millis(800)).await;
             }
+            if !gate.active() { break; }
             let facts = facts;
-            let Some(mut facts) = facts else {
+            let Some(facts) = facts else {
                 self.record_url_failure(
                     &mut queue,
                     &target,
@@ -2097,45 +3080,6 @@ impl SessionEngine {
             };
 
             // 小红书登录判定：用三级探针覆盖 extract 的粗判，避免「已登录仍报登录墙」。
-            if platform == Platform::Xiaohongshu {
-                if let Some(script) = adapter.login_probe_script() {
-                    if let Ok(value) = session.evaluate(script, EVALUATE_TIMEOUT).await {
-                        let redirect = value.get("redirected").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let has_avatar = value.get("hasAvatar").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let user_id = value.get("userId").and_then(|v| v.as_str()).unwrap_or("");
-                        let modal = value.get("loginModal").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let wall = value.get("loginWall").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let probe_line = format!(
-                            "url={} hasAvatar={} userId={} loginModal={} redirected={}",
-                            target.url, has_avatar, user_id, modal, redirect
-                        );
-                        let nickname = value
-                            .get("nickname")
-                            .and_then(|item| item.as_str())
-                            .unwrap_or("");
-                        {
-                            let mut state = lock_state(&self.state);
-                            state.xhs_login_known = true;
-                            state.xhs_login_ok = !wall;
-                            state.xhs_login_name = nickname.to_string();
-                        }
-                        // 每次小红书页面加载都写一行（不论结论），便于面板/日志核对。
-                        self.log_event(
-                            Some(&session_id),
-                            Some(ChannelType::Cdp),
-                            if wall { "warn" } else { "info" },
-                            "XHS_LOGIN_PROBE",
-                            format!(
-                                "{probe_line} nickname={} verdict={}",
-                                nickname,
-                                if wall { "login-wall" } else { "logged-in" }
-                            ),
-                        );
-                        facts.hints.login_visible = wall;
-                    }
-                }
-            }
-
             if platform == Platform::Xiaohongshu && facts.image_urls.is_empty() {
                 self.log_event(
                     Some(&session_id),
@@ -2144,7 +3088,7 @@ impl SessionEngine {
                     "XHS_EXTRACT_MISS",
                     format!(
                         "field=image_urls url={} reason={}",
-                        target.url,
+                        safe_target_url,
                         xhs_media.reason()
                     ),
                 );
@@ -2153,17 +3097,22 @@ impl SessionEngine {
             // 页面分类：风控直接停；登录墙进入等待登录；视频页（含平台适配器判成 Feed 的详情页）继续采集。
             match adapter.classify_page(&facts) {
                 PageKind::RiskControl => {
-                    {
-                        let mut state = lock_state(&self.state);
-                        state.error_code = Some("RISK_CONTROL".to_string());
-                        state.error_message = Some("平台要求验证，小狗已停下来。".to_string());
-                    }
-                    self.finish(&app, StopReason::RiskControl, false);
+                    self.terminate_run_with_reason(
+                        &app,
+                        run_id,
+                        StopReason::RiskControl,
+                        "RISK_CONTROL",
+                        login::RISK_MESSAGE,
+                        false,
+                    );
                     break;
                 }
                 PageKind::Login => {
                     {
                         let mut state = lock_state(&self.state);
+                        if state.run_id != run_id {
+                            break;
+                        }
                         let mut diagnostics = 0;
                         try_transition(&mut state.phase, Phase::AwaitingLogin, &mut diagnostics);
                         state.error_code = Some("LOGIN_REQUIRED".to_string());
@@ -2174,7 +3123,7 @@ impl SessionEngine {
                         Some(ChannelType::Cdp),
                         "warn",
                         "LOGIN_REQUIRED",
-                        format!("url={} action=wait_login", target.url),
+                        format!("url={} action=wait_login", safe_target_url),
                     );
                     queue.requeue(target.clone());
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2192,7 +3141,8 @@ impl SessionEngine {
                             "TARGET_HEALTH",
                             format!(
                                 "url={} expect={} ok=false action=next_candidate",
-                                canonical, target.id
+                                sanitize_url_for_storage(&canonical),
+                                target.id
                             ),
                         );
                         self.record_url_failure(
@@ -2232,7 +3182,9 @@ impl SessionEngine {
                                     .filter_reason
                                     .clone()
                                     .unwrap_or_else(|| "not_video_page".to_string()),
-                                facts.canonical_url.clone().unwrap_or_default()
+                                sanitize_url_for_storage(
+                                    facts.canonical_url.as_deref().unwrap_or("")
+                                )
                             ),
                         );
                     }
@@ -2265,14 +3217,14 @@ impl SessionEngine {
                     "ITEM_COLLECTED",
                     format!(
                         "url={} id={} title={}",
-                        facts.canonical_url.clone().unwrap_or_else(|| target.url.clone()),
+                        sanitize_url_for_storage(
+                            facts.canonical_url.as_deref().unwrap_or(&target.url)
+                        ),
                         target.id,
                         facts.title
                     ),
                 );
-                if let Ok(mut channel) = self.channel.lock() {
-                    channel.record_success(now);
-                }
+                self.record_channel_success(now, run_id);
                 self.persist_runtime_session();
                 last_progress_at = now_seconds();
                 stall_logged = false;
@@ -2291,6 +3243,7 @@ impl SessionEngine {
             // 停留看视频（同时做 TARGET_HEALTH 自愈检查）。
             let dwell = self
                 .dwell_on_video(
+                    &app,
                     &mut session,
                     &target.id,
                     &session_id,
@@ -2311,9 +3264,7 @@ impl SessionEngine {
                         &mut rounds,
                         &mut failed_urls,
                     );
-                    if let Ok(mut channel) = self.channel.lock() {
-                        channel.record_failure(FailureReason::LeftRecommendFeed, now_seconds());
-                    }
+                    self.record_channel_failure(FailureReason::LeftRecommendFeed, now_seconds(), run_id);
                     continue;
                 }
                 DwellOutcome::Finished(facts) => facts,
@@ -2332,7 +3283,7 @@ impl SessionEngine {
                 .map(|facts| facts.title.clone())
                 .unwrap_or_else(|| probe.title.clone());
             let collected_distinct = {
-                let state = lock_state(&self.state);
+                let mut state = lock_state(&self.state);
                 state.collected_ids.len()
             };
             last_progress_at = now_seconds();
@@ -2345,7 +3296,7 @@ impl SessionEngine {
                 format!(
                     "n={} url={} title={} items={} queue={} failed={}",
                     rounds,
-                    probe.href,
+                    sanitize_url_for_storage(&probe.href),
                     title,
                     collected_distinct,
                     queue.remaining(),
@@ -2353,10 +3304,12 @@ impl SessionEngine {
                 ),
             );
 
-            // 评论：异步派发，绝不 await（模型慢/失败都不阻塞刷视频）。
+            // 评论：只有当本轮获批实发且未被撤销时才执行真实评论，否则严格停留在预演或跳过。
             // 小红书本期只读采集，不做评论（需求明确不做评论/点赞）。
             if let Some(facts) = final_facts {
                 let url = facts.canonical_url.clone().unwrap_or_default();
+                let safe_url = sanitize_url_for_storage(&url);
+                let dry_run = !self.live_comment_permitted(run_id, platform, account_id.as_deref());
                 let is_login_or_risk = facts.hints.login_visible
                     || facts.hints.captcha_visible
                     || facts.hints.risk_banner;
@@ -2367,15 +3320,26 @@ impl SessionEngine {
                     "COMMENT_EVAL",
                     format!(
                         "url={} auto={} dry={} watched_ms={} login={} risk={}",
-                        url,
+                        safe_url,
                         config.auto_comment,
-                        config.comment_dry_run,
+                        dry_run,
                         facts.position_seconds.saturating_mul(1000),
                         facts.hints.login_visible,
                         facts.hints.captcha_visible || facts.hints.risk_banner
                     ),
                 );
                 if is_login_or_risk {
+                    if facts.hints.captcha_visible || facts.hints.risk_banner {
+                        self.terminate_run_with_reason(
+                            &app,
+                            run_id,
+                            StopReason::RiskControl,
+                            "RISK_CONTROL",
+                            login::RISK_MESSAGE,
+                            false,
+                        );
+                        break;
+                    }
                     if !login_risk_logged {
                         login_risk_logged = true;
                         self.log_event(
@@ -2383,7 +3347,7 @@ impl SessionEngine {
                             Some(ChannelType::Cdp),
                             "warn",
                             "COMMENT_SKIPPED",
-                            format!("url={} reason=login_or_risk", url),
+                            format!("url={} reason=login_or_risk", safe_url),
                         );
                     }
                 } else if url.contains("/video/") || platform == Platform::Xiaohongshu {
@@ -2396,19 +3360,60 @@ impl SessionEngine {
                     let allowed = config.auto_comment
                         && comment_count < 10
                         && watched_ms >= 8_000
-                        && !commented_urls.contains(&url)
+                        && !commented_urls.contains(&safe_url)
                         && (last_comment_at == 0
                             || now_seconds().saturating_sub(last_comment_at) >= 180);
                     if allowed {
-                        commented_urls.insert(url);
+                        commented_urls.insert(safe_url.clone());
                         last_comment_at = now_seconds();
                         comment_count = comment_count.saturating_add(1);
-                        self.spawn_auto_comment(
+                        let bound_target_id = session.page_id().to_string();
+                        let bound_doc_id = if !dry_run {
+                            Self::read_doc_id(&mut session).await.unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let mut comment_done = self.spawn_auto_comment(
                             app.clone(),
                             facts,
                             run_id,
-                            config.comment_dry_run,
+                            dry_run,
+                            bound_target_id,
+                            bound_doc_id,
                         );
+                        // 非预演的真实评论会在同一标签页操作并回读：必须等它完成（或收到停止/超时）
+                        // 后才允许继续跳转下一条视频，超时则立即取消评论子任务，避免跨页错读。
+                        if !dry_run {
+                            match wait_for_comment_signal_with_deadline(
+                                &self.stop,
+                                &self.run_id,
+                                run_id,
+                                &mut comment_done,
+                                &self.stop_notify,
+                                COMMENT_TOTAL_DEADLINE,
+                            )
+                            .await
+                            {
+                                CommentWaitOutcome::Completed => {}
+                                CommentWaitOutcome::Aborted => {
+                                    self.cancel_comment_task(Some(run_id));
+                                    break;
+                                }
+                                CommentWaitOutcome::TimedOut => {
+                                    self.cancel_comment_task(Some(run_id));
+                                    if !self.comment_run_active(run_id) {
+                                        break;
+                                    }
+                                    self.log_event(
+                                        Some(&session_id),
+                                        Some(ChannelType::Cdp),
+                                        "warn",
+                                        "COMMENT_TIMEOUT",
+                                        format!("url={} timeout={}s", safe_url, COMMENT_TOTAL_DEADLINE.as_secs()),
+                                    );
+                                }
+                            }
+                        }
                     } else {
                         let reason = if !config.auto_comment {
                             "disabled"
@@ -2443,17 +3448,8 @@ impl SessionEngine {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        // 兜底收尾：异常 break 时 phase 不能卡在 Collecting。
-        let still_collecting = {
-            let mut state = lock_state(&self.state);
-            matches!(
-                state.phase,
-                Phase::Collecting | Phase::AwaitingLogin | Phase::UserTakeover
-            )
-        };
-        if still_collecting && !self.stop.load(Ordering::SeqCst) {
-            self.finish(&app, StopReason::Crash, true);
-        }
+        // 兜底收尾：仅当本代仍未终结且未被 stop/换代覆盖时收尾，绝不误杀新会话。
+        self.finish_run_if_collecting(&app, run_id, StopReason::Crash, true);
     }
 
     /// 当前视频口味（面板展示 / 聊天技能读取）。
@@ -2572,13 +3568,37 @@ impl SessionEngine {
     }
 
 
-/// 评论提交校验探针：穿透 Shadow DOM 读编辑器内容、列表数量、首条评论与正文。
+/// 评论提交校验探针：穿透 Shadow DOM 读文档身份、登录/风控状态、编辑器存在与焦点、全部可见评论条目（含抖音 `[data-e2e="comment-item"]`）。
 const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 (function () {
-  var out = { editorText: '', replyCount: 0, firstReply: '', bodyText: '' };
-  var roots = [];
+  var href = '';
+  try {
+    href = (typeof location === 'object' && location && location.href) ? String(location.href) : '';
+  } catch (e) {}
+  var timeOrigin = '';
+  try {
+    timeOrigin = (typeof performance === 'object' && performance && typeof performance.timeOrigin === 'number')
+      ? String(Math.round(performance.timeOrigin))
+      : '';
+  } catch (e) {}
+  var out = {
+    docId: (href ? href.split('#')[0] : '') + '|' + timeOrigin,
+    href: href,
+    loggedIn: true,
+    risk: false,
+    nickname: '',
+    editorFound: false,
+    editorCount: 0,
+    activeInEditor: false,
+    editorText: '',
+    replyCount: 0,
+    totalItems: 0,
+    firstReply: '',
+    replyItems: []
+  };
   function deepAll(selector) {
     var list = [];
+    var roots = [];
     (function walk(root) {
       if (!root || roots.indexOf(root) >= 0) return;
       roots.push(root);
@@ -2592,39 +3612,84 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
     return list;
   }
   function visible(el) {
+    if (!el) return false;
     try {
-      var box = el.getBoundingClientRect();
-      return box.width > 10 && box.height > 10;
+      var box = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!box || box.width <= 10 || box.height <= 10) return false;
+      var style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      return !style || (style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0.05);
     } catch (e) { return false; }
   }
+  var docText = '';
+  try {
+    docText = ((document && document.title) || '') + '\n' + ((document && document.body && document.body.innerText) || (document && document.innerText) || '');
+  } catch (e) {}
+  var riskSelectors = '.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,.captcha,[class*="captcha" i],[class*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i]';
+  out.risk = deepAll(riskSelectors).some(visible)
+    || /(账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests)/i.test(docText.slice(0, 4000));
+  var loginWalls = deepAll('.login-panel, .login-guide, [data-e2e="login-button"], [class*="login-btn" i], .bili-header .header-login-entry, .login-btn').filter(visible);
+  var selfControls = deepAll('a[href*="/user/self"], .header-entry-mini, .bili-avatar-img, [data-e2e="user-info"]').filter(visible);
+  if (loginWalls.length > 0 && selfControls.length === 0) {
+    out.loggedIn = false;
+  }
+  var nickNode = deepAll('[data-e2e="user-info"] [class*="name"], .header-entry-mini .nickname, a[href*="/user/self"]').filter(visible)[0] || null;
+  if (nickNode) {
+    out.nickname = (nickNode.innerText || nickNode.textContent || '').trim().slice(0, 48);
+  }
   var editors = deepAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"]').filter(visible);
+  out.editorCount = editors.length;
+  out.editorFound = editors.length > 0;
   if (editors.length > 0) {
     var editor = editors[editors.length - 1];
     out.editorText = (editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '')).trim();
+    try {
+      var ae = (document && document.activeElement) ? document.activeElement : null;
+      out.activeInEditor = !!(ae && (ae === editor || (editor.contains && editor.contains(ae))));
+    } catch (e) {}
   }
-  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"]');
+  var items = deepAll('[class*="reply-item"], [class*="comment-item"], [class*="replyItem"], li[class*="reply"], [data-e2e="comment-item"]').filter(function (el) {
+    if (!visible(el)) return false;
+    if (el.closest && el.closest('#comment-input-container, .comment-input-inner-container')) return false;
+    return true;
+  });
   out.replyCount = items.length;
-  if (items.length > 0) {
-    out.firstReply = (items[0].innerText || items[0].textContent || '').trim().slice(0, 240);
+  out.totalItems = items.length;
+  for (var i = 0; i < items.length && out.replyItems.length < 50; i += 1) {
+    var node = items[i];
+    var itemText = (node.innerText || node.textContent || '').trim().slice(0, 320);
+    if (!itemText) continue;
+    var authorNode = node.querySelector ? node.querySelector('[data-e2e*="user"], [class*="user-name"], [class*="userName"], .user-name, a[href*="/user/"], a[href*="space.bilibili.com"]') : null;
+    var timeNode = node.querySelector ? node.querySelector('[class*="time"], time, [class*="date"]') : null;
+    var cid = '';
+    try {
+      cid = (node.getAttribute && (node.getAttribute('data-id') || node.getAttribute('data-comment-id') || node.getAttribute('data-reply-id'))) || node.id || '';
+    } catch (e) {}
+    var author = authorNode ? (authorNode.innerText || authorNode.textContent || '').trim().slice(0, 64) : '';
+    var timeText = timeNode ? (timeNode.innerText || timeNode.textContent || '').trim().slice(0, 48) : '';
+    var isSelf = !!(out.nickname && author && author.toLowerCase() === out.nickname.toLowerCase());
+    out.replyItems.push({ index: i, text: itemText, commentId: cid, author: author, timeText: timeText, isSelf: isSelf });
   }
-  var text = '';
-  (function walk(root) {
-    if (!root) return;
-    try { text += (root.innerText || root.textContent || '') + '\n'; } catch (e) {}
-    var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (var i = 0; i < all.length; i += 1) if (all[i].shadowRoot) walk(all[i].shadowRoot);
-  })(document);
-  out.bodyText = text.slice(0, 30000);
+  if (out.replyItems.length > 0) {
+    out.firstReply = out.replyItems[0].text.slice(0, 240);
+  }
   return out;
 })()
 "#;
 
-    /// 找「发布/发送」按钮中心点，供 CDP 可信点击。
+    async fn read_doc_id(cdp: &mut CdpSession) -> Option<String> {
+        let script = "(function(){var h='';try{h=String(location.href||'').split('#')[0];}catch(e){}var t='';try{t=typeof performance==='object'&&performance&&typeof performance.timeOrigin==='number'?String(Math.round(performance.timeOrigin)):'';}catch(e){}return h+'|'+t;})()";
+        cdp.evaluate(script, std::time::Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+    }
+
+    /// 找「发布/发送」按钮中心点（严格限定在当前绑定编辑器所属容器内），供 CDP 可信点击。
     async fn comment_submit_point(cdp: &mut CdpSession) -> Option<(f64, f64)> {
         let script = r#"
 (function () {
   var roots = [];
-  function deepAll(selector) {
+  function deepAll(selector, rootNode) {
     var list = [];
     (function walk(root) {
       if (!root || roots.indexOf(root) >= 0) return;
@@ -2635,22 +3700,35 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
         for (var j = 0; j < all.length; j += 1) if (all[j].shadowRoot) walk(all[j].shadowRoot);
       } catch (e) {}
-    })(document);
+    })(rootNode || document);
     return list;
   }
+  function visible(el) {
+    if (!el) return false;
+    try {
+      var box = el.getBoundingClientRect();
+      if (box.width < 20 || box.height < 12) return false;
+      var style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+      return !style || (style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) > 0.05);
+    } catch (e) { return false; }
+  }
+  var editors = deepAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"]', document).filter(visible);
+  var editor = editors.length > 0 ? editors[editors.length - 1] : null;
+  if (!editor) return null;
+  var scope = (editor.closest && editor.closest('#comment-input-container, .comment-input-inner-container, .reply-box-send, .reply-box, .comment-send, .comment-box, [class*="commentInput"], [class*="comment-input"], form')) || editor.parentElement;
+  roots = [];
   var words = ['发布', '发送', '评论'];
   var best = null;
   var bestScore = -1;
-  var buttons = deepAll('button, [role=button], .reply-send');
+  var buttons = deepAll('button, [role=button], .reply-send, [data-e2e="comment-post"], [data-e2e="comment-submit"], .commentInput-right-ct .jfGCpJo0, .commentInput-right-ct .wchsYBpK', scope);
   for (var i = 0; i < buttons.length; i += 1) {
     var node = buttons[i];
-    var box = node.getBoundingClientRect();
-    if (box.width < 20 || box.height < 12) continue;
+    if (!visible(node)) continue;
     var className = String(node.className || '');
     if (/bpx-player|sending-area|danmaku|player-|search/i.test(className)) continue;
     var label = (node.textContent || '').trim();
     var labelMatches = words.some(function (word) { return label.indexOf(word) >= 0 && label.length <= 8; });
-    var sendClass = /reply-send/i.test(className);
+    var sendClass = /reply-send|jfGCpJo0|wchsYBpK/i.test(className) || /^(comment-post|comment-submit)$/.test(node.getAttribute && node.getAttribute('data-e2e') || '');
     if (!labelMatches && !sendClass) continue;
     var score = (labelMatches ? 2 : 0) + (sendClass ? 3 : 0);
     if (score > bestScore) { bestScore = score; best = node; }
@@ -2688,10 +3766,23 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
     }
 
     /// 评论失败提示：气泡 + 面板提示都发；同类原因 60s 内只提示一次（不刷屏）。
-    fn comment_failure_notice(&self, app: &AppHandle, url: &str, reason: &str, message: &str) {
+    fn comment_failure_notice_for_run(
+        &self,
+        app: &AppHandle,
+        run_id: u64,
+        url: &str,
+        reason: &str,
+        message: &str,
+    ) {
+        if !self.comment_run_active(run_id) {
+            return;
+        }
         let now = now_seconds();
-        {
+        let session_id = {
             let mut state = lock_state(&self.state);
+            if state.run_id != run_id {
+                return;
+            }
             if state.last_comment_notice_reason == reason
                 && now.saturating_sub(state.last_comment_notice_at) < 60
             {
@@ -2699,18 +3790,16 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             }
             state.last_comment_notice_reason = reason.to_string();
             state.last_comment_notice_at = now;
-        }
+            if state.session_id.is_empty() {
+                None
+            } else {
+                Some(state.session_id.clone())
+            }
+        };
         let text = format!("没找到评论区/输入框，这条先没评（原因：{message}）");
         self.store.log(DiagnosticEntry {
             at: now,
-            session_id: {
-                let state = lock_state(&self.state);
-                if state.session_id.is_empty() {
-                    None
-                } else {
-                    Some(state.session_id.clone())
-                }
-            },
+            session_id: session_id.clone(),
             channel: Some(ChannelType::Cdp),
             level: "info".to_string(),
             code: "COMMENT_BUBBLE".to_string(),
@@ -2718,18 +3807,16 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         });
         self.store.log(DiagnosticEntry {
             at: now,
-            session_id: {
-                let state = lock_state(&self.state);
-                if state.session_id.is_empty() {
-                    None
-                } else {
-                    Some(state.session_id.clone())
-                }
-            },
+            session_id,
             channel: Some(ChannelType::Cdp),
             level: "warn".to_string(),
             code: "COMMENT_SKIPPED".to_string(),
-            message: format!("url={} reason={} message={}", url, reason, message),
+            message: format!(
+                "url={} reason={} message={}",
+                sanitize_url_for_storage(url),
+                reason,
+                message
+            ),
         });
         let _ = app.emit(
             "video-comment-bubble",
@@ -2805,57 +3892,127 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         });
     }
 
-    fn finish(self: &Arc<Self>, app: &AppHandle, reason: StopReason, produce_digest: bool) {
+    fn finish_run_if_collecting(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        run_id: u64,
+        reason: StopReason,
+        produce_digest: bool,
+    ) {
+        let should_finish = {
+            let state = lock_state(&self.state);
+            state.run_id == run_id
+                && !state.finalized
+                && matches!(
+                    state.phase,
+                    Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover
+                )
+                && !self.stop.load(Ordering::SeqCst)
+                && self.run_id.load(Ordering::SeqCst) == run_id
+        };
+        if should_finish {
+            self.finish_run(app, run_id, reason, produce_digest);
+        }
+    }
+
+    fn finalize_state_for_run(
+        &self,
+        run_id: u64,
+        reason: StopReason,
+        produce_digest: bool,
+    ) -> Option<(VideoSession, Vec<ContentItem>, Platform, u64, String, bool)> {
+        let mut state = lock_state(&self.state);
+        if state.run_id != run_id || state.finalized {
+            return None;
+        }
+        state.finalized = true;
+        // 风控原因永远不可被其它原因或 ParseFailed 覆盖。
+        let effective_reason = if reason == StopReason::RiskControl
+            || state.error_code.as_deref() == Some("RISK_CONTROL")
+        {
+            StopReason::RiskControl
+        } else if produce_digest && state.items.is_empty() {
+            // 0 条时不要笼统记成「异常崩溃」（QA U5）：按真实原因细分。
+            match state.error_code.as_deref() {
+                Some("LOGIN_REQUIRED") => StopReason::LoginRequired,
+                Some(_) => reason,
+                None => StopReason::ParseFailed,
+            }
+        } else {
+            reason
+        };
+        let produce_digest =
+            produce_digest && effective_reason != StopReason::RiskControl;
+        let ended_at = now_seconds();
+        state.ended_at = Some(ended_at);
+        state.stop_reason = Some(effective_reason);
+        state.waiting_for_browser = false;
+        let mut diagnostics = 0;
+        if produce_digest {
+            try_transition(&mut state.phase, Phase::Digesting, &mut diagnostics);
+        } else {
+            try_transition(&mut state.phase, Phase::Interrupted, &mut diagnostics);
+        }
+        let summary = format!(
+            "collected={} distinct={} failed={} reason={:?}",
+            state.collected_rounds,
+            state.collected_ids.len(),
+            state.failed_urls,
+            effective_reason
+        );
+        let session = VideoSession {
+            session_id: state.session_id.clone(),
+            platform: state.platform,
+            account_id: state.account_id.clone(),
+            started_at: state.started_at,
+            ended_at: Some(ended_at),
+            stop_reason: Some(effective_reason),
+            channel_capability: state.channel.capability,
+            item_count: state.items.len() as u32,
+            strong_count: 0,
+            filtered_count: state.filtered_count,
+            error_code: state.error_code.clone(),
+            schema_version: SCHEMA_VERSION,
+            items: state.items.clone(),
+            digest: None,
+            comments: state.comments.clone(),
+        };
+        Some((
+            session,
+            state.items.clone(),
+            state.platform,
+            ended_at,
+            summary,
+            produce_digest,
+        ))
+    }
+
+    fn mark_ended_for_run(&self, run_id: u64) -> bool {
+        let mut state = lock_state(&self.state);
+        if state.run_id != run_id {
+            return false;
+        }
+        let mut diagnostics = 0;
+        try_transition(&mut state.phase, Phase::Ended, &mut diagnostics);
+        state.persist_failed = self.store.persist_failed();
+        true
+    }
+
+    fn finish_run(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        run_id: u64,
+        reason: StopReason,
+        produce_digest: bool,
+    ) {
         let config = self.config();
         let profile = self.store.profile();
-        let (mut session, items, platform, ended_at, summary) = {
-            let mut state = lock_state(&self.state);
-            // 0 条时不要笼统记成「异常崩溃」（QA U5）：按真实原因细分。
-            let reason = if produce_digest && state.items.is_empty() {
-                match state.error_code.as_deref() {
-                    Some("LOGIN_REQUIRED") => StopReason::LoginRequired,
-                    Some(_) => reason,
-                    None => StopReason::ParseFailed,
-                }
-            } else {
-                reason
-            };
-            let ended_at = now_seconds();
-            state.ended_at = Some(ended_at);
-            state.stop_reason = Some(reason);
-            state.waiting_for_browser = false;
-            let mut diagnostics = 0;
-            if produce_digest {
-                try_transition(&mut state.phase, Phase::Digesting, &mut diagnostics);
-            } else {
-                try_transition(&mut state.phase, Phase::Interrupted, &mut diagnostics);
-            }
-            let summary = format!(
-                "collected={} distinct={} failed={} reason={:?}",
-                state.collected_rounds,
-                state.collected_ids.len(),
-                state.failed_urls,
-                reason
-            );
-            let session = VideoSession {
-                session_id: state.session_id.clone(),
-                platform: state.platform,
-                account_id: state.account_id.clone(),
-                started_at: state.started_at,
-                ended_at: Some(ended_at),
-                stop_reason: Some(reason),
-                channel_capability: state.channel.capability,
-                item_count: state.items.len() as u32,
-                strong_count: 0,
-                filtered_count: state.filtered_count,
-                error_code: state.error_code.clone(),
-                schema_version: SCHEMA_VERSION,
-                items: state.items.clone(),
-                digest: None,
-                comments: state.comments.clone(),
-            };
-            (session, state.items.clone(), state.platform, ended_at, summary)
+        let Some((mut session, items, platform, ended_at, summary, produce_digest)) =
+            self.finalize_state_for_run(run_id, reason, produce_digest)
+        else {
+            return;
         };
+        self.cancel_comment_task(Some(run_id));
         self.log_event(Some(&session.session_id), None, "info", "SESSION_SUMMARY", summary);
 
         if produce_digest {
@@ -3006,17 +4163,16 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 
         self.store.save_session(&session);
         // 感悟：异步生成并回写 session.digest（不阻塞停止/不放待投递正文）。
-        self.spawn_reflection(&app, session.session_id.clone(), session.items.clone());
-        {
-            let mut state = lock_state(&self.state);
-            let mut diagnostics = 0;
-            try_transition(&mut state.phase, Phase::Ended, &mut diagnostics);
-            state.persist_failed = self.store.persist_failed();
+        if produce_digest {
+            self.spawn_reflection(app, session.session_id.clone(), session.items.clone());
         }
-        // U10：一轮结束就关掉专用浏览器，避免残留实例继续占住 profile/端口。
-        self.close_browser_instance();
-        let snapshot = self.snapshot();
-        let _ = app.emit("video-session-updated", snapshot);
+        if !self.mark_ended_for_run(run_id) {
+            return;
+        }
+        // U10：仅回收本 run_id 持有的专用浏览器实例，绝不误关后续新会话的实例。
+        self.close_browser_for_run(run_id);
+        let snapshot_to_emit = self.snapshot();
+        let _ = app.emit("video-session-updated", snapshot_to_emit);
     }
 
     fn comment_run_active(&self, run_id: u64) -> bool {
@@ -3024,31 +4180,114 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             return false;
         }
         let state = lock_state(&self.state);
-        matches!(state.phase, Phase::Collecting | Phase::AwaitingLogin | Phase::UserTakeover)
+        state.run_id == run_id
+            && !state.finalized
+            && matches!(
+                state.phase,
+                Phase::Collecting | Phase::AwaitingLogin | Phase::UserTakeover
+            )
     }
 
     /// 在独立任务中完成模型生成、预演/发送和回读验证。
     ///
-    /// 评论不能占住采集循环：模型服务可能需要几十秒，CDP 发送后还要等待页面
-    /// 渲染。这里通过 run_id 复核会话生命周期，停止或切换会话后不会再写页面。
+    /// 返回完成通知通道；真实评论模式下主循环会等待该通道（或 `stop`/超时信号）再切页，
+    /// 保证生成、发送与独立回读全部落在同一目标标签与文档身份上；一旦停止、撤权或换代立刻中止。
     fn spawn_auto_comment(
         self: &Arc<Self>,
         app: AppHandle,
         facts: PageFacts,
         run_id: u64,
         dry_run: bool,
-    ) {
+        bound_target_id: String,
+        bound_doc_id: String,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let engine = self.clone();
-        tauri::async_runtime::spawn(async move {
+        let engine_for_abort = self.clone();
+        let join = tauri::async_runtime::spawn(async move {
+            struct TaskClearGuard {
+                engine: Arc<SessionEngine>,
+                run_id: u64,
+                _signal: FinishSignal,
+            }
+            impl Drop for TaskClearGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.engine.comment_task.lock() {
+                        if guard.as_ref().map(|(id, _)| *id) == Some(self.run_id) {
+                            *guard = None;
+                        }
+                    }
+                }
+            }
+            let _task_guard = TaskClearGuard {
+                engine: engine.clone(),
+                run_id,
+                _signal: FinishSignal(Some(done_tx)),
+            };
             if !engine.comment_run_active(run_id) {
                 return;
             }
-            let platform = {
+            let (platform, session_id, account_id) = {
                 let state = lock_state(&engine.state);
-                state.platform
+                if state.run_id != run_id {
+                    return;
+                }
+                (
+                    state.platform,
+                    state.session_id.clone(),
+                    state.account_id.clone(),
+                )
             };
+            let safe_fact_url =
+                sanitize_url_for_storage(facts.canonical_url.as_deref().unwrap_or(""));
+            if facts.hints.captcha_visible || facts.hints.risk_banner {
+                engine.terminate_run_with_reason(
+                    &app,
+                    run_id,
+                    StopReason::RiskControl,
+                    "RISK_CONTROL",
+                    login::RISK_MESSAGE,
+                    false,
+                );
+                return;
+            }
+            if platform == Platform::Douyin
+                && (facts.canonical_url.as_deref().map(crate::video::douyin::is_detail_url) != Some(true)
+                    || facts.hints.login_visible)
+            {
+                let reason = if facts.hints.login_visible {
+                    "LOGIN_REQUIRED"
+                } else {
+                    "PARSER_MISMATCH"
+                };
+                if !engine.comment_run_active(run_id) {
+                    return;
+                }
+                engine.store.log(DiagnosticEntry {
+                    at: now_seconds(),
+                    session_id: Some(session_id.clone()),
+                    channel: Some(ChannelType::Cdp),
+                    level: "warn".to_string(),
+                    code: "COMMENT_SKIPPED".to_string(),
+                    message: format!("platform=douyin reason={reason} url={safe_fact_url}"),
+                });
+                return;
+            }
+            if !dry_run && !engine.live_comment_permitted(run_id, platform, account_id.as_deref()) {
+                engine.log_event(
+                    Some(&session_id),
+                    Some(ChannelType::Cdp),
+                    "info",
+                    "COMMENT_REVOKED",
+                    format!("url={safe_fact_url} stage=before_gen action=abort"),
+                );
+                return;
+            }
             let model = {
                 let state = lock_state(&engine.state);
+                if state.run_id != run_id {
+                    return;
+                }
                 state.comment_model.clone()
             };
             let generated = match model.as_ref() {
@@ -3063,10 +4302,14 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 },
                 None => Err("没有传入当前聊天模型配置，未生成评论".to_string()),
             };
+            // 生成期间若已 stop 或换代，禁止旧任务再写诊断、计数或触发 UI 事件。
+            if !engine.comment_run_active(run_id) {
+                return;
+            }
             if let Ok(meta) = &generated {
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "info".to_string(),
                     code: "COMMENT_GEN".to_string(),
@@ -3088,10 +4331,13 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             {
                 Ok(comment) => comment,
                 Err(error) => {
+                    if !engine.comment_run_active(run_id) {
+                        return;
+                    }
                     let message = format!("{}：{}", facts.title, error);
                     engine.store.log(DiagnosticEntry {
                         at: now_seconds(),
-                        session_id: Some(engine.snapshot().session_id.clone()),
+                        session_id: Some(session_id.clone()),
                         channel: Some(ChannelType::Cdp),
                         level: "warn".to_string(),
                         code: "COMMENT_MODEL_FAILED".to_string(),
@@ -3107,7 +4353,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     let bubble_text = "模型没有生成评论，本轮没有发送。";
                     engine.store.log(DiagnosticEntry {
                         at: now_seconds(),
-                        session_id: Some(engine.snapshot().session_id.clone()),
+                        session_id: Some(session_id.clone()),
                         channel: Some(ChannelType::Cdp),
                         level: "info".to_string(),
                         code: "COMMENT_BUBBLE".to_string(),
@@ -3127,17 +4373,47 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 return;
             }
 
-            if dry_run {
+            // 提交前二次复核实发授权：若用户已开启预演或关闭自动评论，立刻降级为预演或取消发送。
+            let mut effective_dry_run = dry_run;
+            if !effective_dry_run
+                && !engine.live_comment_permitted(run_id, platform, account_id.as_deref())
+            {
+                let cfg = engine.config();
+                if cfg.auto_comment && cfg.comment_dry_run {
+                    effective_dry_run = true;
+                    engine.log_event(
+                        Some(&session_id),
+                        Some(ChannelType::Cdp),
+                        "info",
+                        "COMMENT_REVOKED",
+                        format!("url={safe_fact_url} stage=after_gen action=downgrade_dry_run"),
+                    );
+                } else {
+                    engine.log_event(
+                        Some(&session_id),
+                        Some(ChannelType::Cdp),
+                        "info",
+                        "COMMENT_REVOKED",
+                        format!("url={safe_fact_url} stage=after_gen action=abort"),
+                    );
+                    return;
+                }
+            }
+
+            if effective_dry_run {
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "info".to_string(),
                     code: "COMMENT_DRY_RUN".to_string(),
-                    message: format!("url={} text={}", facts.canonical_url.clone().unwrap_or_default(), comment),
+                    message: format!("url={safe_fact_url} text={comment}"),
                 });
                 {
                     let mut state = lock_state(&engine.state);
+                    if state.run_id != run_id || !engine.comment_run_active(run_id) {
+                        return;
+                    }
                     state.comment_count = state.comment_count.saturating_add(1);
                     state.comment_dry_run_count = state.comment_dry_run_count.saturating_add(1);
                     state.last_comment_text = comment.clone();
@@ -3146,7 +4422,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     state.last_comment_at = now_seconds();
                     state.comments.push(SessionComment {
                         text: comment.clone(),
-                        url: facts.canonical_url.clone().unwrap_or_default(),
+                        url: safe_fact_url.clone(),
                         title: facts.title.clone(),
                         dry_run: true,
                         verified: false,
@@ -3156,7 +4432,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 let dry_run_text = comment_bubble(&facts.title, &comment, platform);
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "info".to_string(),
                     code: "COMMENT_BUBBLE".to_string(),
@@ -3177,51 +4453,158 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 return;
             }
 
-            // 模型生成期间页面可能已经翻页；再次确认当前 target 仍是视频详情页。
-            let (port, platform) = {
-                let state = lock_state(&engine.state);
-                (state.cdp_port, state.platform)
-            };
-            let page_ready = if port == 0 {
-                false
-            } else if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
-                let url = cdp.current_url().await;
-                if platform == Platform::Xiaohongshu {
-                    url.contains("/explore/") || url.contains("/discovery/item/")
-                } else {
-                    url.contains("/video/")
-                }
-            } else {
-                false
-            };
-            if !page_ready || !engine.comment_run_active(run_id) {
-                engine.comment_failure_notice(
+            // 获取与手动评论互斥的执行锁，并全程复用同一绑定 target/docId 路径执行。
+            let Ok(_comment_guard) = engine.comment_exec_lock.try_lock() else {
+                engine.comment_failure_notice_for_run(
                     &app,
-                    facts.canonical_url.as_deref().unwrap_or(""),
+                    run_id,
+                    &safe_fact_url,
+                    "comment-busy",
+                    "当前已有手动或其它评论操作在进行中，本条跳过",
+                );
+                return;
+            };
+
+            let expected_url = facts.canonical_url.clone().unwrap_or_default();
+            let expected_id = video_id_from_url(&expected_url).unwrap_or_default();
+            let port = {
+                let state = lock_state(&engine.state);
+                if state.run_id != run_id {
+                    return;
+                }
+                state.cdp_port
+            };
+            if port == 0 {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "comment-not-ready",
+                    "专用浏览器端口无效",
+                );
+                return;
+            }
+            let Ok(mut cdp) =
+                CdpSession::connect_to_target(port, platform, &bound_target_id).await
+            else {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "page-changed",
+                    "绑定视频标签已关闭或切换",
+                );
+                return;
+            };
+
+            let current_before = cdp.current_url().await;
+            if !page_matches_target(&current_before, platform, &expected_id)
+                || !engine.comment_run_active(run_id)
+            {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
                     "page-changed",
                     "视频页面已经切走",
                 );
                 return;
             }
 
-            // 提交前记录评论列表数量与编辑器内容（用于发送后差异化校验）。
-            let probe_before = if port != 0 {
-                match CdpSession::connect(port, platform).await {
-                    Ok(mut cdp) => cdp
-                        .evaluate(Self::COMMENT_SUBMIT_PROBE_JS, std::time::Duration::from_secs(6))
-                        .await
-                        .ok(),
-                    Err(_) => None,
-                }
-            } else {
-                None
+            // 提交前记录同一文档的身份、风控、登录态、编辑器草稿状态和现有评论列表基线。
+            let probe_before = cdp
+                .evaluate(Self::COMMENT_SUBMIT_PROBE_JS, std::time::Duration::from_secs(6))
+                .await
+                .ok();
+            let Some(before_ref) = probe_before.as_ref() else {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "probe-failed",
+                    "提交前无法探测目标页面，停止写入",
+                );
+                return;
             };
-            let pre_reply_count = probe_before
-                .as_ref()
-                .and_then(|value| value.get("replyCount").and_then(|item| item.as_u64()))
-                .unwrap_or(0) as i64;
+            if before_ref.get("risk").and_then(|v| v.as_bool()) == Some(true) {
+                engine.terminate_run_with_reason(
+                    &app,
+                    run_id,
+                    StopReason::RiskControl,
+                    "RISK_CONTROL",
+                    login::RISK_MESSAGE,
+                    false,
+                );
+                return;
+            }
+            if before_ref.get("loggedIn").and_then(|v| v.as_bool()) == Some(false) {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "LOGIN_REQUIRED",
+                    "账号当前未登录，已取消自动评论",
+                );
+                return;
+            }
+            let effective_doc_id = before_ref
+                .get("docId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !bound_doc_id.is_empty() && effective_doc_id != bound_doc_id {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "page-changed",
+                    "页面文档在等待期间已刷新或切换",
+                );
+                return;
+            }
+            let existing_draft = before_ref
+                .get("editorText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !existing_draft.is_empty() {
+                engine.comment_failure_notice_for_run(
+                    &app,
+                    run_id,
+                    &safe_fact_url,
+                    "draft-present",
+                    "评论框已有用户草稿，已跳过写入",
+                );
+                return;
+            }
+            let expected_nickname = before_ref
+                .get("nickname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-            let report = match engine.post_comment(&comment).await {
+            if !engine.live_comment_permitted(run_id, platform, account_id.as_deref()) {
+                engine.log_event(
+                    Some(&session_id),
+                    Some(ChannelType::Cdp),
+                    "info",
+                    "COMMENT_REVOKED",
+                    format!("url={safe_fact_url} stage=before_submit action=abort"),
+                );
+                return;
+            }
+
+            let report = match engine
+                .post_comment_on_session(
+                    Some(&app),
+                    &mut cdp,
+                    platform,
+                    &comment,
+                    Some(&expected_id),
+                    Some(run_id),
+                )
+                .await
+            {
                 Ok(report) if report.ok => report,
                 Ok(report) => {
                     let reason = if report.reason.trim().is_empty() {
@@ -3229,50 +4612,97 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     } else {
                         report.reason.clone()
                     };
-                    engine.comment_failure_notice(
+                    if reason == "risk-control" {
+                        engine.terminate_run_with_reason(
+                            &app,
+                            run_id,
+                            StopReason::RiskControl,
+                            "RISK_CONTROL",
+                            login::RISK_MESSAGE,
+                            false,
+                        );
+                        return;
+                    }
+                    engine.comment_failure_notice_for_run(
                         &app,
-                        facts.canonical_url.as_deref().unwrap_or(""),
+                        run_id,
+                        &safe_fact_url,
                         &reason,
                         &report.message,
                     );
                     return;
                 }
                 Err(error) => {
-                    engine.comment_failure_notice(
+                    engine.comment_failure_notice_for_run(
                         &app,
-                        facts.canonical_url.as_deref().unwrap_or(""),
+                        run_id,
+                        &safe_fact_url,
                         &error.code,
                         &error.message,
                     );
                     return;
                 }
             };
+            if !engine.comment_run_active(run_id) {
+                return;
+            }
 
-            // 回读验证：B 站评论区在 Shadow DOM 里，document.body.innerText 看不到，
-            // 合成 click 在 B 站可能不触发提交：编辑器还留着评论时，用 CDP 可信点击 / Ctrl+Enter。
+            // 同一已绑定目标上完成回读：仅在 B 站/编辑器确认仍持有完整同一评论时才触发一次容器内可信提交，
+            // 若页面或文档身份不确定则立即中止，绝不盲目重发。
             let mut trusted = String::new();
-            if port != 0 {
-                if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
+            let mut page_changed = false;
+            let current_after_submit = cdp.current_url().await;
+            let doc_after_submit = Self::read_doc_id(&mut cdp).await.unwrap_or_default();
+            if !page_matches_target(&current_after_submit, platform, &expected_id)
+                || (!effective_doc_id.is_empty()
+                    && !doc_after_submit.is_empty()
+                    && doc_after_submit != effective_doc_id)
+            {
+                page_changed = true;
+            } else if platform != Platform::Douyin && Self::comment_editor_holds(&mut cdp, &comment).await {
+                if engine.live_comment_permitted(run_id, platform, account_id.as_deref()) {
+                    if let Some((x, y)) = Self::comment_submit_point(&mut cdp).await {
+                        let _ = cdp.click_at(x, y).await;
+                        trusted = "trusted-click".to_string();
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                    }
                     if Self::comment_editor_holds(&mut cdp, &comment).await {
-                        if let Some((x, y)) = Self::comment_submit_point(&mut cdp).await {
-                            let _ = cdp.click_at(x, y).await;
-                            trusted = "trusted-click".to_string();
-                            tokio::time::sleep(Duration::from_millis(900)).await;
-                        }
-                        if Self::comment_editor_holds(&mut cdp, &comment).await {
-                            let _ = cdp.press_ctrl_enter().await;
-                            trusted = format!("{trusted}+trusted-ctrl-enter");
-                            tokio::time::sleep(Duration::from_millis(900)).await;
-                        }
+                        let _ = cdp.press_ctrl_enter().await;
+                        trusted = format!("{trusted}+trusted-ctrl-enter");
+                        tokio::time::sleep(Duration::from_millis(900)).await;
                     }
                 }
             }
 
-            // 发送后校验（三重）：① 编辑器清空 ② 评论列表新增/首条含内容 ③ 回读 ≠ 输入框原文。
-            // 旧 bug：回读匹配到了输入框里的草稿文字，误报 verified=true。
+            let diag = report
+                .detail
+                .get("diag")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if diag.get("captcha").and_then(|value| value.as_bool()) == Some(true)
+                || diag.get("apiCode").and_then(|value| value.as_i64()) == Some(412)
+            {
+                engine.terminate_run_with_reason(
+                    &app,
+                    run_id,
+                    StopReason::RiskControl,
+                    "RISK_CONTROL",
+                    login::RISK_MESSAGE,
+                    false,
+                );
+                return;
+            }
+
+            let unique_receipt_id = diag
+                .get("apiRpid")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+
             let mut verified = false;
+            let mut risk_detected = false;
             let mut submit_line = format!(
-                "clicked={} disabled={} trusted={}",
+                "clicked={} disabled={} trusted={} pageChanged={}",
                 report
                     .detail
                     .get("clicked")
@@ -3283,43 +4713,51 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     .get("disabled")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false),
-                trusted
+                trusted,
+                page_changed
             );
-            if port != 0 {
-                if let Ok(mut cdp) = CdpSession::connect(port, platform).await {
-                    let _ = cdp
-                        .evaluate(
-                            "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment');if(s){s.scrollIntoView({block:'center'});}return true;})()",
-                            std::time::Duration::from_secs(3),
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+            if !page_changed {
+                let _ = cdp
+                    .evaluate(
+                        "(function(){var s=document.querySelector('#commentapp,bili-comments,.comment-container,#comment,[data-e2e=\"comment-list\"],#comment-input-container');if(s){s.scrollIntoView({block:'center'});}return true;})()",
+                        std::time::Duration::from_secs(3),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let readback_ctx = ReadbackContext {
+                    platform: Some(platform),
+                    expected_id: &expected_id,
+                    bound_doc_id: &effective_doc_id,
+                    expected_nickname: &expected_nickname,
+                    unique_receipt_id: &unique_receipt_id,
+                    veto_reason: false,
+                };
+                for attempt in 0..2u8 {
+                    let probe_url = cdp.current_url().await;
+                    if !page_matches_target(&probe_url, platform, &expected_id) {
+                        page_changed = true;
+                        verified = false;
+                        break;
+                    }
                     if let Ok(after) = cdp
                         .evaluate(Self::COMMENT_SUBMIT_PROBE_JS, std::time::Duration::from_secs(6))
                         .await
                     {
-                        let editor_text = after
-                            .get("editorText")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let reply_count = after
-                            .get("replyCount")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(0) as i64;
-                        let first_reply = after
-                            .get("firstReply")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("");
-                        let editor_cleared = editor_text.is_empty();
-                        let list_delta = reply_count - pre_reply_count;
-                        let list_hit = list_delta > 0 || comment_in_text(first_reply, &comment);
-                        // 输入框里还是原文 → 说明仍在草稿态，不能算发送成功。
-                        let still_editing = comment_in_text(&editor_text, &comment);
-                        verified = editor_cleared && list_hit && !still_editing;
+                        if after.get("risk").and_then(|v| v.as_bool()) == Some(true) {
+                            risk_detected = true;
+                            verified = false;
+                            break;
+                        }
+                        let verdict = verify_comment_readback_with_context(
+                            &readback_ctx,
+                            probe_before.as_ref(),
+                            &after,
+                            &comment,
+                        );
+                        verified = verdict.verified;
+                        page_changed = verdict.page_changed;
                         submit_line = format!(
-                            "clicked={} disabled={} trusted={} editorCleared={} listDelta={}",
+                            "clicked={} disabled={} trusted={} editorFound={} editorCleared={} listDelta={} totalItems={} matchedIndex={:?} pageChanged={}",
                             report
                                 .detail
                                 .get("clicked")
@@ -3331,116 +4769,134 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                                 .and_then(|value| value.as_bool())
                                 .unwrap_or(false),
                             trusted,
-                            editor_cleared,
-                            list_delta
+                            verdict.editor_found,
+                            verdict.editor_cleared,
+                            verdict.list_delta,
+                            verdict.total_items,
+                            verdict.matched_index,
+                            verdict.page_changed
                         );
+                        if verified || page_changed || attempt == 1 || !engine.comment_run_active(run_id) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                    } else {
+                        break;
                     }
                 }
             }
-            // 诊断：记录按钮/命中元素/验证码/API 兜底结果；API code=0 且列表回读命中则算发送成功。
-            let diag = report
-                .detail
-                .get("diag")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            if risk_detected {
+                engine.terminate_run_with_reason(
+                    &app,
+                    run_id,
+                    StopReason::RiskControl,
+                    "RISK_CONTROL",
+                    login::RISK_MESSAGE,
+                    false,
+                );
+                return;
+            }
+            if !engine.comment_run_active(run_id) {
+                return;
+            }
+            // 白名单诊断摘要：禁止把原始 DOM/HTML/未知探针对象落盘。
             if !diag.is_null() {
+                let step = diag.get("step").and_then(|v| v.as_str()).unwrap_or("");
+                let api_code = diag.get("apiCode").and_then(|v| v.as_i64());
+                let has_editor = diag.get("hasEditor").and_then(|v| v.as_bool()).unwrap_or(false);
+                let has_button = diag.get("hasButton").and_then(|v| v.as_bool()).unwrap_or(false);
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "info".to_string(),
                     code: "COMMENT_SUBMIT_DEBUG".to_string(),
                     message: format!(
-                        "url={} diag={}",
-                        facts.canonical_url.clone().unwrap_or_default(),
-                        diag
+                        "url={safe_fact_url} step={step} hasEditor={has_editor} hasButton={has_button} apiCode={api_code:?}"
                     ),
                 });
-                if let Some(code) = diag.get("apiCode").and_then(|value| value.as_i64()) {
+                if let Some(code) = api_code {
                     engine.store.log(DiagnosticEntry {
                         at: now_seconds(),
-                        session_id: Some(engine.snapshot().session_id.clone()),
+                        session_id: Some(session_id.clone()),
                         channel: Some(ChannelType::Cdp),
                         level: if code == 0 { "info" } else { "warn" }.to_string(),
                         code: "COMMENT_API_FALLBACK".to_string(),
                         message: format!(
-                            "via=api-fallback code={} message={} listVerified={}",
+                            "via=api-fallback code={} hasReceipt={} domVerified={}",
                             code,
-                            diag
-                                .get("apiMessage")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or(""),
-                            diag
-                                .get("listVerified")
-                                .and_then(|value| value.as_bool())
-                                .unwrap_or(false)
+                            !unique_receipt_id.is_empty(),
+                            verified
                         ),
                     });
-                    if code == 0
-                        && diag
-                            .get("listVerified")
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(false)
-                    {
-                        verified = true;
-                    }
                 }
             }
             engine.store.log(DiagnosticEntry {
                 at: now_seconds(),
-                session_id: Some(engine.snapshot().session_id.clone()),
+                session_id: Some(session_id.clone()),
                 channel: Some(ChannelType::Cdp),
                 level: "info".to_string(),
                 code: "COMMENT_SUBMIT".to_string(),
-                message: format!(
-                    "url={} {}",
-                    facts.canonical_url.clone().unwrap_or_default(),
-                    submit_line
-                ),
+                message: format!("url={safe_fact_url} {submit_line}"),
             });
             if !verified {
-                engine.set_runtime_error(
+                engine.set_runtime_error_for_run(
+                    run_id,
                     "COMMENT_NOT_SUBMITTED",
-                    "评论没发出去：点了发送但没生效，可能被审核或按钮禁用。",
+                    "已尝试评论但未在页面回读确认（未自动重发）。",
                 );
                 let api_code = diag.get("apiCode").and_then(|value| value.as_i64());
-                let fail_reason = match api_code {
-                    Some(code) => format!("api-{code}"),
-                    None => "not-submitted".to_string(),
+                let fail_reason = if page_changed {
+                    "page-changed".to_string()
+                } else if let Some(code) = api_code {
+                    format!("api-{code}")
+                } else {
+                    "attempted-unverified".to_string()
                 };
-                let fail_hint = match api_code {
-                    Some(-101) => "接口返回 -101：未登录",
-                    Some(-111) => "接口返回 -111：csrf 失效（重新登录试试）",
-                    Some(-107) => "接口返回 -107：账号未转正，需先在 B 站答题/转正才能评论",
-                    Some(12002) => "接口返回 12002：评论太频繁",
-                    Some(412) => "接口返回 412：触发风控",
-                    Some(_) => "接口返回错误，评论没发出去",
-                    None => "点了发送但没生效，可能被审核或按钮禁用",
+                let fail_hint = if page_changed {
+                    "回读前视频页面已切走"
+                } else {
+                    match api_code {
+                        Some(-101) => "接口返回 -101：未登录",
+                        Some(-111) => "接口返回 -111：csrf 失效（重新登录试试）",
+                        Some(-107) => "接口返回 -107：账号未转正，需先在 B 站答题/转正才能评论",
+                        Some(12002) => "接口返回 12002：评论太频繁",
+                        Some(412) => "接口返回 412：触发风控",
+                        Some(_) => "接口返回错误，评论没发出去",
+                        None => "已尝试提交但未通过同页面回读核验，未自动重发",
+                    }
                 };
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "warn".to_string(),
                     code: "COMMENT_POSTED".to_string(),
                     message: format!(
-                        "url={} verified=false reason={} text={} {}",
-                        facts.canonical_url.clone().unwrap_or_default(),
-                        fail_reason,
-                        comment,
-                        submit_line
+                        "url={safe_fact_url} verified=false status=attempted_unverified reason={fail_reason} {submit_line}"
                     ),
                 });
                 {
                     let mut state = lock_state(&engine.state);
+                    if state.run_id != run_id {
+                        return;
+                    }
                     state.last_comment_dry_run = false;
                     state.last_comment_verified = false;
                     state.last_comment_at = now_seconds();
+                    state.comments.push(SessionComment {
+                        text: comment.clone(),
+                        url: safe_fact_url.clone(),
+                        title: facts.title.clone(),
+                        dry_run: false,
+                        verified: false,
+                        at: now_seconds(),
+                    });
                 }
-                let bubble_text = format!("评论没发出去（{fail_hint}）：《{}》", facts.title);
+                let bubble_text = format!("已尝试评论但未验证成功（{fail_hint}）：《{}》", facts.title);
                 engine.store.log(DiagnosticEntry {
                     at: now_seconds(),
-                    session_id: Some(engine.snapshot().session_id.clone()),
+                    session_id: Some(session_id.clone()),
                     channel: Some(ChannelType::Cdp),
                     level: "warn".to_string(),
                     code: "COMMENT_BUBBLE".to_string(),
@@ -3459,21 +4915,11 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 return;
             }
             let message = "评论已提交并回读验证";
-            engine.store.log(DiagnosticEntry {
-                at: now_seconds(),
-                session_id: Some(engine.snapshot().session_id.clone()),
-                channel: Some(ChannelType::Cdp),
-                level: "info".to_string(),
-                code: "COMMENT_POSTED".to_string(),
-                message: format!(
-                    "url={} verified=true text={} {}",
-                    facts.canonical_url.clone().unwrap_or_default(),
-                    comment,
-                    submit_line
-                ),
-            });
             {
                 let mut state = lock_state(&engine.state);
+                if state.run_id != run_id || !engine.comment_run_active(run_id) {
+                    return;
+                }
                 state.comment_count = state.comment_count.saturating_add(1);
                 state.last_comment_text = comment.clone();
                 state.last_comment_dry_run = false;
@@ -3481,17 +4927,27 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 state.last_comment_at = now_seconds();
                 state.comments.push(SessionComment {
                     text: comment.clone(),
-                    url: facts.canonical_url.clone().unwrap_or_default(),
+                    url: safe_fact_url.clone(),
                     title: facts.title.clone(),
                     dry_run: false,
                     verified: true,
                     at: now_seconds(),
                 });
             }
+            engine.store.log(DiagnosticEntry {
+                at: now_seconds(),
+                session_id: Some(session_id.clone()),
+                channel: Some(ChannelType::Cdp),
+                level: "info".to_string(),
+                code: "COMMENT_POSTED".to_string(),
+                message: format!(
+                    "url={safe_fact_url} verified=true {submit_line}"
+                ),
+            });
             let bubble_text = comment_bubble(&facts.title, &comment, platform);
             engine.store.log(DiagnosticEntry {
                 at: now_seconds(),
-                session_id: Some(engine.snapshot().session_id.clone()),
+                session_id: Some(session_id.clone()),
                 channel: Some(ChannelType::Cdp),
                 level: "info".to_string(),
                 code: "COMMENT_BUBBLE".to_string(),
@@ -3508,13 +4964,257 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             let _ = app.emit("video-session-updated", engine.snapshot());
             let _ = report;
         });
+        if let Ok(mut guard) = engine_for_abort.comment_task.lock() {
+            *guard = Some((run_id, join));
+        }
+        done_rx
     }
 
-    /// 在当前视频页面里发一条评论（只有用户点发送时才会调用）。
+    /// 抖音 Draft.js 编辑器走 CDP 可信点击 + Input.insertText：严格核验焦点、无草稿、完整文本和所属容器提交按钮。
+    async fn douyin_trusted_comment(
+        session: &mut CdpSession,
+        text: &str,
+        reason: &str,
+        detail: &serde_json::Value,
+    ) -> Option<CommentReport> {
+        const SEND_PROBE_JS: &str = r#"(function () {
+  function vis(el) {
+    if (!el) return false;
+    try {
+      var b = el.getBoundingClientRect(), s = getComputedStyle(el);
+      return b.width > 8 && b.height > 8 && s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || 1) > 0.05;
+    } catch (e) { return false; }
+  }
+  var risk = Array.from(document.querySelectorAll('.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,.captcha,[class*="captcha" i],[class*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i]')).some(vis)
+    || /(账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests)/i.test(((document.title || '') + '\n' + ((document.body && document.body.innerText) || '')).slice(0, 4000));
+  var ed = Array.from(document.querySelectorAll('[data-e2e="comment-input"], .comment-input-inner-container [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], textarea[placeholder*="评论"]')).filter(vis)[0] || null;
+  var edText = ed ? (ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT' ? ed.value : (ed.innerText || ed.textContent || '')).trim() : '';
+  var ae = document.activeElement;
+  var activeInEditor = !!(ed && ae && (ae === ed || (ed.contains && ed.contains(ae))));
+  var edRect = ed ? ed.getBoundingClientRect() : null;
+  var edPt = edRect ? { x: edRect.left + edRect.width / 2, y: edRect.top + edRect.height / 2 } : null;
+  var scope = ed ? ((ed.closest && ed.closest('.comment-input-inner-container, #comment-input-container, .commentInput-right-ct, form')) || ed.parentElement) : null;
+  var btn = null;
+  if (scope) {
+    btn = Array.from(scope.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],.commentInput-right-ct .jfGCpJo0,.commentInput-right-ct .wchsYBpK')).filter(vis)[0] || null;
+    if (!btn) {
+      var rightCt = scope.classList && scope.classList.contains('commentInput-right-ct') ? scope : scope.querySelector('.commentInput-right-ct');
+      if (rightCt) {
+        var spans = Array.from(rightCt.querySelectorAll('span')).filter(function (sp) { return vis(sp) && (!sp.querySelector || !sp.querySelector('input[type="file"]')); });
+        if (spans.length >= 2) btn = spans[spans.length - 1];
+      }
+    }
+    if (!btn) {
+      btn = Array.from(scope.querySelectorAll('button,[role="button"]')).filter(function (n) {
+        return vis(n) && !n.disabled && n.getAttribute('aria-disabled') !== 'true' && /发布|发送|评论|post|send/i.test((n.textContent || '').trim());
+      })[0] || null;
+    }
+  }
+  var pt = null;
+  if (btn) {
+    var r = btn.getBoundingClientRect();
+    pt = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+  return { risk: risk, editorFound: !!ed, activeInEditor: activeInEditor, editorText: edText, editorPoint: edPt, sendPoint: pt };
+})()"#;
+
+        let point = detail
+            .get("editorPoint")
+            .filter(|pt| pt.get("x").is_some() && pt.get("y").is_some())
+            .or_else(|| detail.get("placeholderPoint"))?;
+        let x = point.get("x").and_then(|item| item.as_f64())?;
+        let y = point.get("y").and_then(|item| item.as_f64())?;
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        session.click_at(x, y).await.ok()?;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        let mut pre = session
+            .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+            .await
+            .ok()?;
+        if pre.get("risk").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "risk-control".to_string(),
+                message: "激活评论框时检测到验证码或风控，已停止发送".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true }),
+            });
+        }
+        if !pre.get("editorFound").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "no-editor".to_string(),
+                message: "未能激活真实可见评论输入框，未执行键盘输入".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true }),
+            });
+        }
+        let pre_text = pre
+            .get("editorText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !pre_text.is_empty() && !comment_exact_normalized_match(&pre_text, text) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "draft-present".to_string(),
+                message: "评论框已有用户未发送草稿，已取消覆盖写入".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true }),
+            });
+        }
+        if !pre.get("activeInEditor").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(pt) = pre.get("editorPoint") {
+                if let (Some(ex), Some(ey)) = (pt.get("x").and_then(|v| v.as_f64()), pt.get("y").and_then(|v| v.as_f64())) {
+                    let _ = session.click_at(ex, ey).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+            pre = session
+                .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+                .await
+                .ok()?;
+            if !pre.get("activeInEditor").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Some(CommentReport {
+                    ok: false,
+                    reason: "editor-focus-lost".to_string(),
+                    message: "焦点不在绑定的评论编辑器内，停止输入".to_string(),
+                    platform: "douyin".to_string(),
+                    detail: serde_json::json!({ "trusted": true }),
+                });
+            }
+        }
+        if reason != "no-button" && pre_text.is_empty() {
+            session.insert_text(text).await.ok()?;
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        }
+
+        let probed = session
+            .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+            .await
+            .ok()?;
+        if probed.get("risk").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "risk-control".to_string(),
+                message: "评论前检测到验证码或风控，已停止发送".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true }),
+            });
+        }
+        let written = probed
+            .get("editorText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !comment_exact_normalized_match(written, text) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "write-mismatch".to_string(),
+                message: "输入后编辑器全文与目标评论不一致，未触发发送".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true, "editorCleared": false }),
+            });
+        }
+        if let Some(send_pt) = probed.get("sendPoint").filter(|pt| !pt.is_null()) {
+            if let (Some(bx), Some(by)) = (
+                send_pt.get("x").and_then(|v| v.as_f64()),
+                send_pt.get("y").and_then(|v| v.as_f64()),
+            ) {
+                let _ = session.click_at(bx, by).await;
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+        }
+        let mut after = session
+            .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+            .await
+            .ok()?;
+        if after.get("risk").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(CommentReport {
+                ok: false,
+                reason: "risk-control".to_string(),
+                message: "评论中检测到验证码或风控，已停止后续按键操作".to_string(),
+                platform: "douyin".to_string(),
+                detail: serde_json::json!({ "trusted": true }),
+            });
+        }
+        let mut cleared = after
+            .get("editorText")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false);
+        if !cleared
+            && after
+                .get("activeInEditor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            let _ = session.press_enter().await;
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            after = session
+                .evaluate(SEND_PROBE_JS, std::time::Duration::from_secs(5))
+                .await
+                .ok()?;
+            if after.get("risk").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Some(CommentReport {
+                    ok: false,
+                    reason: "risk-control".to_string(),
+                    message: "评论后检测到验证码或风控，已停止会话".to_string(),
+                    platform: "douyin".to_string(),
+                    detail: serde_json::json!({ "trusted": true }),
+                });
+            }
+            cleared = after
+                .get("editorText")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(false);
+        }
+        let prefix: String = text.trim().chars().take(24).collect();
+        Some(CommentReport {
+            ok: cleared,
+            reason: if cleared { "sent" } else { "COMMENT_NOT_SUBMITTED" }.to_string(),
+            message: if cleared {
+                "已提交抖音评论（可信输入），等待回读确认".to_string()
+            } else {
+                "抖音评论编辑器未清空，未确认发送成功".to_string()
+            },
+            platform: "douyin".to_string(),
+            detail: serde_json::json!({
+                "editorCleared": cleared,
+                "trusted": true,
+                "prefix": prefix,
+            }),
+        })
+    }
+
+    /// 在当前视频页面里发一条评论（手动发送入口，与自动评论共用锁和执行路径）。
     pub async fn post_comment(&self, text: &str) -> VideoResult<CommentReport> {
-        let (port, platform, phase) = {
-            let state = self.state.lock().expect("video state lock");
-            (state.cdp_port, state.platform, state.phase)
+        self.post_comment_with_app(None, text).await
+    }
+
+    pub(crate) async fn post_comment_with_app(
+        &self,
+        app: Option<&AppHandle>,
+        text: &str,
+    ) -> VideoResult<CommentReport> {
+        let Ok(_guard) = self.comment_exec_lock.try_lock() else {
+            return Err(VideoError::new(
+                "COMMENT_BUSY",
+                "正在执行自动评论，请稍候再手动发送",
+            ));
+        };
+        let (port, platform, phase, active_target_id) = {
+            let state = lock_state(&self.state);
+            (
+                state.cdp_port,
+                state.platform,
+                state.phase,
+                state.active_target_id.clone(),
+            )
         };
         if port == 0 || phase == Phase::Idle {
             return Err(VideoError::new(
@@ -3522,22 +5222,64 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 "还没有在刷视频：先点「开始」，让小狗打开专用浏览器再评论",
             ));
         }
+        let mut session =
+            crate::video::cdp::CdpSession::connect_to_target(port, platform, &active_target_id)
+                .await
+                .map_err(|failure| {
+                    VideoError::with_detail(
+                        "comment-cdp",
+                        "连不上绑定目标页，评论没有发出去",
+                        format!("{failure:?}"),
+                    )
+                })?;
+        self.post_comment_on_session(app, &mut session, platform, text, None, None)
+            .await
+    }
+
+    async fn post_comment_on_session(
+        &self,
+        app: Option<&AppHandle>,
+        session: &mut CdpSession,
+        platform: Platform,
+        text: &str,
+        expected_id: Option<&str>,
+        run_id_check: Option<u64>,
+    ) -> VideoResult<CommentReport> {
+        if let Some(run_id) = run_id_check {
+            if !self.comment_run_active(run_id) {
+                return Err(VideoError::new("COMMENT_REVOKED", "会话已停止，已取消评论"));
+            }
+        }
+        let current_url = session.current_url().await;
+        if let Some(expected_id) = expected_id {
+            if !page_matches_target(&current_url, platform, expected_id) {
+                return Ok(CommentReport {
+                    ok: false,
+                    reason: "page-changed".to_string(),
+                    message: "当前页面已切离目标视频，停止评论".to_string(),
+                    platform: platform.as_str().to_string(),
+                    detail: serde_json::Value::Null,
+                });
+            }
+        } else if !current_url.is_empty() && !platform.matches_url(&current_url) {
+            return Ok(CommentReport {
+                ok: false,
+                reason: "page-changed".to_string(),
+                message: "当前标签不是受支持的平台页面，停止评论".to_string(),
+                platform: platform.as_str().to_string(),
+                detail: serde_json::Value::Null,
+            });
+        }
+
         let script = if platform == Platform::Xiaohongshu {
             crate::video::comment::build_xhs_comment_script(text)
+        } else if platform == Platform::Douyin {
+            crate::video::comment::build_douyin_comment_script(text)
         } else {
             crate::video::comment::build_comment_script(text)
         }
         .map_err(|message| VideoError::new("comment-invalid", message))?;
 
-        let mut session = crate::video::cdp::CdpSession::connect(port, platform)
-            .await
-            .map_err(|failure| {
-                VideoError::with_detail(
-                    "comment-cdp",
-                    "连不上专用浏览器，评论没有发出去",
-                    format!("{failure:?}"),
-                )
-            })?;
         let value = session
             .evaluate(&script, std::time::Duration::from_secs(8))
             .await
@@ -3556,13 +5298,13 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             .unwrap_or_else(|| value.to_string());
         let parsed: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| VideoError::with_detail("comment-parse", "评论结果解析失败", error.to_string()))?;
-        let ok = parsed.get("ok").and_then(|item| item.as_bool()).unwrap_or(false);
-        let reason = parsed
+        let mut ok = parsed.get("ok").and_then(|item| item.as_bool()).unwrap_or(false);
+        let mut reason = parsed
             .get("reason")
             .and_then(|item| item.as_str())
             .unwrap_or("unknown")
             .to_string();
-        let message = parsed
+        let mut message = parsed
             .get("message")
             .and_then(|item| item.as_str())
             .unwrap_or("")
@@ -3571,12 +5313,43 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             .get("detail")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        if platform == Platform::Douyin && !ok
+            && matches!(reason.as_str(), "needs-trusted-input" | "no-button")
+        {
+            if let Some(report) = Self::douyin_trusted_comment(session, text, &reason, &detail).await {
+                if report.reason == "risk-control" {
+                    if let Some(engine) = app.map(engine) {
+                        engine.terminate_active_run_for_risk(app.expect("app checked"));
+                    } else {
+                        self.stop.store(true, Ordering::SeqCst);
+                        self.set_runtime_error("RISK_CONTROL", "检测到验证码或风控，评论与本轮会话已停止");
+                    }
+                }
+                return Ok(report);
+            }
+        }
+        if platform == Platform::Douyin && ok {
+            let cleared = detail.get("editorCleared").and_then(|item| item.as_bool()).unwrap_or(false);
+            if !cleared {
+                ok = false;
+                reason = "COMMENT_NOT_SUBMITTED".to_string();
+                message = "抖音评论编辑器未清空，未确认发送成功".to_string();
+            }
+        }
+        if reason == "risk-control" {
+            if let Some(engine) = app.map(engine) {
+                engine.terminate_active_run_for_risk(app.expect("app checked"));
+            } else {
+                self.stop.store(true, Ordering::SeqCst);
+                self.set_runtime_error("RISK_CONTROL", "检测到验证码或风控，评论与本轮会话已停止");
+            }
+        }
         if platform == Platform::Xiaohongshu {
             if reason == "script-error" {
                 self.store.log(DiagnosticEntry {
                     at: now_seconds(),
                     session_id: {
-                        let state = lock_state(&self.state);
+                        let mut state = lock_state(&self.state);
                         if state.session_id.is_empty() {
                             None
                         } else {
@@ -3596,58 +5369,19 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     self.store.log(DiagnosticEntry {
                         at: now_seconds(),
                         session_id: {
-                            let state = lock_state(&self.state);
+                            let mut state = lock_state(&self.state);
                             if state.session_id.is_empty() { None } else { Some(state.session_id.clone()) }
                         },
                         channel: Some(ChannelType::Cdp),
                         level: if step.get("ok").and_then(|item| item.as_bool()).unwrap_or(false) { "info" } else { "warn" }.to_string(),
                         code: "XHS_COMMENT_STEP".to_string(),
                         message: format!(
-                            "step={} ok={} sel={} reason={} html={}",
+                            "step={} ok={} reason={}",
                             step.get("step").and_then(|item| item.as_str()).unwrap_or(""),
                             step.get("ok").and_then(|item| item.as_bool()).unwrap_or(false),
-                            step.get("sel").and_then(|item| item.as_str()).unwrap_or(""),
-                            step.get("reason").and_then(|item| item.as_str()).unwrap_or(""),
-                            step.get("docHtml").and_then(|item| item.as_str()).unwrap_or("")
+                            step.get("reason").and_then(|item| item.as_str()).unwrap_or("")
                         ),
                     });
-                }
-            }
-            // 占位点击后编辑器仍没激活：用 CDP 可信坐标点击 + Input.insertText 再试一次。
-            if !ok {
-                if let Some(point) = detail.get("placeholderPoint") {
-                    let x = point.get("x").and_then(|item| item.as_f64()).unwrap_or(-1.0);
-                    let y = point.get("y").and_then(|item| item.as_f64()).unwrap_or(-1.0);
-                    if x >= 0.0 && y >= 0.0 {
-                        let _ = session.click_at(x, y).await;
-                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        if session.insert_text(text).await.is_ok() {
-                            let _ = session
-                                .evaluate(
-                                    "(function(){var bs=document.querySelectorAll('button, .submit, [class*=\"send\"]');for(var i=0;i<bs.length;i++){var t=(bs[i].textContent||'').trim();if(/发送|评论/.test(t)&&!bs[i].disabled){bs[i].click();return true;}}return false;})()",
-                                    std::time::Duration::from_secs(5),
-                                )
-                                .await;
-                            self.store.log(DiagnosticEntry {
-                                at: now_seconds(),
-                                session_id: {
-                                    let state = lock_state(&self.state);
-                                    if state.session_id.is_empty() { None } else { Some(state.session_id.clone()) }
-                                },
-                                channel: Some(ChannelType::Cdp),
-                                level: "info".to_string(),
-                                code: "XHS_COMMENT_STEP".to_string(),
-                                message: format!("step=fallback ok=true sel=trusted-click+cdp-insert point={x},{y}"),
-                            });
-                            return Ok(CommentReport {
-                                ok: true,
-                                reason: "sent".to_string(),
-                                message: "评论已尝试提交（可信事件兜底）".to_string(),
-                                platform: platform.as_str().to_string(),
-                                detail,
-                            });
-                        }
-                    }
                 }
             }
         }
@@ -3746,7 +5480,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 
     pub fn clear_data(&self, scope: ClearScope, include_browser_profile: bool) -> VideoResult<ClearReport> {
         {
-            let state = lock_state(&self.state);
+            let mut state = lock_state(&self.state);
             if matches!(
                 state.phase,
                 Phase::Preparing | Phase::AwaitingLogin | Phase::Collecting | Phase::UserTakeover | Phase::Digesting
@@ -3764,8 +5498,9 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         Ok(report)
     }
 
-    pub fn probe_channels(&self) -> Vec<ChannelState> {
-        ChannelManager::default_health()
+    pub fn probe_channels(&self, platform: Option<Platform>) -> Vec<ChannelState> {
+        let selected = platform.unwrap_or_else(|| lock_state(&self.state).platform);
+        ChannelManager::new_for_platform(selected).states().to_vec()
     }
 
     pub fn close_browser(&self) -> VideoResult<()> {
@@ -3775,7 +5510,22 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
 
     /// 当前专用浏览器实例现状：面板高级设置里展示「会复用上次实例 / 会先清理残留再启动」。
     pub fn browser_status(&self) -> BrowserStatus {
-        let profile = browser::profile_dir();
+        let state_profile = {
+            let state = lock_state(&self.state);
+            if !state.profile_dir.as_os_str().is_empty() {
+                Some(state.profile_dir.clone())
+            } else {
+                None
+            }
+        };
+        let profile = state_profile.unwrap_or_else(|| {
+            self.accounts
+                .lock()
+                .ok()
+                .and_then(|accounts| accounts.active())
+                .map(|account| browser::resolve_profile(&account.profile_dir))
+                .unwrap_or_else(browser::profile_dir)
+        });
         let marker = browser::read_marker();
         let (marker_present, marker_matches, marker_pid_alive, marker_cdp_ready, marker_port) =
             match marker.as_ref() {
@@ -3792,11 +5542,11 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         let owned = match self.browser.lock() {
             Ok(browser) => browser
                 .as_ref()
-                .map(|instance| (instance.handle().pid, instance.handle().port)),
+                .map(|owned| (owned.instance.handle().pid, owned.instance.handle().port)),
             Err(poisoned) => poisoned
                 .into_inner()
                 .as_ref()
-                .map(|instance| (instance.handle().pid, instance.handle().port)),
+                .map(|owned| (owned.instance.handle().pid, owned.instance.handle().port)),
         };
         let decision = browser::reuse_decision(
             owned_alive,
@@ -3856,8 +5606,15 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         // 1) 已有同 profile 实例（内存里或上次留下的）：接管它，把登录页开成新标签并前置。
         if self.owned_reusable(&profile) {
             let port = match self.browser.lock() {
-                Ok(browser) => browser.as_ref().map(|item| item.handle().port).unwrap_or(0),
-                Err(poisoned) => poisoned.into_inner().as_ref().map(|item| item.handle().port).unwrap_or(0),
+                Ok(browser) => browser
+                    .as_ref()
+                    .map(|owned| owned.instance.handle().port)
+                    .unwrap_or(0),
+                Err(poisoned) => poisoned
+                    .into_inner()
+                    .as_ref()
+                    .map(|owned| owned.instance.handle().port)
+                    .unwrap_or(0),
             };
             if browser::focus_browser_window(platform) {
                 return Ok(());
@@ -3871,7 +5628,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         }
         if let Some(handle) = browser::find_reusable(&profile) {
             let port = handle.port;
-            self.install_browser(BrowserInstance::External(handle));
+            self.install_browser(0, BrowserInstance::External(handle));
             let _ = browser::open_target(port, platform.feed_url());
             tokio::time::sleep(Duration::from_millis(600)).await;
             if browser::focus_browser_window(platform) {
@@ -3917,7 +5674,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
         }
         let handle = process.handle.clone();
         browser::write_marker(&handle);
-        self.install_browser(BrowserInstance::Owned(process));
+        self.install_browser(0, BrowserInstance::Owned(process));
         let _ = browser::focus_browser_window(platform);
         Ok(())
     }
@@ -4018,6 +5775,19 @@ mod tests {
     use crate::video::model::Platform;
 
     #[test]
+    fn all_platforms_require_login_and_risk_has_priority() {
+        for platform in [Platform::Bilibili, Platform::Douyin, Platform::Xiaohongshu] {
+            assert!(adapter_for(platform).login_probe_script("null").contains(platform.as_str()));
+            let waiting = serde_json::json!({"loggedIn": false});
+            assert_eq!(login::decision(&waiting, Duration::ZERO), login::Decision::Wait);
+            assert_eq!(login::decision(&waiting, Duration::from_secs(120)), login::Decision::Stop(StopReason::LoginRequired));
+            let risk = serde_json::json!({"loggedIn": false, "loginWall": true, "captchaVisible": true});
+            assert_eq!(login::decision(&risk, Duration::ZERO), login::Decision::Stop(StopReason::RiskControl));
+            assert_eq!(login::decision(&serde_json::json!({"loggedIn": true}), Duration::ZERO), login::Decision::Allow);
+        }
+    }
+
+    #[test]
     fn transition_matrix_covers_all_pairs() {
         let phases = [
             Phase::Idle,
@@ -4062,7 +5832,7 @@ mod tests {
 
     fn facts(position: u64, liked: bool) -> PageFacts {
         let raw = RawFacts {
-            item_id: "BV1".to_string(),
+            item_id: "BV1Q541167Qg".to_string(),
             title: "标题".to_string(),
             author: "作者".to_string(),
             duration_seconds: 120,
@@ -4070,8 +5840,8 @@ mod tests {
             playing: true,
             visible: true,
             liked,
-            on_feed: true,
-            url: "https://www.bilibili.com/video/BV1".to_string(),
+            on_feed: false,
+            url: "https://www.bilibili.com/video/BV1Q541167Qg".to_string(),
             ..RawFacts::default()
         };
         normalize_facts(raw, Platform::Bilibili, 1.0).expect("facts")
@@ -4081,9 +5851,9 @@ mod tests {
     fn same_item_is_merged_not_duplicated() {
         let mut items = Vec::new();
         assert_eq!(merge_facts(&mut items, &facts(10, false), 10), MergeOutcome::New);
-        assert_eq!(merge_facts(&mut items, &facts(20, false), 20), MergeOutcome::Updated);
+        assert_eq!(merge_facts(&mut items, &facts(15, false), 20), MergeOutcome::Updated);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].watched_seconds, 10);
+        assert_eq!(items[0].watched_seconds, 5);
         assert_eq!(items[0].visits, 2);
     }
 
@@ -4091,8 +5861,9 @@ mod tests {
     fn seek_jump_records_signal_without_watch_time() {
         let mut items = Vec::new();
         merge_facts(&mut items, &facts(10, false), 10);
+        merge_facts(&mut items, &facts(15, false), 15);
         merge_facts(&mut items, &facts(200, false), 20);
-        assert_eq!(items[0].watched_seconds, 10);
+        assert_eq!(items[0].watched_seconds, 5);
         assert!(items[0]
             .signals
             .iter()
@@ -4132,12 +5903,19 @@ mod tests {
         let id = new_session_id(Platform::Bilibili);
         assert!(id.starts_with("bili-"));
         assert!(id.rsplit('-').next().unwrap_or("").len() == 6);
+        assert!(SessionEngine::COMMENT_SUBMIT_PROBE_JS.contains("[data-e2e=\"comment-item\"]"));
     }
 }
 
 #[cfg(test)]
 mod comment_match_tests {
-    use super::{comment_in_text, sanitize_comment};
+    use super::{
+        comment_in_text, page_matches_target, sanitize_comment, verify_comment_readback,
+        wait_for_comment_signal, FinishSignal, Platform,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn empty_model_output_is_rejected_without_template() {
@@ -4157,5 +5935,666 @@ mod comment_match_tests {
         assert!(comment_in_text("\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{5148}\u{7801}\u{4f4f}", "\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{ff0c}\u{5148}\u{7801}\u{4f4f}\u{3002}"));
         assert!(!comment_in_text("\u{5b8c}\u{5168}\u{4e0d}\u{540c}\u{7684}\u{8bc4}\u{8bba}", "\u{8fd9}\u{4e2a}\u{8bb2}\u{5f97}\u{633a}\u{7ec6}\u{7684}\u{ff0c}\u{5148}\u{7801}\u{4f4f}\u{3002}"));
         assert!(!comment_in_text("", "x"));
+    }
+
+    #[test]
+    fn douyin_readback_verifies_non_first_comment_item_and_rejects_false_positives() {
+        let comment = "我趴在脚边看到现在，其实好多都没看懂，但尾巴一直摇～感觉好厉害呀！";
+        let before = serde_json::json!({
+            "editorText": "",
+            "replyCount": 7,
+            "totalItems": 7,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 1, "text": "尘 厉害的，总结的很到位"},
+                {"index": 2, "text": "古雨 手机验证无法用大陆的啊"},
+                {"index": 3, "text": "路人甲 收藏了"},
+                {"index": 4, "text": "路人乙 学到了"},
+                {"index": 5, "text": "路人丙 打卡"},
+                {"index": 6, "text": "路人丁 赞"}
+            ]
+        });
+
+        // 1) 真机场景：listDelta=0（总 slot 仍为 7），新评论位于第 7 条 (index=6) -> 必须 verified=true。
+        let after_at_index_6 = serde_json::json!({
+            "editorText": "",
+            "replyCount": 7,
+            "totalItems": 7,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 1, "text": "尘 厉害的，总结的很到位"},
+                {"index": 2, "text": "古雨 手机验证无法用大陆的啊"},
+                {"index": 3, "text": "路人甲 收藏了"},
+                {"index": 4, "text": "路人乙 学到了"},
+                {"index": 5, "text": "路人丙 打卡"},
+                {"index": 6, "text": "一只小鸡毛\n...\n我趴在脚边看到现在，其实好多都没看懂，但尾巴一直摇～感觉好厉害呀！\n1分钟前·广东"}
+            ]
+        });
+        let ok = verify_comment_readback(Some(&before), &after_at_index_6, comment);
+        assert!(ok.verified);
+        assert_eq!(ok.matched_index, Some(6));
+        assert_eq!(ok.total_items, 7);
+        assert_eq!(ok.list_delta, 0);
+
+        // 2) 列表总数增加（例如懒加载），但新评论根本不在列表里 -> 严格 verified=false，禁止假阳性。
+        let after_missing = serde_json::json!({
+            "editorText": "",
+            "replyCount": 9,
+            "totalItems": 9,
+            "firstReply": "CT.Ryan 21小时前",
+            "replyItems": [
+                {"index": 0, "text": "CT.Ryan 21小时前"},
+                {"index": 6, "text": "无关评论"},
+                {"index": 7, "text": "另一条无关评论"}
+            ]
+        });
+        let missing = verify_comment_readback(Some(&before), &after_missing, comment);
+        assert!(!missing.verified);
+        assert_eq!(missing.matched_index, None);
+
+        // 3) 编辑器里还留着草稿内容 -> 严格 verified=false。
+        let mut still_draft = after_at_index_6.clone();
+        still_draft["editorText"] = serde_json::json!(comment);
+        let draft = verify_comment_readback(Some(&before), &still_draft, comment);
+        assert!(!draft.verified);
+        assert!(draft.still_editing);
+
+        // 4) 发送前就已经存在于评论区（非本次新发） -> 严格 verified=false。
+        let duplicate = verify_comment_readback(Some(&after_at_index_6), &after_at_index_6, comment);
+        assert!(!duplicate.verified);
+        assert!(duplicate.already_present_before);
+    }
+
+    #[test]
+    fn cross_page_target_guard_rejects_different_douyin_video() {
+        assert!(page_matches_target(
+            "https://www.douyin.com/video/7718717543917178139?previous_page=1",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+        assert!(!page_matches_target(
+            "https://www.douyin.com/video/7699055723167361523",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+        assert!(!page_matches_target(
+            "https://www.douyin.com/jingxuan",
+            Platform::Douyin,
+            "video:7718717543917178139"
+        ));
+    }
+
+    #[test]
+    fn comment_wait_boundary_blocks_until_done_and_aborts_on_stop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1) 未收到 stop 时，必须等异步评论任务完成才返回 true（阻止抢先切页）。
+            let stop = Arc::new(AtomicBool::new(false));
+            let run_id_ref = Arc::new(AtomicU64::new(1));
+            let completed = Arc::new(AtomicBool::new(false));
+            let completed_task = completed.clone();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _sig = FinishSignal(Some(tx));
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                completed_task.store(true, Ordering::SeqCst);
+            });
+            let ok = wait_for_comment_signal(&stop, &run_id_ref, 1, &mut rx).await;
+            assert!(ok);
+            assert!(completed.load(Ordering::SeqCst));
+
+            // 2) 收到 stop 信号时，必须立即退出返回 false，绝不卡死。
+            let stop2 = Arc::new(AtomicBool::new(false));
+            let stop2_bg = stop2.clone();
+            let (_tx2, mut rx2) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                stop2_bg.store(true, Ordering::SeqCst);
+            });
+            let started = std::time::Instant::now();
+            let stopped_ok = wait_for_comment_signal(&stop2, &run_id_ref, 1, &mut rx2).await;
+            assert!(!stopped_ok);
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            // 3) P1-04：有界截止时间 + Notify 唤醒 -> 超时返回 TimedOut，stop 唤醒立即返回 Aborted。
+            let notify = tokio::sync::Notify::new();
+            let stop3 = Arc::new(AtomicBool::new(false));
+            let (_tx3, mut rx3) = tokio::sync::oneshot::channel::<()>();
+            let timed_out = super::wait_for_comment_signal_with_deadline(
+                &stop3,
+                &run_id_ref,
+                1,
+                &mut rx3,
+                &notify,
+                Duration::from_millis(60),
+            )
+            .await;
+            assert_eq!(timed_out, super::CommentWaitOutcome::TimedOut);
+        });
+    }
+
+    #[test]
+    fn lifecycle_locks_run_id_guards_and_risk_termination() {
+        let root = std::env::temp_dir().join(format!(
+            "maltese-session-lifecycle-test-{}",
+            super::now_seconds()
+        ));
+        let engine = super::SessionEngine::new_for_test(&root);
+
+        // P1-06：非法配置必须拒绝且不污染现有 config / state；重复 start 命中 already_running 不覆盖在跑配置。
+        let invalid = super::VideoConfigPatch {
+            max_minutes: Some(999),
+            auto_comment: Some(true),
+            comment_dry_run: Some(false),
+            ..Default::default()
+        };
+        assert!(engine
+            .try_prepare_start(Platform::Douyin, Some(&invalid), None)
+            .is_err());
+        assert!(!engine.config().auto_comment);
+        assert!(engine.config().comment_dry_run);
+
+        let valid_patch = super::VideoConfigPatch {
+            page_interval_seconds: Some(30),
+            max_minutes: Some(15),
+            ..Default::default()
+        };
+        let (cfg1, acc1, model1, live1) = engine
+            .try_prepare_start(Platform::Douyin, Some(&valid_patch), None)
+            .expect("valid start config");
+        assert!(!live1);
+        let (run1, sid1, _) = engine
+            .claim_start_slot(
+                Platform::Douyin,
+                acc1.map(|a| a.id),
+                root.join("p1"),
+                &cfg1,
+                model1,
+                live1,
+            )
+            .expect("claim run 1");
+        assert_eq!(engine.snapshot().interval_seconds, 30);
+
+        // 运行中重复抢占（不同参数）必须原样返回当前 snapshot 且不改 config。
+        let overwrite_cfg = super::VideoConfig {
+            provider: Platform::Bilibili,
+            page_interval_seconds: 99,
+            max_minutes: 99,
+            auto_comment: true,
+            comment_dry_run: false,
+            ..Default::default()
+        };
+        let dup = engine.claim_start_slot(
+            Platform::Bilibili,
+            None,
+            root.join("p2"),
+            &overwrite_cfg,
+            None,
+            false,
+        );
+        assert!(dup.is_err());
+        assert_eq!(engine.config().page_interval_seconds, 30);
+        assert_eq!(engine.snapshot().session_id, sid1);
+
+        // P1-03：风控终态统一走 begin_terminate_state + finalize_state_for_run + mark_ended_for_run，幂等且离开 running。
+        assert!(engine
+            .begin_terminate_state(
+                run1,
+                super::StopReason::RiskControl,
+                "RISK_CONTROL",
+                super::login::RISK_MESSAGE,
+            )
+            .is_some());
+        let (session1, _, _, _, _, produce_digest) = engine
+            .finalize_state_for_run(run1, super::StopReason::RiskControl, true)
+            .expect("first finalize succeeds");
+        assert!(!produce_digest);
+        assert_eq!(session1.stop_reason, Some(super::StopReason::RiskControl));
+        assert!(engine.mark_ended_for_run(run1));
+        let snap1 = engine.snapshot();
+        assert!(!snap1.running);
+        assert_eq!(snap1.phase, super::Phase::Interrupted);
+        assert_eq!(snap1.error_code.as_deref(), Some("RISK_CONTROL"));
+        // 幂等：重复 finalize（例如兜底 Crash）被忽略。
+        assert!(engine
+            .finalize_state_for_run(run1, super::StopReason::Crash, true)
+            .is_none());
+
+        // P1-04：启动 run2 后，旧 run1 不得写入错误或终结 run2。
+        let (run2, sid2, _) = engine
+            .claim_start_slot(
+                Platform::Bilibili,
+                None,
+                root.join("p2"),
+                &super::VideoConfig::default(),
+                None,
+                false,
+            )
+            .expect("claim run 2");
+        assert_ne!(run1, run2);
+        assert_ne!(sid1, sid2);
+        engine.set_runtime_error_for_run(run1, "STALE_ERR", "should not leak");
+        assert_eq!(engine.snapshot().error_code, None);
+        assert!(!engine.comment_run_active(run1));
+        assert!(engine.comment_run_active(run2));
+        assert!(engine
+            .finalize_state_for_run(run1, super::StopReason::Crash, true)
+            .is_none());
+        assert!(engine.snapshot().running);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_01_live_comment_authorization_upgrade_blocked_and_revocation() {
+        let root = std::env::temp_dir().join(format!(
+            "maltese-p1-01-auth-{}",
+            super::now_seconds()
+        ));
+        let engine = Arc::new(super::SessionEngine::new_for_test(&root));
+
+        // 缺少当次 liveCommentConfirmation 时，即使请求 comment_dry_run=false 也必须降回预演。
+        let patch_without_confirm = super::VideoConfigPatch {
+            auto_comment: Some(true),
+            comment_dry_run: Some(false),
+            ..Default::default()
+        };
+        let (cfg_no_confirm, _, _, live_no_confirm) = engine
+            .try_prepare_start(Platform::Douyin, Some(&patch_without_confirm), None)
+            .expect("prepare without confirmation");
+        assert!(!live_no_confirm);
+        assert!(cfg_no_confirm.comment_dry_run);
+
+        // 确认绑定的平台与当前启动平台不一致时，拒绝授予实发权限。
+        let wrong_platform_confirm = super::VideoConfigPatch {
+            auto_comment: Some(true),
+            comment_dry_run: Some(false),
+            live_comment_confirmation: Some(crate::video::config::LiveCommentConfirmation {
+                confirmed: true,
+                platform: Platform::Bilibili,
+                account_id: None,
+            }),
+            ..Default::default()
+        };
+        let (cfg_wrong_plat, _, _, live_wrong_plat) = engine
+            .try_prepare_start(Platform::Douyin, Some(&wrong_platform_confirm), None)
+            .expect("prepare wrong platform");
+        assert!(!live_wrong_plat);
+        assert!(cfg_wrong_plat.comment_dry_run);
+
+        // 仅当平台和账号完全匹配时授予本轮实发权限。
+        let acc = engine
+            .accounts
+            .lock()
+            .expect("accounts")
+            .create(
+                Platform::Douyin,
+                "测试抖音号".to_string(),
+                "".to_string(),
+                "温柔".to_string(),
+                "分享".to_string(),
+                root.join("acc_prof"),
+            )
+            .expect("create account");
+        let matching_confirm = super::VideoConfigPatch {
+            auto_comment: Some(true),
+            comment_dry_run: Some(false),
+            live_comment_confirmation: Some(crate::video::config::LiveCommentConfirmation {
+                confirmed: true,
+                platform: Platform::Douyin,
+                account_id: Some(acc.id.clone()),
+            }),
+            ..Default::default()
+        };
+        let (cfg_ok, acc_ok, _, live_ok) = engine
+            .try_prepare_start(Platform::Douyin, Some(&matching_confirm), Some(&acc.id))
+            .expect("prepare matching confirm");
+        assert!(live_ok);
+        assert!(!cfg_ok.comment_dry_run);
+
+        let (run_id, _, _) = engine
+            .claim_start_slot(
+                Platform::Douyin,
+                acc_ok.as_ref().map(|a| a.id.clone()),
+                root.join("acc_prof"),
+                &cfg_ok,
+                None,
+                live_ok,
+            )
+            .expect("claim authorized live run");
+        assert!(engine.live_comment_permitted(run_id, Platform::Douyin, Some(&acc.id)));
+        assert!(!engine.live_comment_permitted(run_id, Platform::Bilibili, Some(&acc.id)));
+        assert!(!engine.live_comment_permitted(run_id, Platform::Douyin, Some("other-acc")));
+
+        // 普通 update_config 撤销实发（开启预演）：立即生效且后续不能再次在运行中升级回来。
+        let revoked_cfg = engine
+            .update_config(&super::VideoConfigPatch {
+                comment_dry_run: Some(true),
+                ..Default::default()
+            })
+            .expect("revoke dry_run=true allowed");
+        assert!(revoked_cfg.comment_dry_run);
+        assert!(!engine.live_comment_permitted(run_id, Platform::Douyin, Some(&acc.id)));
+
+        let upgrade_err = engine.update_config(&super::VideoConfigPatch {
+            comment_dry_run: Some(false),
+            ..Default::default()
+        });
+        assert!(upgrade_err.is_err());
+        assert!(!engine.live_comment_permitted(run_id, Platform::Douyin, Some(&acc.id)));
+
+        // 用未授权的运行会话测试关闭 autoComment 权限升级同样被拒。
+        assert!(engine
+            .finalize_state_for_run(run_id, super::StopReason::UserStop, false)
+            .is_some());
+        assert!(engine.mark_ended_for_run(run_id));
+        let (run2, _, _) = engine
+            .claim_start_slot(
+                Platform::Douyin,
+                None,
+                root.join("p2"),
+                &super::VideoConfig::default(),
+                None,
+                false,
+            )
+            .expect("claim dry-run session");
+        assert!(!engine.live_comment_permitted(run2, Platform::Douyin, None));
+        assert!(engine
+            .update_config(&super::VideoConfigPatch {
+                auto_comment: Some(true),
+                ..Default::default()
+            })
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_02_exact_text_matching_and_exec_mutex() {
+        assert!(super::comment_exact_normalized_match(
+            "这只小狗好可爱！",
+            "这只小狗好可爱"
+        ));
+        assert!(!super::comment_exact_normalized_match(
+            "这只小狗",
+            "这只小狗好可爱"
+        ));
+        assert!(!super::comment_in_text(
+            "路人甲：这只小狗真有精神啊",
+            "这只小狗真有精神啊！今天也在认真看视频"
+        ));
+        assert!(super::comment_in_text(
+            "一只小鸡毛：这只小狗真有精神啊！今天也在认真看视频。",
+            "这只小狗真有精神啊！今天也在认真看视频"
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "maltese-p1-02-mutex-{}",
+            super::now_seconds()
+        ));
+        let engine = super::SessionEngine::new_for_test(&root);
+        let g1 = engine.comment_exec_lock.try_lock();
+        assert!(g1.is_ok());
+        assert!(engine.comment_exec_lock.try_lock().is_err());
+        drop(g1);
+        assert!(engine.comment_exec_lock.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_04_comment_wait_deadline_and_abort() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let run_id_ref = std::sync::atomic::AtomicU64::new(5);
+            let notify = tokio::sync::Notify::new();
+            let (_tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+            // 到截止时间未收到信号 -> TimedOut
+            let timed_out = super::wait_for_comment_signal_with_deadline(
+                &stop,
+                &run_id_ref,
+                5,
+                &mut rx,
+                &notify,
+                std::time::Duration::from_millis(25),
+            )
+            .await;
+            assert_eq!(timed_out, super::CommentWaitOutcome::TimedOut);
+
+            // 收到 stop + notify_waiters -> 立刻 Aborted
+            let stop_ref = &stop;
+            stop_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+            notify.notify_waiters();
+            let aborted = super::wait_for_comment_signal_with_deadline(
+                &stop,
+                &run_id_ref,
+                5,
+                &mut rx,
+                &notify,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(aborted, super::CommentWaitOutcome::Aborted);
+        });
+    }
+
+    #[test]
+    fn p1_05_readback_vetoes_and_attempt_unverified() {
+        let comment = "这段剪辑节奏太丝滑啦";
+        let before = serde_json::json!({
+            "docId": "https://www.douyin.com/video/7712460892672621989|1000",
+            "href": "https://www.douyin.com/video/7712460892672621989",
+            "editorFound": true,
+            "editorText": comment,
+            "totalItems": 6,
+            "replyItems": [
+                { "index": 0, "text": "前排打卡" },
+                { "index": 1, "text": "这段剪辑节奏" }
+            ]
+        });
+        let valid_after = serde_json::json!({
+            "docId": "https://www.douyin.com/video/7712460892672621989|1000",
+            "href": "https://www.douyin.com/video/7712460892672621989",
+            "loggedIn": true,
+            "risk": false,
+            "editorFound": true,
+            "editorText": "",
+            "totalItems": 7,
+            "replyItems": [
+                { "index": 0, "text": "前排打卡", "author": "路人A", "timeText": "1小时前", "commentId": "c1" },
+                { "index": 6, "text": format!("小鸡毛\n{comment}\n刚刚"), "author": "小鸡毛", "timeText": "刚刚", "commentId": "c7", "isSelf": true }
+            ]
+        });
+        let base_ctx = super::ReadbackContext {
+            platform: Some(Platform::Douyin),
+            expected_id: "video:7712460892672621989",
+            bound_doc_id: "https://www.douyin.com/video/7712460892672621989|1000",
+            expected_nickname: "小鸡毛",
+            unique_receipt_id: "",
+            veto_reason: false,
+        };
+        let ok = super::verify_comment_readback_with_context(&base_ctx, Some(&before), &valid_after, comment);
+        assert!(ok.verified);
+        assert_eq!(ok.matched_index, Some(6));
+
+        // 1) 缺失前照且无唯一 rpid 回执 -> 严禁判真
+        let no_baseline = super::verify_comment_readback_with_context(&base_ctx, None, &valid_after, comment);
+        assert!(!no_baseline.verified);
+        // 有唯一回执 rpid 时允许通过（仍受其余否决门限制）
+        let with_receipt = super::ReadbackContext { unique_receipt_id: "c7", ..base_ctx };
+        assert!(super::verify_comment_readback_with_context(&with_receipt, None, &valid_after, comment).verified);
+
+        // 2) 未找到绑定编辑器 -> 否决
+        let mut missing_editor = valid_after.clone();
+        missing_editor["editorFound"] = serde_json::json!(false);
+        assert!(!super::verify_comment_readback_with_context(&base_ctx, Some(&before), &missing_editor, comment).verified);
+
+        // 3) 空 URL / docId 不一致 / veto_reason -> 否决
+        let mut empty_href = valid_after.clone();
+        empty_href["href"] = serde_json::json!("");
+        let empty_v = super::verify_comment_readback_with_context(&base_ctx, Some(&before), &empty_href, comment);
+        assert!(!empty_v.verified && empty_v.page_changed);
+
+        let wrong_doc_ctx = super::ReadbackContext {
+            bound_doc_id: "https://www.douyin.com/video/7712460892672621989|9999",
+            ..base_ctx
+        };
+        assert!(!super::verify_comment_readback_with_context(&wrong_doc_ctx, Some(&before), &valid_after, comment).verified);
+
+        let veto_ctx = super::ReadbackContext { veto_reason: true, ..base_ctx };
+        assert!(!super::verify_comment_readback_with_context(&veto_ctx, Some(&before), &valid_after, comment).verified);
+
+        // 4) 风控或未登录 -> 否决
+        let mut logged_out = valid_after.clone();
+        logged_out["loggedIn"] = serde_json::json!(false);
+        assert!(!super::verify_comment_readback_with_context(&base_ctx, Some(&before), &logged_out, comment).verified);
+
+        // 5) 陈旧时间或他人评论 -> 否决
+        let mut stale_item = valid_after.clone();
+        stale_item["replyItems"][1]["timeText"] = serde_json::json!("3天前");
+        assert!(!super::verify_comment_readback_with_context(&base_ctx, Some(&before), &stale_item, comment).verified);
+
+        let mut other_author = valid_after.clone();
+        other_author["replyItems"][1]["author"] = serde_json::json!("别人");
+        other_author["replyItems"][1]["isSelf"] = serde_json::json!(false);
+        assert!(!super::verify_comment_readback_with_context(&base_ctx, Some(&before), &other_author, comment).verified);
+    }
+
+    #[test]
+    fn p1_07_url_guard_account_binding_and_port_ownership() {
+        // 协议相对、http、伪造后缀域名与跨站视频 ID 一律拦截
+        assert!(!Platform::Douyin.matches_url("//evil.com/video/7712460892672621989"));
+        assert!(!Platform::Douyin.matches_url("http://www.douyin.com/video/7712460892672621989"));
+        assert!(!Platform::Douyin.matches_url("https://douyin.com.evil.com/video/7712460892672621989"));
+        assert!(!super::is_safe_navigation_url(
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            Platform::Douyin,
+            "BV1xx411c7mD"
+        ));
+        assert!(!super::is_safe_fallback_url("http://www.douyin.com/jingxuan", Platform::Douyin));
+        assert!(super::is_safe_fallback_url("https://www.douyin.com/jingxuan", Platform::Douyin));
+        assert!(!super::is_safe_navigation_url(
+            "https://www.douyin.com/video/7712460892672621989?previous_page=main",
+            Platform::Douyin,
+            "7712460892672621989"
+        ));
+        assert!(super::is_safe_navigation_url(
+            "https://www.douyin.com/video/7712460892672621989?previous_page=main",
+            Platform::Douyin,
+            "video:7712460892672621989"
+        ));
+
+        // 未知显式 account_id 拒绝启动，绝不退回默认档案
+        let root = std::env::temp_dir().join(format!(
+            "maltese-p1-07-account-{}",
+            super::now_seconds()
+        ));
+        let engine = Arc::new(super::SessionEngine::new_for_test(&root));
+        let err = engine
+            .try_prepare_start(Platform::Douyin, None, Some("missing-account-id"))
+            .expect_err("unknown explicit account must fail");
+        assert_eq!(err.code, "ACCOUNT_NOT_FOUND");
+
+        // 9333..9338 端口所有权：只允许关闭明确归属 expected_profile 的实例，未知进程绝不盲杀
+        let own_profile = root.join("profile-own");
+        let other_profile = root.join("profile-other");
+        let procs = vec![
+            super::browser::DebugBrowserProcess {
+                pid: 1001,
+                port: 9334,
+                user_data_dir: own_profile.to_string_lossy().into_owned(),
+            },
+            super::browser::DebugBrowserProcess {
+                pid: 1002,
+                port: 9335,
+                user_data_dir: other_profile.to_string_lossy().into_owned(),
+            },
+        ];
+        assert!(super::browser::port_belongs_to_profile(9334, &own_profile, None, &procs));
+        assert!(!super::browser::port_belongs_to_profile(9335, &own_profile, None, &procs));
+        assert!(!super::browser::port_belongs_to_profile(9336, &own_profile, None, &procs));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_08_storage_and_diagnostic_sanitization() {
+        let root = std::env::temp_dir().join(format!(
+            "maltese-p1-08-sanitize-{}",
+            super::now_seconds()
+        ));
+        let store = super::StoreHandle::new(root.clone());
+
+        let mut sess =
+            super::VideoSession::new("sess-sanitize".to_string(), Platform::Xiaohongshu, 1000);
+        sess.items.push(super::ContentItem {
+            item_key: "xhs:65f00112233".to_string(),
+            platform: Some(Platform::Xiaohongshu),
+            title: "测试笔记".to_string(),
+            author: Some("博主".to_string()),
+            duration_seconds: Some(30),
+            position_seconds: 12,
+            completion_percent: Some(40),
+            cover_url: Some("https://sns-img.xhscdn.com/pic.jpg?xsec_token=SECRET_COVER".to_string()),
+            image_urls: vec!["https://sns-img.xhscdn.com/p2.jpg?xsec_token=SECRET_IMG".to_string()],
+            canonical_url: Some("https://www.xiaohongshu.com/explore/65f00112233?xsec_token=SECRET_URL#frag".to_string()),
+            source_confidence: 1.0,
+            xsec_token: Some("SECRET_MEM_TOKEN".to_string()),
+            ..Default::default()
+        });
+        sess.comments.push(super::SessionComment {
+            text: "很好看".to_string(),
+            url: "https://www.xiaohongshu.com/explore/65f00112233?xsec_token=SECRET_COMMENT".to_string(),
+            title: "测试笔记".to_string(),
+            dry_run: true,
+            verified: false,
+            at: 1001,
+        });
+        store.save_session(&sess);
+
+        let loaded = store.get_session("sess-sanitize").expect("session saved");
+        assert!(loaded.items[0].xsec_token.is_none());
+        assert_eq!(
+            loaded.items[0].canonical_url.as_deref(),
+            Some("https://www.xiaohongshu.com/explore/65f00112233")
+        );
+        assert_eq!(
+            loaded.items[0].cover_url.as_deref(),
+            Some("https://sns-img.xhscdn.com/pic.jpg")
+        );
+        assert_eq!(loaded.comments[0].url, "https://www.xiaohongshu.com/explore/65f00112233");
+
+        let disk_raw = std::fs::read_to_string(
+            root.join("sessions").join("1970-01").join("sess-sanitize.json"),
+        )
+        .expect("read session file");
+        assert!(!disk_raw.contains("SECRET_"));
+        assert!(!disk_raw.contains("xsec_token"));
+
+        store.log(super::DiagnosticEntry {
+            at: 1002,
+            session_id: Some("sess-sanitize".to_string()),
+            channel: Some(super::ChannelType::Cdp),
+            level: "info".to_string(),
+            code: "COMMENT_SUBMIT_DEBUG".to_string(),
+            message: "url=https://www.xiaohongshu.com/explore/65f00112233?xsec_token=SECRET_LOG docHtml=<div>leak</div> diag={\"raw\":1}".to_string(),
+        });
+        let logs = store.diagnostics(10);
+        assert_eq!(logs.len(), 1);
+        assert!(!logs[0].message.contains("SECRET_LOG"));
+        assert!(!logs[0].message.contains("<div>leak</div>"));
+        assert!(!logs[0].message.contains("diag={"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -26,10 +26,18 @@ pub struct QueuedCandidate {
     pub url: String,
 }
 
-/// 从任意写法里归一化出内容 id（B 站 `BV1xx…`/`av123`、抖音 `123456`、小红书 24 位 hex）。
+/// 从任意写法里归一化出内容 id（B 站 `BV1xx…`/`av123`、抖音 `123456` 或
+/// `video:123…`/`note:123…`、小红书 24 位 hex）。
 pub fn normalize_video_id(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.len() < 2 || value.len() > 32 {
+    if value.len() < 2 {
+        return None;
+    }
+    // 抖音带详情类型的去重 id（video:… / note:…）：先拆 kind 再检查数字位数，避免长键截断。
+    if let Some(reference) = super::douyin::parse_detail_key(value) {
+        return Some(reference.key());
+    }
+    if value.len() > 32 {
         return None;
     }
     let lower = value.to_ascii_lowercase();
@@ -57,8 +65,12 @@ pub fn normalize_video_id(raw: &str) -> Option<String> {
     None
 }
 
-/// 从 URL（含 `?spm_id_from=…`、`#reply`、相对路径）里取视频 id。
+/// 从 URL（含 `?spm_id_from=…`、`#reply`、相对路径）里取内容 id。
+/// 抖音会返回带详情类型的 id（`video:…` / `note:…`），保证两种详情不撞键。
 pub fn video_id_from_url(url: &str) -> Option<String> {
+    if let Some(id) = super::douyin::detail_id_from_url(url) {
+        return Some(id);
+    }
     let lower = url.to_ascii_lowercase();
     for marker in ["/video/", "/explore/", "/discovery/item/"] {
         if let Some(position) = lower.find(marker) {
@@ -73,23 +85,59 @@ pub fn video_id_from_url(url: &str) -> Option<String> {
 }
 
 /// 归一化成可稳定直接导航的详情页 URL（去掉 query / fragment）。
+///
+/// 抖音保留 `/video` / `/note` 原始路径：带 `note:` 前缀的 id 还原成 `/note/<id>`，
+/// 裸数字沿用旧行为（`/video/<id>`）。
 pub fn canonical_video_url(id: &str, platform: Platform) -> Option<String> {
     let id = normalize_video_id(id)?;
-    let host = match platform {
-        Platform::Bilibili => "https://www.bilibili.com/video/",
-        Platform::Douyin => "https://www.douyin.com/video/",
-        Platform::Xiaohongshu => "https://www.xiaohongshu.com/explore/",
-    };
-    Some(format!("{host}{id}"))
+    match platform {
+        Platform::Douyin => super::douyin::canonical_url_for_id(&id),
+        Platform::Bilibili => Some(format!("https://www.bilibili.com/video/{id}")),
+        Platform::Xiaohongshu => Some(format!("https://www.xiaohongshu.com/explore/{id}")),
+    }
 }
 
-/// 当前页面是否命中期望视频：只比较视频 id，忽略 query / fragment / 末尾斜杠。
+/// 当前页面是否命中期望视频：只比较内容 id，忽略 query / fragment / 末尾斜杠。
 /// `expected` 既可以是 bvid（`BV1xx…`），也可以是完整 URL。
+///
+/// 抖音：两边都带详情类型时严格比较（`note:` ≠ `video:`）；任一侧是裸数字时
+/// 退化为裸 id 比较，兼容旧队列与外部传入的纯 id。
 pub fn url_matches_video_id(actual: &str, expected: &str) -> bool {
     let Some(expected) = normalize_video_id(expected).or_else(|| video_id_from_url(expected)) else {
         return false;
     };
-    video_id_from_url(actual).map(|id| id == expected).unwrap_or(false)
+    let Some(actual) = video_id_from_url(actual) else {
+        return false;
+    };
+    actual == expected || super::douyin::ids_match(&actual, &expected)
+}
+
+/// 严格校验实际页面 URL 与期望作品归属（必须为平台合法 HTTPS 站内详情页 + 类型化 ID 严格一致）。
+pub fn url_matches_video_id_strict(actual: &str, expected: &str, platform: Platform) -> bool {
+    let trimmed = actual.trim();
+    if !platform.matches_url(trimmed) || !super::extract::is_video_page(trimmed, platform) {
+        return false;
+    }
+    let Some(expected_id) = normalize_video_id(expected).or_else(|| video_id_from_url(expected)) else {
+        return false;
+    };
+    let Some(actual_id) = video_id_from_url(trimmed) else {
+        return false;
+    };
+    if platform == Platform::Douyin {
+        return super::douyin::ids_match_strict(&actual_id, &expected_id);
+    }
+    actual_id == expected_id
+}
+
+/// 导航前强校验：仅允许 HTTPS + 平台白名单 host + 有效作品详情路径 + 与期望作品键一致。
+pub fn is_safe_navigation_url(url: &str, platform: Platform, expected_id: &str) -> bool {
+    url_matches_video_id_strict(url, expected_id, platform)
+}
+
+/// 兜底页导航前强校验：必须是合法 HTTPS + 平台白名单 host。
+pub fn is_safe_fallback_url(url: &str, platform: Platform) -> bool {
+    platform.matches_url(url)
 }
 
 /// 站点级标题（首页/错误页），不是视频标题。
@@ -268,30 +316,47 @@ impl CandidateQueue {
 
 /// 把页面脚本返回的 `{state:[bvid…], hrefs:[…]}` 转成有序候选：
 /// `__INITIAL_STATE__` 优先，DOM 链接兜底，最后按 id 去重。
-/// 把页面给的相对链接补成绝对地址（保留 query；去掉 fragment）。
+/// 把页面给的相对链接补成安全的平台 HTTPS 绝对地址（剥离 fragment；拒绝 HTTP、外站 host 与 userinfo）。
 fn absolute_url(raw: &str, platform: Platform) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    if without_fragment.starts_with("http://") || without_fragment.starts_with("https://") {
-        return Some(without_fragment.to_string());
-    }
-    if !without_fragment.starts_with('/') {
+    let candidate = if without_fragment.starts_with("https://")
+        || without_fragment.starts_with("HTTPS://")
+    {
+        format!("https://{}", &without_fragment["https://".len()..])
+    } else if let Some(rest) = without_fragment.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if without_fragment.starts_with('/') {
+        let host = match platform {
+            Platform::Bilibili => "https://www.bilibili.com",
+            Platform::Douyin => "https://www.douyin.com",
+            Platform::Xiaohongshu => "https://www.xiaohongshu.com",
+        };
+        format!("{host}{without_fragment}")
+    } else {
+        return None;
+    };
+    if !platform.matches_url(&candidate) || !super::extract::is_video_page(&candidate, platform) {
         return None;
     }
-    let host = match platform {
-        Platform::Bilibili => "https://www.bilibili.com",
-        Platform::Douyin => "https://www.douyin.com",
-        Platform::Xiaohongshu => "https://www.xiaohongshu.com",
-    };
-    Some(format!("{host}{without_fragment}"))
+    Some(candidate)
 }
 
 /// 解析页面候选：`state`（裸 id）→ `urls`（带 xsec_token 的完整链接，小红书必须用这个）
 /// → `hrefs`（DOM 链接兜底）。按内容 id 去重。
 pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandidate> {
+    if platform == Platform::Douyin {
+        return super::douyin::extract_feed_urls(payload)
+            .into_iter()
+            .filter_map(|url| {
+                let id = super::douyin::detail_id_from_url(&url)?;
+                Some(QueuedCandidate { id, url })
+            })
+            .collect();
+    }
     let mut result: Vec<QueuedCandidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |id: String, url: String| {
@@ -316,8 +381,10 @@ pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandid
     if let Some(list) = payload.get("urls").and_then(Value::as_array) {
         for value in list {
             if let Some(raw) = value.as_str() {
-                if let (Some(id), Some(url)) = (video_id_from_url(raw), absolute_url(raw, platform)) {
-                    push(id, url);
+                if let Some(url) = absolute_url(raw, platform) {
+                    if let Some(id) = video_id_from_url(&url) {
+                        push(id, url);
+                    }
                 }
             }
         }
@@ -325,10 +392,8 @@ pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandid
     if let Some(list) = payload.get("hrefs").and_then(Value::as_array) {
         for value in list {
             if let Some(raw) = value.as_str() {
-                if let Some(id) = video_id_from_url(raw) {
-                    let url = absolute_url(raw, platform)
-                        .or_else(|| canonical_video_url(&id, platform));
-                    if let Some(url) = url {
+                if let Some(url) = absolute_url(raw, platform) {
+                    if let Some(id) = video_id_from_url(&url) {
                         push(id, url);
                     }
                 }
@@ -359,8 +424,14 @@ mod tests {
         );
         assert_eq!(
             video_id_from_url("https://www.douyin.com/video/730123456789"),
-            Some("730123456789".to_string())
+            Some("video:730123456789".to_string())
         );
+        // /note/ 是图文作品的原始路径，类型前缀保证与同号视频不撞键。
+        assert_eq!(
+            video_id_from_url("https://www.douyin.com/note/730123456789?previous_page=1"),
+            Some("note:730123456789".to_string())
+        );
+        assert_eq!(video_id_from_url("https://www.douyin.com/discover"), None);
         assert_eq!(video_id_from_url("https://www.bilibili.com/"), None);
         assert_eq!(video_id_from_url("https://www.bilibili.com/video/BV1"), None);
     }
@@ -562,6 +633,37 @@ mod tests {
             canonical_video_url("730123456789", Platform::Douyin).as_deref(),
             Some("https://www.douyin.com/video/730123456789")
         );
+        // 带 kind 的抖音 id 保留 /note 路径；裸数字沿用 /video（旧行为）。
+        assert_eq!(
+            canonical_video_url("note:730123456789", Platform::Douyin).as_deref(),
+            Some("https://www.douyin.com/note/730123456789")
+        );
         assert_eq!(canonical_video_url("bad id", Platform::Bilibili), None);
+    }
+
+    #[test]
+    fn protocol_relative_urls_keep_their_host() {
+        let payload = serde_json::json!({
+            "hrefs": ["//www.bilibili.com/video/BV1hXWP6dEVL"]
+        });
+        let candidates = parse_candidates(&payload, Platform::Bilibili);
+        assert_eq!(candidates[0].url, "https://www.bilibili.com/video/BV1hXWP6dEVL");
+    }
+
+    #[test]
+    fn url_match_treats_video_and_note_as_distinct_details() {
+        assert!(url_matches_video_id(
+            "https://www.douyin.com/note/730123456789/?previous_page=1",
+            "note:730123456789"
+        ));
+        assert!(!url_matches_video_id(
+            "https://www.douyin.com/note/730123456789/",
+            "video:730123456789"
+        ));
+        // 旧接口只传裸 id：仍按数字命中，不因新增类型而失效。
+        assert!(url_matches_video_id(
+            "https://www.douyin.com/video/730123456789",
+            "730123456789"
+        ));
     }
 }

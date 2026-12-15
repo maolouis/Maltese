@@ -4397,8 +4397,9 @@ html.maltese-page-opening .island__collapsed {
 
 .video-automation__hint {
   margin: 0;
-  color: rgba(255, 255, 255, 0.42);
-  font-size: 9px;
+  color: #4b5563;
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1.4;
 }
 
@@ -5936,7 +5937,7 @@ html.maltese-page-opening .island__collapsed {
 }
 
 .island__expanded .video-automation__hint {
-  color: #7c828f;
+  color: #374151;
 }
 
 .island__expanded .video-automation__hint--warn {
