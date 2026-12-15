@@ -201,8 +201,9 @@ impl CdpSession {
             page = pick_page(&refreshed, platform);
         }
         let page = page.ok_or(FailureReason::NoResponse)?;
-        let (socket, _) = connect_async(&page.ws_url)
+        let (socket, _) = tokio::time::timeout(PROBE_TIMEOUT, connect_async(&page.ws_url))
             .await
+            .map_err(|_| FailureReason::ChannelTimeout)?
             .map_err(|_| FailureReason::NoResponse)?;
         let mut session = Self {
             socket,

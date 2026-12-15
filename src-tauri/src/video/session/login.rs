@@ -220,6 +220,32 @@ impl LoginGate<'_> {
         Ok(())
     }
 
+    /// 仅探测一次当前访问态（供跳走/超时分支先仲裁风控或登录墙，避免被误计成普通失败）。
+    pub async fn probe_access(&self, cdp: &mut CdpSession) -> Result<(), ()> {
+        if !self.active() {
+            return Err(());
+        }
+        let observation = self.adapter.login_probe_script("null");
+        let probe = cdp
+            .evaluate(&observation, EVALUATE_TIMEOUT)
+            .await
+            .unwrap_or(Value::Null);
+        if !self.active() {
+            return Err(());
+        }
+        match decision(&probe, Duration::ZERO) {
+            Decision::Stop(reason) => {
+                self.engine.stop_for_access(self.app, self.run_id, reason);
+                Err(())
+            }
+            Decision::Wait => {
+                self.update(false, "")?;
+                Ok(())
+            }
+            Decision::Allow => Ok(()),
+        }
+    }
+
     /// Only the probe runs while waiting. Do not navigate, scroll, or consume candidates.
     pub async fn read(&self, cdp: &mut CdpSession, script: &str) -> Result<Value, ()> {
         let observation = self.adapter.login_probe_script("null");
@@ -229,9 +255,15 @@ impl LoginGate<'_> {
             if !self.active() {
                 return Err(());
             }
-            if !self.engine.browser_alive() {
-                self.engine.set_runtime_error("BROWSER_CLOSED", "小狗专用浏览器已关闭，本轮已经停止。");
-                self.engine.finish(self.app, StopReason::BrowserClosed, false);
+            if !self.engine.browser_alive_for_run(self.run_id) {
+                self.engine.terminate_run_with_reason(
+                    self.app,
+                    self.run_id,
+                    StopReason::BrowserClosed,
+                    "BROWSER_CLOSED",
+                    "小狗专用浏览器已关闭，本轮已经停止。",
+                    false,
+                );
                 return Err(());
             }
             let remaining = LOGIN_TIMEOUT.saturating_sub(started.elapsed());
@@ -286,20 +318,11 @@ impl LoginGate<'_> {
 
 impl SessionEngine {
     pub(super) fn stop_for_access(self: &Arc<Self>, app: &AppHandle, run_id: u64, reason: StopReason) {
-        {
-            let mut state = lock_state(&self.state);
-            if self.run_id.load(Ordering::SeqCst) != run_id || self.stop.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            state.logged_in = (reason == StopReason::LoginRequired).then_some(false);
-            state.xhs_login_ok = false;
-            state.xhs_login_name.clear();
-        }
-        if reason == StopReason::RiskControl {
-            self.set_runtime_error("RISK_CONTROL", RISK_MESSAGE);
+        let (code, message) = if reason == StopReason::RiskControl {
+            ("RISK_CONTROL", RISK_MESSAGE)
         } else {
-            self.set_runtime_error("LOGIN_REQUIRED", LOGIN_MESSAGE);
-        }
-        self.finish(app, reason, false);
+            ("LOGIN_REQUIRED", LOGIN_MESSAGE)
+        };
+        self.terminate_run_with_reason(app, run_id, reason, code, message, false);
     }
 }

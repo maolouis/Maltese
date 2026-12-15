@@ -445,7 +445,20 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
     return null;
   }
 
+  function riskVisible() {
+    try {
+      var cap = deepAll('.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,.captcha,[class*="captcha" i],[class*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i]').some(visible);
+      if (cap) return true;
+      var bodyText = ((document.title || '') + '\n' + ((document.body && document.body.innerText) || '')).slice(0, 4000);
+      return /账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests/i.test(bodyText);
+    } catch (e) { return false; }
+  }
+
   try {
+  if (riskVisible()) {
+    logStep('risk', false, '', 'risk-control');
+    return JSON.stringify({ ok: false, reason: 'risk-control', message: '检测到验证码或风控页面，已停止评论', detail: { steps: steps } });
+  }
   var placeholder = findPlaceholder();
   var point = null;
   if (!placeholder) {
@@ -592,6 +605,10 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
     return JSON.stringify({ ok: false, reason: 'no-button', message: '没找到可用的发送按钮 candidates=' + candidates.join('|'), detail: { steps: steps } });
   }
   await sleep(250);
+  if (riskVisible()) {
+    logStep('risk', false, '', 'risk-control');
+    return JSON.stringify({ ok: false, reason: 'risk-control', message: '提交前检测到验证码或风控，已停止评论', detail: { steps: steps } });
+  }
   pointerSequence(button);
   try { button.click(); } catch (e) {}
   logStep('submit', true, button.className || button.tagName, '');
@@ -651,6 +668,17 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
     return null;
   }
   var SECTION_SELECTORS = ['#commentapp', 'bili-comments', '.comment-container', '.comments-container', '.comment-list', '[class*="comment-container"]', '[data-e2e="comment"]', '#comment', '.reply-tools', '.comment-wrapper', '.comment'];
+  function riskVisible() {
+    try {
+      var cap = deepAll('.geetest_panel,.geetest_holder,.bili-captcha,.verify-wrap,#captcha_container,.captcha,[class*="captcha" i],[class*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i]').some(visible);
+      if (cap) return true;
+      var bodyText = ((document.title || '') + '\n' + ((document.body && document.body.innerText) || '')).slice(0, 4000);
+      return /账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests/i.test(bodyText);
+    } catch (e) { return false; }
+  }
+  if (riskVisible()) {
+    return JSON.stringify({ ok: false, reason: "risk-control", message: "检测到验证码或风控页面，已停止评论" });
+  }
   var debugInfo = function (label) {
     try {
       var editable = deepAll('[contenteditable="true"]').length;
@@ -790,6 +818,9 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
     return (editor.tagName === "TEXTAREA" ? editor.value : (editor.innerText || editor.textContent || "")).trim();
   };
   try { input.focus(); } catch (e) {}
+  if (riskVisible()) {
+    return JSON.stringify({ ok: false, reason: "risk-control", message: "提交前检测到验证码或风控，已停止评论" });
+  }
   for (var shortcut = 0; shortcut < 2; shortcut += 1) {
     var keydown = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
     if (shortcut === 0) keydown.ctrlKey = true;
@@ -951,7 +982,14 @@ const DOUYIN_COMMENT_TEMPLATE: &str = r#"(async function () {
     for (var i=0;i<events.length;i+=1) { try { var ctor=events[i].indexOf('pointer')===0&&typeof PointerEvent==='function'?PointerEvent:MouseEvent; el.dispatchEvent(new ctor(events[i],{bubbles:true,cancelable:true,clientX:pt.x,clientY:pt.y,button:0})); } catch(e) {} }
     try { if (typeof el.click==='function') el.click(); } catch(e) {}
   }
-  function risk() { return Array.from(document.querySelectorAll('.captcha,[class*="captcha" i],[class*="slider" i],.verify-wrap,iframe[src*="captcha" i]')).some(visible) || /(账号存在异常|访问频繁|操作过于频繁|安全验证|滑块验证|请完成验证|risk control|verify you are human)/i.test((document.body&&document.body.innerText)||''); }
+  function risk() {
+    try {
+      var cap=Array.from(document.querySelectorAll('.geetest_panel,.geetest_holder,.verify-wrap,#captcha_container,.captcha,[class*="captcha" i],[class*="slider" i],.slider-verify,[class*="verify-slider" i],[class*="sliderCaptcha" i],iframe[src*="captcha" i],iframe[src*="geetest" i],iframe[src*="verify" i],iframe[src*="risk" i],iframe[src*="slider" i]')).some(visible);
+      if(cap) return true;
+      var txt=((document.title||'')+'\n'+((document.body&&document.body.innerText)||'')).slice(0,4000);
+      return /(账号存在异常|访问频繁|操作过于频繁|异常访问|安全限制|网络存在风险|风控验证|安全验证|滑块验证|请完成验证|完成验证后继续|risk control|verify you are human|too many requests)/i.test(txt);
+    } catch(e) { return false; }
+  }
   if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'检测到验证码或风控页面，已停止评论',detail:{}});
   var EDITOR_SEL='[data-e2e="comment-input"], [data-e2e="comment-editor"], .comment-input-inner-container [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], textarea[placeholder*="评论"], textarea[placeholder*="说点"], [contenteditable="true"][class*="comment" i], [contenteditable="true"][class*="editor" i]';
   var PH_SEL='.comment-input-inner-container, [data-e2e="comment-input-container"], #comment-input-container, [class*="comment-input-inner"]';

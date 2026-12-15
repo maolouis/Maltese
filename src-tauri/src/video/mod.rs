@@ -138,7 +138,7 @@ pub struct CommentReport {
 #[tauri::command]
 pub async fn video_post_comment(app: AppHandle, text: String) -> VideoResult<CommentReport> {
     let _guard = command_guard(&app, "video_post_comment");
-    session::engine(&app).post_comment(&text).await
+    session::engine(&app).post_comment_with_app(Some(&app), &text).await
 }
 #[tauri::command]
 pub async fn video_start_session(
