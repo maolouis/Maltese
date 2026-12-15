@@ -113,7 +113,15 @@ const BILIBILI_CANDIDATES: &str = r#"
     for (const link of links) {
       if (out.hrefs.length >= 60) break;
       const href = link.getAttribute('href') || '';
-      if (href && !out.hrefs.includes(href)) out.hrefs.push(href);
+      if (!href) continue;
+      try {
+        const url = new URL(href, location.origin);
+        if (url.protocol !== 'https:' || !/^(?:www\.|m\.)?bilibili\.com$/i.test(url.hostname)) continue;
+        if (!/^\/video\/(?:BV[0-9A-Za-z]{6,}|av\d+)\/?$/i.test(url.pathname)) continue;
+        url.hash = '';
+        const clean = url.toString();
+        if (!out.hrefs.includes(clean)) out.hrefs.push(clean);
+      } catch (e) {}
     }
   } catch (e) {}
   return out;
@@ -367,6 +375,7 @@ const XIAOHONGSHU_CANDIDATES: &str = r#"
     if (!raw) return;
     try {
       const url = new URL(raw, location.origin);
+      if (url.protocol !== 'https:' || !/^(?:www\.|m\.)?xiaohongshu\.com$/i.test(url.hostname)) return;
       if (!/\/explore\/[0-9a-zA-Z]{20,32}/.test(url.pathname) && !/\/discovery\/item\/[0-9a-zA-Z]{20,32}/.test(url.pathname)) return;
       if (!/[?&]xsec_token=/.test(url.search)) return; // 没 token 的裸链接会 403，直接丢
       url.hash = '';

@@ -13,6 +13,7 @@ import {
   type DiagnosticEntry,
   type DigestDraft,
   type DigestGenerator,
+  type LiveCommentConfirmation,
   type SessionSummary,
   type TasteProfile,
   type TasteReport,
@@ -348,10 +349,11 @@ export async function startVideoSession(
   config: VideoConfig,
   accountId?: string,
   commentModel?: VideoCommentModelOptions,
+  liveCommentConfirmation?: LiveCommentConfirmation,
 ) {
   await invoke("video_start_session", {
     provider,
-    config: { ...config, provider, commentModel },
+    config: { ...config, provider, commentModel, liveCommentConfirmation },
     accountId: accountId || undefined,
   });
   await Promise.all([refreshVideoState(), loadVideoSessions()]);

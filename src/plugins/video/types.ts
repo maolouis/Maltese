@@ -251,6 +251,12 @@ export type VideoSessionDetail = {
   comments: SessionComment[];
 };
 
+export type LiveCommentConfirmation = {
+  confirmed: boolean;
+  platform: Platform;
+  accountId: string | null;
+};
+
 export type VideoConfig = {
   provider: Platform;
   maxMinutes: number;

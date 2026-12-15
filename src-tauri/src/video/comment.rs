@@ -323,12 +323,7 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
   var sleep = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
   var steps = [];
   function logStep(step, ok, sel, reason) {
-    var doc = '';
-    try {
-      var box = document.querySelector('.comments-container, .comment-list, #comment');
-      doc = String((box && (box.outerHTML || box.textContent)) || '').replace(/\s+/g, ' ').slice(0, 300);
-    } catch (e) {}
-    steps.push({ step: step, ok: ok, sel: sel || '', reason: reason || '', docHtml: doc });
+    steps.push({ step: step, ok: ok, sel: String(sel || '').slice(0, 64), reason: String(reason || '').slice(0, 64) });
   }
   function visible(el) {
     if (!el) return false;
@@ -482,6 +477,20 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
   }
   logStep('wait-editor', true, editor.className || editor.tagName, '');
 
+  var readEditorText = function () {
+    return (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT'
+      ? editor.value
+      : (editor.innerText || editor.textContent || '')).trim();
+  };
+  var normText = function (s) {
+    return String(s || '').replace(/\s+/g, '');
+  };
+  var existingDraft = readEditorText();
+  if (existingDraft.length > 0) {
+    logStep('draft-guard', false, editor.className || editor.tagName, 'draft-present');
+    return JSON.stringify({ ok: false, reason: 'draft-present', message: '评论框已有草稿，已跳过以免覆盖', detail: { steps: steps } });
+  }
+
   if (typeof editor.focus === 'function') editor.focus();
   if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
     var proto = Object.getPrototypeOf(editor);
@@ -514,13 +523,12 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
     editor.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
   } catch (e) { editor.dispatchEvent(new Event('input', { bubbles: true })); }
   await sleep(350);
-  var readEditorText = function () {
-    return (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT'
-      ? editor.value
-      : (editor.innerText || editor.textContent || '')).trim();
-  };
   var written = readEditorText();
-  logStep('write', written.length > 0, editor.className || editor.tagName, written.length > 0 ? '' : 'empty');
+  var textOk = normText(written) === normText(text) && written.length > 0;
+  logStep('write', textOk, editor.className || editor.tagName, textOk ? '' : 'write-mismatch');
+  if (!textOk) {
+    return JSON.stringify({ ok: false, reason: 'write-mismatch', message: '写入小红书评论框后的内容与预期不一致，已停止提交', detail: { steps: steps } });
+  }
 
   var words = ['发送', '评论', '发布', '回复'];
   var submitClassRe = /\bsubmit\b|btn-submit|comment-submit|submit-btn|\bsend\b|btn-send|send-btn|\bpublish\b/i;
@@ -541,7 +549,7 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
     return true;
   }
   function findSubmitButton() {
-    // 1) 优先在编辑器所属的底栏 / 评论输入容器附近查找（兼容 div/span.submit、「发 送」空格文案、纯图标发送钮）。
+    // 1) 严格限定在绑定编辑器所属的底栏 / 评论输入容器内查找发送钮（禁止全局误点页面其它“评论”按钮）。
     var scope = (editor.closest && editor.closest('.engage-bar-container, .engage-bar, .interact-container, .comment-input, .input-box, .reply-box, .footer, form'))
       || (editor.parentElement && editor.parentElement.parentElement)
       || editor.parentElement;
@@ -550,23 +558,7 @@ const XHS_COMMENT_TEMPLATE: &str = r#"(async function () {
       for (var li = 0; li < localNodes.length; li += 1) {
         if (matchSubmitCandidate(localNodes[li])) return localNodes[li];
       }
-    }
-    // 2) 全局穿透 shadowRoot 查找。
-    var buttons = deepAll('button, [role=button], .submit, [class*="submit"], [class*="send"], [class*="publish"], .publish, .btn');
-    for (var b = 0; b < buttons.length; b += 1) {
-      if (matchSubmitCandidate(buttons[b])) return buttons[b];
-    }
-    // 3) 同源 iframe 内查找。
-    var frames = deepAll('iframe');
-    for (var fi = 0; fi < frames.length; fi += 1) {
-      try {
-        var fdoc = frames[fi].contentDocument;
-        if (!fdoc) continue;
-        var fbtns = fdoc.querySelectorAll('button, [role=button], .submit, [class*="submit"], [class*="send"], [class*="publish"]');
-        for (var fb = 0; fb < fbtns.length; fb += 1) {
-          if (matchSubmitCandidate(fbtns[fb])) return fbtns[fb];
-        }
-      } catch (e) {}
+      return null;
     }
     return null;
   }
@@ -683,9 +675,7 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
     try {
       var editable = deepAll('[contenteditable="true"]').length;
       var textarea = deepAll('textarea').length;
-      var box = deepAll('.reply-box, [class*="editor"], [class*="comment"], bili-comments, #commentapp')[0] || null;
-      var html = box ? String(box.outerHTML || '').replace(/\s+/g, ' ').slice(0, 300) : '';
-      return label + ' section=' + Boolean(section) + ' editable=' + editable + ' textarea=' + textarea + ' html=' + html;
+      return label + ' section=' + Boolean(section) + ' editable=' + editable + ' textarea=' + textarea;
     } catch (e) {
       return label;
     }
@@ -767,6 +757,10 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
     }
     return JSON.stringify({ ok: false, reason: "no-editor", message: "评论区已展开，但没找到输入框 | " + debugInfo("no-editor") });
   }
+  var existingBiliDraft = (input.tagName === "TEXTAREA" ? input.value : (input.innerText || input.textContent || "")).trim();
+  if (existingBiliDraft.length > 0) {
+    return JSON.stringify({ ok: false, reason: "draft-present", message: "评论框已有草稿，已跳过以免覆盖" });
+  }
   input.focus();
   try { input.click(); } catch (e) {}
   await sleep(200);
@@ -800,23 +794,28 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
   var attempts = [];
   var lastDisabled = false;
   var diag = {
-    buttonHtml: "",
     hitElement: "",
     captcha: false,
     activeInEditor: false,
     pointerSent: false,
     apiCode: null,
+    apiRpid: "",
     apiMessage: "",
     apiError: "",
     listVerified: false,
     replyCount: 0,
   };
-  var editorTextNow = function () {
-    var editors = deepAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"]').filter(visible);
-    if (!editors.length) return "";
-    var editor = editors[editors.length - 1];
-    return (editor.tagName === "TEXTAREA" ? editor.value : (editor.innerText || editor.textContent || "")).trim();
+  var normText = function (s) {
+    return String(s || "").replace(/\s+/g, "");
   };
+  var boundEditorTextNow = function () {
+    if (!input || input.isConnected === false) return "";
+    return (input.tagName === "TEXTAREA" ? input.value : (input.innerText || input.textContent || "")).trim();
+  };
+  if (normText(boundEditorTextNow()) !== normText(text)) {
+    return JSON.stringify({ ok: false, reason: "write-mismatch", message: "写入评论框的内容与预期不一致，已停止提交", detail: { diag: diag } });
+  }
+  var editorTextNow = boundEditorTextNow;
   try { input.focus(); } catch (e) {}
   if (riskVisible()) {
     return JSON.stringify({ ok: false, reason: "risk-control", message: "提交前检测到验证码或风控，已停止评论" });
@@ -830,18 +829,27 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
   }
   if (editorTextNow() !== "") {
     var words = ["发布", "发送", "评论", "回复"];
-    var candidates = deepAll('button, [role=button], .reply-send');
+    var inputRoot = input.getRootNode ? input.getRootNode() : document;
+    var inputScope = (input.closest && input.closest('.reply-box, .comment-send, .reply-box-wrap, .comment-container, form, #commentapp'))
+      || (inputRoot && inputRoot !== document ? inputRoot : null);
+    var candidates = inputScope && inputScope.querySelectorAll
+      ? Array.from(inputScope.querySelectorAll('button, [role=button], .reply-send'))
+      : deepAll('button, [role=button], .reply-send').filter(function (c) {
+          return Boolean(c.closest && c.closest('#commentapp, bili-comments, .reply-box, .comment-container'));
+        });
     var ranked = [];
     for (var b = 0; b < candidates.length; b += 1) {
       var candidate = candidates[b];
       if (!visible(candidate)) continue;
+      if (candidate === input || (candidate.contains && candidate.contains(input))) continue;
       var className = String(candidate.className || "");
       var label = (candidate.textContent || "").trim();
       if (/bpx-player|sending-area|danmaku|player-|search/i.test(className)) continue;
       var isSendClass = /reply-send/i.test(className);
       var labelMatches = label.length > 0 && label.length <= 8 && words.some(function (word) { return label.indexOf(word) >= 0; });
       if (!isSendClass && !labelMatches) continue;
-      var scope = candidate.closest('#commentapp, bili-comments, .comment-container, [class*="comment" i], [class*="reply" i], form');
+      var scope = (candidate.closest && candidate.closest('#commentapp, bili-comments, .comment-container, [class*="comment" i], [class*="reply" i], form')) || inputScope;
+      if (!scope) continue;
       var score = (labelMatches ? 2 : 0) + (isSendClass ? 3 : 0) + (scope ? 2 : 0);
       ranked.push({ node: candidate, score: score, name: className || candidate.tagName, label: label });
     }
@@ -849,7 +857,6 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
     var button = ranked.length ? ranked[0].node : null;
     if (button) {
       lastDisabled = Boolean(button.disabled) || button.getAttribute("aria-disabled") === "true";
-      diag.buttonHtml = String(button.outerHTML || "").slice(0, 200);
       try {
         var rect = button.getBoundingClientRect();
         var hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -904,6 +911,7 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
         var data = await response.json();
         diag.apiCode = data.code;
         diag.apiMessage = data.message || "";
+        diag.apiRpid = String((data.data && (data.data.rpid_str || data.data.rpid)) || "");
         if (data.code === 0) {
           await sleep(1200);
           try {
@@ -912,8 +920,10 @@ const COMMENT_SCRIPT_TEMPLATE: &str = r#"(async function () {
             var replies = (listData.data && listData.data.replies) || [];
             diag.replyCount = replies.length;
             diag.listVerified = replies.some(function (item) {
+              var rid = String((item && (item.rpid_str || item.rpid)) || "");
               var message = String((item.content && item.content.message) || "");
-              return message.indexOf(text.slice(0, 12)) >= 0;
+              if (diag.apiRpid && rid && rid === diag.apiRpid) return normText(message) === normText(text);
+              return normText(message) === normText(text);
             });
           } catch (e) {}
         }
@@ -1001,15 +1011,22 @@ const DOUYIN_COMMENT_TEMPLATE: &str = r#"(async function () {
     for (var i=0;i<all.length;i+=1) { if (/留下你的精彩评论|说点什么|写评论|评论一下/.test((all[i].textContent||'').trim())) return all[i]; }
     return null;
   }
+  function readEd(ed) { if (!ed) return ''; return (ed.tagName==='TEXTAREA'||ed.tagName==='INPUT'?(ed.value||''):(ed.innerText||ed.textContent||'')).trim(); }
+  function normEd(s) { return String(s||'').replace(/\s+/g,''); }
+  var existingEditor=findEditor();
+  if (existingEditor && readEd(existingEditor).length > 0) {
+    return JSON.stringify({ok:false,reason:'draft-present',message:'评论框已有草稿，已跳过以免覆盖',detail:{}});
+  }
   var placeholder=findPlaceholder();
   var placeholderPoint=pointOf(placeholder);
-  var editor=findEditor();
+  var editor=existingEditor;
   if (!editor && placeholder) {
     clickTrigger(placeholder);
     placeholderPoint=pointOf(placeholder)||placeholderPoint;
     for (var w=0;w<8;w+=1) { await sleep(200); editor=findEditor(); if (editor) break; }
   }
   if (!editor) return JSON.stringify({ok:false,reason:'no-editor',message:'未找到抖音评论输入框',detail:{placeholderPoint:placeholderPoint}});
+  if (readEd(editor).length > 0) return JSON.stringify({ok:false,reason:'draft-present',message:'评论框已有草稿，已跳过以免覆盖',detail:{}});
   var editorPoint=pointOf(editor);
   var isDraft=Boolean((editor.classList&&editor.classList.contains('public-DraftEditor-content'))||(editor.closest&&editor.closest('.DraftEditor-root')));
   if (isDraft) return JSON.stringify({ok:false,reason:'needs-trusted-input',message:'抖音 Draft 编辑器需通过可信输入写入',detail:{placeholderPoint:placeholderPoint,editorPoint:editorPoint,isDraft:true}});
@@ -1017,13 +1034,16 @@ const DOUYIN_COMMENT_TEMPLATE: &str = r#"(async function () {
   try { editor.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text})); editor.dispatchEvent(new Event('change',{bubbles:true})); } catch(e) {}
   await sleep(250);
   if (risk()) return JSON.stringify({ok:false,reason:'risk-control',message:'评论前检测到验证码或风控，已停止发送',detail:{}});
+  if (normEd(readEd(editor)) !== normEd(text)) return JSON.stringify({ok:false,reason:'write-mismatch',message:'写入抖音评论框的正文与预期不一致，已停止发送',detail:{}});
   function findSubmitButton() {
-    var buttons=Array.from(document.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],button,[role="button"]')).filter(function(n){ return visible(n) && !n.disabled && n.getAttribute('aria-disabled')!=='true' && /发布|发送|评论|post|send/i.test((n.textContent||'').trim()); });
-    if (buttons.length>0) return buttons[0];
-    var container=editor.closest&&editor.closest('.comment-input-inner-container');
-    var rightCt=(container&&container.querySelector('.commentInput-right-ct'))||document.querySelector('.commentInput-right-ct');
+    var container=(editor.closest&&editor.closest('.comment-input-inner-container, #comment-input-container, [data-e2e="comment-input-container"], form'))||null;
+    if (container && container.querySelectorAll) {
+      var scopedButtons=Array.from(container.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-submit"],button,[role="button"]')).filter(function(n){ return visible(n) && !n.disabled && n.getAttribute('aria-disabled')!=='true' && /发布|发送|评论|post|send/i.test((n.textContent||'').trim()); });
+      if (scopedButtons.length>0) return scopedButtons[0];
+    }
+    var rightCt=(container&&container.querySelector('.commentInput-right-ct'))||(!container?document.querySelector('.commentInput-right-ct'):null);
     if (rightCt) {
-      var active=rightCt.querySelector('.jfGCpJo0, [class*="send" i], [class*="submit" i]');
+      var active=rightCt.querySelector('[data-e2e="comment-post"],[data-e2e="comment-submit"],.jfGCpJo0,[class*="send" i],[class*="submit" i]');
       if (visible(active)) return active;
       var spans=Array.from(rightCt.querySelectorAll('span')).filter(function(sp){ return visible(sp)&&(!sp.querySelector||!sp.querySelector('input[type="file"]')); });
       if (spans.length>=2) return spans[spans.length-1];

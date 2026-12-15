@@ -3,7 +3,7 @@
 //! 纯函数、无 I/O；指纹与脱敏都在这里完成。
 
 use super::douyin::{self, DouyinDetailKind};
-use super::model::{now_seconds, NoteType, Platform};
+use super::model::{now_seconds, sanitize_url_for_storage, NoteType, Platform};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -179,8 +179,8 @@ pub struct PageFacts {
     /// 发布时间（unix 秒；只能拿到日期时按本地 0 点估算）。
     #[serde(default)]
     pub published_at: Option<u64>,
-    /// 导航该笔记必须带上的 xsec_token（裸链接会 403）。
-    #[serde(default)]
+    /// 导航该笔记必须带上的 xsec_token（仅限内存，绝不序列化落盘）。
+    #[serde(default, skip_serializing)]
     pub xsec_token: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
@@ -255,7 +255,7 @@ pub fn normalize_tags(values: &[String]) -> Vec<String> {
     result
 }
 
-/// 图片直链清洗：只留 http(s)、去重、限制 18 张（小红书 UI 上限附近）。
+/// 图片直链清洗：只留 https、剥离 query/fragment（防临时签名落盘）、去重、限制 18 张。
 pub fn normalize_image_urls(values: &[String]) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     for value in values {
@@ -263,13 +263,14 @@ pub fn normalize_image_urls(values: &[String]) -> Vec<String> {
         if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
             continue;
         }
-        if trimmed.len() > 600 {
+        let clean = sanitize_url_for_storage(trimmed);
+        if clean.is_empty() || clean.len() > 600 {
             continue;
         }
-        if result.iter().any(|existing| existing == trimmed) {
+        if result.iter().any(|existing| existing == &clean) {
             continue;
         }
-        result.push(trimmed.to_string());
+        result.push(clean);
         if result.len() >= 18 {
             break;
         }
@@ -283,7 +284,7 @@ pub fn normalize_image_urls(values: &[String]) -> Vec<String> {
 /// 小红书仍按 `/explore/<id>` 归一（导航用的 xsec_token 由候选 URL 保留，不在这里）。
 pub fn canonical_url(value: &str, platform: Platform) -> Option<String> {
     let trimmed = value.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    if !trimmed.starts_with("https://") {
         return None;
     }
     if platform == Platform::Douyin {
@@ -305,12 +306,22 @@ pub fn canonical_url(value: &str, platform: Platform) -> Option<String> {
 ///
 /// 抖音的详情路径规则只在 `douyin` 模块维护，这里只做转发。
 pub fn is_video_page(url: &str, platform: Platform) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let path = lower
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split_once('/'))
-        .map(|(_, path)| format!("/{path}"))
-        .unwrap_or_default();
+    let trimmed = url.trim();
+    if trimmed.contains("://") && !platform.matches_url(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let path = if lower.contains("://") {
+        lower
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(_, path)| format!("/{path}"))
+            .unwrap_or_default()
+    } else if lower.starts_with('/') {
+        lower
+    } else {
+        return false;
+    };
     let path = path.split(['?', '#']).next().unwrap_or("").to_string();
     match platform {
         Platform::Bilibili => {
@@ -471,7 +482,8 @@ pub fn normalize_facts(
     let cover_url = {
         let value = raw.cover_url.trim();
         if value.starts_with("http://") || value.starts_with("https://") {
-            Some(value.to_string())
+            let clean = sanitize_url_for_storage(value);
+            if clean.is_empty() { None } else { Some(clean) }
         } else {
             None
         }

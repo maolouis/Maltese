@@ -243,21 +243,38 @@ impl StoreHandle {
     }
 
     pub fn save_session(&self, session: &VideoSession) {
+        let mut sanitized = session.clone();
+        for item in &mut sanitized.items {
+            item.xsec_token = None;
+            if let Some(url) = item.canonical_url.as_mut() {
+                *url = super::model::sanitize_url_for_storage(url);
+            }
+            if let Some(url) = item.cover_url.as_mut() {
+                *url = super::model::sanitize_url_for_storage(url);
+            }
+            for image in &mut item.image_urls {
+                *image = super::model::sanitize_url_for_storage(image);
+            }
+        }
+        for comment in &mut sanitized.comments {
+            comment.url = super::model::sanitize_url_for_storage(&comment.url);
+        }
+
         let mut data = match self.data.lock() {
             Ok(data) => data,
             Err(poisoned) => poisoned.into_inner(),
         };
-        data.sessions.insert(session.session_id.clone(), session.clone());
-        let summary = SessionSummary::from(session);
-        data.index.retain(|item| item.session_id != session.session_id);
+        data.sessions.insert(sanitized.session_id.clone(), sanitized.clone());
+        let summary = SessionSummary::from(&sanitized);
+        data.index.retain(|item| item.session_id != sanitized.session_id);
         data.index.push(summary);
         data.index.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
         if self.memory_only {
             return;
         }
-        let path = self.session_path(&session.session_id, session.started_at);
-        let result = serde_json::to_string_pretty(session)
+        let path = self.session_path(&sanitized.session_id, sanitized.started_at);
+        let result = serde_json::to_string_pretty(&sanitized)
             .map_err(|error| error.to_string())
             .and_then(|content| atomic_write(&path, &content));
         if result.is_err() {
@@ -420,7 +437,8 @@ impl StoreHandle {
         }
     }
 
-    pub fn log(&self, entry: DiagnosticEntry) {
+    pub fn log(&self, mut entry: DiagnosticEntry) {
+        entry.message = super::model::sanitize_diagnostic_message(&entry.message);
         let mut data = match self.data.lock() {
             Ok(data) => data,
             Err(poisoned) => poisoned.into_inner(),

@@ -49,6 +49,8 @@ export function VideoAutomationPanel({ onNotice }: Props) {
   const [autoComment, setAutoComment] = useState(false);
   // 仅预演：只生成评论、打日志、弹气泡，不真正发送（默认开）。
   const [commentDryRun, setCommentDryRun] = useState(true);
+  // 自动实发二次确认：默认关闭，切平台/切账号/切回预演或停止会话后一律重置。
+  const [confirmedLiveComment, setConfirmedLiveComment] = useState(false);
   const [commentThinking, setCommentThinking] = useState(true);
   const [localError, setLocalError] = useState<VideoErrorInfo | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
@@ -77,10 +79,13 @@ export function VideoAutomationPanel({ onNotice }: Props) {
     snapshotProviderHydrated.current = true;
     setPageInterval(snapshot.intervalSeconds);
     setMaxMinutes(snapshot.maxMinutes);
-    if (!autoCommentHydrated.current && typeof snapshot.autoComment === "boolean") {
+    if (snapshot.running && !autoCommentHydrated.current && typeof snapshot.autoComment === "boolean") {
       setAutoComment(snapshot.autoComment);
       setCommentDryRun(snapshot.commentDryRun !== false);
       autoCommentHydrated.current = true;
+    }
+    if (!snapshot.running) {
+      autoCommentHydrated.current = false;
     }
   }, [snapshot, video.activeAccount]);
 
@@ -97,6 +102,10 @@ export function VideoAutomationPanel({ onNotice }: Props) {
     const selected = video.accounts.find((item) => item.id === selectedAccountId);
     if (selected && selected.platform !== provider) setSelectedAccountId("");
   }, [provider, selectedAccountId, video.accounts]);
+
+  useEffect(() => {
+    setConfirmedLiveComment(false);
+  }, [provider, selectedAccountId]);
 
   // 卡片 / 独立窗口的「设置」意图：展开「高级设置」、滚动到可见处并聚焦第一个参数。
   const advancedRef = useRef<HTMLDetailsElement | null>(null);
@@ -124,9 +133,19 @@ export function VideoAutomationPanel({ onNotice }: Props) {
     setLocalError(null);
     try {
       const chatConfig = loadLocalChatConfig();
+      const effectiveDryRun = commentDryRun || !autoComment || !confirmedLiveComment;
+      const liveCommentConfirmation =
+        autoComment && !effectiveDryRun && confirmedLiveComment
+          ? {
+              confirmed: true,
+              platform: provider,
+              accountId: selectedAccountId || null,
+            }
+          : undefined;
       await video.start(provider, selectedAccountId || undefined, {
         autoComment,
-        commentDryRun,
+        commentDryRun: effectiveDryRun,
+        liveCommentConfirmation,
         commentModel: {
           backend: chatConfig.backend,
           baseUrl: chatConfig.baseUrl,
@@ -147,7 +166,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
       setLocalError(info);
       onNotice(`启动失败：${info.message}`);
     }
-  }, [autoComment, onNotice, provider, selectedAccountId, video]);
+  }, [autoComment, commentDryRun, commentThinking, confirmedLiveComment, onNotice, provider, selectedAccountId, video]);
 
   const stop = useCallback(async () => {
     setLocalError(null);
@@ -254,15 +273,19 @@ export function VideoAutomationPanel({ onNotice }: Props) {
         maxMinutes: Math.max(1, Math.round(maxMinutes)),
         sampleIntervalSeconds: Math.min(5, Math.max(1, Math.round(sampleInterval))),
         dailyDeliveries: Math.min(5, Math.max(1, Math.round(dailyDeliveries))),
-        autoComment,
-        commentDryRun,
+        ...(running
+          ? {
+              ...(autoComment ? {} : { autoComment: false }),
+              ...(commentDryRun ? { commentDryRun: true } : {}),
+            }
+          : { autoComment, commentDryRun }),
       });
       onNotice("本轮观看参数已生效（重开面板会回到已保存值）");
       await video.refresh();
     } catch (reason) {
       setLocalError(describeVideoError(reason, "配置超出允许范围，请检查输入。"));
     }
-  }, [autoComment, commentDryRun, dailyDeliveries, maxMinutes, onNotice, pageInterval, provider, sampleInterval, video]);
+  }, [autoComment, commentDryRun, dailyDeliveries, maxMinutes, onNotice, pageInterval, provider, running, sampleInterval, video]);
 
   const closeBrowser = useCallback(async () => {
     setLocalError(null);
@@ -456,16 +479,53 @@ export function VideoAutomationPanel({ onNotice }: Props) {
               <input type="number" min={1} max={5} value={dailyDeliveries} onChange={(event) => setDailyDeliveries(Number(event.currentTarget.value) || 2)} /> 次
             </label>
             <label className="video-automation__permission">
-              <input type="checkbox" checked={autoComment} onChange={(event) => setAutoComment(event.currentTarget.checked)} />
+              <input
+                type="checkbox"
+                checked={autoComment}
+                onChange={(event) => {
+                  const checked = event.currentTarget.checked;
+                  setAutoComment(checked);
+                  if (!checked) {
+                    setConfirmedLiveComment(false);
+                    if (running) {
+                      void video.updateConfig({ autoComment: false, commentDryRun: true });
+                    }
+                  }
+                }}
+              />
               允许小狗根据视频内容自动评论
             </label>
             <label className="video-automation__permission">
-              <input type="checkbox" checked={commentDryRun} onChange={(event) => setCommentDryRun(event.currentTarget.checked)} />
-          </label>
-          <label className="video-automation__check">
-            <input type="checkbox" checked={commentThinking} onChange={(event) => setCommentThinking(event.currentTarget.checked)} />
-            深度思考（质量优先，较慢）
+              <input
+                type="checkbox"
+                checked={commentDryRun}
+                onChange={(event) => {
+                  const checked = event.currentTarget.checked;
+                  setCommentDryRun(checked);
+                  if (checked) {
+                    setConfirmedLiveComment(false);
+                    if (running) {
+                      void video.updateConfig({ commentDryRun: true });
+                    }
+                  }
+                }}
+              />
               仅预演评论（不真正发送）
+            </label>
+            {autoComment && !commentDryRun && (
+              <label className="video-automation__permission">
+                <input
+                  type="checkbox"
+                  checked={confirmedLiveComment}
+                  disabled={running}
+                  onChange={(event) => setConfirmedLiveComment(event.currentTarget.checked)}
+                />
+                我已确认本次由「{selectedAccount ? selectedAccount.displayName : "默认浏览器档案"}（{provider === "bilibili" ? "B 站" : provider === "douyin" ? "抖音" : "小红书"}）」自动发布真实评论
+              </label>
+            )}
+            <label className="video-automation__check">
+              <input type="checkbox" checked={commentThinking} onChange={(event) => setCommentThinking(event.currentTarget.checked)} />
+              深度思考（质量优先，较慢）
             </label>
             <button type="button" className="video-automation__secondary" onClick={() => void saveConfig()}>
               保存参数
@@ -500,6 +560,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
             <div className="video-automation__row">
               <select
                 value={selectedAccountId}
+                disabled={running}
                 onChange={(event) => {
                   const id = event.currentTarget.value;
                   setSelectedAccountId(id);
@@ -517,7 +578,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
               <input value={accountHandle} maxLength={64} placeholder="平台昵称或账号（可选）" onChange={(event) => setAccountHandle(event.currentTarget.value)} />
               <input value={accountPersona} maxLength={500} placeholder="小狗人设" onChange={(event) => setAccountPersona(event.currentTarget.value)} />
               <input value={accountGoals} maxLength={500} placeholder="运营目标" onChange={(event) => setAccountGoals(event.currentTarget.value)} />
-              <button type="button" className="video-automation__secondary" onClick={() => void createAccount()}>
+              <button type="button" className="video-automation__secondary" disabled={running} onClick={() => void createAccount()}>
                 创建小狗账号档案
               </button>
             </div>

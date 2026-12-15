@@ -50,14 +50,98 @@ impl Platform {
         }
     }
 
-    pub fn matches_url(self, url: &str) -> bool {
-        let lower = url.to_lowercase();
+    pub fn allowed_hosts(self) -> &'static [&'static str] {
         match self {
-            Platform::Bilibili => lower.contains("bilibili.com"),
-            Platform::Douyin => lower.contains("douyin.com"),
-            Platform::Xiaohongshu => lower.contains("xiaohongshu.com"),
+            Platform::Bilibili => &["bilibili.com", "www.bilibili.com", "m.bilibili.com"],
+            Platform::Douyin => &["douyin.com", "www.douyin.com", "m.douyin.com"],
+            Platform::Xiaohongshu => &["xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com"],
         }
     }
+
+    /// 严格解析 HTTPS 主机名（小写、去端口、拒绝 HTTP / userinfo / 非法字符），校验是否属于该平台。
+    pub fn matches_url(self, url: &str) -> bool {
+        let Some(host) = parse_https_host(url) else {
+            return false;
+        };
+        self.allowed_hosts().iter().any(|allowed| *allowed == host)
+    }
+}
+
+/// 解析 `https://` URL 的 host（小写、去端口），拒绝 `http://`、`@` userinfo 与空白/反斜杠。
+pub fn parse_https_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host.contains('\\')
+        || host.contains(' ')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// 剥离 URL 中的 userinfo、`?query` 与 `#fragment`，用于持久化与日志脱敏。
+pub fn sanitize_url_for_storage(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let (authority, tail) = match rest.split_once('/') {
+            Some((auth, path)) => (auth, format!("/{path}")),
+            None => (rest, String::new()),
+        };
+        let clean_auth = authority.rsplit('@').next().unwrap_or(authority);
+        return format!("{scheme}://{clean_auth}{tail}");
+    }
+    without_query.to_string()
+}
+
+/// 清洗诊断日志文本：剥离 URL 查询参数/fragment、原始 HTML 标签与任意诊断对象快照。
+pub fn sanitize_diagnostic_message(message: &str) -> String {
+    let mut cleaned_tokens = Vec::new();
+    for raw_token in message.split_whitespace() {
+        let lower = raw_token.to_ascii_lowercase();
+        if lower.starts_with("html=")
+            || lower.starts_with("dochtml=")
+            || lower.starts_with("buttonhtml=")
+            || lower.starts_with("diag={")
+        {
+            cleaned_tokens.push(
+                raw_token
+                    .split('=')
+                    .next()
+                    .map(|k| format!("{k}=[redacted]"))
+                    .unwrap_or_else(|| "[redacted]".to_string()),
+            );
+            continue;
+        }
+        let mut token = raw_token.to_string();
+        if lower.contains("http://") || lower.contains("https://") {
+            if let Some((prefix, url_part)) = token.split_once("http://").or_else(|| token.split_once("https://")) {
+                let scheme = if lower.contains("https://") { "https://" } else { "http://" };
+                token = format!("{prefix}{}", sanitize_url_for_storage(&format!("{scheme}{url_part}")));
+            }
+        } else if token.contains("xsec_token=") {
+            token = token.split('?').next().unwrap_or("[redacted]").to_string();
+        }
+        // 剥离简单尖括号 HTML 片段。
+        if token.contains('<') && token.contains('>') {
+            token = "[html-redacted]".to_string();
+        }
+        cleaned_tokens.push(token);
+    }
+    cleaned_tokens.join(" ")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,8 +465,8 @@ pub struct ContentItem {
     /// 发布时间（unix 秒；页面只能拿到日期时按 0 点估算）。
     #[serde(default)]
     pub published_at: Option<u64>,
-    /// 访问该笔记必须带上的 xsec_token（裸链接会 403）。
-    #[serde(default)]
+    /// 访问该笔记的令牌只允许内存保留，绝不序列化落盘。
+    #[serde(default, skip_serializing)]
     pub xsec_token: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,

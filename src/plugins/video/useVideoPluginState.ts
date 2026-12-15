@@ -1,7 +1,7 @@
 // 视频插件状态入口。真正的轮询、事件订阅和跨窗口共享状态位于 videoStateStore.ts。
 
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { AgentAccount, ChannelState, DiagnosticEntry, DigestDraft, Platform, SessionSummary, TasteProfile, VideoConfig } from "./types";
+import type { AgentAccount, ChannelState, DiagnosticEntry, DigestDraft, LiveCommentConfirmation, Platform, SessionSummary, TasteProfile, VideoConfig } from "./types";
 import type { BrowserStatus } from "./videoPanelLogic";
 import {
   clearVideoData,
@@ -50,6 +50,7 @@ export type VideoPluginState = {
   start: (provider: Platform, accountId?: string, options?: {
     autoComment?: boolean;
     commentDryRun?: boolean;
+    liveCommentConfirmation?: LiveCommentConfirmation;
     commentModel?: VideoCommentModelOptions;
   }) => Promise<void>;
   stop: () => Promise<void>;
@@ -102,6 +103,7 @@ export function useVideoPluginState(): VideoPluginState {
     options?: {
       autoComment?: boolean;
       commentDryRun?: boolean;
+      liveCommentConfirmation?: LiveCommentConfirmation;
       commentModel?: VideoCommentModelOptions;
     },
   ) => {
@@ -110,7 +112,13 @@ export function useVideoPluginState(): VideoPluginState {
       autoComment: options?.autoComment ?? shared.config.autoComment,
       commentDryRun: options?.commentDryRun ?? shared.config.commentDryRun,
     };
-    await startVideoSession(provider, config, accountId, options?.commentModel);
+    await startVideoSession(
+      provider,
+      config,
+      accountId,
+      options?.commentModel,
+      options?.liveCommentConfirmation,
+    );
   }, [shared.config]);
 
   return {

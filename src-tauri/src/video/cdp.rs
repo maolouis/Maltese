@@ -112,19 +112,29 @@ pub async fn list_pages(port: u16) -> Result<Vec<PageTarget>, FailureReason> {
     Ok(pages)
 }
 
-/// 四级优先级：平台域非空标题 → 平台域 → about:blank → 任意页面。
+/// 四级优先级：本平台详情页 → 本平台非空标题页 → 本平台任意页 → 空白/newtab（等待 open_page）。
+/// 绝不回落到其它站点或跨平台详情标签。
 pub fn pick_page(pages: &[PageTarget], platform: Platform) -> Option<PageTarget> {
     pages
         .iter()
-        .find(|page| page.url.contains("/video/"))
+        .find(|page| {
+            platform.matches_url(&page.url) && super::extract::is_video_page(&page.url, platform)
+        })
         .or_else(|| {
             pages
                 .iter()
                 .find(|page| platform.matches_url(&page.url) && !page.title.trim().is_empty())
         })
         .or_else(|| pages.iter().find(|page| platform.matches_url(&page.url)))
-        .or_else(|| pages.iter().find(|page| page.url.starts_with("about:blank")))
-        .or_else(|| pages.first())
+        .or_else(|| {
+            pages.iter().find(|page| {
+                let u = page.url.trim();
+                u.is_empty()
+                    || u.starts_with("about:blank")
+                    || u.starts_with("edge://")
+                    || u.starts_with("chrome://")
+            })
+        })
         .cloned()
 }
 
@@ -201,6 +211,35 @@ impl CdpSession {
             page = pick_page(&refreshed, platform);
         }
         let page = page.ok_or(FailureReason::NoResponse)?;
+        Self::connect_page(port, platform, page).await
+    }
+
+    /// 连接到指定的精确 `target_id`（拒绝中途跳换或回落到其它标签）。
+    pub async fn connect_to_target(
+        port: u16,
+        platform: Platform,
+        expected_target_id: &str,
+    ) -> Result<Self, FailureReason> {
+        let trimmed = expected_target_id.trim();
+        if trimmed.is_empty() {
+            return Self::connect(port, platform).await;
+        }
+        let pages = list_pages(port).await?;
+        let page = pages
+            .into_iter()
+            .find(|page| {
+                page.id == trimmed
+                    && (platform.matches_url(&page.url) || page.url.starts_with("about:blank"))
+            })
+            .ok_or(FailureReason::LeftRecommendFeed)?;
+        Self::connect_page(port, platform, page).await
+    }
+
+    async fn connect_page(
+        port: u16,
+        platform: Platform,
+        page: PageTarget,
+    ) -> Result<Self, FailureReason> {
         let (socket, _) = tokio::time::timeout(PROBE_TIMEOUT, connect_async(&page.ws_url))
             .await
             .map_err(|_| FailureReason::ChannelTimeout)?
@@ -467,10 +506,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_first_page() {
+    fn refuses_cross_site_and_unrelated_pages() {
         let pages = vec![page("https://example.com", "x")];
-        assert!(pick_page(&pages, Platform::Bilibili).is_some());
+        assert!(pick_page(&pages, Platform::Bilibili).is_none());
+        let cross_platform = vec![page("https://www.douyin.com/video/7712460892672621989", "抖音")];
+        assert!(pick_page(&cross_platform, Platform::Bilibili).is_none());
         assert!(pick_page(&[], Platform::Bilibili).is_none());
+        let newtab = vec![page("edge://newtab/", "New Tab")];
+        assert!(pick_page(&newtab, Platform::Douyin).is_some());
     }
 }
 #[cfg(test)]

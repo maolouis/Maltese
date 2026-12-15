@@ -308,4 +308,85 @@ test("COMMENT_SUBMIT_PROBE_JS collects all visible [data-e2e=comment-item] items
   assert.equal(probeOut.replyItems[6].index, 6);
   assert.match(probeOut.replyItems[6].text, /一只小鸡毛/);
   assert.match(probeOut.replyItems[6].text, /我趴在脚边看到现在/);
+  assert.equal(probeOut.editorFound, false);
+  assert.equal("bodyText" in probeOut, false);
+});
+
+test("DOUYIN_COMMENT_TEMPLATE preserves existing draft and ignores out-of-scope buttons", async () => {
+  function runScript(script, context) {
+    return runInNewContext(script, {
+      ...context,
+      setTimeout,
+      clearTimeout,
+      Event: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+      InputEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+      MouseEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+      PointerEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    });
+  }
+  const script = DOUYIN_COMMENT_TEMPLATE.replace("__TEXT__", JSON.stringify("这是要发的新评论"));
+
+  // Case A: Existing user draft inside editor -> refuse overwrite with draft-present
+  const draftNode = {
+    tagName: "TEXTAREA",
+    value: "用户尚未发送的草稿",
+    textContent: "用户尚未发送的草稿",
+    innerText: "用户尚未发送的草稿",
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 100, top: 400, width: 500, height: 40 }),
+  };
+  const draftRes = JSON.parse(await runScript(script, {
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    document: {
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel.includes("comment-input") ? [draftNode] : []),
+    },
+  }));
+  assert.equal(draftRes.ok, false);
+  assert.equal(draftRes.reason, "draft-present");
+  assert.equal(draftNode.value, "用户尚未发送的草稿");
+
+  // Case B: Editor inside container without submit button must NOT click unrelated page buttons
+  let unrelatedClicked = false;
+  const editorB = {
+    tagName: "TEXTAREA",
+    value: "",
+    textContent: "",
+    innerText: "",
+    focus() {},
+    click() {},
+    dispatchEvent() {},
+    closest: (sel) => (sel.includes("comment-input-inner-container") ? containerB : null),
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 100, top: 400, width: 500, height: 40 }),
+  };
+  const containerB = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  editorB.parentElement = containerB;
+  const unrelatedBtn = {
+    tagName: "BUTTON",
+    textContent: "发送",
+    disabled: false,
+    getAttribute: () => null,
+    click() { unrelatedClicked = true; },
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 60, height: 30 }),
+  };
+  const scopeRes = JSON.parse(await runScript(script, {
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    document: {
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes("comment-input")) return [editorB];
+        if (sel.includes("button")) return [unrelatedBtn];
+        return [];
+      },
+    },
+  }));
+  assert.equal(unrelatedClicked, false, "must never click buttons outside editor container");
+  assert.equal(scopeRes.ok, false);
+  assert.equal(scopeRes.reason, "no-button");
 });

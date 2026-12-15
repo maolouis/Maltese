@@ -30,12 +30,15 @@ pub struct QueuedCandidate {
 /// `video:123…`/`note:123…`、小红书 24 位 hex）。
 pub fn normalize_video_id(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.len() < 2 || value.len() > 32 {
+    if value.len() < 2 {
         return None;
     }
-    // 抖音带详情类型的去重 id（video:… / note:…）：video 与 note 是不同形态，不能合并。
+    // 抖音带详情类型的去重 id（video:… / note:…）：先拆 kind 再检查数字位数，避免长键截断。
     if let Some(reference) = super::douyin::parse_detail_key(value) {
         return Some(reference.key());
+    }
+    if value.len() > 32 {
+        return None;
     }
     let lower = value.to_ascii_lowercase();
     if lower.starts_with("bv") {
@@ -107,6 +110,34 @@ pub fn url_matches_video_id(actual: &str, expected: &str) -> bool {
         return false;
     };
     actual == expected || super::douyin::ids_match(&actual, &expected)
+}
+
+/// 严格校验实际页面 URL 与期望作品归属（必须为平台合法 HTTPS 站内详情页 + 类型化 ID 严格一致）。
+pub fn url_matches_video_id_strict(actual: &str, expected: &str, platform: Platform) -> bool {
+    let trimmed = actual.trim();
+    if !platform.matches_url(trimmed) || !super::extract::is_video_page(trimmed, platform) {
+        return false;
+    }
+    let Some(expected_id) = normalize_video_id(expected).or_else(|| video_id_from_url(expected)) else {
+        return false;
+    };
+    let Some(actual_id) = video_id_from_url(trimmed) else {
+        return false;
+    };
+    if platform == Platform::Douyin {
+        return super::douyin::ids_match_strict(&actual_id, &expected_id);
+    }
+    actual_id == expected_id
+}
+
+/// 导航前强校验：仅允许 HTTPS + 平台白名单 host + 有效作品详情路径 + 与期望作品键一致。
+pub fn is_safe_navigation_url(url: &str, platform: Platform, expected_id: &str) -> bool {
+    url_matches_video_id_strict(url, expected_id, platform)
+}
+
+/// 兜底页导航前强校验：必须是合法 HTTPS + 平台白名单 host。
+pub fn is_safe_fallback_url(url: &str, platform: Platform) -> bool {
+    platform.matches_url(url)
 }
 
 /// 站点级标题（首页/错误页），不是视频标题。
@@ -285,28 +316,33 @@ impl CandidateQueue {
 
 /// 把页面脚本返回的 `{state:[bvid…], hrefs:[…]}` 转成有序候选：
 /// `__INITIAL_STATE__` 优先，DOM 链接兜底，最后按 id 去重。
-/// 把页面给的相对链接补成绝对地址（保留 query；去掉 fragment）。
+/// 把页面给的相对链接补成安全的平台 HTTPS 绝对地址（剥离 fragment；拒绝 HTTP、外站 host 与 userinfo）。
 fn absolute_url(raw: &str, platform: Platform) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    if without_fragment.starts_with("http://") || without_fragment.starts_with("https://") {
-        return Some(without_fragment.to_string());
-    }
-    if without_fragment.starts_with("//") {
-        return Some(format!("https:{without_fragment}"));
-    }
-    if !without_fragment.starts_with('/') {
+    let candidate = if without_fragment.starts_with("https://")
+        || without_fragment.starts_with("HTTPS://")
+    {
+        format!("https://{}", &without_fragment["https://".len()..])
+    } else if let Some(rest) = without_fragment.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if without_fragment.starts_with('/') {
+        let host = match platform {
+            Platform::Bilibili => "https://www.bilibili.com",
+            Platform::Douyin => "https://www.douyin.com",
+            Platform::Xiaohongshu => "https://www.xiaohongshu.com",
+        };
+        format!("{host}{without_fragment}")
+    } else {
+        return None;
+    };
+    if !platform.matches_url(&candidate) || !super::extract::is_video_page(&candidate, platform) {
         return None;
     }
-    let host = match platform {
-        Platform::Bilibili => "https://www.bilibili.com",
-        Platform::Douyin => "https://www.douyin.com",
-        Platform::Xiaohongshu => "https://www.xiaohongshu.com",
-    };
-    Some(format!("{host}{without_fragment}"))
+    Some(candidate)
 }
 
 /// 解析页面候选：`state`（裸 id）→ `urls`（带 xsec_token 的完整链接，小红书必须用这个）
@@ -345,8 +381,10 @@ pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandid
     if let Some(list) = payload.get("urls").and_then(Value::as_array) {
         for value in list {
             if let Some(raw) = value.as_str() {
-                if let (Some(id), Some(url)) = (video_id_from_url(raw), absolute_url(raw, platform)) {
-                    push(id, url);
+                if let Some(url) = absolute_url(raw, platform) {
+                    if let Some(id) = video_id_from_url(&url) {
+                        push(id, url);
+                    }
                 }
             }
         }
@@ -354,10 +392,8 @@ pub fn parse_candidates(payload: &Value, platform: Platform) -> Vec<QueuedCandid
     if let Some(list) = payload.get("hrefs").and_then(Value::as_array) {
         for value in list {
             if let Some(raw) = value.as_str() {
-                if let Some(id) = video_id_from_url(raw) {
-                    let url = absolute_url(raw, platform)
-                        .or_else(|| canonical_video_url(&id, platform));
-                    if let Some(url) = url {
+                if let Some(url) = absolute_url(raw, platform) {
+                    if let Some(id) = video_id_from_url(&url) {
                         push(id, url);
                     }
                 }

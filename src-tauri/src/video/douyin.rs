@@ -142,25 +142,26 @@ fn path_from_input(raw: &str) -> Option<String> {
         return None;
     }
     let lower = value.to_ascii_lowercase();
-    for scheme in ["https://", "http://"] {
-        if lower.starts_with(scheme) {
-            let rest = &value[scheme.len()..];
-            let (authority, path) = match rest.split_once('/') {
-                Some((authority, path)) => (authority, format!("/{path}")),
-                None => (rest, "/".to_string()),
-            };
-            if !host_is_detail_host(authority) {
-                return None;
-            }
-            return Some(path);
+    if lower.starts_with("https://") {
+        let rest = &value["https://".len()..];
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, "/".to_string()),
+        };
+        if authority.contains('@') || !host_is_detail_host(authority) {
+            return None;
         }
+        return Some(path);
+    }
+    if lower.starts_with("http://") {
+        return None;
     }
     if let Some(rest) = value.strip_prefix("//") {
         let (authority, path) = match rest.split_once('/') {
             Some((authority, path)) => (authority, format!("/{path}")),
             None => (rest, "/".to_string()),
         };
-        if !host_is_detail_host(authority) {
+        if authority.contains('@') || !host_is_detail_host(authority) {
             return None;
         }
         return Some(path);
@@ -256,6 +257,14 @@ pub fn ids_match(left: &str, right: &str) -> bool {
             (Some(left), Some(right)) => left == right,
             _ => false,
         },
+    }
+}
+
+/// 写操作与跨页归属校验使用的严格匹配：不允许裸数字跨类型或无类型回退。
+pub fn ids_match_strict(left: &str, right: &str) -> bool {
+    match (parse_detail_key(left), parse_detail_key(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -388,10 +397,10 @@ mod tests {
             parse_detail_url(&format!("/note/{NOTE_ID}/")).map(|item| item.kind),
             Some(DouyinDetailKind::Note)
         );
-        // 移动端/裸域/协议相对/大写 host 都归一到 www.douyin.com。
+        // 移动端/裸域/协议相对/大写 host 都归一到 www.douyin.com；明文 http 一律拒绝。
         for raw in [
             format!("https://m.douyin.com/video/{VIDEO_ID}"),
-            format!("http://douyin.com/video/{VIDEO_ID}"),
+            format!("https://douyin.com/video/{VIDEO_ID}"),
             format!("//www.douyin.com/video/{VIDEO_ID}"),
             format!("HTTPS://WWW.DOUYIN.COM/VIDEO/{VIDEO_ID}"),
         ] {
@@ -401,6 +410,10 @@ mod tests {
                 "raw={raw}"
             );
         }
+        assert_eq!(
+            canonical_detail_url(&format!("http://douyin.com/video/{VIDEO_ID}")),
+            None
+        );
     }
 
     #[test]

@@ -104,3 +104,10 @@ Feed 和详情页读取前先观察完整加载后的页面三秒，期间持续
 - 候选链接与内层容器翻页（`src-tauri/src/video/adapter.rs`）：`/jingxuan` 瀑布流视频卡片为带 `href="//www.douyin.com/video/..."` 属性的 `div`，`DOUYIN_CANDIDATES` 同步查询 `[href*="/video/"],[href*="/note/"]`；`DOUYIN_CANDIDATE_NUDGE` 优先向上查找承载视频卡片的内层可滚动容器（而非左侧栏或 `window`），以 `window.scrollBy` 兜底。
 - 详情抽取增强（`src-tauri/src/video/adapter.rs`）：`DOUYIN_EXTRACT` 兼容 `[data-e2e="user-info"] a[href*="/user/"]` 与 `description` 兜底解析作者，解析 `likeCount`/`collectCount`（支持万/千），并过滤 `jxWeakBtnBg`/图标/表情等 UI 资源，优先从 `video.poster`、`og:image` 与 `lark:url:video_cover_image_url` 获取真实视频封面。
 - 评论占位激活与独立回读（`src-tauri/src/video/comment.rs`、`session.rs`）：`DOUYIN_COMMENT_TEMPLATE` 先点击 `.comment-input-inner-container` 激活编辑器；检测到 Draft.js（`.public-DraftEditor-content`）时不强改 DOM，返回 `needs-trusted-input` 交由 `session.rs` 走 CDP 可信点击 + `Input.insertText` + `.commentInput-right-ct` 发送图标点击（Enter 兜底）。`SessionEngine::run` 在触发真实评论（`!dry_run`）后会等待评论发送与独立回读任务完成（或 `stop` 信号中断）再切页，并在发送/回读前后通过 `url_matches_video_id` 校验仍在同一目标视频页；`COMMENT_SUBMIT_PROBE_JS` 与 `verify_comment_readback` 扫描全部可见 `[data-e2e="comment-item"]`（不局限于 `items[0]`，且仅靠 `listDelta > 0` 不匹配正文不会放行），确保热门/置顶排序下位于非首条的新发评论也能准确判定 `verified=true`。
+
+## 九、会话安全边界、实发授权与脱敏约定（P1-01..P1-08）
+
+- 实发授权绑定（`VideoAutomationPlugin.tsx`、`config.rs`、`session.rs`）：修复「仅预演评论」复选框 `<label>` 绑定错位，新增绑定当前平台与账号的实发二次确认 `liveCommentConfirmation`；无显式确认一律保持预演；普通 `update_config` 或重复 `start` 不能升级运行中会话的实发权限，而开启预演或关闭 `autoComment` 会实时撤销等待中和生成中的自动评论任务。
+- 目标/编辑器绑定与互锁（`session.rs`、`comment.rs`、`cdp.rs`）：自动评论与手动评论共用 `comment_exec_lock` 与 `CdpSession::connect_to_target(port, platform, targetId)` + `docId` 校验，拒绝覆盖已有用户草稿（`draft-present`），核验焦点与写入全文一致后再触发所属容器内的提交按钮；回读核验统一要求同页、同 `docId`、编辑器存在且清空、完整正文与新增/唯一回执证据，未通过否决门时记录「已尝试，未验证」而不自动重发。
+- 跨站导航、账号归属与端口所有权（`model.rs`、`queue.rs`、`browser.rs`）：所有平台导航/兜底链接强制 HTTPS + 平台精确 host + 类型化作品键校验；显式传入未知账号直接报错不退回默认档案；`9333–9338` 端口清理仅关闭确认归属当前隔离 `profile` 的实例，外部浏览器仅记录 `PORT_CONFLICT`。
+- 风控终止、运行代隔离与脱敏白名单（`session.rs`、`store.rs`、`extract.rs`）：`run_id` + `OwnedBrowser` 防止旧任务/旧实例越权干扰或留下 `running=true` 僵尸态；`xsec_token`、query 参数、原始按钮/文档 HTML 与非白名单 `diag` 对象禁止落盘或写入诊断日志。

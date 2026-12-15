@@ -121,6 +121,18 @@ impl Default for VideoConfig {
     }
 }
 
+/// 本轮自动实发评论的显式授权确认：必须绑定平台与账号档案。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCommentConfirmation {
+    #[serde(alias = "provider")]
+    pub platform: Platform,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 /// 前端只传需要改的字段；旧版 `intervalSeconds` 仍映射到翻页间隔。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +148,9 @@ pub struct VideoConfigPatch {
     pub model_summary: Option<bool>,
     pub auto_comment: Option<bool>,
     pub comment_dry_run: Option<bool>,
+    /// 本轮开启自动实发时必须附带明确确认，且平台/账号一致；缺确认时强制保持预演。
+    #[serde(default)]
+    pub live_comment_confirmation: Option<LiveCommentConfirmation>,
     /// 当前聊天模型配置，仅随启动请求传递，不写入 VideoConfig。
     pub comment_model: Option<VideoCommentModelConfig>,
     pub auto_like: Option<bool>,
@@ -143,6 +158,36 @@ pub struct VideoConfigPatch {
     pub auto_like_daily_limit: Option<u32>,
     pub auto_favorite_daily_limit: Option<u32>,
     pub keep_profile_on_clear: Option<bool>,
+}
+
+/// 判断一次启动请求是否携带与当前平台和账号匹配的有效实发授权。
+pub fn patch_grants_live_comment(
+    patch: Option<&VideoConfigPatch>,
+    effective_config: &VideoConfig,
+    platform: Platform,
+    account_id: Option<&str>,
+) -> bool {
+    let Some(patch) = patch else {
+        return false;
+    };
+    if !effective_config.auto_comment || effective_config.comment_dry_run {
+        return false;
+    }
+    if patch.auto_comment != Some(true) || patch.comment_dry_run != Some(false) {
+        return false;
+    }
+    let Some(confirm) = patch.live_comment_confirmation.as_ref() else {
+        return false;
+    };
+    let normalize_account = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    confirm.confirmed
+        && confirm.platform == platform
+        && normalize_account(confirm.account_id.as_deref()) == normalize_account(account_id)
 }
 
 pub fn validate_config(config: &VideoConfig) -> Result<(), String> {
