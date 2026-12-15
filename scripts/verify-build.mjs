@@ -131,7 +131,9 @@ try {
   if (!pluginSource.includes("run_plugin_action") || !pluginSource.includes("open_plugin_window")) {
     fail("插件系统缺少动作执行或插件窗口入口");
   }
-  for (const id of ["video-automation", "relationship", "orca-monitor", "douyin-open-cli"]) {
+  // relationship is a deprecated manifest kept for migration only; it has no
+  // fixed-window host renderer and must not be treated as an active host plugin.
+  for (const id of ["video-automation", "orca-monitor", "douyin-open-cli"]) {
     const manifest = JSON.parse(
       fs.readFileSync(path.join(root, `examples/plugins/${id}/plugin.json`), "utf8"),
     );

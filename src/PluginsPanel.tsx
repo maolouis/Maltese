@@ -13,6 +13,10 @@ import { emit } from "@tauri-apps/api/event";
 import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
+  isLegacyDisabledMigrated,
+  markLegacyDisabledMigrated,
+  mergeDisabledPlugins,
+  readLegacyDisabledPlugins,
   setPluginDisabled,
   forgetPluginDisabled,
   notifyPluginsChanged,
@@ -211,24 +215,95 @@ export function PluginsPanel() {
       return;
     }
     setRemoveArmed("");
+    // 卸载执行期间保持原停用状态；只有目录卸载确认发生后再清理重装默认标记。
     try {
       await invoke("remove_plugin", { id: plugin.id });
       // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
       // 不会残留可见页签，也不会继承上一次的“已停用”或旧设置。
       forgetPluginTabPreference(plugin.id);
       clearPluginUiSettings(plugin.id);
-      forgetPluginDisabled(plugin.id);
-      setNotice(`${plugin.name} 已卸载`);
+      const forgetResult = forgetPluginDisabled(plugin.id);
+      setNotice(
+        forgetResult.ok
+          ? `${plugin.name} 已卸载`
+          : `${plugin.name} 已卸载，但本地停用清理失败（${forgetResult.error}）`,
+      );
       notifyPluginsChanged();
       await refresh();
     } catch (error) {
-      setNotice(String(error));
+      const message = String(error);
+      if (message.includes("插件目录已删除")) {
+        forgetPluginTabPreference(plugin.id);
+        clearPluginUiSettings(plugin.id);
+        const forgetResult = forgetPluginDisabled(plugin.id);
+        notifyPluginsChanged();
+        await refresh();
+        setNotice(
+          forgetResult.ok
+            ? message
+            : `${message}；本地停用清理失败（${forgetResult.error}）`,
+        );
+        return;
+      }
+      setNotice(message);
     }
   };
 
-  const toggle = (plugin: PluginInfo) => {
+  const toggle = async (plugin: PluginInfo) => {
     if (plugin.builtin) return;
-    setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    const wasDisabled = catalog.disabledIds.includes(plugin.id);
+    const legacyRead = readLegacyDisabledPlugins();
+    const localSave = setPluginDisabled(plugin.id, !catalog.disabledIds.includes(plugin.id));
+    const shouldFinalizeMigration =
+      !catalog.fallbackProfile && legacyRead.ok && localSave.ok && !isLegacyDisabledMigrated();
+    const nextDisabledIds = wasDisabled
+      ? legacyRead.ids.filter((item) => item !== plugin.id)
+      : mergeDisabledPlugins(legacyRead.ids, [plugin.id]);
+    try {
+      await invoke("set_plugin_enabled", {
+        id: plugin.id,
+        enabled: wasDisabled,
+        ...(shouldFinalizeMigration
+          ? { disabledIds: nextDisabledIds, finalizeMigration: true }
+          : { finalizeMigration: false }),
+      });
+      const warnings: string[] = [];
+      if (!localSave.ok) {
+        warnings.push(`本地存储写入失败（${localSave.error}）`);
+      }
+      if (shouldFinalizeMigration) {
+        const markResult = markLegacyDisabledMigrated();
+        if (!markResult.ok) {
+          warnings.push(`迁移标记写入失败（${markResult.error}）`);
+        }
+      }
+      if (warnings.length > 0) {
+        setNotice(`状态已同步到桌面端，但${warnings.join("；")}`);
+      }
+      notifyPluginsChanged();
+      await refresh();
+    } catch (error) {
+      // 同步失败时回滚本地停用标记，保证主窗与固定窗状态一致。
+      const rollback = setPluginDisabled(plugin.id, wasDisabled);
+      setNotice(
+        rollback.ok
+          ? `同步插件状态失败：${String(error)}`
+          : `同步插件状态失败：${String(error)}；本地回滚也失败（${rollback.error}）`,
+      );
+    }
+  };
+
+  const pinPlugin = async (plugin: PluginInfo) => {
+    if (catalog.disabledIds.includes(plugin.id)) {
+      setNotice(`${plugin.name} 已停用，请先启用插件。`);
+      return;
+    }
+    try {
+      await invoke("pin_page_to_desktop", { page: `plugin:${plugin.id}` });
+      setNotice(`${plugin.name} 已固定到桌面`);
+    } catch (error) {
+      setNotice(`固定失败：${String(error)}`);
+    }
   };
 
   const toggleTab = (plugin: PluginInfo, visible: boolean) => {
@@ -362,6 +437,11 @@ export function PluginsPanel() {
       </div>
 
       {notice && <p className="plugins-panel__notice" role="status">{notice}</p>}
+      {catalog.disabledError && (
+        <p className="plugins-panel__notice plugins-panel__notice--warn" role="status">
+          {catalog.disabledError}
+        </p>
+      )}
       {catalog.errors.map((error) => (
         <p className="plugins-panel__notice plugins-panel__notice--warn" key={error}>{error}</p>
       ))}
@@ -445,6 +525,14 @@ export function PluginsPanel() {
                 >
                   {t.plugins.open}
                 </button>
+                <button
+                  type="button"
+                  disabled={!hasUi || isDisabled}
+                  title={!hasUi ? "插件没有可嵌入界面" : isDisabled ? "插件已停用" : "固定到桌面"}
+                  onClick={() => void pinPlugin(plugin)}
+                >
+                  固定到桌面
+                </button>
                 {plugin.actions.map((action) => (
                   <button
                     type="button"
@@ -457,7 +545,7 @@ export function PluginsPanel() {
                   </button>
                 ))}
                 {canManage && (
-                  <button type="button" onClick={() => toggle(plugin)}>
+                    <button type="button" onClick={() => void toggle(plugin)}>
                     {isDisabled ? t.plugins.enable : t.plugins.disable}
                   </button>
                 )}

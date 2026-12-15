@@ -40,6 +40,7 @@ mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
 mod plugins;
+mod pinned_window;
 mod orca_cli;
 mod orca_bubble;
 mod orca_cli_data;
@@ -4524,15 +4525,6 @@ fn get_active_billiards_section() -> Option<String> {
     take_active_billiards_section()
 }
 
-// 「固定标签页在桌面」：把当前标签页放到一个独立的置顶窗口里。
-// async：固定窗口是懒创建的（原因见 `open_settings_window` 的注释）。
-//
-// 用户反馈「置于顶层的按钮失效」：这里补了三件事——
-// 1) 记录「要固定的页面」，置顶窗口前端挂载后主动来读（否则首次固定时
-//    `maltese-pinned-page` 事件早于新窗口 listen，页面永远退回默认「聊天」）；
-// 2) 窗口已存在但被最小化/隐藏时先 `unminimize()` 再 `show()`，否则点按钮没反应；
-// 3) `set_always_on_top(true)` 放在 show 之后再做一次，保证重新固定后仍然置顶。
-static PINNED_PAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// 用户拖动过 pinned 窗口后的物理坐标（切屏时夹进目标屏，不丢位置）。
 static PINNED_MANUAL_POSITION: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 /// 我们自己在摆放 pinned 窗口时置位，避免把程序位移记成「用户拖动」。
@@ -4642,7 +4634,7 @@ fn apply_pinned_taskbar_style(window: &WebviewWindow) {
 
 /// 把 pinned 窗口摆到「小狗所在屏」：右下角 24px，或沿用用户拖动过的位置（夹进该屏）。
 /// 尺寸按**目标屏自己的 scale_factor** 从逻辑尺寸换算，150% 副屏也不会错位。
-fn place_pinned_window(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn place_pinned_window(app: &AppHandle) -> Result<(), String> {
     let Some(window) = app.get_webview_window("pinned") else {
         return Ok(());
     };
@@ -4695,52 +4687,6 @@ fn place_pinned_window(app: &AppHandle) -> Result<(), String> {
         scale,
         manual.is_some()
     );
-    Ok(())
-}
-
-#[tauri::command]
-async fn pin_page_to_desktop(app: AppHandle, page: String) -> Result<(), String> {
-    if let Ok(mut current) = PINNED_PAGE.lock() {
-        *current = Some(page.clone());
-    }
-    let window = window_factory::ensure(&app, "pinned")?;
-    // 固定页也要避开任务栏；同一个 watcher 管气泡和固定页。
-    start_taskbar_watch(app.clone());
-    // 跟随「小狗屏幕」：右下角 24px（或夹取用户拖动过的位置），尺寸按目标屏 scale 换算。
-    if let Err(error) = place_pinned_window(&app) {
-        eprintln!("failed to place pinned window: {error}");
-    }
-    let _ = window.unminimize();
-    window.show().map_err(|error| error.to_string())?;
-    let _ = window.set_always_on_top(true);
-    // 任务栏灰框（用户反馈 P1）：无边框透明窗口会以 WS_EX_APPWINDOW 出现在任务栏，
-    // 渲染成一个没标题/没图标的灰块。`skip_taskbar` 在创建时生效，但 Windows 在窗口
-    // 第一次 show 之后可能重新加上 APPWINDOW，所以这里在 show / 置顶之后再强制一次：
-    // 打 WS_EX_TOOLWINDOW、去掉 WS_EX_APPWINDOW（同时移出 Alt+Tab 列表）。
-    apply_pinned_taskbar_style(&window);
-    window.set_focus().map_err(|error| error.to_string())?;
-    let _ = window.emit(
-        "maltese-pinned-page",
-        serde_json::json!({ "page": page }),
-    );
-    Ok(())
-}
-
-/// 置顶窗口前端挂载后读一次「当前要固定的页面」。
-#[tauri::command]
-fn get_pinned_page() -> Option<String> {
-    PINNED_PAGE.lock().ok().and_then(|page| page.clone())
-}
-
-#[tauri::command]
-fn unpin_page_from_desktop(app: AppHandle) -> Result<(), String> {
-    if let Ok(mut current) = PINNED_PAGE.lock() {
-        *current = None;
-    }
-    if let Some(window) = app.get_webview_window("pinned") {
-        let _ = window.hide();
-    }
-    let _ = app.emit("maltese-unpinned-page", serde_json::json!({}));
     Ok(())
 }
 
@@ -8303,6 +8249,13 @@ pub fn run() {
                 ensure_island_interactive(&window);
                 webview_recovery::attach_window(app.handle(), &window);
             }
+            // 固定窗必须从运行时线程创建。setup 回调仍在 Tauri 主线程，直接
+            // 调用 window_factory::ensure 会被明确拒绝；投递到 blocking worker
+            // 后由主线程处理创建消息，且不会阻塞 setup 的首屏初始化。
+            let startup_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                pinned_window::restore_on_startup(&startup_app);
+            });
             webview_recovery::init(app.handle());
             startup_mark("setup:island_ready");
             // 几何线程按需懒启动；这里先显式拉起一次，避免第一条窗口事件才 spawn。
@@ -8376,9 +8329,15 @@ pub fn run() {
             show_island_no_focus,
             open_settings_window,
             close_billiards_window,
-            pin_page_to_desktop,
-            get_pinned_page,
-            unpin_page_from_desktop,
+            pinned_window::pin_page_to_desktop,
+            pinned_window::set_pinned_page,
+            pinned_window::get_pinned_page,
+            pinned_window::get_pinned_page_snapshot,
+            pinned_window::unpin_page_from_desktop,
+            pinned_window::get_disabled_plugins,
+            pinned_window::get_disabled_plugin_state,
+            pinned_window::sync_disabled_plugins,
+            pinned_window::set_plugin_enabled,
             set_island_overlay,
             plan_island_overlay,
             roam_island_step,
