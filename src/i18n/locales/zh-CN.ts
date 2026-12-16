@@ -3,6 +3,7 @@ import type { Translations } from "../types";
 const zhCN: Translations = {
   localeLabel: "简体中文",
   localeTag: "zh-CN",
+  computerUseLocked: "电脑操控尚未上线：系统级网络防旁路尚未实证，联网自动操控保持关闭。",
 
   common: {
     close: "关闭",

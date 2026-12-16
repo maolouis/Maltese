@@ -3,6 +3,7 @@ import type { Translations } from "../types";
 const en: Translations = {
   localeLabel: "English",
   localeTag: "en",
+  computerUseLocked: "Computer use is unavailable: OS-level outbound bypass prevention has not been verified. Online automation remains disabled.",
 
   common: {
     close: "Close",

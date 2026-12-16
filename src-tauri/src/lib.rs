@@ -18,6 +18,7 @@ mod dsh_redact;
 mod doubao_acp;
 mod agent_audit;
 mod agent_permission;
+mod computer_use;
 mod agent_tools;
 mod doubao_permission;
 mod doubao_permission_probe;
@@ -8293,6 +8294,7 @@ pub fn run() {
             doubao_chat::doubao_models,
             doubao_chat::doubao_model_catalog,
             agent_permission::agent_permission_status,
+            computer_use::computer_use_availability,
             agent_permission::agent_permission_start_all_confirm,
             agent_permission::agent_permission_request_all_confirm,
             doubao_permission_probe::agent_permission_set_tier,

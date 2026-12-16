@@ -10,6 +10,7 @@ export type Translations = {
   localeLabel: string;
   /** BCP-47 tag handed to Intl for dates and numbers. */
   localeTag: string;
+  computerUseLocked: string;
 
   common: {
     close: string;
