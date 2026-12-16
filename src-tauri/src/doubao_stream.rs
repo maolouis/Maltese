@@ -20,9 +20,12 @@
 
 use serde_json::Value;
 
+/// 非 JSON 噪声最多留痕多少行（只用于诊断，不参与 UI）。
+pub const NOISE_KEEP: usize = 16;
+
 #[derive(Clone, Debug, Default)]
 pub struct StreamState {
-    /// 已经收到任何 stdout 字节（含非 JSON 噪声）。
+    /// 已经收到任何非空 stdout 行（含非 JSON 噪声）；空行不算，CLI 一行没写时仍是 false。
     pub saw_output: bool,
     /// 收到过结构化事件（用于区分「CLI 没动」和「CLI 在跑但没答」）。
     pub saw_event: bool,
@@ -38,6 +41,58 @@ pub struct StreamState {
     pub tool_results: Vec<String>,
     /// 进程退出码（由调用方在进程结束后写入；None 表示还没拿到）。
     pub exit_code: Option<i32>,
+    /// 被跳过的非 JSON 噪声行（最多 `NOISE_KEEP` 行）。
+    /// CLI 升级后横幅/进度条文案变了，能从这里看出「为什么没看懂这行」，而不是静默丢事件。
+    pub noise_lines: Vec<String>,
+}
+
+/// 单行归类：把「空行 / 噪声」和「合法事件」分开，避免每个调用点各写一套 `match from_str`。
+///
+/// 契约（与真实 ACP 读行循环 `doubao_acp::spawn_command` 一致）：
+/// - 空行只是排版，跳过即可；
+/// - 非空但不是 JSON 的行（CLI 横幅、进度条、调试输出）**跳过并留痕，绝不 panic**；
+/// - 合法 JSON 一律算事件，不会因为前后有噪声就丢掉。
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamLine {
+    /// 整行只有空白。
+    Blank,
+    /// 合法 JSON 事件。
+    Event(Value),
+    /// 非空但不是 JSON 的噪声（原始行，已去掉首尾空白）。
+    Noise(String),
+}
+
+/// 按上面的契约给一行归类；`serde_json` 只接受**整行**是 JSON，截断的半行算噪声。
+pub fn classify_line(line: &str) -> StreamLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return StreamLine::Blank;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => StreamLine::Event(value),
+        Err(_) => StreamLine::Noise(trimmed.to_string()),
+    }
+}
+
+/// 消费一行原始 stdout：更新 `saw_output`/噪声留痕，合法事件走 `apply_event`。
+///
+/// 这是 `-p --output-format stream-json` 的**唯一**入口，读行循环只需要这一句，
+/// 不要让解析错误冒泡成 panic（CLI 混一行日志就把整轮对话打断）。
+pub fn feed_line(state: &mut StreamState, line: &str) -> Vec<StreamEmit> {
+    match classify_line(line) {
+        StreamLine::Blank => Vec::new(),
+        StreamLine::Noise(text) => {
+            state.saw_output = true;
+            if state.noise_lines.len() < NOISE_KEEP {
+                state.noise_lines.push(text);
+            }
+            Vec::new()
+        }
+        StreamLine::Event(value) => {
+            state.saw_output = true;
+            apply_event(state, &value)
+        }
+    }
 }
 
 /// 需要推给前端的事件；由调用方决定怎么发（Tauri event / 日志 / 测试断言）。
@@ -301,11 +356,12 @@ pub fn result_error_text(event: &Value) -> String {
 mod tests {
     use super::*;
 
+    /// 测试辅助：**走生产入口 `feed_line`**，不再自己 `expect("valid json")`。
+    /// 之前 helper 自己带 panic，导致「噪声行要能忽略」这条契约永远测不到。
     fn parse_lines(lines: &[&str]) -> StreamState {
         let mut state = StreamState::default();
         for line in lines {
-            let value: Value = serde_json::from_str(line).expect("valid json");
-            let _ = apply_event(&mut state, &value);
+            let _ = feed_line(&mut state, line);
         }
         state
     }
@@ -435,5 +491,84 @@ mod tests {
         assert!(state.saw_event);
         assert_eq!(state.session_id.as_deref(), Some("abc"));
         assert!(state.text.is_empty());
+        // 噪声不等于「CLI 没动」：字节确实到了，只是不是事件。
+        assert!(state.saw_output);
+        assert!(state.error_message.is_none());
+        // 噪声必须留痕，不能静默消失（CLI 文案变了要能查）。
+        assert_eq!(state.noise_lines, vec!["not json".to_string()]);
+    }
+
+    #[test]
+    fn classify_line_separates_blank_noise_and_events() {
+        // 空行（含纯空白、行尾 CR）只是排版。
+        assert_eq!(classify_line(""), StreamLine::Blank);
+        assert_eq!(classify_line("   \r"), StreamLine::Blank);
+        // 噪声：横幅、进度条、半截 JSON 都算噪声，不能被当成事件，也不能 panic。
+        assert_eq!(
+            classify_line("  Starting doubao CLI v2.38.4  "),
+            StreamLine::Noise("Starting doubao CLI v2.38.4".to_string())
+        );
+        assert_eq!(
+            classify_line(r#"{"type":"system""#),
+            StreamLine::Noise(r#"{"type":"system""#.to_string())
+        );
+        assert_eq!(
+            classify_line(r#"{"type":"system"} trailing"#),
+            StreamLine::Noise(r#"{"type":"system"} trailing"#.to_string())
+        );
+        // 合法 JSON（对象/数组/标量）都进事件流，严格解析行为不打折。
+        assert_eq!(
+            classify_line(r#"{"type":"system","session_id":"abc"}"#),
+            StreamLine::Event(serde_json::json!({"type": "system", "session_id": "abc"}))
+        );
+        assert_eq!(
+            classify_line("[]"),
+            StreamLine::Event(Value::Array(Vec::new()))
+        );
+        assert_eq!(
+            classify_line("123"),
+            StreamLine::Event(Value::Number(123.into()))
+        );
+    }
+
+    #[test]
+    fn mixed_stream_keeps_every_valid_event_around_noise() {
+        // 真实混排：横幅 → 合法事件 → 空行 → 噪声 → 半截 JSON → 合法增量 → 合法收尾。
+        let state = parse_lines(&[
+            "Welcome to doubao 2.38.4",
+            r#"{"type":"system","subtype":"init","session_id":"abc"}"#,
+            "",
+            "  ██████ 42%  ",
+            r#"{"type":"stream_event","event":{"type":"cont"#,
+            r#"{"type":"stream_event","session_id":"abc","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"你"}}}"#,
+            r#"{"type":"assistant","session_id":"abc","message":{"role":"assistant","content":[{"type":"text","text":"你好"}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"abc","result":{"type":"text","content":"你好呀"}}"#,
+        ]);
+        // 噪声一条都没吞掉合法事件：增量、整段正文、收尾全部到位。
+        assert_eq!(state.text, "你");
+        assert_eq!(state.final_text.as_deref(), Some("你好呀"));
+        assert_eq!(state.session_id.as_deref(), Some("abc"));
+        assert!(state.saw_event);
+        assert!(state.error_message.is_none());
+        assert_eq!(state.noise_lines.len(), 3);
+        assert!(state.noise_lines[0].contains("Welcome to doubao"));
+        assert!(state.noise_lines[1].contains("42%"));
+        assert_eq!(state.noise_lines[2], r#"{"type":"stream_event","event":{"type":"cont"#);
+    }
+
+    #[test]
+    fn noise_trace_is_bounded_and_blank_lines_do_not_mark_output() {
+        let mut state = StreamState::default();
+        // 只有空行 / 空白 → 不能把「CLI 一行没写」误判成「CLI 在跑」。
+        assert!(feed_line(&mut state, "").is_empty());
+        assert!(feed_line(&mut state, "   ").is_empty());
+        assert!(!state.saw_output);
+        // 噪声留痕有上限，避免一个刷屏的 CLI 把内存吃光。
+        for index in 0..(NOISE_KEEP + 5) {
+            assert!(feed_line(&mut state, &format!("noise {index}")).is_empty());
+        }
+        assert_eq!(state.noise_lines.len(), NOISE_KEEP);
+        assert_eq!(state.noise_lines[0], "noise 0");
+        assert!(state.saw_output);
     }
 }
