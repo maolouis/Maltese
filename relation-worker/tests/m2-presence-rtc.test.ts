@@ -2,13 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  BOOTSTRAP_CODE,
   assertStatus,
   call,
   errorBody,
-  invite,
   jsonHeaders,
   listRelations,
+  pairAccounts,
   register,
   setupEnv,
   type Account,
@@ -25,12 +24,12 @@ interface Pair extends Harness {
 async function paired(overrides = {}): Promise<Pair> {
   resetRateLimitsForTests();
   const harness = setupEnv(overrides);
-  const a = await register(harness.env, BOOTSTRAP_CODE, "甲设备");
-  const invitation = await invite(harness.env, a);
-  const b = await register(harness.env, invitation.code, "乙设备");
+  const a = await register(harness.env, "甲设备", "10.0.0.1", "甲");
+  const b = await register(harness.env, "乙设备", "10.0.0.2", "乙");
+  const linked = await pairAccounts(harness.env, a, b);
   const relations = await listRelations(harness.env, a);
   assert.ok(relations.length > 0, "配对后应有一条关系");
-  return { ...harness, a, b, relationId: relations[0]!.relation_id };
+  return { ...harness, a, b, relationId: linked.relation_id };
 }
 
 function presenceBody(relationId: string, overrides: Record<string, unknown> = {}) {

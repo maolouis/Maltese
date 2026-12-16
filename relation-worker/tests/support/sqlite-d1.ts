@@ -6,6 +6,8 @@
  * D1DatabaseLike，部署时可原样换成 Cloudflare 的 D1Database。
  */
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type {
   D1DatabaseLike,
   D1PreparedStatementLike,
@@ -48,6 +50,16 @@ class SqliteStatement implements D1PreparedStatementLike {
   }
 
   async run(): Promise<D1ResultLike> {
+    return this.runSync();
+  }
+
+  /**
+   * 同步执行：batch 的事务窗口内不能有 `await` 让出点，否则并发请求会插进
+   * BEGIN IMMEDIATE 与 COMMIT 之间（`cannot start a transaction within a
+   * transaction`，或第二个 ROLLBACK 把第一个事务一起回滚）。生产适配层
+   * `server/sqlite-d1.ts` 用的是同一套同步执行语义。
+   */
+  runSync(): D1ResultLike {
     const result = this.statement().run(...this.params);
     const changes = Number(result.changes);
     return {
@@ -74,21 +86,37 @@ export class SqliteD1 implements D1DatabaseLike {
     this.db.exec(sql);
   }
 
+  /** 按文件名顺序执行 migrations/ 下的全部迁移（0001 → 0002）。 */
+  migrateAll(migrationsDir: string): void {
+    for (const file of ["0001_init.sql", "0002_pairing.sql"]) {
+      this.applyMigration(readFileSync(path.join(migrationsDir, file), "utf8"));
+    }
+  }
+
   prepare(query: string): D1PreparedStatementLike {
     return new SqliteStatement(this.db, query);
   }
 
   async batch(statements: D1PreparedStatementLike[]): Promise<D1ResultLike[]> {
+    for (const statement of statements) {
+      if (!(statement instanceof SqliteStatement)) {
+        throw new TypeError("sqlite-d1: batch() 只接受本适配器 prepare() 产生的语句");
+      }
+    }
     const results: D1ResultLike[] = [];
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const statement of statements) {
-        results.push(await statement.run());
+      for (const statement of statements as SqliteStatement[]) {
+        results.push(statement.runSync());
       }
       this.db.exec("COMMIT");
       return results;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // 事务可能已被 SQLite 自动回滚；保留原始错误。
+      }
       throw error;
     }
   }

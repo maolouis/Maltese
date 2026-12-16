@@ -197,6 +197,8 @@ export interface ErrorEnvelope {
     issues?: ValidationIssue[];
     stage?: string;
     retry_after_seconds?: number;
+    /** 配对类错误回显当前候选状态，便于客户端同步 UI。 */
+    state?: string;
   };
 }
 

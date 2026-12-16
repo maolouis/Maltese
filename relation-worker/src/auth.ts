@@ -8,10 +8,11 @@
  *  - 注册请求只认 invite_code / device_name / recovery_code_hash 三个字段。
  */
 
-import { LIMITS, MAX_ACCOUNTS, RATE_LIMITS, type AuthRefreshResponse, type AuthRegisterResponse } from "./contracts.ts";
+import { LIMITS, RATE_LIMITS, type AuthRefreshResponse, type AuthRegisterResponse } from "./contracts.ts";
 import { changedRows, nowSeconds, type D1DatabaseLike, type D1PreparedStatementLike, type Env } from "./db.ts";
 import { errorResponse, json, readJsonBody, validationError, type RouteContext } from "./http.ts";
 import { validateRefreshBody, validateRegisterBody } from "./validation.ts";
+import { consumeRateLimit, rateLimited, requestIp } from "./durable-rate-limit.ts";
 
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const RATE_WINDOW_SECONDS = 10 * 60;
@@ -209,6 +210,7 @@ async function reserveAccountSlot(
   plan: RegistrationPlan,
   input: { invite_code: string; device_name: string; display_name: string; recovery_code_hash?: string },
   now: number,
+  maxAccounts: number,
 ): Promise<boolean> {
   // 关键：计数与插入必须在同一条写语句里完成，不能 count-then-insert。
   // SQLite/D1 的写事务会把并发注册串行化，第 21 个会因 WHERE 不成立而插入 0 行。
@@ -217,7 +219,7 @@ async function reserveAccountSlot(
       `INSERT INTO accounts
          (account_id, display_name, invite_code_hash, recovery_code_hash, status, created_at, revoked_at)
        SELECT ?, ?, ?, ?, 'active', ?, NULL
-        WHERE (SELECT COUNT(*) FROM accounts) < ?`,
+        WHERE ? = 0 OR (SELECT COUNT(*) FROM accounts) < ?`,
     )
     .bind(
       plan.accountId,
@@ -225,7 +227,8 @@ async function reserveAccountSlot(
       plan.inviteCodeHash,
       input.recovery_code_hash ?? null,
       now,
-      MAX_ACCOUNTS,
+      maxAccounts,
+      maxAccounts,
     )
     .run();
   return changedRows(result) === 1;
@@ -291,22 +294,25 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 export async function handleRegister(ctx: RouteContext): Promise<Response> {
+  const db = ctx.env.DB;
+  if (!db) return errorResponse(503, "database_unavailable", "D1 未绑定，无法注册");
+  if (ctx.env.DISABLE_RATE_LIMIT !== "1") {
+    const globalRate = await consumeRateLimit(db, "register:global", 10000, 600);
+    if (!globalRate.ok) return rateLimited(globalRate.retryAfter);
+    const rate = await consumeRateLimit(db, `register:ip:${await sha256Hex(requestIp(ctx.request))}`, REGISTER_ATTEMPT_LIMIT, RATE_WINDOW_SECONDS);
+    if (!rate.ok) return rateLimited(rate.retryAfter);
+  }
   const body = await readJsonBody(ctx.request);
   if (!body.ok) return body.response;
   const parsed = validateRegisterBody(body.value);
   if (!parsed.ok) return validationError(400, parsed.issues, "注册请求校验失败");
 
-  const rate = checkRegisterRateLimit(ctx.request, ctx.env);
-  if (!rate.ok) {
-    return errorResponse(429, "rate_limited", "同一 IP 注册尝试过于频繁", {
-      retry_after_seconds: rate.retryAfter,
-    });
-  }
-
-  const db = ctx.env.DB;
-  if (!db) return errorResponse(503, "database_unavailable", "D1 未绑定，无法注册");
-
   const now = nowSeconds();
+  const rawMaxAccounts = ctx.env.MAX_ACCOUNTS ?? "0";
+  if (!/^\d+$/.test(rawMaxAccounts) || Number(rawMaxAccounts) > 1_000_000) {
+    return errorResponse(503, "invalid_configuration", "Invalid account limit configuration.");
+  }
+  const maxAccounts = Number(rawMaxAccounts);
   const codeHash = await sha256Hex(parsed.value.invite_code);
   // 只用于判断是否为库中首个账号（bootstrap 引导码）；上限闸门不在这里做，
   // 避免 count-then-insert 的竞态。
@@ -314,6 +320,13 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
     .prepare("SELECT 1 AS found FROM accounts LIMIT 1")
     .first<{ found: number }>();
   const isFirstAccount = !existingAccount;
+
+  // Legacy registration attaches the account to the inviter without consent.
+  // Keep the bootstrap path for an empty database, but fail closed otherwise
+  // until the new independent account registration protocol is available.
+  if (!isFirstAccount) {
+    return errorResponse(426, "upgrade_required", "Please upgrade to use the new pairing protocol.");
+  }
 
   const invite = await db
     .prepare(
@@ -369,7 +382,7 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
   };
 
   try {
-    const reserved = await reserveAccountSlot(db, plan, parsed.value, now);
+    const reserved = await reserveAccountSlot(db, plan, parsed.value, now, maxAccounts);
     if (!reserved) {
       // 满额时如果同一邀请码已被并发请求用掉，优先按重放返回 409。
       const used = await db
@@ -379,7 +392,7 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
       if (used && used.used_at !== null) {
         return errorResponse(409, "invite_replayed", "该邀请码已被使用");
       }
-      return errorResponse(403, "account_limit_reached", `M1 内部邀请制最多 ${MAX_ACCOUNTS} 个账号`);
+      return errorResponse(403, "account_limit_reached", `Account limit reached (${maxAccounts}).`);
     }
   } catch (error) {
     if (isUniqueViolation(error)) {
@@ -416,13 +429,18 @@ export async function handleRegister(ctx: RouteContext): Promise<Response> {
 /* ------------------------------------------------------------------ */
 
 export async function handleRefresh(ctx: RouteContext): Promise<Response> {
+  const db = ctx.env.DB;
+  if (!db) return errorResponse(503, "database_unavailable", "D1 未绑定，无法刷新令牌");
+  if (ctx.env.DISABLE_RATE_LIMIT !== "1") {
+    const globalRate = await consumeRateLimit(db, "refresh:global", 10000, 600);
+    if (!globalRate.ok) return rateLimited(globalRate.retryAfter);
+    const rate = await consumeRateLimit(db, `refresh:ip:${await sha256Hex(requestIp(ctx.request))}`, 30, 600);
+    if (!rate.ok) return rateLimited(rate.retryAfter);
+  }
   const body = await readJsonBody(ctx.request);
   if (!body.ok) return body.response;
   const parsed = validateRefreshBody(body.value);
   if (!parsed.ok) return validationError(400, parsed.issues, "refresh 请求校验失败");
-
-  const db = ctx.env.DB;
-  if (!db) return errorResponse(503, "database_unavailable", "D1 未绑定，无法刷新令牌");
 
   const refreshHash = await sha256Hex(parsed.value.refresh_token);
   const row = await db
@@ -444,8 +462,8 @@ export async function handleRefresh(ctx: RouteContext): Promise<Response> {
   const deviceTokenHash = await sha256Hex(deviceToken);
   const now = nowSeconds();
   const result = await db
-    .prepare("UPDATE devices SET device_token_hash = ?, token_issued_at = ?, last_seen_at = ? WHERE device_id = ?")
-    .bind(deviceTokenHash, now, now, row.device_id)
+    .prepare("UPDATE devices SET device_token_hash = ?, token_issued_at = ?, last_seen_at = ? WHERE device_id = ? AND revoked_at IS NULL AND refresh_token_hash = ?")
+    .bind(deviceTokenHash, now, now, row.device_id, refreshHash)
     .run();
   if (changedRows(result) === 0) {
     return errorResponse(401, "unauthorized", "设备已撤销");

@@ -67,7 +67,7 @@ async function findRelation(
     .first<{ relation_id: string; status: string }>();
 }
 
-async function peerPreview(db: D1DatabaseLike, peerAccountId: string): Promise<RelationPeerPreview> {
+export async function peerPreview(db: D1DatabaseLike, peerAccountId: string): Promise<RelationPeerPreview> {
   const account = await db
     .prepare("SELECT display_name FROM accounts WHERE account_id = ? LIMIT 1")
     .bind(peerAccountId)
@@ -302,10 +302,13 @@ export async function handleRelationDelete(ctx: RouteContext): Promise<Response>
   }
 
   const now = nowSeconds();
-  const result = await db
-    .prepare("UPDATE relations SET status = 'revoked', updated_at = ? WHERE relation_id = ? AND status <> 'revoked'")
-    .bind(now, relationId)
-    .run();
+  const results = await db.batch([
+    db.prepare("UPDATE relations SET status = 'revoked', updated_at = ? WHERE relation_id = ? AND status <> 'revoked'").bind(now, relationId),
+    db.prepare("UPDATE pair_candidates SET state='cancelled', updated_at=? WHERE account_lo=? AND account_hi=? AND state IN ('waiting_reciprocal','awaiting_confirmations')").bind(now, row.account_lo, row.account_hi),
+    db.prepare("UPDATE rtc_signals SET consumed_at=? WHERE consumed_at IS NULL AND session_id IN (SELECT session_id FROM rtc_sessions WHERE relation_id=?)").bind(now, relationId),
+    db.prepare("UPDATE rtc_sessions SET state='closed', closed_at=? WHERE relation_id=? AND closed_at IS NULL").bind(now, relationId),
+  ]);
+  const result = results[0];
   if (changedRows(result) === 0) {
     return errorResponse(403, "relation_revoked", "该关系已解绑");
   }

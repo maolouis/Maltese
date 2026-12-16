@@ -8,35 +8,56 @@ import assert from "node:assert/strict";
 
 import {
   BOOTSTRAP_INVITE_CODE,
-  acceptInvite,
-  createInvite,
+  TEST_PASSWORD,
   jsonHeaders,
+  pairAccounts,
   readJson,
   registerAccount,
   startTestServer,
 } from "./support/server-harness.ts";
-import { sha256Hex } from "../src/auth.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 
-test("15 条端点 parity：auth → relations → presence → rtc → reminders", async (t) => {
+test("15 条端点 parity：auth → pairing → relations → presence → rtc → reminders", async (t) => {
   const server = await startTestServer({ envOverrides: { DISABLE_RATE_LIMIT: "1" } });
   t.after(() => server.close());
 
-  /* 1. POST /v1/auth/register（bootstrap 首账号） */
-  const a = await registerAccount(server, BOOTSTRAP_INVITE_CODE, "甲设备");
+  /* 1. POST /v1/auth/register（bootstrap 首账号，只在空库可用） */
+  const bootstrapResponse = await server.fetch("/v1/auth/register", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ invite_code: BOOTSTRAP_INVITE_CODE, device_name: "甲设备" }),
+  });
+  assert.equal(bootstrapResponse.status, 200);
+  const a = await readJson<{ account_id: string; device_token: string; refresh_token: string }>(bootstrapResponse);
   assert.match(a.account_id, UUID_RE);
   assert.match(a.device_token, TOKEN_RE);
   assert.match(a.refresh_token, TOKEN_RE);
 
+  /* 2. 旧单方入口关闭：invite / accept 都是 426 */
+  const legacyInvite = await server.fetch("/v1/relations/invite", {
+    method: "POST",
+    headers: jsonHeaders(a.device_token),
+    body: "{}",
+  });
+  assert.equal(legacyInvite.status, 426);
+  assert.equal((await readJson<{ error: { code: string } }>(legacyInvite)).error.code, "upgrade_required");
+  const legacyAccept = await server.fetch("/v1/relations/accept", {
+    method: "POST",
+    headers: jsonHeaders(a.device_token),
+    body: JSON.stringify({ code: "12345678" }),
+  });
+  assert.equal(legacyAccept.status, 426);
+
+  /* 3. GET /health */
   const health = await server.fetch("/health");
   assert.equal(health.status, 200);
   const healthBody = await readJson<{
     ok: boolean;
     stage: string;
     contract: string;
-    auth: { bootstrap_invite_code: boolean; max_accounts: number };
+    auth: { bootstrap_invite_code: boolean; max_accounts: number; pairing_enabled: boolean; account_v2: boolean };
     endpoints: unknown[];
     implemented: unknown[];
   }>(health);
@@ -45,10 +66,12 @@ test("15 条端点 parity：auth → relations → presence → rtc → reminder
   assert.equal(healthBody.contract, "1.0.0");
   assert.equal(healthBody.auth.bootstrap_invite_code, true);
   assert.equal(healthBody.auth.max_accounts, 20);
+  assert.equal(healthBody.auth.pairing_enabled, true);
+  assert.equal(healthBody.auth.account_v2, true);
   assert.equal(healthBody.endpoints.length, 15);
-  assert.equal(healthBody.implemented.length, 16);
+  assert.ok(healthBody.implemented.length >= 28, `implemented 端点数量 ${healthBody.implemented.length}`);
 
-  /* 2. POST /v1/auth/refresh（轮换后旧 token 立即 401） */
+  /* 4. POST /v1/auth/refresh（轮换后旧 token 立即 401） */
   const refreshResponse = await server.fetch("/v1/auth/refresh", {
     method: "POST",
     headers: jsonHeaders(),
@@ -66,65 +89,17 @@ test("15 条端点 parity：auth → relations → presence → rtc → reminder
   assert.equal((await readJson<{ error: { code: string } }>(oldToken)).error.code, "unauthorized");
   a.device_token = refreshed.device_token;
 
-  /* 3. POST /v1/relations/invite */
-  const invite = await createInvite(server, a);
-  assert.match(invite.code, /^\d{8}$/);
-  assert.ok(invite.expires_at > Math.floor(Date.now() / 1000));
-
-  /* 4. POST /v1/auth/register（用邀请码注册第二账号） */
-  const b = await registerAccount(server, invite.code, "乙设备");
+  /* 5. POST /v2/auth/register（独立账号，不再自动建立关系） */
+  const b = await registerAccount(server, "乙设备");
   assert.notEqual(b.account_id, a.account_id);
+  const beforePairing = await server.fetch("/v1/relations", { headers: jsonHeaders(b.device_token) });
+  assert.deepEqual(await readJson<unknown[]>(beforePairing), [], "独立注册不应自动配对");
 
-  /* 5. POST /v1/relations/accept
-   *    先造一个“已注册但尚无关系”的第三账号（仅测试夹具直接入库），
-   *    再用 A 的第二张邀请码走真实 accept 端点。 */
-  const cToken = "cd".repeat(32);
-  const cDeviceTokenHash = await sha256Hex(cToken);
-  const cAccountId = crypto.randomUUID();
-  const cDeviceId = crypto.randomUUID();
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  server.db
-    .prepare(
-      `INSERT INTO accounts (account_id, display_name, invite_code_hash, recovery_code_hash, status, created_at, revoked_at)
-       VALUES (?, '丙设备', ?, NULL, 'active', ?, NULL)`,
-    )
-    .bind(cAccountId, "f".repeat(64), nowSeconds)
-    .run();
-  server.db
-    .prepare(
-      `INSERT INTO devices (device_id, account_id, device_name, platform, app_version,
-         device_token_hash, refresh_token_hash, token_issued_at, revoked_at, created_at, last_seen_at)
-       VALUES (?, ?, '丙设备', 'windows', '2.0.9', ?, ?, ?, NULL, ?, ?)`,
-    )
-    .bind(
-      cDeviceId,
-      cAccountId,
-      cDeviceTokenHash,
-      "d".repeat(64),
-      nowSeconds,
-      nowSeconds,
-      nowSeconds,
-    )
-    .run();
+  /* 6. 双向配对：两端各出码互相 claim，再各自 confirm */
+  const paired = await pairAccounts(server, a, b);
+  assert.match(paired.relation_id, UUID_RE);
 
-  const inviteForC = await createInvite(server, a);
-  const accepted = await acceptInvite(
-    server,
-    { account_id: cAccountId, device_token: cToken, refresh_token: "" },
-    inviteForC.code,
-  );
-  assert.match(accepted.relation_id, UUID_RE);
-  assert.equal(accepted.peer.account_id, a.account_id);
-
-  const replay = await server.fetch("/v1/relations/accept", {
-    method: "POST",
-    headers: jsonHeaders(cToken),
-    body: JSON.stringify({ code: inviteForC.code }),
-  });
-  assert.equal(replay.status, 409);
-  assert.equal((await readJson<{ error: { code: string } }>(replay)).error.code, "invite_replayed");
-
-  /* 6. GET /v1/relations（只返回本人关系；注册用邀请码会自动建立 A-B 关系） */
+  /* 7. GET /v1/relations（只返回本人关系） */
   const listResponse = await server.fetch("/v1/relations", {
     headers: jsonHeaders(a.device_token),
   });
@@ -132,14 +107,11 @@ test("15 条端点 parity：auth → relations → presence → rtc → reminder
   const relations = await readJson<Array<{ relation_id: string; status: string; peer: { account_id: string } }>>(
     listResponse,
   );
-  assert.equal(relations.length, 2);
+  assert.equal(relations.length, 1);
   const relationAB = relations.find((item) => item.peer.account_id === b.account_id);
-  assert.ok(relationAB, "注册第二账号后应自动建立 A-B 关系");
+  assert.ok(relationAB, "双向配对后应有 A-B 关系");
   assert.equal(relationAB.status, "active");
-  const relationAC = relations.find((item) => item.peer.account_id === cAccountId);
-  assert.ok(relationAC, "accept 后应建立 A-C 关系");
-  assert.equal(relationAC.relation_id, accepted.relation_id);
-  const activeRelationId = relationAB.relation_id;
+  const activeRelationId = paired.relation_id;
 
   /* 7. PUT /v1/presence */
   const presencePut = await server.fetch("/v1/presence", {

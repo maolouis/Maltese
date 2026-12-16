@@ -14,9 +14,10 @@ import {
 const CWD = path.resolve("/work/maltese");
 const PKG = path.resolve("/work/maltese/relation-worker");
 
-test("默认值：HOST 0.0.0.0 / PORT 8787 / 16KB / production / migrations 相对包根", () => {
+test("默认值：HOST 127.0.0.1 / PORT 8787 / 16KB / production / migrations 相对包根", () => {
   const config = loadConfig({}, { cwd: CWD, packageRoot: PKG });
-  assert.equal(config.host, "0.0.0.0");
+  // T-56：默认只监听回环，对外暴露必须显式配置 HOST + TLS。
+  assert.equal(config.host, "127.0.0.1");
   assert.equal(config.port, 8787);
   assert.equal(config.environment, "production");
   assert.equal(config.maxBodyBytes, 16 * 1024);
@@ -24,10 +25,13 @@ test("默认值：HOST 0.0.0.0 / PORT 8787 / 16KB / production / migrations 相�
   assert.equal(config.trustProxy, false);
   assert.equal(config.logLevel, "info");
   assert.equal(config.bootstrapInviteCode, undefined);
+  assert.equal(config.pairingEnabled, false);
+  assert.equal(config.accountV2Enabled, false);
   assert.equal(config.dbPath, path.resolve(CWD, "data/relation.sqlite"));
   assert.equal(config.migrationsDir, path.join(PKG, "migrations"));
   assert.equal(path.isAbsolute(PACKAGE_ROOT), true);
   assert.equal(fs.existsSync(path.join(PACKAGE_ROOT, "migrations", "0001_init.sql")), true);
+  assert.equal(fs.existsSync(path.join(PACKAGE_ROOT, "migrations", "0002_pairing.sql")), true);
 });
 
 test("合法自定义值全部生效", () => {
@@ -77,6 +81,11 @@ test("非法配置在启动前失败", () => {
     [{ ENVIRONMENT: "prod env" }, /ENVIRONMENT/],
     [{ LOG_LEVEL: "verbose" }, /LOG_LEVEL/],
     [{ HOST: "bad host!" }, /HOST/],
+    // T-56：非回环地址必须配 TLS，明文对外监听直接拒绝。
+    [{ HOST: "0.0.0.0" }, /HOST|loopback/],
+    [{ HOST: "0.0.0.0", TLS_CERT_PATH: "/tmp/cert.pem" }, /TLS/],
+    [{ PAIRING_ENABLED: "1" }, /PAIRING_HMAC_SECRET/],
+    [{ PAIRING_ENABLED: "1", PAIRING_HMAC_SECRET: "too-short" }, /PAIRING_HMAC_SECRET/],
   ];
   for (const [env, expected] of cases) {
     assert.throws(

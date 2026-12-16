@@ -37,7 +37,8 @@ import type {
 } from "../src/db.ts";
 import type { Logger } from "./logger.ts";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+export const PAIRING_MIGRATION_FILE = "0002_pairing.sql";
 export const MIGRATION_FILE = "0001_init.sql";
 /** `readyProbe()` 成功结果的缓存窗口；失败结果永不复用。 */
 export const READY_PROBE_TTL_MS = 3_000;
@@ -255,60 +256,40 @@ export class SqliteD1 implements D1DatabaseLike {
   }
 
   /**
-   * 迁移：只支持 v1。
-   *  - user_version=0 且无 accounts：事务执行 0001_init.sql + 标 1；
-   *  - user_version=0 且已有 accounts：旧库/手工库，直接标 1；
-   *  - user_version=1：校验 accounts 存在后原地不动（幂等）；
-   *  - user_version>1：拒绝启动（未来版本不匹配）。
+   * Atomically upgrade an empty or legacy v1 database to v2. Existing legacy
+   * tables are retained, and a newer schema is never silently downgraded.
    */
   migrate(migrationsDir: string, logger?: Logger): MigrationResult {
     const from = this.userVersion();
     if (from > SCHEMA_VERSION) {
-      throw new Error(
-        `数据库 user_version=${from} 高于本服务支持的 ${SCHEMA_VERSION}；拒绝启动，请先升级服务端`,
-      );
+      throw new Error(`数据库 user_version=${from} 高于本服务支持的 ${SCHEMA_VERSION}；拒绝启动，请先升级服务端`);
+    }
+    if (from > 0 && !this.hasTable("accounts")) {
+      throw new Error("数据库缺少 accounts 表，疑似损坏；请从备份恢复");
     }
     if (from === SCHEMA_VERSION) {
-      if (!this.hasTable("accounts")) {
-        throw new Error("数据库 user_version=1 但缺少 accounts 表，疑似损坏；请从备份恢复");
-      }
+      if (!this.hasTable("active_partners")) throw new Error("数据库缺少 active_partners 表，疑似损坏");
       return { from, to: from, applied: false, stampedExisting: false };
     }
-
-    const migrationPath = path.join(migrationsDir, MIGRATION_FILE);
-    if (!existsSync(migrationPath)) {
-      throw new Error(`找不到迁移文件：${migrationPath}（检查 MIGRATIONS_DIR）`);
-    }
-    const sql = readFileSync(migrationPath, "utf8");
-
-    if (this.hasTable("accounts")) {
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-      logger?.warn("existing schema without user_version stamped", {
-        user_version: SCHEMA_VERSION,
-        tables: this.countTables(),
-      });
-      return { from: 0, to: SCHEMA_VERSION, applied: false, stampedExisting: true };
-    }
-
+    const stampedExisting = from === 0 && this.hasTable("accounts");
+    const files = [MIGRATION_FILE, PAIRING_MIGRATION_FILE];
+    const scripts = files.map((file) => {
+      const migrationPath = path.join(migrationsDir, file);
+      if (!existsSync(migrationPath)) throw new Error(`找不到迁移文件：${migrationPath}`);
+      return readFileSync(migrationPath, "utf8");
+    });
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.exec(sql);
+      if (from === 0 && !stampedExisting) this.db.exec(scripts[0]!);
+      this.db.exec(scripts[1]!);
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
       this.db.exec("COMMIT");
     } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // 保留原始错误。
-      }
+      try { this.db.exec("ROLLBACK"); } catch { /* retain original error */ }
       throw error;
     }
-    logger?.info("schema migrated", {
-      from,
-      to: SCHEMA_VERSION,
-      tables: this.countTables(),
-    });
-    return { from, to: SCHEMA_VERSION, applied: true, stampedExisting: false };
+    logger?.info("schema migrated", { from, to: SCHEMA_VERSION, tables: this.countTables() });
+    return { from, to: SCHEMA_VERSION, applied: true, stampedExisting };
   }
 
   /**

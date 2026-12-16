@@ -10,7 +10,6 @@ import {
   assertStatus,
   call,
   errorBody,
-  invite,
   jsonHeaders,
   register,
   setupEnv,
@@ -36,12 +35,12 @@ function validReminder(overrides: Record<string, unknown> = {}): Record<string, 
 }
 
 async function firstAccount(harness: Harness): Promise<Account> {
-  return register(harness.env, "31415926", "提醒测试 A");
+  return register(harness.env, "提醒测试 A", "10.0.0.1", "提醒测试 A");
 }
 
 async function secondAccount(harness: Harness, first: Account): Promise<Account> {
-  const code = await invite(harness.env, first);
-  return register(harness.env, code.code, "提醒测试 B", "10.0.0.2");
+  assert.ok(first.account_id);
+  return register(harness.env, "提醒测试 B", "10.0.0.2", "提醒测试 B");
 }
 
 async function put(

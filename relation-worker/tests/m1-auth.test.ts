@@ -8,41 +8,66 @@ import {
   countAccounts,
   errorBody,
   hashOfCode,
-  invite,
   jsonHeaders,
-  listRelations,
   register,
   setupEnv,
 } from "./support/m1-harness.ts";
 
-test("GET /health 进入 M3 并列出账号/关系/提醒端点", async () => {
+/** 旧引导码注册只在空库可用，用于保留“首个账号”的冷启动路径。 */
+async function bootstrapRegister(env: ReturnType<typeof setupEnv>["env"], deviceName: string): Promise<Response> {
+  return call(env, "/v1/auth/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ invite_code: BOOTSTRAP_CODE, device_name: deviceName }),
+  });
+}
+
+test("GET /health 进入 M3 并列出账号/配对/关系/提醒端点", async () => {
   const { env } = setupEnv();
   const response = await call(env, "/health");
   await assertStatus(response, 200, "health");
   const body = (await response.json()) as {
     stage: string;
-    auth: { registration: string; max_accounts: number };
+    auth: { registration: string; account_v2: boolean; pairing_enabled: boolean; max_accounts: number };
+    pairing: { enabled: boolean; code_ttl_seconds: number };
     implemented: string[];
   };
   assert.equal(body.stage, "M3");
-  assert.equal(body.auth.registration, "invite-only");
+  assert.equal(body.auth.registration, "bootstrap-only");
+  assert.equal(body.auth.account_v2, true);
+  assert.equal(body.auth.pairing_enabled, true);
   assert.equal(body.auth.max_accounts, 20);
+  assert.equal(body.pairing.enabled, true);
+  assert.equal(body.pairing.code_ttl_seconds, 600);
   for (const endpoint of [
     "POST /v1/auth/register",
     "POST /v1/auth/refresh",
-    "POST /v1/relations/invite",
-    "POST /v1/relations/accept",
+    "POST /v2/auth/register",
+    "POST /v2/auth/login",
+    "POST /v2/auth/recover",
+    "POST /v2/auth/attach",
+    "POST /v1/pairing/code",
+    "DELETE /v1/pairing/code",
+    "POST /v1/pairing/claims",
+    "GET /v1/pairing/candidates",
+    "POST /v1/pairing/candidates/:id/confirm",
+    "POST /v1/pairing/candidates/:id/cancel",
+    "POST /v1/pairing/candidates/:id/reject",
     "GET /v1/relations",
     "DELETE /v1/relations/:id",
+    "POST /v1/blocks/:id",
+    "POST /v1/reports",
     "PUT /v1/presence",
     "GET /v1/presence/:relation_id",
     "POST /v1/rtc/sessions",
     "POST /v1/rtc/sessions/:id/signals",
     "GET /v1/rtc/sessions/:id/signals",
     "POST /v1/rtc/sessions/:id/close",
+    "GET /v1/reminders",
   ]) {
     assert.ok(body.implemented.includes(endpoint), `health 缺少 ${endpoint}`);
   }
+  assert.ok(!body.implemented.includes("POST /v1/relations/invite"), "旧邀请入口不应再出现在 implemented 里");
 });
 
 test("CORS：/v1 支持 OPTIONS 预检，普通响应带 allow-origin", async () => {
@@ -56,9 +81,15 @@ test("CORS：/v1 支持 OPTIONS 预检，普通响应带 allow-origin", async ()
   assert.equal(health.headers.get("access-control-allow-origin"), "*");
 });
 
-test("引导码注册首个账号：返回双 token，D1 只存 SHA-256", async () => {
+test("空库引导码注册首个账号：返回双 token，D1 只存 SHA-256", async () => {
   const { d1, env } = setupEnv();
-  const account = await register(env, BOOTSTRAP_CODE, "开机设备");
+  const response = await bootstrapRegister(env, "开机设备");
+  await assertStatus(response, 200, "bootstrap register");
+  const account = (await response.json()) as {
+    account_id: string;
+    device_token: string;
+    refresh_token: string;
+  };
 
   assert.match(account.account_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   assert.match(account.device_token, /^[0-9a-f]{64}$/);
@@ -87,7 +118,7 @@ test("引导码注册首个账号：返回双 token，D1 只存 SHA-256", async 
   assert.equal(accountRow?.invite_code_hash.length, 64);
 });
 
-test("空库时错误引导码 403；已有账号后引导码失效", async () => {
+test("空库时错误引导码 403；已有账号后旧注册入口 426", async () => {
   const { d1, env } = setupEnv();
   const wrong = await call(env, "/v1/auth/register", {
     method: "POST",
@@ -98,16 +129,14 @@ test("空库时错误引导码 403；已有账号后引导码失效", async () =
   assert.equal((await errorBody(wrong)).error.code, "invite_invalid");
   assert.equal(countAccounts(d1), 0);
 
-  const bootstrap = await register(env, BOOTSTRAP_CODE, "A");
+  const first = await bootstrapRegister(env, "A");
+  await assertStatus(first, 200, "bootstrap first");
   assert.equal(countAccounts(d1), 1);
-  const secondBootstrap = await call(env, "/v1/auth/register", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ invite_code: BOOTSTRAP_CODE, device_name: "B" }),
-  });
-  await assertStatus(secondBootstrap, 403, "bootstrap disabled after first account");
-  assert.equal((await errorBody(secondBootstrap)).error.code, "invite_invalid");
-  assert.ok(bootstrap.device_token);
+
+  const secondBootstrap = await bootstrapRegister(env, "B");
+  await assertStatus(secondBootstrap, 426, "legacy register closed");
+  assert.equal((await errorBody(secondBootstrap)).error.code, "upgrade_required");
+  assert.equal(countAccounts(d1), 1);
 });
 
 test("注册请求白名单：缺字段/未知字段/敏感字段/格式错误均 400", async () => {
@@ -133,48 +162,43 @@ test("注册请求白名单：缺字段/未知字段/敏感字段/格式错误�
   assert.equal(countAccounts(d1), 0);
 });
 
-test("关系邀请注册：新账号直接与邀请人建立 active 关系", async () => {
-  const { env } = setupEnv();
-  const inviter = await register(env, BOOTSTRAP_CODE, "A 的电脑");
-  const inviteInfo = await invite(env, inviter);
-  assert.equal(inviteInfo.code.length, 8);
-  const invitee = await register(env, inviteInfo.code, "B 的电脑");
-
-  const relations = await listRelations(env, invitee);
-  assert.equal(relations.length, 1);
-  assert.equal(relations[0]?.status, "active");
-  assert.equal(relations[0]?.peer["account_id"], inviter.account_id);
-  assert.equal(relations[0]?.peer["display_name"], "A 的电脑");
-  assert.deepEqual(Object.keys(relations[0]?.peer ?? {}).sort(), ["account_id", "character_id", "display_name"]);
-
-  const inviterRelations = await listRelations(env, inviter);
-  assert.equal(inviterRelations.length, 1);
-  assert.equal(inviterRelations[0]?.peer["display_name"], "B 的电脑");
+test("v2 独立注册：新账号不自动建立任何关系", async () => {
+  const { d1, env } = setupEnv();
+  const a = await register(env, "A 的电脑", "10.0.0.1", "甲");
+  const b = await register(env, "B 的电脑", "10.0.0.2", "乙");
+  assert.notEqual(a.account_id, b.account_id);
+  assert.equal(countAccounts(d1), 2);
+  const relations = await call(env, "/v1/relations", {
+    method: "GET",
+    headers: jsonHeaders(a.device_token),
+  });
+  await assertStatus(relations, 200, "relations");
+  assert.deepEqual((await relations.json()) as unknown[], [], "独立注册不应自动配对");
 });
 
-test("邀请码一次性：注册使用后再次注册返回 409", async () => {
+test("旧单方入口关闭：/v1/relations/invite 与 /v1/relations/accept 均 426", async () => {
   const { env } = setupEnv();
-  const inviter = await register(env, BOOTSTRAP_CODE, "A");
-  const inviteInfo = await invite(env, inviter);
+  const a = await register(env, "A", "10.0.0.1", "甲");
+  const invite = await call(env, "/v1/relations/invite", {
+    method: "POST",
+    headers: jsonHeaders(a.device_token),
+    body: "{}",
+  });
+  await assertStatus(invite, 426, "legacy invite");
+  assert.equal((await errorBody(invite)).error.code, "upgrade_required");
 
-  const replay = await call(env, "/v1/auth/register", {
+  const accept = await call(env, "/v1/relations/accept", {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ invite_code: inviteInfo.code, device_name: "B" }),
+    headers: jsonHeaders(a.device_token),
+    body: JSON.stringify({ code: "12345678" }),
   });
-  await assertStatus(replay, 200, "first use");
-  const replayAgain = await call(env, "/v1/auth/register", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ invite_code: inviteInfo.code, device_name: "C" }),
-  });
-  await assertStatus(replayAgain, 409, "replayed register");
-  assert.equal((await errorBody(replayAgain)).error.code, "invite_replayed");
+  await assertStatus(accept, 426, "legacy accept");
+  assert.equal((await errorBody(accept)).error.code, "upgrade_required");
 });
 
 test("refresh 轮换 device_token：旧 token 401，新 token 可用", async () => {
   const { env } = setupEnv();
-  const account = await register(env, BOOTSTRAP_CODE, "A");
+  const account = await register(env, "A");
 
   const refreshed = await call(env, "/v1/auth/refresh", {
     method: "POST",
@@ -208,7 +232,7 @@ test("refresh 轮换 device_token：旧 token 401，新 token 可用", async () 
 
 test("关系接口必须带 Bearer；refresh_token 不能当 device_token", async () => {
   const { env } = setupEnv();
-  const account = await register(env, BOOTSTRAP_CODE, "A");
+  const account = await register(env, "A");
 
   const noAuth = await call(env, "/v1/relations", { method: "GET" });
   await assertStatus(noAuth, 401, "no auth");

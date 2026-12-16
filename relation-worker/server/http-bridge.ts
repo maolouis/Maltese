@@ -16,6 +16,8 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { CONTRACT_VERSION, LIMITS } from "../src/contracts.ts";
@@ -281,6 +283,11 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     DB: db,
     ENVIRONMENT: config.environment,
     ...(config.bootstrapInviteCode ? { BOOTSTRAP_INVITE_CODE: config.bootstrapInviteCode } : {}),
+    MAX_ACCOUNTS: String(config.maxAccounts ?? 0),
+    PAIRING_ENABLED: config.pairingEnabled ? "1" : "0",
+    ...(config.pairingHmacSecret ? { PAIRING_HMAC_SECRET: config.pairingHmacSecret } : {}),
+    ...(config.reportAdminToken ? { REPORT_ADMIN_TOKEN: config.reportAdminToken } : {}),
+    ACCOUNT_V2_ENABLED: config.accountV2Enabled ? "1" : "0",
     ...options.envOverrides,
   });
 
@@ -543,7 +550,9 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     });
   };
 
-  const server = createServer(handler);
+  const server = config.tlsCertPath && config.tlsKeyPath
+    ? createHttpsServer({ cert: readFileSync(config.tlsCertPath), key: readFileSync(config.tlsKeyPath), minVersion: "TLSv1.2" }, handler)
+    : createServer(handler);
   server.keepAliveTimeout = 5000;
   server.headersTimeout = 10_000;
   server.requestTimeout = 15_000;
