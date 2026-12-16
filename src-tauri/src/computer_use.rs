@@ -5,6 +5,8 @@
 
 mod network;
 mod browser_identity;
+#[cfg(test)]
+mod browser_launch;
 mod policy;
 mod process_job;
 mod proxy;

@@ -2,13 +2,19 @@
 use super::process_job::OwnedJob;
 use std::{
     ffi::OsString,
-    sync::mpsc::{self, Sender},
+    sync::mpsc::{self, Sender, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+enum WatchCommand {
+    Stop,
+    Verify(u16, SyncSender<Result<(), &'static str>>),
+    StopAndCount(SyncSender<Result<u32, &'static str>>),
+}
+
 pub struct SessionWatch {
-    stop: Sender<()>,
+    stop: Sender<WatchCommand>,
     thread: Option<JoinHandle<()>>,
     pub pid: u32,
 }
@@ -48,7 +54,24 @@ impl SessionWatch {
                     break;
                 }
                 match receiver.recv_timeout(Duration::from_millis(20)) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(WatchCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(WatchCommand::Verify(port, reply)) => {
+                        let _ = reply.send(super::browser_identity::verify_listener(&job, port));
+                    }
+                    Ok(WatchCommand::StopAndCount(reply)) => {
+                        let result = job.stop().and_then(|_| {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            loop {
+                                let count = job.active_processes()?;
+                                if count == 0 || std::time::Instant::now() >= deadline {
+                                    return Ok(count);
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        });
+                        let _ = reply.send(result);
+                        return;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
@@ -72,10 +95,33 @@ impl SessionWatch {
     }
 
     pub fn stop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.stop.send(WatchCommand::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    pub fn verify_listener(&self, port: u16) -> Result<(), &'static str> {
+        let (send, recv) = mpsc::sync_channel(1);
+        self.stop
+            .send(WatchCommand::Verify(port, send))
+            .map_err(|_| "watcher_stopped")?;
+        recv.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "watcher_stopped")?
+    }
+
+    pub fn stop_and_count(&mut self) -> Result<u32, &'static str> {
+        let (send, recv) = mpsc::sync_channel(1);
+        self.stop
+            .send(WatchCommand::StopAndCount(send))
+            .map_err(|_| "watcher_stopped")?;
+        let result = recv
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "watcher_stopped")?;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        result
     }
 
     /// Propagate audit failures to the owner of the job without recording error text.

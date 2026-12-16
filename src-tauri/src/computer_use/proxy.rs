@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -17,6 +17,7 @@ pub struct ClosedProxy {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    rejected: Arc<AtomicU64>,
 }
 
 impl ClosedProxy {
@@ -27,12 +28,17 @@ impl ClosedProxy {
         let address = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let should_stop = Arc::clone(&stop);
+        let rejected = Arc::new(AtomicU64::new(0));
+        let rejection_count = Arc::clone(&rejected);
         let thread = thread::Builder::new()
             .name("computer-use-closed-proxy".into())
             .spawn(move || {
                 while !should_stop.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, peer)) if peer.ip().is_loopback() => reject(stream),
+                        Ok((stream, peer)) if peer.ip().is_loopback() => {
+                            rejection_count.fetch_add(1, Ordering::Relaxed);
+                            reject(stream)
+                        }
                         Ok(_) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10))
@@ -45,11 +51,17 @@ impl ClosedProxy {
             address,
             stop,
             thread: Some(thread),
+            rejected,
         })
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    #[cfg(test)]
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 }
 

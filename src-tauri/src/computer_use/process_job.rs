@@ -7,8 +7,10 @@ use windows::{
         Foundation::{CloseHandle, HANDLE},
         System::{
             JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                SetInformationJobObject, TerminateJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Threading::{
@@ -26,8 +28,12 @@ pub struct OwnedJob {
 }
 
 impl OwnedJob {
-    pub(super) fn process_handle(&self) -> HANDLE { self.process }
-    pub(super) fn job_handle(&self) -> HANDLE { self.job }
+    pub(super) fn process_handle(&self) -> HANDLE {
+        self.process
+    }
+    pub(super) fn job_handle(&self) -> HANDLE {
+        self.job
+    }
     /// The application and command line must be constructed by trusted host code.
     /// No model, page or IPC entry point invokes this function.
     pub fn spawn_hidden(application: &OsStr, command_line: &OsStr) -> Result<Self, &'static str> {
@@ -98,6 +104,21 @@ impl OwnedJob {
 
     pub fn stop(&mut self) -> Result<(), &'static str> {
         unsafe { TerminateJobObject(self.job, 1).map_err(|_| "job_terminate_failed") }
+    }
+
+    pub(super) fn active_processes(&self) -> Result<u32, &'static str> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.job),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        }
+        .map_err(|_| "job_query_failed")?;
+        Ok(info.ActiveProcesses)
     }
 }
 
