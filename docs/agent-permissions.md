@@ -54,7 +54,7 @@
 - 盘符相对路径（`C:Windows\win.ini`、`E:sub\a.txt`）按非绝对路径拒绝；`Component::Prefix` 后必须紧跟 `Component::RootDir`。
 - 外部 Agent 输入一律不剥离 `\\?\`；仅内部 `canonicalize` 结果在严格匹配 `[A-Za-z]:\` 时规范化，`GLOBALROOT` / `Volume{` / `PIPE` / UNC 绝不剥离。
 - 已存在目录用 `canonicalize` 解析 junction / symlink；不存在的目标向上找最近祖先再拼回，防止用不存在的子目录绕过。
-- 工作区豁免敏感判定；`data_root`、`%LOCALAPPDATA%\doubao_cli`、`%APPDATA%`、`.ssh` / `.aws` / `.azure` / `.config` / `.orca` / `.gnupg`、`SystemRoot`、`Program Files`、`ProgramData` 永拒。
+- 只读和读写档对工作区外的敏感目录拒绝读取；全部档可读取这些目录。全部档的工具写入和命令路径参数会拦截 `data_root`（工作区除外）、`%LOCALAPPDATA%\doubao_cli`、`%APPDATA%`、`.ssh` / `.aws` / `.azure` / `.config` / `.orca` / `.gnupg`、`SystemRoot`、`Program Files` 和 `ProgramData`。
 - data 中除 `doubao-chat` 工作区以外的配置、敏感数据及审计目录，以及系统与凭据目录，禁止工具写入。工具写路径和提供的路径参数会检查自保护目录；命令执行不等价于 OS 沙箱，命令仍可能间接访问受保护目录，用户须自行核对命令风险并在用完后降级。
 
 ## 5. 「全部」档确认链路
