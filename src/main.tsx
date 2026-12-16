@@ -14,8 +14,10 @@ import { I18nProvider } from "./i18n";
 import { initPetAssetBase } from "./petAssetBase";
 import { startWebviewHealthBridge } from "./webviewHeartbeat";
 import { startReminderRuntime } from "./plugins/relation/reminderRuntime";
+import { migrateNativeState } from "./nativeState";
 
 const windowKind = new URLSearchParams(window.location.search).get("window");
+if (!windowKind) migrateNativeState();
 const RootComponent =
   windowKind === "translation"
     ? TranslationWindow

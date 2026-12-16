@@ -46,6 +46,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { getGeometryStatus } from "./nativeGeometry";
 import {
   QQNotificationControls,
   useQQNotifications,
@@ -1554,37 +1555,46 @@ export function IslandShell({
   // 浮层/展开态下，狗槽容器在窗口内的真实偏移（CSS 像素）：
   // 测量 `.island__collapsed--pet-only`（与收起态窗口同尺寸、原点对齐 (0,0)），
   // 消除之前测 `.maltese-pet` 自带的 (-3,-4.5)px 内边距偏差，并同步上报面板方向避免跨边误用。
+  //
+  // T-60 切片 A：每次上报前先取权威 epoch 再量 DOM。窗口在「取 epoch → 上报到达」之间
+  // 动过，Rust 就以过期 epoch 丢掉这次测量；开启原生渲染后前端 DOM 框完全不上报，
+  // 狗槽只由 Rust 的几何权威写。
   useEffect(() => {
     if (!isTauri()) return;
     const report = () => {
-      const element =
-        document.querySelector<HTMLElement>(".island__collapsed--pet-only")
-        ?? document.querySelector<HTMLElement>(".maltese-pet");
-      if (!element) return;
-      const rect = element.getBoundingClientRect();
-      const islandClass = document.querySelector(".island")?.className ?? "";
-      const layoutMode = islandClass.includes("island--overlay-open")
-        ? "overlay"
-        : islandClass.includes("island--expanded")
-          ? "expanded"
-          : "collapsed";
-      const side =
-        islandClass.includes("island--overlay-left") || islandClass.includes("island--panel-left")
-          ? "left"
-          : "right";
-      const vertical =
-        islandClass.includes("island--overlay-below") || islandClass.includes("island--panel-below")
-          ? "below"
-          : "above";
-      void invoke("report_pet_slot_offset", {
-        mode: layoutMode,
-        offX: rect.left,
-        offY: rect.top,
-        width: rect.width,
-        height: rect.height,
-        side,
-        vertical,
-      }).catch(() => undefined);
+      void (async () => {
+        const geometry = await getGeometryStatus();
+        if (geometry?.nativePetRenderer) return;
+        const element =
+          document.querySelector<HTMLElement>(".island__collapsed--pet-only")
+          ?? document.querySelector<HTMLElement>(".maltese-pet");
+        if (!element) return;
+        const rect = element.getBoundingClientRect();
+        const islandClass = document.querySelector(".island")?.className ?? "";
+        const layoutMode = islandClass.includes("island--overlay-open")
+          ? "overlay"
+          : islandClass.includes("island--expanded")
+            ? "expanded"
+            : "collapsed";
+        const side =
+          islandClass.includes("island--overlay-left") || islandClass.includes("island--panel-left")
+            ? "left"
+            : "right";
+        const vertical =
+          islandClass.includes("island--overlay-below") || islandClass.includes("island--panel-below")
+            ? "below"
+            : "above";
+        void invoke("report_pet_slot_offset", {
+          mode: layoutMode,
+          offX: rect.left,
+          offY: rect.top,
+          width: rect.width,
+          height: rect.height,
+          side,
+          vertical,
+          epoch: geometry?.epoch ?? null,
+        }).catch(() => undefined);
+      })();
     };
     const timers = [60, 400, 1200].map((delay) => window.setTimeout(report, delay));
     return () => {

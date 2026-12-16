@@ -104,6 +104,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
 | 插件开发 | [docs/plugins.md](docs/plugins.md) |
 | 数据目录与迁移 | [docs/data-directory-plan.md](docs/data-directory-plan.md) |
+| 原生桌宠 / 面板紧贴的底座契约（T-60、T-59 切片 A） | [docs/t60-slice-a-contracts.md](docs/t60-slice-a-contracts.md) |
 | 启动卡死、快捷键失效 | [docs/diagnostics/startup-hang-playbook.md](docs/diagnostics/startup-hang-playbook.md) · [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md) |
 | 待办进度与已知问题 | [docs/TODO.md](docs/TODO.md) |
 

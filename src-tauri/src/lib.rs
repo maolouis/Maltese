@@ -6,6 +6,8 @@ mod island_rect_store;
 mod island_size_store;
 mod geometry_invariant;
 mod geometry_authority;
+mod panel_placement;
+mod state_store;
 mod mutex_trace;
 mod desktop_icons;
 mod web_protocol;
@@ -1637,7 +1639,11 @@ fn same_mode_directed_measure(layout_mode: &str, side: &str, vertical: &str) -> 
 
 /// 前端在浮层/展开后上报狗槽相对窗口的实测偏移（CSS px）。
 /// Rust 侧狗槽真值一律用「窗口原点 + 实测偏移」，不再用 panelSide 公式反推。
+///
+/// T-60 切片 A 起：必须带 `epoch`（来自 `get_geometry_status`）。过期样本直接丢弃；
+/// `native_pet_renderer=true` 时前端 DOM 框再也不能改写狗槽，只记一行日志。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn report_pet_slot_offset(
     app: AppHandle,
     mode: String,
@@ -1647,8 +1653,24 @@ fn report_pet_slot_offset(
     height: f64,
     side: Option<String>,
     vertical: Option<String>,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
     let window = main_window(&app)?;
+    if state_store::current_native_renderer() {
+        eprintln!("GEOM_MEASURE_IGNORED reason=native-pet-renderer mode={mode}");
+        return Ok(());
+    }
+    let authority = geometry_authority(&app);
+    match authority.observe(epoch).map_err(|error| error.to_string())? {
+        geometry_authority::Observe::Accepted { .. }
+        | geometry_authority::Observe::Unstamped { .. } => {}
+        geometry_authority::Observe::Stale { reported, current } => {
+            eprintln!(
+                "GEOM_MEASURE_DROPPED op=report_pet_slot_offset mode={mode} reported={reported} current={current}"
+            );
+            return Ok(());
+        }
+    }
     // 采样时窗口的逻辑尺寸：预补偿只在「计划窗口尺寸 == 采样窗口尺寸」且方向相同时可信。
     let (window_w, window_h) = window
         .inner_size()
@@ -1712,9 +1734,21 @@ fn report_pet_slot_offset(
         // 实测纠正：只允许「当前布局态 == 本次测量态」且不在启动窗口期内。
         if same_mode && !startup_window && !already_applied && (dx.abs() > 2 || dy.abs() > 2) {
             target = (position.x - dx, position.y - dy);
-            if !reject_zero_position(&window, target.0, target.1, "measured_slot") {
-                let _ = window.set_position(Position::Physical(PhysicalPosition::new(target.0, target.1)));
-                corrected = true;
+            // 走权威意图：begin 会让其它在飞的测量立刻过期，避免两次纠偏打架。
+            match authority.begin(geometry_authority::Intent::PanelChange) {
+                Ok(intent_epoch) => {
+                    if !reject_zero_position(&window, target.0, target.1, "measured_slot") {
+                        let _ = window.set_position(Position::Physical(PhysicalPosition::new(target.0, target.1)));
+                        corrected = true;
+                        eprintln!(
+                            "GEOM_INTENT_APPLIED intent=panelChange epoch={intent_epoch} target=({},{})",
+                            target.0, target.1
+                        );
+                        // 落位后把真实窗口位置镜像回权威槽（推进 epoch）。
+                        let _ = sync_geometry_from_window(&window);
+                    }
+                }
+                Err(error) => eprintln!("GEOM_INTENT_REJECTED intent=panelChange error={error}"),
             }
         }
         eprintln!(
@@ -1825,6 +1859,380 @@ fn dog_slot_now(window: &WebviewWindow) -> Option<WindowRect> {
         height: slot_h as u32,
     })
 }
+
+// ---------------------------------------------------------------------------
+// T-60 切片 A：几何权威（唯一狗槽 / 单一写入口 / 过期 epoch 拦截）
+// ---------------------------------------------------------------------------
+//
+// 设计要点（完整契约见 `docs/t60-slice-a-contracts.md`）：
+// - `DogSlot` 是唯一权威狗位置；写只有两条路：`Authority::commit`（新意图）与
+//   `Authority::mirror`（legacy 观察镜像）。两者都推进 epoch。
+// - 前端 DOM 测量只允许「带 epoch 上报」，epoch 过期一律丢弃，不再反向覆盖狗槽。
+// - 本切片不移动任何窗口；面板只出纯计算结果，落位留给切片 C。
+
+static GEOM_AUTHORITY: OnceLock<geometry_authority::Authority> = OnceLock::new();
+/// 狗槽落盘节流：镜像可能随每一帧布局变化，磁盘写最多 1 次/秒，退出时强制 flush。
+static GEOMETRY_SAVED_AT_MS: AtomicU64 = AtomicU64::new(0);
+const GEOMETRY_SAVE_INTERVAL_MS: u64 = 1000;
+
+fn geometry_store() -> geometry_authority::GeometryStore {
+    geometry_authority::GeometryStore::new(
+        paths::data_root()
+            .join("state")
+            .join(geometry_authority::GEOMETRY_FILE),
+    )
+}
+
+fn dpi_from_scale(scale: f64) -> u32 {
+    let value = (scale * 96.0).round();
+    if !value.is_finite() {
+        return 96;
+    }
+    value.clamp(48.0, 768.0) as u32
+}
+
+fn monitor_work_rect(monitor: &Monitor) -> geometry_authority::Rect {
+    let work = monitor.work_area();
+    geometry_authority::Rect::new(
+        work.position.x,
+        work.position.y,
+        work.size.width,
+        work.size.height,
+    )
+}
+
+/// 目标显示器的 safe work area + DPI；指纹匹配不到时退回主屏并让调用方看到 `resolved=false`。
+fn geometry_monitor_area(app: &AppHandle, key: &str) -> Option<panel_placement::MonitorArea> {
+    let monitor = find_monitor_by_key(app, key).or_else(|| app.primary_monitor().ok().flatten())?;
+    panel_placement::MonitorArea::new(
+        monitor_fingerprint_of(&monitor),
+        monitor_work_rect(&monitor),
+        dpi_from_scale(monitor.scale_factor()),
+    )
+}
+
+/// 权威槽的第一次取值：持久化文件 → 旧 `island-rect.json` 快照 → 主屏默认占位。
+fn bootstrap_geometry_slot(app: &AppHandle) -> (geometry_authority::DogSlot, &'static str) {
+    let store = geometry_store();
+    match store.load() {
+        Ok(Some(stored)) => {
+            return (
+                stored.slot,
+                if stored.saved_at > 0 {
+                    "persisted"
+                } else {
+                    "persisted-stale"
+                },
+            )
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("GEOMETRY_LOAD_FAILED {error}"),
+    }
+    let (path, snapshot) = island_rect_store::load_startup_snapshot();
+    if let Some(snapshot) = snapshot {
+        let dpi = dpi_from_scale(snapshot.scale);
+        if let Ok(mut slot) = geometry_authority::DogSlot::new(
+            geometry_authority::Rect::new(snapshot.x, snapshot.y, snapshot.width, snapshot.height),
+            snapshot.monitor.clone(),
+            dpi,
+            "idle",
+        ) {
+            slot.epoch = 1;
+            eprintln!(
+                "GEOMETRY_BOOTSTRAP source=legacy-snapshot path={} rect=({},{},{}x{}) monitor={} dpi={dpi}",
+                path.display(),
+                snapshot.x,
+                snapshot.y,
+                snapshot.width,
+                snapshot.height,
+                snapshot.monitor
+            );
+            return (slot, "legacy-snapshot");
+        }
+    }
+    let monitor = app.primary_monitor().ok().flatten();
+    let work = monitor
+        .as_ref()
+        .map(monitor_work_rect)
+        .unwrap_or_else(|| geometry_authority::Rect::new(0, 0, 1920, 1040));
+    let dpi = monitor
+        .as_ref()
+        .map(|monitor| dpi_from_scale(monitor.scale_factor()))
+        .unwrap_or(96);
+    let key = monitor
+        .as_ref()
+        .map(monitor_fingerprint_of)
+        .unwrap_or_else(|| "primary".to_string());
+    match geometry_authority::DogSlot::new(
+        geometry_authority::Rect::new(work.x.saturating_add(64), work.y.saturating_add(64), 96, 96),
+        key,
+        dpi,
+        "idle",
+    ) {
+        Ok(mut slot) => {
+            slot.epoch = 1;
+            eprintln!(
+                "GEOMETRY_BOOTSTRAP source=default rect=({},{},{}x{}) dpi={dpi}",
+                slot.visual_rect.x, slot.visual_rect.y, slot.visual_rect.width, slot.visual_rect.height
+            );
+            (slot, "default")
+        }
+        Err(error) => {
+            eprintln!("GEOMETRY_BOOTSTRAP source=fallback error={error}");
+            (
+                geometry_authority::DogSlot {
+                    visual_rect: geometry_authority::Rect::new(0, 0, 96, 96),
+                    monitor_key: "primary".to_string(),
+                    dpi: 96,
+                    epoch: 1,
+                    action_box_key: "idle".to_string(),
+                },
+                "fallback",
+            )
+        }
+    }
+}
+
+fn geometry_authority(app: &AppHandle) -> &'static geometry_authority::Authority {
+    GEOM_AUTHORITY.get_or_init(|| {
+        let (slot, source) = bootstrap_geometry_slot(app);
+        eprintln!(
+            "GEOMETRY_AUTHORITY_READY source={source} epoch={} monitor={} dpi={} rect=({},{},{}x{})",
+            slot.epoch,
+            slot.monitor_key,
+            slot.dpi,
+            slot.visual_rect.x,
+            slot.visual_rect.y,
+            slot.visual_rect.width,
+            slot.visual_rect.height
+        );
+        geometry_authority::Authority::new(slot)
+    })
+}
+
+/// legacy 兼容：把「窗口 + 前端实测偏移」推出来的狗槽镜像进权威（**不移动窗口**）。
+/// 切片 B 接管原生渲染后，镜像路径只在 `native_pet_renderer=false` 时使用。
+fn sync_geometry_from_window(window: &WebviewWindow) -> Option<geometry_authority::DogSlot> {
+    let authority = geometry_authority(window.app_handle());
+    let monitor = window.current_monitor().ok().flatten();
+    let monitor_key = monitor
+        .as_ref()
+        .map(monitor_fingerprint_of)
+        .or_else(|| authority.snapshot().ok().map(|slot| slot.monitor_key))
+        .unwrap_or_else(|| "primary".to_string());
+    let dpi = monitor
+        .as_ref()
+        .map(|monitor| dpi_from_scale(monitor.scale_factor()))
+        .or_else(|| window.scale_factor().ok().map(dpi_from_scale))
+        .unwrap_or(96);
+    if let Some(rect) = dog_slot_now(window) {
+        authority.mirror(
+            geometry_authority::Rect::new(rect.x, rect.y, rect.width, rect.height),
+            &monitor_key,
+            dpi,
+        );
+    }
+    let slot = authority.snapshot().ok()?;
+    persist_geometry_slot_if_due(authority, false);
+    Some(slot)
+}
+
+fn persist_geometry_slot_if_due(authority: &geometry_authority::Authority, force: bool) {
+    if !force && !authority.is_dirty() {
+        return;
+    }
+    let now = now_unix_millis();
+    if !force
+        && now.saturating_sub(GEOMETRY_SAVED_AT_MS.load(Ordering::SeqCst)) < GEOMETRY_SAVE_INTERVAL_MS
+    {
+        return;
+    }
+    let Ok(slot) = authority.snapshot() else {
+        return;
+    };
+    match geometry_store().save(&slot) {
+        Ok(()) => {
+            GEOMETRY_SAVED_AT_MS.store(now, Ordering::SeqCst);
+            authority.mark_clean();
+        }
+        Err(error) => eprintln!("GEOMETRY_SAVE failed: {error}"),
+    }
+}
+
+/// 退出前强制落盘（只写脏状态，且 epoch 单调，旧 epoch 写不回去）。
+fn flush_geometry_slot() {
+    if let Some(authority) = GEOM_AUTHORITY.get() {
+        persist_geometry_slot_if_due(authority, true);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeometryMonitorView {
+    key: String,
+    work: geometry_authority::Rect,
+    dpi: u32,
+    /// false = 持久化的显示器指纹已经不存在（拔屏/换口），这里给的是主屏兜底。
+    resolved: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeometryStatusView {
+    slot: geometry_authority::DogSlot,
+    epoch: u64,
+    issued_epoch: u64,
+    commits: u64,
+    rejected: u64,
+    native_pet_renderer: bool,
+    authority_logging: bool,
+    gap_dip: f64,
+    monitor: Option<GeometryMonitorView>,
+}
+
+fn monitor_view(app: &AppHandle, key: &str) -> Option<GeometryMonitorView> {
+    let found = find_monitor_by_key(app, key);
+    let resolved = found.is_some();
+    let monitor = found.or_else(|| app.primary_monitor().ok().flatten())?;
+    Some(GeometryMonitorView {
+        key: monitor_fingerprint_of(&monitor),
+        work: monitor_work_rect(&monitor),
+        dpi: dpi_from_scale(monitor.scale_factor()),
+        resolved,
+    })
+}
+
+/// 读接口：前端用它取 epoch 给测量打标，顺带把窗口实际位置镜像进权威。
+#[tauri::command]
+fn get_geometry_status(app: AppHandle) -> Result<GeometryStatusView, String> {
+    let window = main_window(&app)?;
+    let slot = sync_geometry_from_window(&window)
+        .ok_or_else(|| "geometry slot unavailable".to_string())?;
+    let authority = geometry_authority(&app);
+    let stats = authority.stats().map_err(|error| error.to_string())?;
+    let monitor = monitor_view(&app, &slot.monitor_key);
+    Ok(GeometryStatusView {
+        epoch: slot.epoch,
+        slot,
+        issued_epoch: stats.issued_epoch,
+        commits: stats.commits,
+        rejected: stats.rejected,
+        native_pet_renderer: state_store::current_native_renderer(),
+        authority_logging: !matches!(
+            std::env::var("MALTESE_GEOM_AUTHORITY").as_deref(),
+            Ok("0")
+        ),
+        gap_dip: geometry_authority::GAP_TARGET_DIP,
+        monitor,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelPlanView {
+    /// true = 上报的 epoch 已过期，`plan` 为 None，调用方必须丢弃这次结果。
+    stale: bool,
+    epoch: u64,
+    slot: geometry_authority::DogSlot,
+    monitor: Option<GeometryMonitorView>,
+    plan: Option<panel_placement::PlacementPlan>,
+}
+
+/// 面板尺寸上报（**纯计算**）：入参是 CSS/DIP，出参是物理像素候选。
+/// 本命令绝不移动任何窗口，落位由切片 C 的 `window_lifecycle` 决定。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn report_panel_metrics(
+    app: AppHandle,
+    epoch: Option<u64>,
+    content_width: f64,
+    content_height: f64,
+    inset_left: Option<f64>,
+    inset_top: Option<f64>,
+    inset_right: Option<f64>,
+    inset_bottom: Option<f64>,
+    preferred: Option<String>,
+    dpi: Option<u32>,
+) -> Result<PanelPlanView, String> {
+    let window = main_window(&app)?;
+    let slot = sync_geometry_from_window(&window)
+        .ok_or_else(|| "geometry slot unavailable".to_string())?;
+    let authority = geometry_authority(&app);
+    let observed = authority.observe(epoch).map_err(|error| error.to_string())?;
+    if let geometry_authority::Observe::Stale { reported, current } = observed {
+        eprintln!("PANEL_METRICS_STALE reported={reported} current={current}");
+        return Ok(PanelPlanView {
+            stale: true,
+            epoch: current,
+            slot,
+            monitor: None,
+            plan: None,
+        });
+    }
+    let monitor = monitor_view(&app, &slot.monitor_key);
+    let Some(area) = geometry_monitor_area(&app, &slot.monitor_key) else {
+        return Ok(PanelPlanView {
+            stale: false,
+            epoch: slot.epoch,
+            slot,
+            monitor,
+            plan: None,
+        });
+    };
+    let effective_dpi = dpi
+        .filter(|value| (48..=768).contains(value))
+        .unwrap_or(area.dpi);
+    let insets = [
+        inset_left.unwrap_or(0.0),
+        inset_top.unwrap_or(0.0),
+        inset_right.unwrap_or(0.0),
+        inset_bottom.unwrap_or(0.0),
+    ];
+    let Some(metrics) =
+        panel_placement::PanelMetrics::from_dip(content_width, content_height, insets, effective_dpi)
+    else {
+        return Ok(PanelPlanView {
+            stale: false,
+            epoch: slot.epoch,
+            slot,
+            monitor,
+            plan: None,
+        });
+    };
+    let preferred = preferred
+        .as_deref()
+        .and_then(panel_placement::Side::parse)
+        .unwrap_or_else(|| panel_placement::auto_side(slot.visual_rect, area.work));
+    let plan = panel_placement::place(
+        slot.visual_rect,
+        &area,
+        &metrics,
+        preferred,
+        panel_placement::GapPolicy::default(),
+    );
+    if let Some(plan) = plan.as_ref() {
+        eprintln!(
+            "PANEL_PLAN epoch={} preferred={} chosen={} gap={}px degraded={} work=({},{},{}x{})",
+            slot.epoch,
+            plan.preferred.as_str(),
+            plan.chosen.side.as_str(),
+            plan.gap_px,
+            plan.degraded,
+            area.work.x,
+            area.work.y,
+            area.work.width,
+            area.work.height
+        );
+    }
+    Ok(PanelPlanView {
+        stale: false,
+        epoch: slot.epoch,
+        slot,
+        monitor,
+        plan,
+    })
+}
+
 
 /// 当前状态「应该」落在的狗槽：
 /// 1) 浮层激活期间，`OVERLAY_SNAPSHOT` 的锚点就是唯一权威狗槽（防止 `custom_position == None`
@@ -1985,6 +2393,8 @@ fn remember_settled_island_rect(window: &WebviewWindow) {
     }
     // 顺带写「退出后启动恢复」用的快照（同一矩形会去重）。
     persist_island_snapshot(window.app_handle());
+    // T-60 切片 A：落定即镜像进几何权威（只观察，不移动窗口）。
+    let _ = sync_geometry_from_window(window);
 }
 
 /// 检测到最小化：冻结真实矩形（重复的 Moved/Resized 事件不会覆盖第一次的快照）。
@@ -8264,6 +8674,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            state_store::get_native_state,
+            state_store::set_native_pet_renderer,
+            state_store::migrate_native_state,
+            get_geometry_status,
+            report_panel_metrics,
             list_monitors,
             system_fonts::list_system_fonts,
             island_geometry_selftest,
@@ -8544,6 +8959,8 @@ pub fn run() {
                 }
                 // 退出前再落盘一次最终矩形（启动恢复用）。
                 persist_island_snapshot(app);
+                // T-60：狗槽同样强制落盘（epoch 单调，旧 epoch 写不回去）。
+                flush_geometry_slot();
                 // 用户尺寸可能还在 350ms 防抖窗口里：退出必须同步 flush，不能丢最后一拖。
                 ISLAND_SIZE_SAVE_AT_MS.store(0, Ordering::SeqCst);
                 flush_user_island_size();
