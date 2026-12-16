@@ -7,6 +7,7 @@ mod network;
 mod policy;
 mod process_job;
 mod proxy;
+mod safe_dir;
 mod session_watch;
 #[cfg(test)]
 mod proxy_test;
