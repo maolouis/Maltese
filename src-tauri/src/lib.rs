@@ -8293,6 +8293,7 @@ pub fn run() {
             doubao_chat::doubao_models,
             doubao_chat::doubao_model_catalog,
             agent_permission::agent_permission_status,
+            agent_permission::agent_permission_start_all_confirm,
             agent_permission::agent_permission_request_all_confirm,
             doubao_permission_probe::agent_permission_set_tier,
             doubao_permission_probe::agent_permission_set_read_roots,

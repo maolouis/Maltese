@@ -10,6 +10,7 @@ import {
   AGENT_EFFECTIVE_MODE_EVENT,
   AGENT_PERMISSION_EVENT,
   loadAgentPermissionStatus,
+  setAgentTier,
   type AgentPermissionStatus,
   type AgentTier,
 } from "./agentPermission";
@@ -31,6 +32,8 @@ export function AgentPermissionBanner({ backend }: Props) {
   const t = useTranslation();
   const [status, setStatus] = useState<AgentPermissionStatus | null>(null);
   const [effectiveMode, setEffectiveMode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (backend !== "doubao") return;
@@ -67,7 +70,7 @@ export function AgentPermissionBanner({ backend }: Props) {
 
   if (backend !== "doubao" || !status) return null;
   const tier = status.tier;
-  const all = tier === "all";
+  const all = status.configuredTier === "all";
   const probeAutoOnly =
     status.probe !== null &&
     status.probe.availableModes.length > 0 &&
@@ -89,13 +92,19 @@ export function AgentPermissionBanner({ backend }: Props) {
       <div className="agent-permission-banner__copy">
         <strong>{t.agentPermission.bannerTitle}</strong>
         <span>{tierText(t, tier)}</span>
-        {all && <span className="agent-permission-banner__restart">{t.agentPermission.bannerRestart}</span>}
+        {all && <span className="agent-permission-banner__restart">{status.needsReconfirmation ? t.agentPermission.needsReconfirmation : t.agentPermission.bannerRestart}</span>}
+        {error && <span role="alert">{error}</span>}
         {autoRisk && (
           <span className="agent-permission-banner__restart">
             {t.chat.doubaoAutoPermissionNotice}
           </span>
         )}
       </div>
+      {all && <button type="button" className="agent-permission-banner__link" disabled={busy} onClick={() => {
+        setBusy(true);
+        setError(null);
+        void setAgentTier("doubao", "strict").then(setStatus).catch((reason) => setError(String(reason))).finally(() => setBusy(false));
+      }}>{t.agentPermission.downgradeStrict}</button>}
       <button
         type="button"
         className="agent-permission-banner__link"

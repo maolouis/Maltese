@@ -137,7 +137,8 @@
 
 - 设置页「Agent 权限」按接入 CLI 分键（`byCli.doubao` / `dsh` / `local`），策略文件是 `<data_root>\agent-permissions.json`；文件缺失、损坏、版本未知或字段缺失一律 fail-closed 回落到 `strict`，老用户升级不会静默获得工具权限。
 - 四档：严格（默认，拒绝全部工具）、只读（工作区 + 设置页添加的授权只读目录的 read/search/think）、读写（工作区内 read/search/think/edit）、全部（跟随 CLI 非 bypass 模式）。DSH / 本地模型没有工具协议，代码层只接受 `strict`，UI 置灰说明。
-- 「全部」在生产被 `ALL_TIER_ENABLED = false` 硬锁：设置页置灰，后端拒绝直接启用；交互链路（风险清单、勾选、输入「全部权限」、5 秒倒计时、60 秒一次性 token）仅在受控测试注入时走通。应用重启后必须重新确认，未确认前不会以全部档执行对话。
+- 「全部」须经风险清单、勾选、输入「全部权限」、后端至少 5 秒计时和 60 秒一次性 token 确认；应用重启后必须重新确认，聊天红条可一键降级为严格。
+- 工具写路径与提供的路径参数会拦截自保护目录，但命令执行不等价于 OS 沙箱，命令可能间接访问受保护目录；请自行核对命令风险并在用完后降级。
 - 门禁是拦截式而非 OS 沙箱：路径严格规范化（拒绝 `..` / UNC / 设备路径 / ADS / 环境变量 / 尾部点空格），工作区外仅显式授权的只读目录可读；`.ssh`、`.aws`、`.orca`、`%LOCALAPPDATA%\doubao_cli`、系统目录等永拒，任何档位都不得写/删 `agent-audit` 与 `agent-permissions.json`。
 - 审计落盘 `<data_root>\agent-audit\audit-YYYYMMDD[-N].jsonl`：append-only、8MB 分片、30 天/200MB 清理、SHA-256 哈希链 + `audit-head.json`。只记工具名/kind/脱敏参数摘要/占位路径/决策原因/结果/耗时，不记 prompt、回复正文、文件内容、`rawInput` 原文、token 或完整用户目录。
 - 审计不可写时，非严格档本轮强制退回严格并提示；任何档位都不能通过工具改写审计或策略文件。设置页可筛选、校验完整性、导出到 `agent-audit\exports` 并打开、二次确认清空。

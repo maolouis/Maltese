@@ -5,8 +5,7 @@
 //! - 按接入 CLI 分键：`<data_root>\agent-permissions.json`；文件缺失/损坏/版本未知/
 //!   字段缺失一律 fail-closed 回落 `strict`，老版本升级不静默放开。
 //! - `dsh` / `local` 没有工具协议，代码层只支持 `strict`；前端传参不能扩大。
-//! - `all` 档由 `ALL_TIER_ENABLED = false` 硬锁：UI 置灰、后端拒绝启用；
-//!   单元/隔离测试可显式构造 Tier::All 验证确认与审计链路。
+//! - `all` 档每次启动均须经后端确认流程启用。
 //! - 档位是“拦截式门禁”，不是 OS 沙箱；未知 kind、缺路径、敏感目录一律拒绝。
 //! - 永久禁止 `bypass_permissions` / `-y`：类型层不存在入口。
 use serde::{Deserialize, Serialize};
@@ -32,8 +31,7 @@ pub const CONFIRM_TTL: Duration = Duration::from_secs(60);
 pub const PERMISSIONS_EVENT: &str = "maltese-agent-permissions";
 pub const EFFECTIVE_MODE_EVENT: &str = "maltese-agent-effective-mode";
 
-/// 安全评审签字前硬锁「全部」档。任何生产路径都不得绕过。
-pub const ALL_TIER_ENABLED: bool = false;
+pub const ALL_TIER_ENABLED: bool = true;
 
 #[path = "agent_permission/permission_paths.rs"]
 mod permission_paths;
@@ -373,19 +371,13 @@ pub fn apply_tier_at(
             "{cli_id} 暂无工具协议，固定严格档，不能修改权限档位。"
         ));
     }
-    let supported = if cli_id == "doubao" && allow_all {
-        vec![
-            AgentTier::Strict,
-            AgentTier::ReadOnly,
-            AgentTier::ReadWrite,
-            AgentTier::All,
-        ]
-    } else {
-        code_supported_tiers(&cli_id)
-    };
+    static APPLY_LOCK: Mutex<()> = Mutex::new(());
+    let _apply_guard = APPLY_LOCK.lock().map_err(|_| "权限状态不可用".to_string())?;
+    let mut supported = code_supported_tiers(&cli_id);
+    if !allow_all { supported.retain(|tier| *tier != AgentTier::All); }
     if !supported.contains(&tier) {
         return Err(match tier {
-            AgentTier::All => "「全部」档位尚未通过独立安全评审，当前被硬锁。".to_string(),
+            AgentTier::All => "「全部」档位当前不可用。".to_string(),
             _ => format!(
                 "{} 暂不支持「{}」档；当前只支持：{}。",
                 cli_id,
@@ -397,6 +389,13 @@ pub fn apply_tier_at(
                     .join(" / ")
             ),
         });
+    }
+    // Revoke immediately, including if token validation or persistence fails.
+    ALL_CONFIRMED_THIS_RUN.store(false, Ordering::SeqCst);
+    bump_epoch();
+    if tier != AgentTier::All {
+        if let Ok(mut session) = session_store().lock() { *session = None; }
+        if let Ok(mut token) = confirm_store().lock() { *token = None; }
     }
     if tier == AgentTier::All {
         let token = confirm_token
@@ -451,15 +450,7 @@ pub fn apply_tier_at(
     if tier == AgentTier::All {
         mark_all_confirmed_this_run();
     }
-    let mut resolved = resolve_policy_at(&cli_id, root);
-    // 测试注入 allow_all 时，resolve 会按生产硬锁回落 strict；这里把显式注入的档位
-    // 反映到返回值，便于验证「全部」的确认与审计链路。生产命令永远不会传 allow_all。
-    if allow_all && tier == AgentTier::All {
-        resolved.tier = AgentTier::All;
-        resolved.supported_tiers = supported;
-        resolved.reason = None;
-    }
-    Ok(resolved)
+    Ok(resolve_policy_at(&cli_id, root))
 }
 
 static TIER_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -518,6 +509,33 @@ struct ConfirmEntry {
 fn confirm_store() -> &'static Mutex<Option<ConfirmEntry>> {
     static STORE: OnceLock<Mutex<Option<ConfirmEntry>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(None))
+}
+
+struct ConfirmSession { id: String, started: Instant }
+fn session_store() -> &'static Mutex<Option<ConfirmSession>> {
+    static STORE: OnceLock<Mutex<Option<ConfirmSession>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn start_confirm_session() -> Result<String, String> {
+    let id = new_token();
+    let mut session = session_store().lock().map_err(|_| "确认会话不可用")?;
+    *session = Some(ConfirmSession { id: id.clone(), started: Instant::now() });
+    if let Ok(mut token) = confirm_store().lock() { *token = None; }
+    Ok(id)
+}
+
+fn finish_confirm_session(id: &str, agreed: bool, phrase: &str) -> Result<(String, u64), String> {
+    let mut session = session_store().lock().map_err(|_| "确认会话不可用")?;
+    let entry = session.as_ref().ok_or("确认会话不存在，请重新开始")?;
+    if entry.id != id || !agreed || phrase.trim() != CONFIRM_PHRASE {
+        return Err("请确认风险并输入确认短语".into());
+    }
+    let elapsed = entry.started.elapsed();
+    if elapsed < Duration::from_secs(5) { return Err("请等待倒计时结束".into()); }
+    if elapsed >= Duration::from_secs(300) { *session = None; return Err("确认会话已过期，请重新开始".into()); }
+    *session = None;
+    Ok(issue_all_confirm())
 }
 
 fn new_token() -> String {
@@ -691,6 +709,9 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
             ToolKind::Other | ToolKind::Unknown => Decision::deny("unknown_kind"),
         },
         AgentTier::All => {
+            if kind == ToolKind::Move && locations.len() < 2 {
+                return Decision::deny("path_unknown");
+            }
             let mut flags: Vec<&'static str> = Vec::new();
             if kind == ToolKind::Execute {
                 flags.push("execute");
@@ -705,7 +726,7 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
                     // 无法解析就无法确认是否命中受保护目录：全部档也 fail-closed。
                     Err(issue) => return Decision::deny(issue.as_str()),
                 };
-                if kind.is_write_like() && is_protected_path(&path, ctx.data_root) {
+                if (kind.is_write_like() || kind == ToolKind::Execute) && is_protected_path(&path, ctx.data_root) {
                     return Decision::deny("self_protected");
                 }
                 if !path_within(ctx.workspace, &path) {
@@ -799,6 +820,9 @@ impl ProbeView {
 pub struct AgentPermissionStatus {
     pub cli_id: String,
     pub tier: AgentTier,
+    pub configured_tier: AgentTier,
+    pub effective_tier: AgentTier,
+    pub needs_reconfirmation: bool,
     pub supported_tiers: Vec<AgentTier>,
     pub all_tier_enabled: bool,
     pub workspace: String,
@@ -850,12 +874,13 @@ pub fn status_from_policy(
     audit_writable: bool,
 ) -> AgentPermissionStatus {
     let mut tier = policy.tier;
+    let needs_reconfirmation = policy.tier == AgentTier::All && !all_confirmed_this_run();
     let mut supported_tiers = policy.supported_tiers.clone();
     let mut reason = policy.reason.clone();
     if policy.cli_id == "doubao" {
         if probe.as_ref().is_some_and(|snapshot| snapshot.auto_only()) {
-            supported_tiers = vec![AgentTier::Strict];
-            if tier != AgentTier::Strict {
+            supported_tiers.retain(|item| matches!(item, AgentTier::Strict | AgentTier::All));
+            if matches!(tier, AgentTier::ReadOnly | AgentTier::ReadWrite) {
                 tier = AgentTier::Strict;
                 reason = Some("auto_only".to_string());
             }
@@ -866,9 +891,13 @@ pub fn status_from_policy(
         supported_tiers = vec![AgentTier::Strict];
         reason = Some("audit_unwritable".to_string());
     }
+    if tier == AgentTier::All && needs_reconfirmation { tier = AgentTier::Strict; }
     AgentPermissionStatus {
         cli_id: policy.cli_id,
         tier,
+        configured_tier: policy.tier,
+        effective_tier: tier,
+        needs_reconfirmation,
         supported_tiers,
         all_tier_enabled: all_tier_enabled(),
         workspace: policy.workspace.to_string_lossy().to_string(),
@@ -892,17 +921,27 @@ pub struct AllConfirmView {
     pub ttl_seconds: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllConfirmSessionView { pub session_id: String, pub phrase: String }
+
+#[tauri::command]
+pub fn agent_permission_start_all_confirm() -> Result<AllConfirmSessionView, String> {
+    if !all_tier_enabled() { return Err("「全部」档位当前不可用。".into()); }
+    Ok(AllConfirmSessionView { session_id: start_confirm_session()?, phrase: CONFIRM_PHRASE.into() })
+}
+
 #[tauri::command]
 pub fn agent_permission_status(cli_id: Option<String>) -> AgentPermissionStatus {
     status_for(cli_id.as_deref().unwrap_or("doubao"))
 }
 
 #[tauri::command]
-pub fn agent_permission_request_all_confirm() -> Result<AllConfirmView, String> {
+pub fn agent_permission_request_all_confirm(session_id: String, agreed: bool, phrase: String) -> Result<AllConfirmView, String> {
     if !all_tier_enabled() {
-        return Err("「全部」档位尚未通过独立安全评审，当前被硬锁。".to_string());
+        return Err("「全部」档位当前不可用。".to_string());
     }
-    let (token, expires_at) = issue_all_confirm();
+    let (token, expires_at) = finish_confirm_session(&session_id, agreed, &phrase)?;
     Ok(AllConfirmView {
         token,
         expires_at,

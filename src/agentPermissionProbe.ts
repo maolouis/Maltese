@@ -60,12 +60,12 @@ export function probeIsAutoOnly(probe: ProbeViewLike | null | undefined): boolea
 }
 
 
-/** 前端按钮是否可用：supportedTiers + auto-only 收敛 + 全部档硬锁。 */
+/** 前端按钮是否可用，以后端支持列表和探测结果为准。 */
 export function tierSupported(status: PermissionStatusLike | null, tier: string): boolean {
   if (!status) return tier === "strict";
   const supported = status.supportedTiers ?? [];
   if (!supported.includes(tier)) return false;
-  if (probeIsAutoOnly(status.probe) && tier !== "strict") return false;
+  if (probeIsAutoOnly(status.probe) && (tier === "read_only" || tier === "read_write")) return false;
   if (tier === "all" && !status.allTierEnabled) return false;
   return true;
 }

@@ -1,11 +1,11 @@
 # Agent 四档权限与可审计日志（T-46 / D6）
 
-> 状态：2.0.10 开发线。生产环境「全部」档仍被 `ALL_TIER_ENABLED = false` 硬锁，需独立安全评审签字后才允许打开。
+> 豆包「全部」档需要本轮显式风险确认。
 > 设计预研与威胁模型见 `C:\Users\Administrator\.orca\bots\maltese-research\memory\research-t46-agent-permissions.md`（仓库外）。
 
 ## 1. 目标与边界
 
-- 按接入 CLI 分别生效：`doubao` 支持严格 / 只读 / 读写；`dsh`、`local` 没有工具协议，代码层只支持严格。
+- 按接入 CLI 分别生效：`doubao` 支持严格 / 只读 / 读写 / 全部；`dsh`、`local` 没有工具协议，代码层只支持严格。
 - 默认严格，**文件缺失 / 损坏 / 版本未知 / 字段缺失一律 fail-closed 回落到严格**，老用户升级不静默放开工具。
 - 门禁是“拦截式”而非 OS 沙箱：它只决定 Agent 的工具请求是否放行，不能替代 Windows 账户权限、Defender 或 CLI 自身沙箱。
 - 永久禁止 `bypass_permissions` / `-y`：类型层不提供入口，配置与前端传参都不能扩大。
@@ -17,7 +17,7 @@
 | 严格 `strict`（默认） | 无工具 | 全部工具，0ms / 200ms 拦截强杀 | CLI 非 bypass；严格档可 `default`，受限账号仅 `auto` 条件回退 |
 | 只读 `read_only` | `read` / `search` / `think`，限工作区 + 授权只读目录 | `edit` / `delete` / `move` / `execute` / `fetch` / `switch_mode` / 未知或 `other` kind；无 `locations` | 必须 `default`；auto-only 账号禁用 |
 | 读写 `read_write` | `read` / `search` / `think` / `edit`，限工作区 | 删除 / 移动 / 执行 / 联网 / 模式切换 / 未知；工作区外写入 | 必须 `default`；auto-only 账号禁用 |
-| 全部 `all`（生产硬锁） | 跟随 CLI 自身非 bypass 权限 | 仍拒绝自保护路径；仍写审计 | 优先 `default`，受限账号按能力进 `auto`；永不 `bypass_permissions` / `-y` |
+| 全部 `all` | 跟随 CLI 自身非 bypass 权限 | 仍拒绝自保护路径；仍写审计 | 优先 `default`，受限账号按能力进 `auto`；永不 `bypass_permissions` / `-y` |
 
 只读 / 读写强制 `default` 的原因：`auto` 由 CLI 自动批准工具，客户端无法逐步确认，不能满足“可审计的逐步放行”。
 
@@ -55,11 +55,11 @@
 - 外部 Agent 输入一律不剥离 `\\?\`；仅内部 `canonicalize` 结果在严格匹配 `[A-Za-z]:\` 时规范化，`GLOBALROOT` / `Volume{` / `PIPE` / UNC 绝不剥离。
 - 已存在目录用 `canonicalize` 解析 junction / symlink；不存在的目标向上找最近祖先再拼回，防止用不存在的子目录绕过。
 - 工作区豁免敏感判定；`data_root`、`%LOCALAPPDATA%\doubao_cli`、`%APPDATA%`、`.ssh` / `.aws` / `.azure` / `.config` / `.orca` / `.gnupg`、`SystemRoot`、`Program Files`、`ProgramData` 永拒。
-- `agent-audit` 与 `agent-permissions.json`（含 `.tmp` / `.bak` / `.old`）任何档位（含全部）都不得写 / 删。
+- data 中除 `doubao-chat` 工作区以外的配置、敏感数据及审计目录，以及系统与凭据目录，禁止工具写入。工具写路径和提供的路径参数会检查自保护目录；命令执行不等价于 OS 沙箱，命令仍可能间接访问受保护目录，用户须自行核对命令风险并在用完后降级。
 
 ## 5. 「全部」档确认链路
 
-生产 `ALL_TIER_ENABLED = false`：设置页按钮置灰，后端 `apply_tier(..., allow_all=false)` 拒绝直接启用。完整交互仍保留，供独立安全评审通过后直接打开：
+后端建立带开始时间的确认会话，并验证同意、短语及至少 5 秒后签发令牌：
 
 1. 选择「全部」→ 风险清单弹窗（读取/写入任意文件、执行命令、联网、重启后需再确认、`bypass` 永久禁止）。
 2. 勾选“已阅读并接受风险”。

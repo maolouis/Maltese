@@ -456,7 +456,9 @@ impl DoubaoGate {
 impl ToolGate for DoubaoGate {
     fn on_tool_call(&mut self, tool: &ToolCallInfo) -> GateDecision {
         let kind = effective_kind(&tool.kind, tool.raw_input.as_ref());
-        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &tool.locations);
+        let mut paths = tool.locations.clone();
+        paths.extend(crate::agent_tools::raw_input_paths(tool.raw_input.as_ref()));
+        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &paths);
         let requested = Decision {
             allowed: true,
             reason: "tool_requested",

@@ -4,8 +4,6 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use super::{AUDIT_DIR_NAME, PERMISSIONS_FILE};
-
 /// 路径规范化失败原因（全部 fail-closed）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathIssue {
@@ -280,29 +278,26 @@ pub fn is_sensitive_path(path: &Path, workspace: &Path, data_root: &Path) -> boo
         .any(|root| path_within(root, path))
 }
 
-/// 审计与策略文件自保护：任何档位（含全部）都不得写/删。
+/// 数据目录（聊天工作区除外）及系统和凭据目录禁止工具写入。
 pub fn is_protected_path(path: &Path, data_root: &Path) -> bool {
-    let audit = data_root.join(AUDIT_DIR_NAME);
-    if path_within(&audit, path) {
-        return true;
-    }
-    // 解析失败（悬空 junction / 权限不足）按“受保护”处理，绝不退回词法比较放行。
-    let Ok(permissions) = canonicalize_with_missing_tail(&data_root.join(PERMISSIONS_FILE)) else {
+    // Resolve both sides before applying the workspace exception so a junction inside
+    // the workspace cannot redirect a write into the protected part of data_root.
+    let Ok(root) = canonicalize_with_missing_tail(data_root) else {
         return true;
     };
     let Ok(candidate) = canonicalize_with_missing_tail(path) else {
         return true;
     };
-    let permissions = comparison_key(&permissions);
-    let candidate = comparison_key(&candidate);
-    let data_root_key = canonicalize_with_missing_tail(data_root)
-        .map(|path| comparison_key(&path))
-        .unwrap_or_else(|_| comparison_key(data_root));
-    if candidate == data_root_key {
+    let workspace = data_root.join("doubao-chat");
+    let Ok(workspace) = canonicalize_with_missing_tail(&workspace) else {
+        return true;
+    };
+    // A redirected workspace is not a valid exception to protected directories.
+    if comparison_key(&root.join("doubao-chat")) != comparison_key(&workspace) {
         return true;
     }
-    candidate == permissions
-        || candidate == format!("{permissions}.tmp")
-        || candidate == format!("{permissions}.bak")
-        || candidate == format!("{permissions}.old")
+    if path_within(&workspace, &candidate) {
+        return false;
+    }
+    sensitive_dirs(&root).iter().any(|protected| path_within(protected, &candidate))
 }

@@ -504,6 +504,8 @@ export type Translations = {
     bannerAll: string;
     bannerRestart: string;
     bannerChange: string;
+    downgradeStrict: string;
+    needsReconfirmation: string;
   };
 
   notebook: {
