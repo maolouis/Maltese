@@ -157,6 +157,35 @@ pub struct ModeAudit<'a> {
     pub request_id: Option<&'a str>,
 }
 
+/// Computer-use audit accepts no user-controlled strings, URLs, hashes or paths.
+#[derive(Clone, Copy, Debug)]
+pub enum ComputerAuditAction {
+    Session, Navigate, Screenshot, ReadPage, Click, Drag, Scroll, InsertText, Key, Wait, Stop,
+}
+
+impl ComputerAuditAction {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Session => "session", Self::Navigate => "navigate", Self::Screenshot => "screenshot",
+            Self::ReadPage => "read_page", Self::Click => "click", Self::Drag => "drag",
+            Self::Scroll => "scroll", Self::InsertText => "insert_text", Self::Key => "key",
+            Self::Wait => "wait", Self::Stop => "stop",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ComputerAuditResult { Allowed, Denied, Completed, Failed, Stopped }
+
+impl ComputerAuditResult {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed", Self::Denied => "denied", Self::Completed => "completed",
+            Self::Failed => "failed", Self::Stopped => "stopped",
+        }
+    }
+}
+
 pub struct AuditWriter {
     dir: PathBuf,
     max_bytes: u64,
@@ -166,6 +195,12 @@ pub struct AuditWriter {
 }
 
 impl AuditWriter {
+    pub fn write_computer_event(&mut self, action: ComputerAuditAction, result: ComputerAuditResult) -> Result<(), String> {
+        let mut record = self.base_record("computer_use", "computer_use", "computer_use", AgentTier::All, "restricted", "host");
+        record.kind = Some(action.code().to_string());
+        record.result = Some(result.code().to_string());
+        self.append(record)
+    }
     pub fn new(dir: PathBuf) -> Result<Self, String> {
         Self::with_limits(dir, MAX_AUDIT_BYTES, RETENTION_DAYS, MAX_AUDIT_TOTAL_BYTES)
     }
@@ -622,6 +657,10 @@ pub fn ensure_available_at(dir: &Path) -> Result<(), String> {
 
 pub fn record_tool_event(event: &str, audit: &ToolAudit<'_>) -> Result<(), String> {
     with_writer(|writer| writer.write_tool_event(event, audit))
+}
+
+pub fn record_computer_event(action: ComputerAuditAction, result: ComputerAuditResult) -> Result<(), String> {
+    with_writer(|writer| writer.write_computer_event(action, result))
 }
 
 pub fn record_mode_changed(

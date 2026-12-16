@@ -19,6 +19,8 @@ mod doubao_acp;
 mod agent_audit;
 mod agent_permission;
 mod computer_use;
+mod browser_discovery;
+mod cdp_transport;
 mod agent_tools;
 mod doubao_permission;
 mod doubao_permission_probe;

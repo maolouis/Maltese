@@ -4,13 +4,10 @@
 //! 不依赖 flatten sessionId；请求串行化，事件消息在同一条连接上被忽略。
 
 use super::model::{FailureReason, Platform};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio_tungstenite::{
-    connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
-};
+use crate::cdp_transport::{CdpTransport, TransportError};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EVALUATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -179,9 +176,16 @@ pub async fn shutdown_browser(port: u16) -> bool {
     }
 }
 
+fn map_transport_error(error: TransportError) -> FailureReason {
+    match error {
+        TransportError::Timeout => FailureReason::ChannelTimeout,
+        TransportError::Disconnected => FailureReason::NoResponse,
+        TransportError::InvalidResponse => FailureReason::ParserMismatch,
+    }
+}
+
 pub struct CdpSession {
-    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
-    next_id: u64,
+    transport: CdpTransport,
     port: u16,
     platform: Platform,
     page_id: String,
@@ -240,13 +244,10 @@ impl CdpSession {
         platform: Platform,
         page: PageTarget,
     ) -> Result<Self, FailureReason> {
-        let (socket, _) = tokio::time::timeout(PROBE_TIMEOUT, connect_async(&page.ws_url))
-            .await
-            .map_err(|_| FailureReason::ChannelTimeout)?
-            .map_err(|_| FailureReason::NoResponse)?;
+        let transport = CdpTransport::connect(&page.ws_url, PROBE_TIMEOUT)
+            .await.map_err(map_transport_error)?;
         let mut session = Self {
-            socket,
-            next_id: 1,
+            transport,
             port,
             platform,
             page_id: page.id,
@@ -293,42 +294,7 @@ impl CdpSession {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, FailureReason> {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-
-        let socket = &mut self.socket;
-        let result = tokio::time::timeout(timeout, async move {
-            socket
-                .send(Message::Text(payload.into()))
-                .await
-                .map_err(|_| FailureReason::NoResponse)?;
-            loop {
-                let message = socket
-                    .next()
-                    .await
-                    .ok_or(FailureReason::NoResponse)?
-                    .map_err(|_| FailureReason::NoResponse)?;
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let value: Value =
-                    serde_json::from_str(&text).map_err(|_| FailureReason::ParserMismatch)?;
-                if value.get("id").and_then(Value::as_u64) != Some(id) {
-                    continue;
-                }
-                if value.get("error").is_some() {
-                    return Err(FailureReason::ParserMismatch);
-                }
-                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-            }
-        })
-        .await;
-
-        match result {
-            Ok(inner) => inner,
-            Err(_) => Err(FailureReason::ChannelTimeout),
-        }
+        self.transport.request(method, params, timeout).await.map_err(map_transport_error)
     }
 
     pub async fn evaluate(&mut self, expression: &str, timeout: Duration) -> Result<Value, FailureReason> {
@@ -600,7 +566,7 @@ mod integration {
         let mut session = CdpSession::connect(port, Platform::Bilibili)
             .await
             .expect("connect");
-        let _ = session.socket.close(None).await;
+        session.transport.close().await;
         let started = Instant::now();
         session.reconnect().await.expect("reconnect");
         assert!(started.elapsed() < Duration::from_secs(10));

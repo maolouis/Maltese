@@ -946,48 +946,15 @@ fn migrate_profiles(new_root: &Path, legacy: &Path) -> Result<ProfileMigration, 
 }
 
 pub fn candidate_paths() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(value) = std::env::var_os("MALTESE_TEST_BROWSER_PATH") {
-        candidates.push(PathBuf::from(value));
-        #[cfg(test)]
-        return candidates;
-    }
-    for root in [
-        std::env::var_os("PROGRAMFILES"),
-        std::env::var_os("PROGRAMFILES(X86)"),
-        std::env::var_os("LOCALAPPDATA"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let root = PathBuf::from(root);
-        candidates.push(root.join("Google/Chrome/Application/chrome.exe"));
-        candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
-        candidates.push(root.join("Programs/Google/Chrome/Application/chrome.exe"));
-        candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
-    }
-    candidates
+    crate::browser_discovery::candidate_paths()
 }
 
 pub fn find_browser() -> Option<PathBuf> {
     candidate_paths().into_iter().find(|path| path.is_file())
 }
 
-/// 从文件版本信息读主版本；读取失败返回 None（不阻塞启动）。
 pub fn browser_major_version(path: &Path) -> Option<u32> {
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "(Get-Item -LiteralPath '{escaped}').VersionInfo.ProductMajorPart"
-    );
-    let output = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    crate::browser_discovery::browser_major_version(path)
 }
 
 /// 端口占用时换备用端口，最多重试 5 次。
