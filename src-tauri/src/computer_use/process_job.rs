@@ -26,6 +26,8 @@ pub struct OwnedJob {
 }
 
 impl OwnedJob {
+    pub(super) fn process_handle(&self) -> HANDLE { self.process }
+    pub(super) fn job_handle(&self) -> HANDLE { self.job }
     /// The application and command line must be constructed by trusted host code.
     /// No model, page or IPC entry point invokes this function.
     pub fn spawn_hidden(application: &OsStr, command_line: &OsStr) -> Result<Self, &'static str> {
