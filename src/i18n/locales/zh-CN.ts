@@ -901,6 +901,8 @@ const zhCN: Translations = {
       recordToChat: "记录到聊天框",
       recordToDiary: "记录到小狗日记",
       recordHint: "只影响记录位置，主动气泡照常显示。",
+      tryNow: "立即试一句",
+      tryFailed: "自测请求失败，请重试。",
     },
 
     colors: {

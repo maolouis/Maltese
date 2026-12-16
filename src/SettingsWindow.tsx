@@ -1,3 +1,4 @@
+import { ProactiveTryButton } from "./ProactiveTryButton";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
@@ -683,6 +684,7 @@ export default function SettingsWindow() {
               onChange={(value) => update("proactiveLogToDiary", value)}
             />
             <p className="sw-hint">{t.settings.proactiveChat.recordHint}</p>
+            <ProactiveTryButton t={t} />
             <Segments
               label="主动聊天方式"
               value={settings.proactiveChatMode}

@@ -134,3 +134,5 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 代码采用 [MIT License](LICENSE)；线条小狗美术素材不适用 MIT License，禁止商用。
 
 > 数据默认存放在安装目录 `data/`；安装目录只读时回退到 `%LOCALAPPDATA%\com.maolouis.maltese\data`，可用 `MALTESE_DATA_DIR` 覆盖。
+
+The proactive chat self-test closes the island before running. The same action is available in the embedded and separate settings windows and still respects the hourly limit and proactive level.

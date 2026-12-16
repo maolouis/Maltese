@@ -507,3 +507,7 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 - **严格串行**：同一时刻只显示 1 条云朵气泡，前一条 TTL 结束或原生关闭后再播下一条；连续通知、TTL 内二次触发不会覆盖前一条。
 - **高优不吞普通**：审批/系统提示可传 `priority:"high"` 插到队头；只有显式 `interrupt:true` 才打断当前普通气泡，被打断的那条按剩余 TTL 回队重播。
 - 设计细节、门控策略与诊断日志字段见 [t34-bubble-queue-design.md](t34-bubble-queue-design.md)。
+
+## Proactive chat self-test
+
+Both settings surfaces send one request to the main window. The main window collapses the island and waits for the collapsed state before starting the existing forced tick; a bounded timeout reports failure, and concurrent requests are suppressed. The normal hourly limit, zero-level restriction and independent recording switches still apply.

@@ -1,3 +1,4 @@
+import { createProactiveTryController, PROACTIVE_TRY_EVENT } from "./proactiveTry";
 import {
   useCallback,
   useEffect,
@@ -5566,6 +5567,7 @@ function IslandApp({
   //   state    —— 只在前台程序 / 播放状态这类“情境”稳定变化后说（跟随状态）。
   // 这个 effect 的依赖必须尽量少，否则切歌/开关面板会把计时基准重置成“现在”，
   // 主动聊天就永远不到点。
+  const proactiveTryTickRef = useRef<(() => Promise<void>) | null>(null);
   const lastProactiveChatAt = useRef(0);
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -5866,11 +5868,11 @@ function IslandApp({
     };
 
     const timer = window.setInterval(() => void tick(), 30_000);
-    const runNow = () => void tick(true);
-    window.addEventListener("maltese-proactive-chat-now", runNow);
+    const runNow = () => tick(true);
+    proactiveTryTickRef.current = runNow;
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("maltese-proactive-chat-now", runNow);
+      if (proactiveTryTickRef.current === runNow) proactiveTryTickRef.current = null;
     };
   }, [
     proactiveCharacter,
@@ -6316,6 +6318,34 @@ function IslandApp({
 
   // QA D5：独立设置窗口打开时会抢焦点，浮层还展开着的话用户会看到「点一下闪出
   // 两个窗口」，接着浮层失焦自动收起。这里统一先收起浮层，等岛让出屏幕再开窗口。
+  useEffect(() => {
+    const controller = createProactiveTryController({
+      collapse: collapseIsland,
+      isCollapsed: () => modeRef.current === "collapsed",
+      tick: async () => {
+        if (!proactiveTryTickRef.current) throw new Error("proactive chat is unavailable");
+        await proactiveTryTickRef.current();
+      },
+      onError: (error) => {
+        console.error("Proactive chat test failed", error);
+        showCloudBubble("", t.settings.proactiveChat.tryFailed, undefined, "system", true);
+      },
+    });
+    const onRequest = () => { void controller.run(); };
+    window.addEventListener(PROACTIVE_TRY_EVENT, onRequest);
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauri()) void listen(PROACTIVE_TRY_EVENT, onRequest).then((cleanup) => {
+      if (cancelled) cleanup(); else unlisten = cleanup;
+    }).catch((error) => console.error("Failed to listen for proactive test", error));
+    return () => {
+      cancelled = true;
+      window.removeEventListener(PROACTIVE_TRY_EVENT, onRequest);
+      unlisten?.();
+      controller.dispose();
+    };
+  }, [collapseIsland, showCloudBubble, t]);
+
   const openStandaloneSettings = useCallback(async () => {
     const restoreExpanded = mode === "expanded";
     setIslandMode("collapsed");
