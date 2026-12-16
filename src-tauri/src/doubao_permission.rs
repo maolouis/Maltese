@@ -511,7 +511,9 @@ impl ToolGate for DoubaoGate {
 
     fn on_tool_update(&mut self, tool: &ToolCallInfo, known: bool) -> UpdateDecision {
         let kind = effective_kind(&tool.kind, tool.raw_input.as_ref());
-        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &tool.locations);
+        let mut paths = tool.locations.clone();
+        paths.extend(crate::agent_tools::raw_input_paths(tool.raw_input.as_ref()));
+        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &paths);
         let late = !known && matches!(tool.status.as_str(), "completed" | "failed" | "cancelled");
         if late {
             let _ = self.audit_tool_event(
@@ -581,7 +583,9 @@ impl ToolGate for DoubaoGate {
     fn on_permission_request(&mut self, params: &Value, tool: &Value) -> PermissionDecision {
         let info = parse_tool_call(tool);
         let kind = effective_kind(&info.kind, info.raw_input.as_ref());
-        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &info.locations);
+        let mut paths = info.locations.clone();
+        paths.extend(crate::agent_tools::raw_input_paths(info.raw_input.as_ref()));
+        let decision = agent_permission::decide_tool(&self.policy_context(), kind, &paths);
         let request_record = Decision {
             allowed: true,
             reason: "tool_requested",

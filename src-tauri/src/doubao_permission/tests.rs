@@ -198,6 +198,22 @@ fn read_write_gate_blocks_audit_and_policy_targets() {
 }
 
 #[test]
+fn protected_raw_paths_are_checked_in_all_entry_points() {
+    let root = temp_dir("raw-protected");
+    let ws = root.join("doubao-chat");
+    fs::create_dir_all(&ws).unwrap();
+    let target = root.join("private.json").to_string_lossy().to_string();
+    let mut gate = new_gate(AgentTier::All, &ws, &root);
+    let mut request = tool("edit", "Write", None);
+    request.raw_input = Some(json!({"path": target}));
+    assert!(!gate.on_tool_call(&request).allow);
+    assert!(!gate.on_tool_update(&request, true).decision.allow);
+    let params = json!({"options": [{"optionId": "once", "kind": "allow_once"}]});
+    let value = json!({"toolCallId": "x", "kind": "edit", "rawInput": {"path": target}});
+    assert!(!gate.on_permission_request(&params, &value).allow);
+}
+
+#[test]
 fn all_tier_allows_execute_but_flags_it() {
     let root = temp_dir("all");
     let ws = root.join("doubao-chat");
