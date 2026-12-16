@@ -709,7 +709,8 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
             ToolKind::Other | ToolKind::Unknown => Decision::deny("unknown_kind"),
         },
         AgentTier::All => {
-            if kind == ToolKind::Move && locations.len() < 2 {
+            if kind == ToolKind::Move && !locations.iter().enumerate().any(|(index, path)|
+                locations.iter().skip(index + 1).any(|other| !path.eq_ignore_ascii_case(other))) {
                 return Decision::deny("path_unknown");
             }
             let mut flags: Vec<&'static str> = Vec::new();

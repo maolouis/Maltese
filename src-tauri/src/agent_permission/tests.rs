@@ -357,6 +357,7 @@ fn four_tier_tool_matrix_is_fail_closed() {
     assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Execute, &[]).allowed);
     assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &[inside.clone()]).allowed);
     assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone()]).reason, "path_unknown");
+    assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone(), inside.clone()]).reason, "path_unknown");
     assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone(), audit_target.clone()]).reason, "self_protected");
     assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Execute, &[audit_target.clone()]).reason, "self_protected");
     assert_eq!(
