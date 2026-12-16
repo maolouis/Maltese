@@ -6,6 +6,10 @@ mod island_rect_store;
 mod island_size_store;
 mod geometry_invariant;
 mod geometry_authority;
+mod pet_asset_catalog;
+mod pet_animator;
+mod native_surface;
+mod native_pet_window;
 mod panel_placement;
 mod state_store;
 mod mutex_trace;
@@ -1873,6 +1877,7 @@ fn dog_slot_now(window: &WebviewWindow) -> Option<WindowRect> {
 static GEOM_AUTHORITY: OnceLock<geometry_authority::Authority> = OnceLock::new();
 /// 狗槽落盘节流：镜像可能随每一帧布局变化，磁盘写最多 1 次/秒，退出时强制 flush。
 static GEOMETRY_SAVED_AT_MS: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_SAVE_LOCK: Mutex<()> = Mutex::new(());
 const GEOMETRY_SAVE_INTERVAL_MS: u64 = 1000;
 
 fn geometry_store() -> geometry_authority::GeometryStore {
@@ -2014,6 +2019,9 @@ fn geometry_authority(app: &AppHandle) -> &'static geometry_authority::Authority
 /// 切片 B 接管原生渲染后，镜像路径只在 `native_pet_renderer=false` 时使用。
 fn sync_geometry_from_window(window: &WebviewWindow) -> Option<geometry_authority::DogSlot> {
     let authority = geometry_authority(window.app_handle());
+    if state_store::current_native_renderer() {
+        return authority.snapshot().ok();
+    }
     let monitor = window.current_monitor().ok().flatten();
     let monitor_key = monitor
         .as_ref()
@@ -2038,6 +2046,7 @@ fn sync_geometry_from_window(window: &WebviewWindow) -> Option<geometry_authorit
 }
 
 fn persist_geometry_slot_if_due(authority: &geometry_authority::Authority, force: bool) {
+    let Ok(_save_guard) = GEOMETRY_SAVE_LOCK.lock() else { return };
     if !force && !authority.is_dirty() {
         return;
     }
@@ -2053,7 +2062,8 @@ fn persist_geometry_slot_if_due(authority: &geometry_authority::Authority, force
     match geometry_store().save(&slot) {
         Ok(()) => {
             GEOMETRY_SAVED_AT_MS.store(now, Ordering::SeqCst);
-            authority.mark_clean();
+            let clean = authority.mark_clean_if_epoch(slot.epoch);
+            eprintln!("GEOMETRY_SAVE epoch={} rect=({},{},{}x{}) clean={clean}", slot.epoch, slot.visual_rect.x, slot.visual_rect.y, slot.visual_rect.width, slot.visual_rect.height);
         }
         Err(error) => eprintln!("GEOMETRY_SAVE failed: {error}"),
     }
@@ -8959,6 +8969,11 @@ pub fn run() {
                 }
                 // 退出前再落盘一次最终矩形（启动恢复用）。
                 persist_island_snapshot(app);
+                if !state_store::current_native_renderer() {
+                    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+                        let _ = sync_geometry_from_window(&window);
+                    }
+                }
                 // T-60：狗槽同样强制落盘（epoch 单调，旧 epoch 写不回去）。
                 flush_geometry_slot();
                 // 用户尺寸可能还在 350ms 防抖窗口里：退出必须同步 flush，不能丢最后一拖。

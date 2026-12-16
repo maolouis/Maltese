@@ -489,6 +489,17 @@ impl Authority {
             inner.dirty = false;
         }
     }
+
+    /// A newer commit may arrive while the previous snapshot is being written.
+    pub fn mark_clean_if_epoch(&self, saved_epoch: u64) -> bool {
+        if let Ok(mut inner) = self.lock() {
+            if inner.slot.epoch == saved_epoch {
+                inner.dirty = false;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// DIP → 物理像素，四舍五入（远离零），全库只允许这一处换算。
@@ -890,6 +901,18 @@ mod tests {
         assert_eq!(snapshot.dpi, 144);
         assert!(authority.is_dirty());
         authority.mark_clean();
+        assert!(!authority.is_dirty());
+    }
+
+    #[test]
+    fn completing_an_old_save_does_not_clear_a_new_commit() {
+        let authority = Authority::new(slot());
+        assert!(authority.mirror(Rect::new(10, 10, 120, 120), "m", 96));
+        let saved_epoch = authority.snapshot().unwrap().epoch;
+        assert!(authority.mirror(Rect::new(20, 20, 120, 120), "m", 96));
+        assert!(!authority.mark_clean_if_epoch(saved_epoch));
+        assert!(authority.is_dirty());
+        assert!(authority.mark_clean_if_epoch(authority.snapshot().unwrap().epoch));
         assert!(!authority.is_dirty());
     }
 
