@@ -67,7 +67,7 @@ sudo bash deploy/setup-ubuntu.sh install
 - **首个账号**：`BOOTSTRAP_INVITE_CODE`（8 位数字）只在库中账号数为 0 时可用于 `/v1/auth/register`；之后该入口返回 426。
 - **日常账号**：`ACCOUNT_V2_ENABLED=1` 时走 `/v2/auth/register`，不需要邀请码；账号与设备一起建立。
 - **上限**：`MAX_ACCOUNTS`（默认 20，0 = 不限）用 `INSERT ... SELECT ... WHERE COUNT < ?` 原子预留槽位，超限 409 `registration_unavailable`。
-- **配对码**：10 位、字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（无 0/1/I/L/O/U）、10 分钟过期、一次性；服务端只存 HMAC（`PAIRING_HMAC_SECRET` ≥ 32 字节）。
+- **配对码**：10 位、字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（只排除 I/O/0/1，含 L/U/V）、10 分钟过期、一次性；服务端只存 HMAC（`PAIRING_HMAC_SECRET` ≥ 32 字节）。
 - **猜码限流**：每账号 10 次 / 10 分钟、每 IP 30 次 / 10 分钟，持久在 `rate_limits`，`429` + `Retry-After`；`DISABLE_RATE_LIMIT=1` 仅测试用。
 - **令牌**：`device_token` / `refresh_token` 均为 256-bit 随机值，只存 SHA-256；明文只在注册/登录/刷新响应里出现一次。
 - **密码与恢复码**：密码 PBKDF2-SHA256（210000 次，独立盐）；恢复码 64 位十六进制，服务端只存 SHA-256，找回成功后轮换。

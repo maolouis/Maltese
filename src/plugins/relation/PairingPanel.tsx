@@ -9,14 +9,19 @@ import { Check, Copy, KeyRound, Link2, RefreshCw, ShieldQuestion, X } from "luci
 import { useTranslation } from "../../i18n";
 import {
   PAIR_CODE_PATTERN,
+  candidateDisplayState,
   describeError,
   type PairCandidate,
   type PairCodeInfo,
+  type PairingDisplayState,
   type RelationApi,
+  type RelationSummary,
 } from "./api";
 
 interface PairingPanelProps {
   api: RelationApi;
+  /** 已配对关系列表：用来把「候选还停在 active」的残留状态对账成已解除。 */
+  relations: RelationSummary[];
   onRelationsChanged: () => Promise<void> | void;
   onError: (message: string) => void;
   onNotice: (message: string) => void;
@@ -29,7 +34,7 @@ function clock(seconds: number): string {
   return `${minutes}:${(safe % 60).toString().padStart(2, "0")}`;
 }
 
-export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyText }: PairingPanelProps) {
+export function PairingPanel({ api, relations, onRelationsChanged, onError, onNotice, copyText }: PairingPanelProps) {
   const t = useTranslation().relation;
   const [codeInfo, setCodeInfo] = useState<PairCodeInfo | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -38,12 +43,20 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
 
+  const relationStatusByPeer = useMemo(() => {
+    const map = new Map<string, RelationSummary["status"]>();
+    for (const item of relations) map.set(item.peer.account_id, item.status);
+    return map;
+  }, [relations]);
+  const displayState = (candidate: PairCandidate): PairingDisplayState =>
+    candidateDisplayState(candidate, relationStatusByPeer.get(candidate.peer.account_id));
+
   const loadCandidates = async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
       setCandidates(await api.listCandidates());
     } catch (reason) {
-      onError(describeError(reason));
+      onError(describeError(reason, t.errors));
     } finally {
       setLoading(false);
     }
@@ -81,7 +94,7 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
       setNow(Date.now());
       onNotice(t.pairing.codeCreated);
     } catch (reason) {
-      onError(describeError(reason));
+      onError(describeError(reason, t.errors));
     } finally {
       setBusy("");
     }
@@ -94,7 +107,7 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
       setCodeInfo(null);
       onNotice(t.pairing.codeRevoked);
     } catch (reason) {
-      onError(describeError(reason));
+      onError(describeError(reason, t.errors));
     } finally {
       setBusy("");
     }
@@ -115,7 +128,7 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
       await loadCandidates(true);
       await onRelationsChanged();
     } catch (reason) {
-      onError(describeError(reason));
+      onError(describeError(reason, t.errors));
     } finally {
       setBusy("");
     }
@@ -138,19 +151,20 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
       await loadCandidates(true);
       await onRelationsChanged();
     } catch (reason) {
-      onError(describeError(reason));
+      onError(describeError(reason, t.errors));
     } finally {
       setBusy("");
     }
   };
 
-  const stateLabel = (state: PairCandidate["state"]): string => {
+  const stateLabel = (state: PairingDisplayState): string => {
     if (state === "waiting_reciprocal") return t.pairing.stateWaiting;
     if (state === "awaiting_confirmations") return t.pairing.stateAwaiting;
     if (state === "active") return t.pairing.stateActive;
     if (state === "cancelled") return t.pairing.stateCancelled;
     if (state === "rejected") return t.pairing.stateRejected;
     if (state === "expired") return t.pairing.stateExpired;
+    if (state === "revoked") return t.relations.statusRevoked;
     return t.pairing.stateBlocked;
   };
 
@@ -238,30 +252,43 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
           <p className="relation__empty">{t.pairing.empty}</p>
         ) : (
           <ul className="relation__list">
-            {[...pending, ...resolved].map((candidate) => (
-              <li key={candidate.candidate_id} className={`relation__row relation__row--${candidate.state}`}>
-                <span className="relation__avatar" aria-hidden="true">
-                  {(candidate.peer.display_name || "?").slice(0, 1)}
-                </span>
-                <div className="relation__peer">
-                  <strong>{candidate.peer.display_name}</strong>
-                  <span className="relation__status">{stateLabel(candidate.state)}</span>
-                  <span className="relation__hint">
-                    {candidate.self_requested ? t.pairing.youRequested : candidate.peer_requested ? t.pairing.peerRequested : t.pairing.youRequested}
-                    {candidate.self_confirmed ? ` · ${t.pairing.youConfirmed}` : ""}
-                    {candidate.peer_confirmed ? ` · ${t.pairing.peerConfirmed}` : ""}
+            {[...pending, ...resolved].map((candidate) => {
+              const shown = displayState(candidate);
+              return (
+                <li key={candidate.candidate_id} className={`relation__row relation__row--${shown}`}>
+                  <span className="relation__avatar" aria-hidden="true">
+                    {(candidate.peer.display_name || "?").slice(0, 1)}
                   </span>
-                </div>
-                {candidate.state === "awaiting_confirmations" && (
-                  <div className="relation__row-actions">
-                    <button
-                      type="button"
-                      className="relation__primary"
-                      disabled={candidate.self_confirmed || busy === `confirm:${candidate.candidate_id}`}
-                      onClick={() => void act(candidate, "confirm")}
-                    >
-                      {candidate.self_confirmed ? t.pairing.waitingPeer : t.pairing.confirm}
-                    </button>
+                  <div className="relation__peer">
+                    <strong>{candidate.peer.display_name}</strong>
+                    <span className="relation__status">{stateLabel(shown)}</span>
+                    <span className="relation__hint">
+                      {candidate.self_requested ? t.pairing.youRequested : candidate.peer_requested ? t.pairing.peerRequested : t.pairing.youRequested}
+                      {candidate.self_confirmed ? ` · ${t.pairing.youConfirmed}` : ""}
+                      {candidate.peer_confirmed ? ` · ${t.pairing.peerConfirmed}` : ""}
+                    </span>
+                  </div>
+                  {candidate.state === "awaiting_confirmations" && (
+                    <div className="relation__row-actions">
+                      <button
+                        type="button"
+                        className="relation__primary"
+                        disabled={candidate.self_confirmed || busy === `confirm:${candidate.candidate_id}`}
+                        onClick={() => void act(candidate, "confirm")}
+                      >
+                        {candidate.self_confirmed ? t.pairing.waitingPeer : t.pairing.confirm}
+                      </button>
+                      <button
+                        type="button"
+                        className="relation__danger"
+                        disabled={busy === `cancel:${candidate.candidate_id}`}
+                        onClick={() => void act(candidate, "cancel")}
+                      >
+                        {t.pairing.cancel}
+                      </button>
+                    </div>
+                  )}
+                  {candidate.state === "waiting_reciprocal" && (
                     <button
                       type="button"
                       className="relation__danger"
@@ -270,20 +297,10 @@ export function PairingPanel({ api, onRelationsChanged, onError, onNotice, copyT
                     >
                       {t.pairing.cancel}
                     </button>
-                  </div>
-                )}
-                {candidate.state === "waiting_reciprocal" && (
-                  <button
-                    type="button"
-                    className="relation__danger"
-                    disabled={busy === `cancel:${candidate.candidate_id}`}
-                    onClick={() => void act(candidate, "cancel")}
-                  >
-                    {t.pairing.cancel}
-                  </button>
-                )}
-              </li>
-            ))}
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
         <p className="relation__hint">{t.pairing.candidateHint}</p>

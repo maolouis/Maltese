@@ -675,6 +675,12 @@ const en: Translations = {
     advanced: "Advanced (admin)",
     attachEntry: "Set a password for the legacy account",
     accountSection: "Account and security",
+    errors: {
+      rateLimited: (seconds) =>
+        seconds === null || seconds <= 0
+          ? "Too many requests. Try again shortly."
+          : `Too many requests. Try again in ${seconds}s.`,
+    },
     pairing: {
       codeTitle: "Create my pairing code",
       codeLead: "Send the 10-character code to your peer. A relation only forms after both sides entered the other code and both confirmed.",
@@ -691,7 +697,7 @@ const en: Translations = {
       claimHint: "10 uppercase letters and digits",
       claim: "Submit",
       claimOk: (name) => `Recorded a pairing intent with ${name}`,
-      claimInvalid: "A pairing code is 10 uppercase letters and digits (no I, L, O, U, 0, 1)",
+      claimInvalid: "A pairing code is 10 uppercase letters and digits (only I, O, 0, 1 are excluded; L, U, V are allowed)",
       candidatesTitle: "Pairing requests",
       empty: "No pairing requests yet. Create a code for a friend, or enter theirs.",
       candidateHint: "Once your peer enters your code you can confirm; a single confirmation never activates anything.",

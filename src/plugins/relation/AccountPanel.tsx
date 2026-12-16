@@ -12,6 +12,7 @@ import {
   RelationApi,
   describeError,
   formatRecoveryCode,
+  normalizeRecoveryCode,
   type RelationSession,
 } from "./api";
 
@@ -62,7 +63,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
       return t.needAccountId;
     }
     if (password.length < 12) return t.passwordTooShort;
-    if (mode === "recover" && !/^[0-9a-f]{64}$/i.test(recoveryCode.trim().replace(/\s+/g, ""))) {
+    if (mode === "recover" && !/^[0-9a-f]{64}$/i.test(normalizeRecoveryCode(recoveryCode))) {
       return t.needRecovery;
     }
     return null;
@@ -97,7 +98,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
           account_id: accountId.trim(),
           device_name: deviceName.trim(),
           password,
-          recovery_code: recoveryCode.trim().replace(/\s+/g, ""),
+          recovery_code: normalizeRecoveryCode(recoveryCode),
         });
         result = { session: recovered, recoveryCode: recovered.recovery_code };
       } else {
@@ -111,7 +112,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
       resetSecrets();
       onSession(result.session, result.recoveryCode);
     } catch (reason) {
-      setError(describeError(reason));
+      setError(describeError(reason, t.errors));
     } finally {
       setBusy(false);
     }

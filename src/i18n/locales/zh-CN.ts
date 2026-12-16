@@ -678,6 +678,12 @@ const zhCN: Translations = {
     advanced: "高级设置（管理员）",
     attachEntry: "为旧账号设置密码",
     accountSection: "账号与安全",
+    errors: {
+      rateLimited: (seconds) =>
+        seconds === null || seconds <= 0
+          ? "请求过于频繁，请稍后重试"
+          : `请求过于频繁，请 ${seconds} 秒后重试`,
+    },
     pairing: {
       codeTitle: "生成我的配对码",
       codeLead: "把 10 位配对码发给对方。双方都输入过对方的码，并且都点「确认」，才会建立关系。",
@@ -694,7 +700,7 @@ const zhCN: Translations = {
       claimHint: "10 位大写字母数字",
       claim: "提交",
       claimOk: (name) => `已登记与 ${name} 的配对意向`,
-      claimInvalid: "配对码是 10 位大写字母数字（不含 I、L、O、U、0、1）",
+      claimInvalid: "配对码是 10 位大写字母数字（只排除 I、O、0、1；含 L、U、V）",
       candidatesTitle: "配对请求",
       empty: "还没有配对请求。生成一个码给朋友，或输入对方的码。",
       candidateHint: "等待对方输入你的码后即可确认；一方的确认不会单独生效。",

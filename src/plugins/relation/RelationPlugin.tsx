@@ -171,7 +171,7 @@ export function RelationPlugin() {
       setRelations(list);
       setError("");
     } catch (err) {
-      setError(describeError(err));
+      setError(describeError(err, t.errors));
     } finally {
       setLoading(false);
     }
@@ -318,7 +318,7 @@ export function RelationPlugin() {
       setNotice(t.relations.unbound);
       await loadRelations(api, true);
     } catch (err) {
-      setError(describeError(err));
+      setError(describeError(err, t.errors));
     } finally {
       setBusyAction("");
     }
@@ -339,7 +339,7 @@ export function RelationPlugin() {
       setNotice(t.relations.blocked);
       await loadRelations(api, true);
     } catch (err) {
-      setError(describeError(err));
+      setError(describeError(err, t.errors));
     } finally {
       setBusyAction("");
     }
@@ -353,7 +353,7 @@ export function RelationPlugin() {
       await api.report(relation.peer.account_id, "other");
       setNotice(t.relations.reported);
     } catch (err) {
-      setError(describeError(err));
+      setError(describeError(err, t.errors));
     } finally {
       setBusyAction("");
     }
@@ -544,6 +544,7 @@ export function RelationPlugin() {
         <div className="relation__side">
           <PairingPanel
             api={api}
+            relations={relations}
             onRelationsChanged={() => loadRelations(api, true)}
             onError={setError}
             onNotice={setNotice}

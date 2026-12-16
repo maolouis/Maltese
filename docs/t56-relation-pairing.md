@@ -13,7 +13,7 @@ A: POST /v1/pairing/claims {B 的码}
                         双方都确认 → 同一事务写 relations + 候选 active
 ```
 
-终态：`cancelled` / `rejected` / `expired` / `blocked`。**没有任何单方绑定路径**：只 claim 不 confirm、只 confirm 一次都不会产生关系。
+终态：`cancelled` / `rejected` / `expired` / `blocked`。**没有任何单方绑定路径**：只 claim 不 confirm、只 confirm 一次都不会产生关系。关系被解绑/拉黑时，原本 `active` 的历史候选在**同一个批次**里落对应终态（解绑 → `cancelled`，拉黑 → `blocked`），配对列表不会再残留「已配对」而与关系区的「已解绑」自相矛盾；前端另有一层对账（`candidateDisplayState`），关系不是 active 时 active 候选显示为「已解绑」。
 
 并发与原子性：
 
@@ -26,11 +26,14 @@ A: POST /v1/pairing/claims {B 的码}
 
 - claim 的幂等键优先取 `idempotency-key` 头（`^[A-Za-z0-9_-]{8,64}$`），否则用请求体哈希 `h:<sha256>`；同键同体返回首次响应，同键不同体 → `409 idempotency_mismatch`。客户端可以不带头，靠请求体哈希自然幂等。
 - 猜码限流：每账号 10 次 / 10 分钟、每 IP 30 次 / 10 分钟（持久在 `rate_limits` 表，`429` + `Retry-After`）。码空间 32^10、10 分钟过期、一次使用。
+- IP 维度口径：`requestIp()` 只认 `cf-connecting-ip` → `x-real-ip`。Node 自托管时 `server/http-bridge.ts` 用真实 `socket.remoteAddress`（或 `TRUST_PROXY=1` 时 XFF 首段）**同时覆盖**这两个头，客户端伪造的同名头不在转发白名单里；任何拿不到 IP 的情况回落到 `local`（不再是 `unknown`），非 IP 形状的头值同样降级为 `local`，避免伪造值刷出互不相干的桶。两个不同真实 IP 各自独立计数。
+- 账号 v2 另有总闸 `account:<action>:global`（1000 次 / 10 分钟）与单 IP 10 次 / 10 分钟，用于挡全站异常注册/登录洪峰；它不替代 IP 桶。
+- 客户端把 `429 rate_limited` 统一显示为「请求过于频繁，请 N 秒后重试」（`retry_after_seconds` 优先，其次 `Retry-After` 头），文案走 `relation.errors.rateLimited`。
 - 候选 TTL 900 秒，惰性过期（读/写路径把超时候选落 `expired`，不依赖后台任务）。
 
 错误码：`pairing_disabled`(503)、`invalid_configuration`(503)、`pair_code_invalid`/`self_claim`/`blocked`/`relation_revoked`(403)、`pair_code_replayed`/`already_related`/`active_relation_exists`/`candidate_state_conflict`/`idempotency_mismatch`(409)、`candidate_not_found`(404)、`invalid_format`/`unknown_field`/`missing_field`/`invalid_type`(400)、`rate_limited`(429)。
 
-配对码字母表为 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（去掉 I/L/O/U，**不含 0 和 1**），长度 10，服务端只保存 HMAC，明文只在生成响应里出现一次。
+配对码字母表为 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（只排除 `I`、`O`、`0`、`1`，**含 L/U/V**），长度 10，服务端只保存 HMAC，明文只在生成响应里出现一次。客户端 `PAIR_CODE_PATTERN` 与 i18n 文案必须与这张字母表一致。
 
 ## 2. 账号 v2
 
@@ -38,14 +41,14 @@ A: POST /v1/pairing/claims {B 的码}
 
 - `POST /v2/auth/register`：`display_name` + `device_name` + `password`，不再需要邀请码；返回设备令牌、刷新令牌与**一次性恢复码**。
 - `POST /v2/auth/login`：`account_id` + `device_name` + `password`。
-- `POST /v2/auth/recover`：`account_id` + `device_name` + `password` + `recovery_code`（64 位十六进制 sha256），成功后轮换凭据并撤销该账号旧设备。
+- `POST /v2/auth/recover`：`account_id` + `device_name` + `password` + `recovery_code`，成功后轮换凭据并撤销该账号旧设备。**契约**：客户端只把恢复码归一化（去空白/连字符、转小写）后**原样发送 64 位小写 hex**，SHA-256 只由服务端算一次再比对 `recovery_hash`；客户端若先哈希一次，服务端会算出第二层哈希，找回必然 `401 unauthorized`。
 - `POST /v2/auth/attach`：旧账号（只有设备令牌、没有密码）用当前设备令牌认证后设置密码并领取恢复码；已有凭证的账号必须同时给 `current_password`。
 
 密码用独立盐的 PBKDF2-SHA256（210000 次），恢复码只存 SHA-256。首账号仍可用 `BOOTSTRAP_INVITE_CODE` + `/v1/auth/register` 引导注册，其余旧注册路径一律 `426`。
 
 ## 3. 拉黑、举报与设备撤销
 
-- `POST /v1/blocks/:id`：一个批次里写方向性 block、把待配对候选置 `blocked`、消费待投递 RTC 信令、关闭 RTC 会话、撤销 active 关系；触发器阻止被拉黑双方重新激活。
+- `POST /v1/blocks/:id`：一个批次里写方向性 block、把待配对候选与历史 `active` 候选都置 `blocked`、消费待投递 RTC 信令、关闭 RTC 会话、撤销 active 关系；触发器阻止被拉黑双方重新激活。
 - `POST /v1/reports`：只接受 `harassment|spam|impersonation|other`，证据由服务端按关系/候选记录生成，不接受聊天内容。
 - `GET /v1/admin/reports`、`POST /v1/admin/reports/:id`：需要 32 字节随机值的 64 位小写十六进制 `REPORT_ADMIN_TOKEN`，列表与状态变更写审计表。桌面客户端不经过这两个接口。
 - `DELETE /v1/devices/:id`：只允许撤销自己账号的设备；撤销后刷新令牌不再可用。
@@ -65,7 +68,8 @@ A: POST /v1/pairing/claims {B 的码}
 `src/plugins/relation/`：
 
 - `AccountPanel.tsx`：注册 / 登录 / 找回 / 旧账号接入四个标签；密码不落盘，恢复码只显示一次。
-- `PairingPanel.tsx`：生成/替换/作废配对码、输入对方码、配对请求列表（等待对方、等待双方确认、确认、取消），状态全部以服务端为准。
+- `PairingPanel.tsx`：生成/替换/作废配对码、输入对方码、配对请求列表（等待对方、等待双方确认、确认、取消），状态全部以服务端为准；额外接收 `relations`，用 `candidateDisplayState` 把与当前关系不一致的 active 候选对账掉。
+- 错误文案：`describeError(error, t.errors)` 统一本地化，`429 rate_limited` 显示建议等待秒数；`AccountPanel` 与 `PairingPanel` 都按同一口径传 `t.errors`。
 - `RelationPlugin.tsx`：关系列表支持解绑、拉黑、举报；`RelationPlugin.css` 增加标签页与行内操作样式。
 - 文案走 `src/i18n` 的 `relation` 段，中英文同步（`zh-CN.ts` / `en.ts` / `types.ts`）。
 

@@ -18,6 +18,8 @@ export async function blockAccount(ctx: RouteContext): Promise<Response> {
     await db.batch([
       db.prepare("INSERT OR IGNORE INTO blocks(blocker_account, blocked_account, created_at) VALUES (?, ?, ?)").bind(auth.account_id, peer, now),
       db.prepare("UPDATE pair_candidates SET state='blocked', updated_at=? WHERE account_lo=? AND account_hi=? AND state IN ('waiting_reciprocal','awaiting_confirmations')").bind(now, lo, hi),
+      // 已 active 的历史候选同样落终态：否则 UI 会一边显示「已配对」一边显示「已解绑」。
+      db.prepare("UPDATE pair_candidates SET state='blocked', updated_at=? WHERE account_lo=? AND account_hi=? AND state='active'").bind(now, lo, hi),
       db.prepare("UPDATE rtc_signals SET consumed_at=? WHERE consumed_at IS NULL AND session_id IN (SELECT s.session_id FROM rtc_sessions s JOIN relations r ON r.relation_id=s.relation_id WHERE r.account_lo=? AND r.account_hi=?)").bind(now, lo, hi),
       db.prepare("UPDATE rtc_sessions SET state='closed', closed_at=? WHERE closed_at IS NULL AND relation_id IN (SELECT relation_id FROM relations WHERE account_lo=? AND account_hi=?)").bind(now, lo, hi),
       db.prepare("UPDATE relations SET status='revoked', updated_at=? WHERE account_lo=? AND account_hi=? AND status='active'").bind(now, lo, hi),

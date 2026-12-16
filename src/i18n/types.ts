@@ -748,6 +748,10 @@ export type Translations = {
     advanced: string;
     attachEntry: string;
     accountSection: string;
+    errors: {
+      /** 429：`seconds` 为服务端建议等待秒数，取不到时为 null。 */
+      rateLimited: (seconds: number | null) => string;
+    };
     pairing: {
       codeTitle: string;
       codeLead: string;

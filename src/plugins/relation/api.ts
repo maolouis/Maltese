@@ -19,7 +19,7 @@ const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_CODE_PATTERN = /^[A-Z][A-Z0-9_-]{2,31}$/;
 const SERVER_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
-/** 与服务端一致：去掉 I/L/O/U 的 32 字符字母表，10 位。 */
+/** 与服务端一致：字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（只排除 I、O、0、1，含 L/U/V），10 位。 */
 export const PAIR_CODE_PATTERN = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{10}$/;
 
 export interface RelationSession {
@@ -70,6 +70,21 @@ export interface PairCandidate {
   created_at: number;
   updated_at: number;
   expires_at: number;
+}
+
+/**
+ * 配对候选与「当前生效关系」对账。
+ * 服务端把历史候选留在 active 之后又撤销了关系（解绑/拉黑）时，
+ * 候选不能继续显示「已配对」，否则同一屏里会和关系区的「已解绑」自相矛盾。
+ */
+export type PairingDisplayState = PairCandidateState | "revoked";
+
+export function candidateDisplayState(
+  candidate: Pick<PairCandidate, "state">,
+  relationStatus: RelationSummary["status"] | null | undefined,
+): PairingDisplayState {
+  if (candidate.state === "active" && relationStatus !== "active") return "revoked";
+  return candidate.state;
 }
 
 export interface AccountCredentials {
@@ -272,10 +287,20 @@ function errorFromResponse(
 ): RelationApiError {
   let code = "http_error";
   let message = `请求失败（HTTP ${status}）`;
+  let retryAfter = retryAfterSeconds;
   try {
-    const parsed = JSON.parse(body) as { error?: { code?: unknown; message?: unknown } };
+    const parsed = JSON.parse(body) as {
+      error?: { code?: unknown; message?: unknown; retry_after_seconds?: unknown };
+    };
     code = safeServerCode(parsed.error?.code);
     message = safeServerMessage(parsed.error?.message) ?? message;
+    // 429 的等待秒数优先按响应体补齐（Rust 代理只兜底转发 header）。
+    if (retryAfter === null) {
+      const value = parsed.error?.retry_after_seconds;
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 86_400) {
+        retryAfter = Math.ceil(value);
+      }
+    }
   } catch {
     // 非 JSON 错误体只保留状态码文案。
   }
@@ -284,7 +309,7 @@ function errorFromResponse(
     code,
     formatDisplay(message, code, requestId),
     requestId,
-    retryAfterSeconds,
+    retryAfter,
   );
 }
 
@@ -300,8 +325,27 @@ function parseRetryAfter(value: string | null): number | null {
 }
 
 /** UI 层统一错误文案：永远不回显未知异常原文，避免带出 URL/堆栈。 */
-export function describeError(error: unknown): string {
-  if (error instanceof RelationApiError) return error.message;
+export interface RelationErrorText {
+  /** i18n 的 `relation.errors`；缺省时用内置中文文案。 */
+  rateLimited?: (seconds: number | null) => string;
+}
+
+function fallbackRateLimited(seconds: number | null): string {
+  return seconds === null || seconds <= 0
+    ? "请求过于频繁，请稍后重试"
+    : `请求过于频繁，请 ${seconds} 秒后重试`;
+}
+
+export function describeError(error: unknown, text?: RelationErrorText): string {
+  if (error instanceof RelationApiError) {
+    // 429 的服务端原文是英文短句，且带建议等待秒数：这里统一成本地化文案。
+    if (error.code === "rate_limited") {
+      const seconds = error.retryAfterSeconds;
+      const message = text?.rateLimited ? text.rateLimited(seconds) : fallbackRateLimited(seconds);
+      return formatDisplay(message, error.code, error.requestId);
+    }
+    return error.message;
+  }
   return "操作失败，请稍后重试（APP-01）";
 }
 
@@ -355,6 +399,15 @@ export function formatRecoveryCode(code: string): string {
   const trimmed = code.trim();
   if (!trimmed) return "";
   return trimmed.replace(/(.{8})/g, "$1 ").trim();
+}
+
+/**
+ * 恢复码归一化：只做去空白/连字符 + 小写，**不哈希**。
+ * 契约是「客户端发原始 64 位小写 hex，服务端自己算 SHA-256 比对」，
+ * 客户端再哈希一次会让服务端算出第二层哈希，找回必然 401。
+ */
+export function normalizeRecoveryCode(code: string): string {
+  return code.replace(/[\s-]+/g, "").trim().toLowerCase();
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -416,6 +469,8 @@ export class RelationApi {
     if (!this.baseUrl) {
       throw errorFromUnknown(null);
     }
+    // 浏览器预览没有 Rust 代理：认证头必须自己带，否则除注册/找回外全部 401。
+    if (withAuth && this.session) headers.authorization = `Bearer ${this.session.device_token}`;
     try {
       const response = await fetch(`${this.baseUrl}${pathname}`, { ...init, headers });
       return {
@@ -549,7 +604,8 @@ export class RelationApi {
           account_id: input.account_id.trim().toLowerCase(),
           device_name: input.device_name,
           password: input.password,
-          recovery_code: await sha256Hex(input.recovery_code.trim()),
+          // 原样发送归一化后的 64 位 hex；哈希只由服务端做一次。
+          recovery_code: normalizeRecoveryCode(input.recovery_code),
         }),
       },
       { auth: false, retry: false },

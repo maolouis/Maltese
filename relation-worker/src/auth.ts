@@ -12,7 +12,7 @@ import { LIMITS, RATE_LIMITS, type AuthRefreshResponse, type AuthRegisterRespons
 import { changedRows, nowSeconds, type D1DatabaseLike, type D1PreparedStatementLike, type Env } from "./db.ts";
 import { errorResponse, json, readJsonBody, validationError, type RouteContext } from "./http.ts";
 import { validateRefreshBody, validateRegisterBody } from "./validation.ts";
-import { consumeRateLimit, rateLimited, requestIp } from "./durable-rate-limit.ts";
+import { consumeRateLimit, normalizeClientIp, rateLimited, requestIp } from "./durable-rate-limit.ts";
 
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const RATE_WINDOW_SECONDS = 10 * 60;
@@ -64,15 +64,12 @@ export function resetRegisterRateLimitForTests(): void {
   registerAttempts.clear();
 }
 
+/**
+ * 进程内注册限流的 IP 维度：与 `durable-rate-limit.ts` 用同一套归一化。
+ * 不再读 `x-forwarded-for`（自托管桥接层不转发它，Worker 侧读到只可能是伪造值）。
+ */
 function clientIp(request: Request): string {
-  const direct = request.headers.get("cf-connecting-ip");
-  if (direct) return direct.trim();
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0];
-    if (first) return first.trim();
-  }
-  return request.headers.get("x-real-ip")?.trim() || "local";
+  return normalizeClientIp(request.headers.get("cf-connecting-ip") ?? request.headers.get("x-real-ip"));
 }
 
 export function checkRegisterRateLimit(

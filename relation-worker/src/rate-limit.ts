@@ -7,6 +7,7 @@
  */
 
 import type { Env } from "./db.ts";
+import { normalizeClientIp } from "./durable-rate-limit.ts";
 
 interface WindowEntry {
   count: number;
@@ -17,14 +18,8 @@ const windows = new Map<string, WindowEntry>();
 const lastSeen = new Map<string, number>();
 
 export function clientIp(request: Request): string {
-  const direct = request.headers.get("cf-connecting-ip");
-  if (direct) return direct.trim();
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0];
-    if (first) return first.trim();
-  }
-  return request.headers.get("x-real-ip")?.trim() || "local";
+  // 与 `durable-rate-limit.ts` 同一套口径：只认 bridge / Cloudflare 注入的两个 IP 头。
+  return normalizeClientIp(request.headers.get("cf-connecting-ip") ?? request.headers.get("x-real-ip"));
 }
 
 export function checkWindow(
