@@ -29,9 +29,11 @@ const pluginTabPage = read("src/PluginTabPage.tsx");
 const relationPlugin = read("src/plugins/relation/RelationPlugin.tsx");
 
 test("关系插件根节点是 .relation，注册页和关系面板都覆盖", () => {
-  assert.match(relationPlugin, /<section className="relation" aria-label="关系">/);
+  // T-56 起根节点的无障碍名称走 i18n（t.eyebrow），类名与结构保持不变。
+  const root = /<section className="relation" aria-label=\{t\.eyebrow\}>/;
+  assert.match(relationPlugin, root);
   assert.equal(
-    (relationPlugin.match(/<section className="relation" aria-label="关系">/g) ?? []).length,
+    (relationPlugin.match(new RegExp(root.source, "g")) ?? []).length,
     2,
     "注册页与关系面板两个分支都应以 .relation 作为根节点",
   );

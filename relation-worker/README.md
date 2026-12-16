@@ -35,36 +35,44 @@ sudo bash deploy/setup-ubuntu.sh install
 - `readyProbe()` 成功结果缓存 `READY_PROBE_TTL_MS`（3 秒），失败结果不缓存：连续 `/readyz` 不会每次都抢 SQLite 写锁，故障也能立刻暴露。
 - `/readyz`：本机回环来源（`127.0.0.0/8`、`::1`，且 socket 与解析后 IP 同时回环）轻量放行并返回完整探针；非回环来源纳入 `IpGate` 限流（超限 429 + `Retry-After`），响应只保留 `{ ok, db }`，不暴露 `environment` / `user_version` / `uptime_seconds`。
 
-## 已实现
+## 已实现（T-56 / 契约 2.1.0）
 
 | 端点 | 状态 |
 | --- | --- |
-| `GET /health` | ✅ M1 契约/配额/传输策略/端点清单 |
-| `POST /v1/auth/register` | ✅ 邀请制注册；返回 `account_id + device_token + refresh_token` |
+| `GET /health` | ✅ 契约/配额/传输策略/端点清单（`stage: M3`，`auth.pairing_enabled`） |
+| `POST /v2/auth/register` | ✅ 独立注册（`display_name` + `device_name` + `password`），返回一次性恢复码 |
+| `POST /v2/auth/login` | ✅ 账号 + 设备 + 密码登录 |
+| `POST /v2/auth/recover` | ✅ 恢复码找回，轮换凭据并撤销账号旧设备 |
+| `POST /v2/auth/attach` | ✅ 旧账号设置密码并领取恢复码（已有凭证需 `current_password`） |
+| `POST /v1/auth/register` | ⚠️ 仅引导首账号（`BOOTSTRAP_INVITE_CODE`），其余情况 426 |
 | `POST /v1/auth/refresh` | ✅ 用 `refresh_token` 轮换新的 `device_token` |
-| `POST /v1/relations/invite` | ✅ 8 位一次性邀请码，10 分钟过期，每账号 10 分钟最多 5 次 |
-| `POST /v1/relations/accept` | ✅ 接受邀请；重放 409，过期/跨关系/自己 403 |
+| `POST /v1/pairing/code` | ✅ 10 位一次性配对码，10 分钟过期，服务端只存 HMAC |
+| `DELETE /v1/pairing/code` | ✅ 作废当前配对码 |
+| `POST /v1/pairing/claims` | ✅ 用对方配对码登记意向（`waiting_reciprocal`），请求体哈希幂等 |
+| `GET /v1/pairing/candidates` | ✅ 候选列表（含双向 requested/confirmed 状态） |
+| `POST /v1/pairing/candidates/:id/{confirm,cancel,reject}` | ✅ 双方都确认才在同一事务里建关系 |
 | `GET /v1/relations` | ✅ 本人关系列表；peer 只含 `account_id/display_name/character_id` |
 | `DELETE /v1/relations/:id` | ✅ 解绑（revoke，保留审计行）；重复/跨关系 403 |
-| `PUT /v1/presence` | ✅ M2 落库 |
-| `GET /v1/presence/:relation_id` | ✅ M2 落库 |
-| `POST /v1/rtc/sessions` | ✅ M2 建会话（3 组 STUN） |
-| `POST /v1/rtc/sessions/:id/signals` | ✅ M2 投递信令 |
-| `GET /v1/rtc/sessions/:id/signals` | ✅ M2 拉取信令 |
-| `POST /v1/rtc/sessions/:id/close` | ✅ M2 关闭会话 |
+| `POST /v1/blocks/:id` | ✅ 拉黑：同事务撤销关系、终止待配对与 RTC 投递 |
+| `POST /v1/reports` | ✅ 举报（预设类别 + 服务端证据，不收聊天内容） |
+| `GET /v1/admin/reports`、`POST /v1/admin/reports/:id` | ✅ 运维审核（`REPORT_ADMIN_TOKEN`，桌面端不经过） |
+| `DELETE /v1/devices/:id` | ✅ 撤销自己账号的设备 |
+| `PUT /v1/presence`、`GET /v1/presence/:relation_id` | ✅ M2 落库 |
+| `POST /v1/rtc/sessions`、`.../signals`、`.../close` | ✅ M2 信令 |
 | `GET/PUT/DELETE /v1/reminders` | ✅ M3 只存配置 |
+| `POST /v1/relations/invite`、`/accept` | ⛔ 426 upgrade_required（T-56 关闭） |
 
-## 注册口径（M1）
+## 注册口径（T-56）
 
-- **首个账号**：`BOOTSTRAP_INVITE_CODE` 环境变量（8 位数字）。Cloudflare 用 `wrangler secret` 注入；Node 部署用 `/etc/maltese-relation.env`（600）。只在库中账号数为 0 时生效；之后自动失效。
-- **后续账号**：任一已注册账号调用 `POST /v1/relations/invite` 生成 8 位码；未注册者用该码调用 `POST /v1/auth/register`，注册成功即与该邀请人建立 `active` 关系。已注册账号之间走 `POST /v1/relations/accept`。
-- **20 账号硬上限**：注册用 `INSERT ... SELECT ... WHERE COUNT < 20` 原子预留账号槽位，第 21 个插入 0 行并返回 `403 account_limit_reached`；不再 count-then-insert。
-- **邀请码限流**：同样用单条 `INSERT ... SELECT ... WHERE COUNT < 5` 原子占用配额，并发只放行 5 个。
-- **令牌**：`device_token` / `refresh_token` 均为 256-bit 随机值，D1 **只存 SHA-256**；明文只在注册/刷新响应里出现一次。refresh 轮换 `device_token`，旧 token 立即 401。
-- **恢复码**：客户端本地生成 24 字符 Crockford Base32，只把 SHA-256 哈希随注册请求上传（`recovery_code_hash`）；服务端不存明文。M1 没有恢复端点，UI 必须一次性警示。
-- **邀请码**：哈希入库、10 分钟过期、一次性；重放 409、过期/自己接受/已存在关系 403。
-- **CORS**：所有 `/v1` 响应带 `Access-Control-Allow-Origin: *`，并支持 `OPTIONS` 预检（桌面 WebView 与 Workers 不同源）。
-- **不存正文**：D1 仍只有 8 张表，无群聊表；`GET /v1/relations` 的 peer 不含设备信息或状态正文。
+- **首个账号**：`BOOTSTRAP_INVITE_CODE`（8 位数字）只在库中账号数为 0 时可用于 `/v1/auth/register`；之后该入口返回 426。
+- **日常账号**：`ACCOUNT_V2_ENABLED=1` 时走 `/v2/auth/register`，不需要邀请码；账号与设备一起建立。
+- **上限**：`MAX_ACCOUNTS`（默认 20，0 = 不限）用 `INSERT ... SELECT ... WHERE COUNT < ?` 原子预留槽位，超限 409 `registration_unavailable`。
+- **配对码**：10 位、字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`（无 0/1/I/L/O/U）、10 分钟过期、一次性；服务端只存 HMAC（`PAIRING_HMAC_SECRET` ≥ 32 字节）。
+- **猜码限流**：每账号 10 次 / 10 分钟、每 IP 30 次 / 10 分钟，持久在 `rate_limits`，`429` + `Retry-After`；`DISABLE_RATE_LIMIT=1` 仅测试用。
+- **令牌**：`device_token` / `refresh_token` 均为 256-bit 随机值，只存 SHA-256；明文只在注册/登录/刷新响应里出现一次。
+- **密码与恢复码**：密码 PBKDF2-SHA256（210000 次，独立盐）；恢复码 64 位十六进制，服务端只存 SHA-256，找回成功后轮换。
+- **CORS**：所有 `/v1`、`/v2` 响应带 `Access-Control-Allow-Origin: *`，并支持 `OPTIONS` 预检（桌面 WebView 与 Workers 不同源）。
+- **不存正文**：库里没有群聊表，`GET /v1/relations` 的 peer 不含设备信息或状态正文。
 
 ## 命令
 

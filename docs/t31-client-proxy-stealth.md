@@ -3,6 +3,11 @@
 分支：`maolouis/t31-client-proxy-stealth`（基线 `774c3a2`，工作树
 `E:\Maltese\Maltese\t31-client-proxy-stealth`）。
 
+> T-56（2.1.0）已改写本文描述的端点策略与白名单：端点改为 HTTPS-only、生产不再
+> 内置公网地址、白名单换成 27 条 T-56 端点。当前行为见
+> [t56-relation-pairing.md](t56-relation-pairing.md) 第 5 节；本文保留 T-31 的实现
+> 记录，凡与 T-56 冲突处以后者为准。
+
 ## 1. 目标与结果
 
 内测公网端点 `http://119.91.31.134:8787` 只保留在 Rust 侧；普通版前端不再出现
@@ -36,9 +41,11 @@
 
 ### 2.2 端点收敛
 
-优先级：本机配置 `endpoint` > 环境变量 `MALTESE_RELATION_ENDPOINT` >
-编译期常量 `DEFAULT_ENDPOINT`。默认值只在 Rust 源码出现，不进入前端默认 state
-或 JS bundle。
+优先级（T-56 起）：本机配置 `endpoint` > 环境变量 `MALTESE_RELATION_ENDPOINT` >
+开发开关下的本机回环默认 `http://127.0.0.1:8787`。生产构建没有内置公网地址：
+未配置时统一返回 `CONFIG-02`。端点必须是 `https://`；明文 `http://` 只允许
+127.0.0.0/8、`::1`、`localhost`，且需要显式设置
+`MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK=1`。
 
 配置文件：`%APPDATA%\com.maolouis.maltese\relation-config.json`（由
 `paths::legacy_root()` 解析）。结构：
@@ -56,12 +63,15 @@
 }
 ```
 
-`endpoint` 只允许 http/https、必须有 host、不能带 userinfo/path/query/fragment，
-长度不超过 200；保存时去掉末尾 `/`。
+`endpoint` 必须是 https；明文只允许本机回环 + 开发开关。必须有 host、不能带
+userinfo/path/query/fragment，长度不超过 200；保存时去掉末尾 `/`。T-56 起生产
+配置示例为 `"endpoint": "https://relations.example.com"`。
 
 ### 2.3 白名单与限制
 
-- 仅允许 15 条冻结契约端点 + `GET /health`；方法仅 GET/POST/PUT/DELETE。
+- 仅允许冻结契约端点 + `GET /health`（T-31 为 15 条；T-56 换成 27 条账号/配对/
+  关系/拉黑/举报/设备/状态/RTC/提醒端点，旧 `invite|accept` 与 `/v1/admin/reports`
+  不在白名单）；方法仅 GET/POST/PUT/DELETE。
 - 路径拒绝绝对 URL、`//`、`..`、`.`、`%`、`@`、`:`、`#`、`&`、反斜杠、CRLF、
   空白/控制字符、尾随 `/`、空段、非 UUID 的 `:id`。
 - 查询仅允许 `GET /v1/presence/:id` 与 `GET /v1/rtc/sessions/:id/signals` 的
@@ -84,6 +94,7 @@ Rust 返回前端前统一转成 `{ code, message, requestId, retryAfterSeconds 
 | `BAD-REQ` | 路径/方法/参数非法 |
 | `PAYLOAD-TOO-LARGE` | 请求体超限 |
 | `CONFIG-01` | 本机配置不可用 |
+| `CONFIG-02` | 未配置 https 端点（T-56） |
 | `AUTH-01` | 管理员口令错误或票据失效 |
 
 `message` 不含 IP、端口、URL、reqwest URI；`request_id` 是 12 位十六进制。

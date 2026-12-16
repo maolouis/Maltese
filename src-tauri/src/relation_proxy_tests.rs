@@ -19,15 +19,26 @@ fn assert_code(result: Result<ValidatedRoute, RelationProxyError>, expected: &st
 }
 
 #[test]
-fn fifteen_frozen_endpoints_and_health_are_allowed() {
+fn t56_whitelisted_routes_are_allowed() {
     let routes: Vec<(&str, String)> = vec![
         ("GET", "/health".to_string()),
-        ("POST", "/v1/auth/register".to_string()),
+        ("POST", "/v2/auth/register".to_string()),
+        ("POST", "/v2/auth/login".to_string()),
+        ("POST", "/v2/auth/recover".to_string()),
+        ("POST", "/v2/auth/attach".to_string()),
         ("POST", "/v1/auth/refresh".to_string()),
-        ("POST", "/v1/relations/invite".to_string()),
-        ("POST", "/v1/relations/accept".to_string()),
+        ("POST", "/v1/pairing/code".to_string()),
+        ("DELETE", "/v1/pairing/code".to_string()),
+        ("POST", "/v1/pairing/claims".to_string()),
+        ("GET", "/v1/pairing/candidates".to_string()),
+        ("POST", format!("/v1/pairing/candidates/{ID}/confirm")),
+        ("POST", format!("/v1/pairing/candidates/{ID}/cancel")),
+        ("POST", format!("/v1/pairing/candidates/{ID}/reject")),
         ("GET", "/v1/relations".to_string()),
         ("DELETE", format!("/v1/relations/{ID}")),
+        ("POST", format!("/v1/blocks/{ID}")),
+        ("POST", "/v1/reports".to_string()),
+        ("DELETE", format!("/v1/devices/{ID}")),
         ("PUT", "/v1/presence".to_string()),
         ("GET", format!("/v1/presence/{ID}?since_seq=0")),
         ("POST", "/v1/rtc/sessions".to_string()),
@@ -38,13 +49,26 @@ fn fifteen_frozen_endpoints_and_health_are_allowed() {
         ("PUT", "/v1/reminders".to_string()),
         ("DELETE", format!("/v1/reminders/{ID}")),
     ];
-    assert_eq!(routes.len(), 16, "15 frozen endpoints + /health");
+    assert_eq!(routes.len(), 27);
     for (method, path) in routes {
         let route = validate_route(method, &path, None, "test-rid")
             .unwrap_or_else(|error| panic!("{method} {path} rejected: {}", error.code));
         assert_eq!(route.method.as_str(), method);
         assert!(route.path.starts_with('/'));
         assert!(route.label.starts_with(method));
+    }
+}
+
+#[test]
+fn legacy_single_sided_and_admin_routes_are_not_proxied() {
+    for (method, path) in [
+        ("POST", "/v1/relations/invite"),
+        ("POST", "/v1/relations/accept"),
+        ("GET", "/v1/admin/reports"),
+        ("POST", "/v1/admin/reports/11111111-1111-4111-8111-111111111111"),
+        ("POST", "/v1/auth/register"),
+    ] {
+        assert_code(validate_route(method, path, None, "rid"), "BAD-REQ");
     }
 }
 
@@ -74,6 +98,14 @@ fn ssrf_and_non_whitelisted_paths_are_rejected() {
         ("GET", "/v1/relations?since_seq=999999999999"),
         ("GET", "/health?probe=1"),
         ("GET", "/v1/relations/11111111-1111-4111-8111-111111111111?since_seq=1"),
+        ("POST", "/v1/pairing/candidates/not-a-uuid/confirm"),
+        ("POST", "/v1/pairing/candidates/11111111-1111-4111-8111-111111111111/approve"),
+        ("POST", "/v1/pairing/candidates/11111111-1111-4111-8111-111111111111/confirm/extra"),
+        ("GET", "/v1/pairing/claims"),
+        ("POST", "/v1/pairing/code/../claims"),
+        ("POST", "/v1/blocks/not-a-uuid"),
+        ("DELETE", "/v1/devices/not-a-uuid"),
+        ("GET", "/v2/auth/register"),
     ];
     for (method, path) in bad {
         assert_code(validate_route(method, path, None, "test-rid"), "BAD-REQ");
@@ -94,7 +126,7 @@ fn methods_bodies_and_size_limits_are_enforced() {
     assert_code(validate_route("POST", "/v1/presence", None, "rid"), "BAD-REQ");
     assert_code(validate_route("GET", "/v1/rtc/sessions", None, "rid"), "BAD-REQ");
     // Bodies are allowed on POST/PUT routes.
-    assert!(validate_route("POST", "/v1/auth/register", Some("{}"), "rid").is_ok());
+    assert!(validate_route("POST", "/v2/auth/register", Some("{}"), "rid").is_ok());
     assert!(validate_route("PUT", "/v1/reminders", Some("{}"), "rid").is_ok());
 
     let oversized = "x".repeat(BODY_LIMIT_BYTES + 1);
@@ -133,35 +165,87 @@ fn error_codes_never_leak_addresses() {
 }
 
 #[test]
-fn endpoint_normalization_rejects_unsafe_values() {
+fn endpoint_is_https_only_unless_dev_loopback_switch() {
     assert_eq!(
-        normalize_endpoint(" http://119.91.31.134:8787/ ").unwrap(),
-        "http://119.91.31.134:8787"
+        normalize_endpoint_with(" https://relations.example.com/ ", false).unwrap(),
+        "https://relations.example.com"
     );
-    assert_eq!(normalize_endpoint("https://example.com").unwrap(), "https://example.com");
+    // 生产口径：任何明文端点都拒绝。
     for bad in [
+        "http://119.91.31.134:8787",
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
         "ftp://example.com",
-        "http://example.com/path",
-        "http://example.com?x=1",
-        "http://example.com#frag",
-        "http://user:pass@example.com",
-        "http://",
+        "https://example.com/path",
+        "https://example.com?x=1",
+        "https://example.com#frag",
+        "https://user:pass@example.com",
+        "https://",
         "",
-        "http://example.com\r\nX: 1",
+        "https://example.com\r\nX: 1",
     ] {
-        assert!(normalize_endpoint(bad).is_err(), "{bad}");
+        assert!(
+            normalize_endpoint_with(bad, false).is_err(),
+            "{bad} 在 HTTPS-only 口径下必须被拒绝"
+        );
     }
-    let too_long = format!("http://{}", "x".repeat(220));
-    assert!(normalize_endpoint(&too_long).is_err());
+    let too_long = format!("https://{}", "x".repeat(220));
+    assert!(normalize_endpoint_with(&too_long, false).is_err());
 
-    let mut config = RelationConfigFile {
+    // 显式开发开关：只放行本机回环明文。
+    assert_eq!(
+        normalize_endpoint_with("http://127.0.0.1:8787", true).unwrap(),
+        "http://127.0.0.1:8787"
+    );
+    assert_eq!(
+        normalize_endpoint_with("http://[::1]:8787", true).unwrap(),
+        "http://[::1]:8787"
+    );
+    assert!(normalize_endpoint_with("http://localhost:8787", true).is_ok());
+    assert!(normalize_endpoint_with("http://10.0.0.5:8787", true).is_err());
+    assert!(normalize_endpoint_with("http://119.91.31.134:8787", true).is_err());
+
+    // 未配置端点：生产视为未配置，开发开关回落到本机 worker。
+    let empty = RelationConfigFile::default();
+    let unconfigured = effective_endpoint_with(&empty, false).unwrap_err();
+    assert_eq!(unconfigured.code, "CONFIG-02");
+    assert_eq!(
+        effective_endpoint_with(&empty, true).unwrap(),
+        "http://127.0.0.1:8787"
+    );
+
+    let https_config = RelationConfigFile {
+        endpoint: Some("https://relations.example.com".to_string()),
+        ..RelationConfigFile::default()
+    };
+    assert_eq!(
+        effective_endpoint_with(&https_config, false).unwrap(),
+        "https://relations.example.com"
+    );
+
+    // 配置文件里的明文端点在生产开关下被忽略，回落成未配置。
+    let plaintext_config = RelationConfigFile {
         endpoint: Some("http://127.0.0.1:9999".to_string()),
         ..RelationConfigFile::default()
     };
-    assert_eq!(effective_endpoint_from(&config), "http://127.0.0.1:9999");
-    config.endpoint = Some("ftp://bad".to_string());
-    assert_eq!(effective_endpoint_from(&config), DEFAULT_ENDPOINT);
-    assert_eq!(DEFAULT_ENDPOINT, "http://119.91.31.134:8787");
+    assert_eq!(
+        effective_endpoint_with(&plaintext_config, false).unwrap_err().code,
+        "CONFIG-02"
+    );
+    assert_eq!(
+        effective_endpoint_with(&plaintext_config, true).unwrap(),
+        "http://127.0.0.1:9999"
+    );
+}
+
+#[test]
+fn loopback_detection_covers_local_names_and_addresses() {
+    for host in ["127.0.0.1", "127.1.2.3", "localhost", "LOCALHOST", "::1", "[::1]"] {
+        assert!(is_loopback_host(host), "{host}");
+    }
+    for host in ["0.0.0.0", "10.0.0.1", "119.91.31.134", "example.com", ""] {
+        assert!(!is_loopback_host(host), "{host}");
+    }
 }
 
 #[test]
@@ -184,7 +268,8 @@ fn password_is_salted_hashed_and_reset_restores_first_run() {
     assert!(!credential.verify("wrong-pass"));
 
     let view = authenticate(&mut gate, &path, "strong-pass-1").unwrap();
-    assert!(effective_endpoint_from(&view).starts_with("http://"));
+    // 未配置端点时不会回显任何地址。
+    assert!(effective_endpoint_from(&view).is_err());
 
     let ticket = gate.issue_ticket();
     let status = reset_admin_password(&mut gate, &path, &ticket).unwrap();
@@ -221,23 +306,34 @@ fn ticket_gates_endpoint_and_password_management() {
     set_admin_password(&mut gate, &path, None, "ticket-pass").unwrap();
     let view = authenticate(&mut gate, &path, "ticket-pass").unwrap();
 
-    assert!(change_endpoint_with_ticket(&mut gate, &path, "not-a-ticket", "http://127.0.0.1:1").is_err());
+    assert!(change_endpoint_with_ticket(&mut gate, &path, "not-a-ticket", "https://relations.example.com").is_err());
     // 未知票据会立即作废当前管理员会话；重新解锁后再改端点。
     let refreshed = authenticate(&mut gate, &path, "ticket-pass").unwrap();
-    assert!(effective_endpoint_from(&refreshed).starts_with("http://"));
+    assert!(effective_endpoint_from(&refreshed).is_err());
     let ticket = gate.issue_ticket();
     let endpoint = change_endpoint_with_ticket(
         &mut gate,
         &path,
         &ticket,
-        "http://127.0.0.1:9999/",
+        "https://relations.example.com/",
     )
     .unwrap();
-    assert_eq!(endpoint, "http://127.0.0.1:9999");
+    assert_eq!(endpoint, "https://relations.example.com");
     let stored = load_config_lenient(&path);
-    assert_eq!(stored.endpoint.as_deref(), Some("http://127.0.0.1:9999"));
-    assert_eq!(effective_endpoint_from(&stored), "http://127.0.0.1:9999");
-    assert!(effective_endpoint_from(&view).starts_with("http://"));
+    assert_eq!(stored.endpoint.as_deref(), Some("https://relations.example.com"));
+    assert_eq!(
+        effective_endpoint_from(&stored).unwrap(),
+        "https://relations.example.com"
+    );
+    assert!(effective_endpoint_from(&view).is_err());
+
+    // 生产口径拒绝明文端点，配置文件保持原值。
+    let ticket = gate.issue_ticket();
+    assert!(change_endpoint_with_ticket(&mut gate, &path, &ticket, "http://127.0.0.1:9999").is_err());
+    assert_eq!(
+        load_config_lenient(&path).endpoint.as_deref(),
+        Some("https://relations.example.com")
+    );
 
     assert!(reset_admin_password(&mut gate, &path, "not-a-ticket").is_err());
     authenticate(&mut gate, &path, "ticket-pass").unwrap();

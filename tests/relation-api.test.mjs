@@ -189,16 +189,27 @@ test("未知异常描述不回显原文，避免堆栈/URL 泄漏", async () => 
   assert.doesNotMatch(display, /http|119\.91|8787/i);
 });
 
-test("RelationApi 15 个契约方法保持兼容", async () => {
+test("RelationApi 契约方法集覆盖账号、配对、关系、状态与提醒", async () => {
   const { RelationApi } = await importApi("methods");
   const api = new RelationApi("", null);
   const methods = [
     "register",
+    "login",
+    "recover",
+    "attachLegacy",
     "refresh",
-    "createInvite",
-    "accept",
+    "createPairCode",
+    "revokePairCode",
+    "claim",
+    "listCandidates",
+    "confirmCandidate",
+    "cancelCandidate",
+    "rejectCandidate",
     "list",
     "revoke",
+    "block",
+    "report",
+    "revokeDevice",
     "putPresence",
     "getPresence",
     "createRtcSession",
@@ -209,6 +220,9 @@ test("RelationApi 15 个契约方法保持兼容", async () => {
     "putReminder",
     "deleteReminder",
   ];
-  assert.equal(methods.length, 15);
+  assert.equal(methods.length, 26);
   for (const name of methods) assert.equal(typeof api[name], "function", `${name} 必须是函数`);
+  // 旧的单方邀请入口必须彻底消失。
+  assert.equal(api.createInvite, undefined);
+  assert.equal(api.accept, undefined);
 });

@@ -1,21 +1,26 @@
 /**
- * Maltese relation-worker —— 入口（M2）。
+ * Maltese relation-worker —— 入口（T-56 / 契约 2.1.0）。
  *
  * 已实现：
- *   GET  /health                        —— 契约/预算/传输策略/DataChannel 协议探针
- *   POST /v1/auth/register              —— 邀请制注册，签发 device_token + refresh_token
- *   POST /v1/auth/refresh               —— 轮换 device_token
- *   POST /v1/relations/invite           —— 8 位一次性邀请码（10 分钟）
- *   POST /v1/relations/accept           —— 接受邀请，建立 1:1 active 关系
- *   GET  /v1/relations                  —— 列出本人关系（peer 只含展示名/形象）
- *   DELETE /v1/relations/:id            —— 解绑（revoke，保留审计行）
- *   PUT  /v1/presence                   —— 关系内 PetPresence 快照 upsert
- *   GET  /v1/presence/:relation_id      —— 读取 peer 状态，90s 无心跳派生 offline
- *   POST /v1/rtc/sessions               —— 创建 1:1 RTC 信令会话（每关系 1 active）
- *   POST /v1/rtc/sessions/:id/signals   —— offer/answer/ice/bye 信令入库（120s TTL）
- *   GET  /v1/rtc/sessions/:id/signals   —— 拉取 peer 未消费信令
- *   POST /v1/rtc/sessions/:id/close     —— 幂等关闭会话并写 bye
- * 其余冻结端点（reminders）返回 501 + stage。
+ *   GET  /health                                —— 契约/预算/传输策略/端点清单
+ *   POST /v2/auth/register|login|recover|attach  —— 独立账号（密码 + 一次性恢复码）
+ *   POST /v1/auth/register                       —— 仅引导首账号（BOOTSTRAP_INVITE_CODE）
+ *   POST /v1/auth/refresh                        —— 轮换 device_token
+ *   POST /v1/pairing/code、DELETE 同路径          —— 10 位一次性配对码（HMAC 入库）
+ *   POST /v1/pairing/claims                      —— 用对方码登记配对意向
+ *   GET  /v1/pairing/candidates                  —— 双向候选列表
+ *   POST /v1/pairing/candidates/:id/{confirm,cancel,reject}
+ *                                                —— 两端各自确认后同事务建关系
+ *   GET  /v1/relations                           —— 列出本人关系（peer 只含展示名/形象）
+ *   DELETE /v1/relations/:id                     —— 解绑（revoke，保留审计行）
+ *   POST /v1/blocks/:id                          —— 拉黑（同事务撤销关系/待配对/RTC 投递）
+ *   POST /v1/reports                             —— 举报（预设类别 + 服务端证据）
+ *   GET/POST /v1/admin/reports[/:id]             —— 运维审核（REPORT_ADMIN_TOKEN）
+ *   DELETE /v1/devices/:id                       —— 撤销自己账号的设备
+ *   PUT  /v1/presence、GET /v1/presence/:relation_id
+ *   POST /v1/rtc/sessions、:id/signals、:id/close —— 1:1 RTC 信令
+ *   GET/PUT/DELETE /v1/reminders                 —— 只存配置
+ * 旧单方入口 /v1/relations/invite|accept 返回 426 upgrade_required。
  */
 
 import {

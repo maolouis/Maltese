@@ -20,6 +20,7 @@ const ADMIN_CODE_MESSAGE: Record<string, string> = {
   "DESKTOP-01": "高级设置仅在桌面版可用",
   "AUTH-01": "管理员口令不正确",
   "CONFIG-01": "本机配置文件不可用",
+  "CONFIG-02": "尚未配置服务端端点，请填写 https:// 地址",
   "NET-01": "网络不可用，请稍后重试",
   "NET-02": "请求超时，请稍后重试",
   "NET-03": "服务暂时不可用，请稍后重试",

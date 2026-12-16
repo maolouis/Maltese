@@ -172,8 +172,8 @@ export function AdminSettings({ onClose }: AdminSettingsProps) {
 
   const saveEndpoint = async () => {
     const candidate = endpointDraft.trim();
-    if (!/^https?:\/\//i.test(candidate) || candidate.length > 200) {
-      setError("服务端端点必须以 http:// 或 https:// 开头，且不超过 200 字符");
+    if (!/^https:\/\//i.test(candidate) || candidate.length > 200) {
+      setError("服务端端点必须使用 https://，且不超过 200 字符（本机回环明文仅限开发开关）");
       return;
     }
     setBusy(true);
@@ -352,13 +352,13 @@ export function AdminSettings({ onClose }: AdminSettingsProps) {
           </p>
           <label className="relation__field">
             <span>服务端端点（仅管理员可见）</span>
-            <input value={endpoint} readOnly spellCheck={false} />
+            <input value={endpoint} readOnly spellCheck={false} placeholder="未配置（需 https://）" />
           </label>
           <div className="relation__join">
             <input
               value={endpointDraft}
               spellCheck={false}
-              placeholder="http:// 或 https://"
+              placeholder="https://"
               onChange={(event) => setEndpointDraft(event.currentTarget.value)}
             />
             <button type="button" disabled={busy} onClick={() => void saveEndpoint()}>
