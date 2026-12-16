@@ -463,6 +463,11 @@ fn bump_epoch() {
     TIER_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) fn bump_epoch_for_test() {
+    bump_epoch();
+}
+
 /// 进程内“全部档已在本轮运行中确认”。重启后归零，必须再次确认。
 static ALL_CONFIRMED_THIS_RUN: AtomicBool = AtomicBool::new(false);
 

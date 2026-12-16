@@ -125,4 +125,16 @@ mod tests {
         }
         assert_eq!(result, WAIT_OBJECT_0);
     }
+
+    #[test]
+    fn real_epoch_change_stops_running_process() {
+        let (exe, command) = args();
+        let mut watch = SessionWatch::start(exe, command).unwrap();
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
+        crate::agent_permission::bump_epoch_for_test();
+        let result = unsafe { WaitForSingleObject(process, 5000) };
+        watch.stop();
+        unsafe { let _ = CloseHandle(process); }
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
 }
