@@ -1,0 +1,128 @@
+//! Owned-process monitor prototype. Not exposed as a browser session or IPC.
+use super::process_job::OwnedJob;
+use std::{
+    ffi::OsString,
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+pub struct SessionWatch {
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+    pub pid: u32,
+}
+
+impl SessionWatch {
+    /// Captures the permission epoch before launching. Any epoch change stops the job.
+    /// This prototype polls every 20 ms and cannot undo already accepted side effects.
+    pub fn start(application: OsString, command: OsString) -> Result<Self, &'static str> {
+        Self::start_at_epoch(application, command, crate::agent_permission::tier_epoch())
+    }
+
+    fn start_at_epoch(
+        application: OsString,
+        command: OsString,
+        epoch: u64,
+    ) -> Result<Self, &'static str> {
+        let (stop, receiver) = mpsc::channel();
+        let (ready, started) = mpsc::sync_channel(1);
+        let thread = thread::spawn(move || {
+            if crate::agent_permission::tier_epoch() != epoch {
+                let _ = ready.send(Err("epoch_changed"));
+                return;
+            }
+            let mut job = match OwnedJob::spawn_hidden(&application, &command) {
+                Ok(job) => job,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            if ready.send(Ok(job.pid)).is_err() {
+                let _ = job.stop();
+                return;
+            }
+            loop {
+                if crate::agent_permission::tier_epoch() != epoch {
+                    break;
+                }
+                match receiver.recv_timeout(Duration::from_millis(20)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let _ = job.stop();
+        });
+        match started.recv() {
+            Ok(Ok(pid)) => Ok(Self {
+                stop,
+                thread: Some(thread),
+                pid,
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("watcher_failed")
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+
+    fn args() -> (OsString, OsString) {
+        let exe = std::env::var_os("COMSPEC").unwrap();
+        let command = format!(
+            "\"{}\" /d /c ping -n 60 127.0.0.1 >nul",
+            exe.to_string_lossy()
+        );
+        (exe, command.into())
+    }
+
+    #[test]
+    fn stale_epoch_cannot_start_process() {
+        let (exe, command) = args();
+        assert!(SessionWatch::start_at_epoch(
+            exe,
+            command,
+            crate::agent_permission::tier_epoch().wrapping_sub(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn emergency_stop_joins_watcher_and_stops_process() {
+        let (exe, command) = args();
+        let mut watch = SessionWatch::start(exe, command).unwrap();
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
+        watch.stop();
+        let result = unsafe { WaitForSingleObject(process, 5000) };
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
+}
