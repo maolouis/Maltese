@@ -77,6 +77,19 @@ impl SessionWatch {
             let _ = thread.join();
         }
     }
+
+    /// Propagate audit failures to the owner of the job without recording error text.
+    /// Callers must use this before executing any action; the service integration
+    /// that would invoke it does not yet exist.
+    pub fn audit_result<T, E>(&mut self, result: Result<T, E>) -> Result<T, &'static str> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                self.stop();
+                Err("audit_unavailable")
+            }
+        }
+    }
 }
 
 impl Drop for SessionWatch {
@@ -134,7 +147,94 @@ mod tests {
         crate::agent_permission::bump_epoch_for_test();
         let result = unsafe { WaitForSingleObject(process, 5000) };
         watch.stop();
-        unsafe { let _ = CloseHandle(process); }
+        unsafe {
+            let _ = CloseHandle(process);
+        }
         assert_eq!(result, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn audit_failure_stops_running_process() {
+        let (exe, command) = args();
+        let mut watch = SessionWatch::start(exe, command).unwrap();
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
+        assert_eq!(
+            watch.audit_result::<(), _>(Err("sensitive error")),
+            Err("audit_unavailable")
+        );
+        let result = unsafe { WaitForSingleObject(process, 5000) };
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
+
+    fn assert_tree_stopped(mode: &str) {
+        use std::{
+            fs,
+            time::{Instant, SystemTime, UNIX_EPOCH},
+        };
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!(
+            "maltese-t58-child-{}-{nonce}.txt",
+            std::process::id()
+        ));
+        let escaped = marker.to_string_lossy().replace('\'', "''");
+        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let script = format!("$p=Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c','ping -n 60 127.0.0.1 >nul' -PassThru; Set-Content -LiteralPath '{escaped}' -Value $p.Id; Wait-Process -Id $p.Id");
+        let command = format!(
+            "\"{}\" -NoProfile -NonInteractive -Command \"{}\"",
+            exe.display(),
+            script
+        );
+        let mut watch = SessionWatch::start(exe.into_os_string(), command.into()).unwrap();
+        let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child_pid: u32 = loop {
+            if let Ok(text) = fs::read_to_string(&marker) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "child did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child_pid).unwrap() };
+        match mode {
+            "audit" => assert_eq!(
+                watch.audit_result::<(), _>(Err(())),
+                Err("audit_unavailable")
+            ),
+            "stop" => watch.stop(),
+            "epoch" => crate::agent_permission::bump_epoch_for_test(),
+            _ => unreachable!(),
+        }
+        let parent_result = unsafe { WaitForSingleObject(parent, 5000) };
+        let child_result = unsafe { WaitForSingleObject(child, 5000) };
+        unsafe {
+            let _ = CloseHandle(parent);
+            let _ = CloseHandle(child);
+        }
+        assert_eq!(parent_result, WAIT_OBJECT_0);
+        assert_eq!(child_result, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn audit_failure_stops_parent_and_child() {
+        assert_tree_stopped("audit");
+    }
+
+    #[test]
+    fn emergency_stop_stops_parent_and_child() {
+        assert_tree_stopped("stop");
+    }
+
+    #[test]
+    fn epoch_change_stops_parent_and_child() {
+        assert_tree_stopped("epoch");
     }
 }
