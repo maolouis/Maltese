@@ -341,6 +341,16 @@ mod tests {
         assert!(c.resident_bytes() <= c.limit);
     }
     #[test]
+    fn real_large_gif_fits_default_cache() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pets/chars/shared");
+        let mut catalog = Catalog::load(&root).unwrap();
+        let path = root.join("happy/love2.gif");
+        let animation = catalog.get(&path).unwrap();
+        assert_eq!(animation.frames.len(), 17);
+        assert!(animation.frames[0].width < 540);
+        assert!(catalog.resident_bytes() <= FRAME_CACHE_LIMIT);
+    }
+    #[test]
     fn lru_limit_and_eviction_over_real_gifs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pets/chars/xiaobai");
         let mut c = Catalog::load(&root).unwrap();
