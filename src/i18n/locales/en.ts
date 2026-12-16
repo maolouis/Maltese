@@ -502,6 +502,7 @@ const en: Translations = {
     bannerChange: "Settings",
     downgradeStrict: "Downgrade to Strict",
     needsReconfirmation: "All is saved but not confirmed for this run; complete confirmation again.",
+    reconfirmAll: "Confirm All again",
   },
 
   notebook: {

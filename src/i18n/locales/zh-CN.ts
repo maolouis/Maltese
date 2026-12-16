@@ -502,6 +502,7 @@ const zhCN: Translations = {
     bannerChange: "去设置",
     downgradeStrict: "一键降级为严格",
     needsReconfirmation: "全部权限已保存，本轮未确认；请重新完成确认。",
+    reconfirmAll: "重新确认全部权限",
   },
 
   // These panels shipped in English in the original Chinese-first build.
