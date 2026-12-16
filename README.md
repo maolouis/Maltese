@@ -134,3 +134,6 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 代码采用 [MIT License](LICENSE)；线条小狗美术素材不适用 MIT License，禁止商用。
 
 > 数据默认存放在安装目录 `data/`；安装目录只读时回退到 `%LOCALAPPDATA%\com.maolouis.maltese\data`，可用 `MALTESE_DATA_DIR` 覆盖。
+# 小狗日记
+
+展开小狗后可使用顶栏的 📖 按钮，或从系统托盘菜单直接打开小狗日记，查看最近 500 条互动和待办记录。主动聊天是否写入日记可在设置中控制。

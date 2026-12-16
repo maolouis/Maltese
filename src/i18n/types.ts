@@ -801,6 +801,7 @@ export type Translations = {
   diary: {
     title: string;
     empty: string;
+    close: string;
     started: (taskTitle: string) => string;
     paused: (taskTitle: string, elapsed: string) => string;
     completed: (taskTitle: string, elapsed: string) => string;

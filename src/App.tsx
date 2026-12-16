@@ -183,7 +183,7 @@ import {
 } from "./i18n";
 import { getCollapsedTextUnits, getTodoTitleLineCount } from "./utils/text";
 import { formatTodoElapsed, getTodoElapsedMs } from "./todoTimer";
-import { DiaryTimeline, type DiaryEvent } from "./DiaryTimeline";
+import { DiaryTimeline, recentDiaryEvents, type DiaryEvent } from "./DiaryTimeline";
 import { ClipboardHistoryPanel } from "./ClipboardHistoryPanel";
 import { IslandTabBar } from "./IslandTabBar";
 import { PluginTabPage } from "./PluginTabPage";
@@ -244,6 +244,7 @@ type PetOverlay = {
 
 type IslandPage =
   | "todo"
+  | "diary"
   | "music"
   | "clipboard"
   | "layout"
@@ -1424,7 +1425,7 @@ function loadDiaryEvents(): DiaryEvent[] {
       return [];
     }
 
-    return parsed
+    const events = parsed
       .filter(
         (event) =>
           typeof event.id === "string" &&
@@ -1442,8 +1443,9 @@ function loadDiaryEvents(): DiaryEvent[] {
         text: event.text!.trim(),
         // T-48：保留主动来源标记，重启后仍能在构造上下文时跳过。
         source: event.source === "proactive" ? event.source : undefined,
-      }))
-      .slice(-500);
+      }));
+    const retained = new Set(recentDiaryEvents(events, 500));
+    return events.filter((event) => retained.has(event));
   } catch {
     return [];
   }
@@ -2351,6 +2353,9 @@ export function IslandShell({
             </button>
 
             <div className="window-actions">
+              <button id="diary-open-button" className="icon-button" type="button" aria-label={t.diary.title} title={t.diary.title} aria-pressed={page === "diary"} onClick={() => onOpenPage("diary")}>
+                <span aria-hidden="true">📖</span>
+              </button>
               <button
                 className="icon-button island-pin-button"
                 type="button"
@@ -4498,6 +4503,8 @@ function IslandApp({
     if (isTauri() && !isOnboardingDone()) return "onboarding";
     return (initialPageFromPreferences(tabPreferences) as IslandPage | null) ?? "todo";
   });
+  const diaryReturnPageRef = useRef<IslandPage>(page);
+  const diaryReturnFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     void refreshPluginCatalog();
   }, []);
@@ -6235,6 +6242,10 @@ function IslandApp({
   }, []);
 
   const openIslandPage = useCallback((nextPage: IslandPage) => {
+    if (nextPage === "diary" && page !== "diary") {
+      diaryReturnPageRef.current = page;
+      diaryReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     clearPetOverlayForPage();
     if (mode !== "expanded") {
       // 窗口从收起尺寸放大时，WebView 会短暂保留旧画面，狗看起来在左上角
@@ -6258,7 +6269,39 @@ function IslandApp({
         void getCurrentWindow().setFocus().catch(() => undefined);
       }, 60);
     }
-  }, [clearPetOverlayForPage, mode]);
+  }, [clearPetOverlayForPage, mode, page]);
+
+  const closeDiary = useCallback(() => {
+    setPage(diaryReturnPageRef.current);
+    window.setTimeout(() => {
+      const previous = diaryReturnFocusRef.current;
+      if (previous?.isConnected) { previous.focus(); return; }
+      const label = previous?.getAttribute("aria-label");
+      const replacement = previous?.id ? document.getElementById(previous.id)
+        : label ? Array.from(document.querySelectorAll<HTMLElement>("[aria-label]"))
+          .find((element) => element.tagName === previous?.tagName && element.getAttribute("aria-label") === label)
+          : null;
+      (replacement ?? document.getElementById("diary-open-button"))?.focus();
+    }, 0);
+  }, []);
+
+  const openDiaryRef = useRef(openIslandPage);
+  openDiaryRef.current = openIslandPage;
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const consume = () => {
+      void invoke<boolean>("take_pending_diary_open").then((pending) => {
+        if (pending) openDiaryRef.current("diary");
+      }).catch(console.error);
+    };
+    void listen("maltese-open-diary", consume).then((cleanup) => {
+      if (cancelled) cleanup();
+      else { unlisten = cleanup; consume(); }
+    }).catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
 
   // T-15：Orca 关注消息接入气泡队列（实现收在 useOrcaBubbleNotifications）。
   // 纯插件形态没有 Agent 页，缺少会话定位时回退到打开 orca-monitor 插件窗口。
@@ -8160,6 +8203,12 @@ function IslandApp({
         onSleepReveal={revealForSleep}
         onPageChange={setPage}
       >
+        {page === "diary" && (
+          <div className="diary-view">
+            <button className="diary-view__close" type="button" onClick={closeDiary} aria-label={t.diary.close} title={t.diary.close}>×</button>
+            <DiaryTimeline events={diaryEvents} title={t.diary.title} empty={t.diary.empty} localeTag={t.localeTag} variant="full" />
+          </div>
+        )}
         {page === "qq" && (
           <div className="message-panel">
             <MessagesPanel qqMail={qqMail} qqNotifications={qqNotifications} wechatReminders={wechatReminders} source={messageSource} onSourceChange={openMessages} />

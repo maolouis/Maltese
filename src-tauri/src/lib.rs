@@ -7961,15 +7961,23 @@ fn show_tray_settings_error(message: &str) {
     }
 }
 
+static PENDING_DIARY_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn take_pending_diary_open() -> bool {
+    PENDING_DIARY_OPEN.swap(false, Ordering::SeqCst)
+}
+
 fn build_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示小狗", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "配置桌宠", true, None::<&str>)?;
+    let diary_item = MenuItem::with_id(app, "diary", "小狗日记", true, None::<&str>)?;
     let reload_item = MenuItem::with_id(app, "reload", "重新加载界面", true, None::<&str>)?;
     let hide_item = MenuItem::with_id(app, "hide", "隐藏到托盘", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 Maltese", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
-        &[&show_item, &settings_item, &reload_item, &hide_item, &quit_item],
+        &[&show_item, &diary_item, &settings_item, &reload_item, &hide_item, &quit_item],
     )?;
 
     let mut tray = TrayIconBuilder::new()
@@ -7979,6 +7987,11 @@ fn build_tray(app: &App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 let _ = show_island(app);
+            }
+            "diary" => {
+                PENDING_DIARY_OPEN.store(true, Ordering::SeqCst);
+                let _ = show_island(app);
+                let _ = app.emit("maltese-open-diary", ());
             }
             // 桌宠右键菜单已移除，配置入口统一放到任务栏托盘菜单。
             // 托盘菜单事件在主线程触发，而懒创建窗口不能在主线程发起（会卡住
@@ -8264,6 +8277,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            take_pending_diary_open,
             list_monitors,
             system_fonts::list_system_fonts,
             island_geometry_selftest,
