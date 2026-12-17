@@ -12,6 +12,7 @@ import type { ReminderConfig } from "./reminders";
 
 export { loadBaseUrl } from "./endpoint";
 export { clearLegacyBaseUrl, isDesktopRuntime } from "./endpoint";
+import type { SoccerCommand, SoccerSnapshot } from "./soccerTypes";
 import { isDesktopRuntime } from "./endpoint";
 
 const SESSION_KEY = "maltese-relation:session";
@@ -700,6 +701,27 @@ export class RelationApi {
 
   async list(): Promise<RelationSummary[]> {
     return this.request<RelationSummary[]>("/v1/relations", { method: "GET" });
+  }
+
+  async soccerCreate(relationId: string, clientActionId: string): Promise<SoccerSnapshot> {
+    return this.request<SoccerSnapshot>("/v1/soccer/matches", { method: "POST", body: JSON.stringify({ relation_id: relationId, client_action_id: clientActionId }) });
+  }
+
+  async soccerActive(relationId: string): Promise<SoccerSnapshot | null> {
+    const result = await this.request<SoccerSnapshot | { match: null }>(`/v1/soccer/matches/active?relation_id=${encodeURIComponent(relationId)}`, { method: "GET" });
+    return "match" in result ? null : result;
+  }
+
+  async soccerGet(matchId: string): Promise<SoccerSnapshot> {
+    return this.request<SoccerSnapshot>(`/v1/soccer/matches/${encodeURIComponent(matchId)}`, { method: "GET" });
+  }
+
+  async soccerAct(matchId: string, command: SoccerCommand): Promise<SoccerSnapshot> {
+    return this.request<SoccerSnapshot>(`/v1/soccer/matches/${encodeURIComponent(matchId)}/act`, { method: "POST", body: JSON.stringify(command) });
+  }
+
+  async soccerResign(matchId: string, clientActionId: string, version: number): Promise<SoccerSnapshot> {
+    return this.request<SoccerSnapshot>(`/v1/soccer/matches/${encodeURIComponent(matchId)}/resign`, { method: "POST", body: JSON.stringify({ client_action_id: clientActionId, version }) });
   }
 
   async revoke(relationId: string): Promise<{ relation_id: string; status: string }> {

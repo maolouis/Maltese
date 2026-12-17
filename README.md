@@ -17,7 +17,7 @@
   </p>
 </div>
 
-关系服务的双犬踢球服务端提供六回合权威结算和断线恢复；接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)。桌面端入口仍在开发中。
+关系服务的双犬踢球服务端提供六回合权威结算和断线恢复；关系页已接入对局同步基础，桌面端游戏入口和画面仍在开发中。接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)，客户端设计见 [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
 
 ## 这是什么
 
