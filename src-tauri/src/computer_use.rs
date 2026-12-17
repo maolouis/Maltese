@@ -7,6 +7,10 @@ mod network;
 mod browser_identity;
 #[cfg(test)]
 mod browser_launch;
+#[cfg(test)]
+mod proxy_observer;
+#[cfg(test)]
+mod cdp_observer;
 mod policy;
 mod process_job;
 mod proxy;
