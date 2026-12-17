@@ -14,7 +14,8 @@ export interface SoccerRound {
 export interface SoccerSnapshot {
   match_id: string;
   relation_id: string;
-  status: "playing" | "finished" | "aborted";
+  status: "pending" | "rejected" | "cancelled" | "expired" | "playing" | "finished" | "aborted";
+  inviter_account: string;
   turn: number;
   version: number;
   score_lo: number;

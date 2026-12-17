@@ -22,7 +22,10 @@ test("eight independent connections serialize soccer actions, retries and timeou
     const { relation_id } = await pairAccounts(env, a, b);
     const create = await call(env,"/v1/soccer/matches",{method:"POST",headers:jsonHeaders(a.device_token),body:JSON.stringify({relation_id,client_action_id:crypto.randomUUID()})});
     assert.equal(create.status, 200);
-    const state = await create.json() as {match_id:string;version:number};
+    const invite = await create.json() as {match_id:string;version:number};
+    const accepted = await call(env,`/v1/soccer/matches/${invite.match_id}/accept`,{method:"POST",headers:jsonHeaders(b.device_token),body:JSON.stringify({client_action_id:crypto.randomUUID(),version:invite.version})});
+    assert.equal(accepted.status,200);
+    const state = await accepted.json() as {match_id:string;version:number};
     const endpoint = `/v1/soccer/matches/${state.match_id}`;
     const run = async (body: unknown, token = a.device_token, method = "POST", suffix = "/act") => {
       const shared = new SharedArrayBuffer(8);
@@ -43,7 +46,7 @@ test("eight independent connections serialize soccer actions, retries and timeou
     const replies = await run(shot);
     assert.ok(replies.every(reply => reply.status === 200), JSON.stringify(replies));
     assert.equal(db.scalar("SELECT COUNT(*) FROM soccer_actions WHERE match_id=? AND kind='shot'",state.match_id),1);
-    assert.equal(db.scalar("SELECT version FROM soccer_matches WHERE match_id=?",state.match_id),1);
+    assert.equal(db.scalar("SELECT version FROM soccer_matches WHERE match_id=?",state.match_id),state.version+1);
     const altered = await run({...shot,direction:"right"});
     assert.ok(altered.every(reply => reply.status === 409),JSON.stringify(altered));
     const strangerReplies = await run(undefined,stranger.device_token,"GET","");

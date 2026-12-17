@@ -368,6 +368,9 @@ fn soccer_routes_are_strictly_scoped() {
         ("GET", format!("/v1/soccer/matches/{id}")),
         ("POST", format!("/v1/soccer/matches/{id}/act")),
         ("POST", format!("/v1/soccer/matches/{id}/resign")),
+        ("POST", format!("/v1/soccer/matches/{id}/accept")),
+        ("POST", format!("/v1/soccer/matches/{id}/reject")),
+        ("POST", format!("/v1/soccer/matches/{id}/cancel")),
     ] {
         assert!(validate_route(method, &path, None, "rid").is_ok(), "{method} {path}");
     }
@@ -377,6 +380,8 @@ fn soccer_routes_are_strictly_scoped() {
         ("GET", "/v1/soccer/matches/active?relation_id=bad".to_string()),
         ("POST", format!("/v1/soccer/matches/{id}")),
         ("GET", format!("/v1/soccer/matches/{id}/act")),
+        ("GET", format!("/v1/soccer/matches/{id}/accept")),
+        ("POST", format!("/v1/soccer/matches/{id}/reject/extra")),
         ("POST", format!("/v1/soccer/matches/{id}/act?relation_id={id}")),
         ("GET", "/v1/soccer/leaderboard".to_string()),
         ("GET", format!("/v1/soccer/matches/{id}%2f..")),

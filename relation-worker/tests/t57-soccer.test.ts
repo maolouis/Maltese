@@ -2,6 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { applySoccerAction, settleSoccerRound, soccerAttacker, type SoccerRound } from "../src/soccer-rules.ts";
 import { call, jsonHeaders, pairAccounts, register, setupEnv } from "./support/m1-harness.ts";
+import type { Env } from "../src/db.ts";
+
+async function acceptInvite(env: Env, token: string, response: Response): Promise<Response> {
+  const invitation = await response.json() as {match_id:string;version:number};
+  const accepted = await call(env,`/v1/soccer/matches/${invitation.match_id}/accept`,{method:"POST",headers:jsonHeaders(token),body:JSON.stringify({client_action_id:crypto.randomUUID(),version:invitation.version})});
+  assert.equal(accepted.status,200);
+  return accepted;
+}
 
 test("six alternating attacks are settled only after both choices or timeout", () => {
   const scores: Record<string, number> = { a: 0, b: 0 };
@@ -50,7 +58,7 @@ test("HTTP match accepts six authoritative rounds and rejects tampering", async 
   const post = (path: string, token: string, body: unknown) => call(env,path,{method:"POST",headers:jsonHeaders(token),body:JSON.stringify(body)});
   const created = await post("/v1/soccer/matches", a.device_token, { relation_id, client_action_id: crypto.randomUUID() });
   assert.equal(created.status, 200, await created.clone().text());
-  let state = await created.json() as {match_id:string; version:number; turn:number; status:string; score_lo:number; score_hi:number; winner_account:string|null};
+  let state = await (await acceptInvite(env,b.device_token,created)).json() as {match_id:string; version:number; turn:number; status:string; score_lo:number; score_hi:number; winner_account:string|null};
   const path = `/v1/soccer/matches/${state.match_id}/act`;
   let response = await post(path,a.device_token,{client_action_id:crypto.randomUUID(),turn:1,version:state.version,kind:"shot",direction:"left",score:100});
   assert.equal(response.status,400);
@@ -84,7 +92,7 @@ test("concurrent actions have one winner and polling restores then closes a disc
   assert.equal(bad.status,403);
   const created = await post("/v1/soccer/matches",a.device_token,{relation_id,client_action_id:crypto.randomUUID()});
   assert.equal(created.status,200);
-  const state = await created.json() as {match_id:string;version:number};
+  const state = await (await acceptInvite(env,b.device_token,created)).json() as {match_id:string;version:number};
   const path = `/v1/soccer/matches/${state.match_id}`;
   const races = await Promise.all(Array.from({length:8},()=>post(`${path}/act`,a.device_token,{client_action_id:crypto.randomUUID(),turn:1,version:state.version,kind:"shot",direction:"left"})));
   assert.equal(races.filter(r=>r.status===200).length,1);
@@ -112,7 +120,7 @@ test("round timeout is settled by polling and blocking denies later actions", as
   const { relation_id } = await pairAccounts(env,a,b);
   const send = (path: string, token: string, method: string, body?: unknown) => call(env,path,{method,headers:jsonHeaders(token),...(body === undefined ? {} : {body:JSON.stringify(body)})});
   const created = await send("/v1/soccer/matches",a.device_token,"POST",{relation_id,client_action_id:crypto.randomUUID()});
-  const match = await created.json() as {match_id:string;version:number};
+  const match = await (await acceptInvite(env,b.device_token,created)).json() as {match_id:string;version:number};
   const path = `/v1/soccer/matches/${match.match_id}`;
   const shot = await send(`${path}/act`,a.device_token,"POST",{client_action_id:crypto.randomUUID(),turn:1,version:match.version,kind:"shot",direction:"left"});
   assert.equal(shot.status,200);
@@ -134,7 +142,7 @@ test("a player can resign and the same request can be retried", async () => {
   const { relation_id } = await pairAccounts(env,a,b);
   const send = (path:string, token:string, body:unknown) => call(env,path,{method:"POST",headers:jsonHeaders(token),body:JSON.stringify(body)});
   const created = await send("/v1/soccer/matches",a.device_token,{relation_id,client_action_id:crypto.randomUUID()});
-  const match = await created.json() as {match_id:string;version:number};
+  const match = await (await acceptInvite(env,b.device_token,created)).json() as {match_id:string;version:number};
   const path = `/v1/soccer/matches/${match.match_id}/resign`;
   const body = {client_action_id:crypto.randomUUID(),version:match.version};
   const res = await send(path,a.device_token,body);
@@ -150,7 +158,7 @@ test("reconnect at 30 seconds pauses the round deadline and retains the action",
   const b = await register(env,"reconnect-b");
   const { relation_id } = await pairAccounts(env,a,b);
   const create = await call(env,"/v1/soccer/matches",{method:"POST",headers:jsonHeaders(a.device_token),body:JSON.stringify({relation_id,client_action_id:crypto.randomUUID()})});
-  const initial = await create.json() as {match_id:string;version:number};
+  const initial = await (await acceptInvite(env,b.device_token,create)).json() as {match_id:string;version:number};
   const path = `/v1/soccer/matches/${initial.match_id}`;
   const shot = await call(env,`${path}/act`,{method:"POST",headers:jsonHeaders(a.device_token),body:JSON.stringify({client_action_id:crypto.randomUUID(),turn:1,version:initial.version,kind:"shot",direction:"left"})});
   assert.equal(shot.status,200);

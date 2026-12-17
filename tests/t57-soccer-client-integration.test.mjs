@@ -35,6 +35,7 @@ test("100 two-controller games recover dropped and reordered replies without dup
         return result;
       },
       soccerResign: (id, key, version) => request(`/v1/soccer/matches/${id}/resign`, "POST", { client_action_id: key, version }),
+      soccerInvitation: (id, operation, key, version) => request(`/v1/soccer/matches/${id}/${operation}`, "POST", { client_action_id: key, version }),
     };
   };
   const views = [null, null];
@@ -46,6 +47,9 @@ test("100 two-controller games recover dropped and reordered replies without dup
     await Promise.all(clients.map(wait));
     await clients[0].create();
     await refresh(clients[1]);
+    assert.equal(views[1].status, "pending");
+    await clients[1].invitation("accept");
+    await refresh(clients[0]);
     for (let turn = 1; turn <= 6; turn++) {
       const attacker = (turn - 1) % 2;
       const defender = 1 - attacker;

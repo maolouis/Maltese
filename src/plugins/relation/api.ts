@@ -724,6 +724,10 @@ export class RelationApi {
     return this.request<SoccerSnapshot>(`/v1/soccer/matches/${encodeURIComponent(matchId)}/resign`, { method: "POST", body: JSON.stringify({ client_action_id: clientActionId, version }) });
   }
 
+  async soccerInvitation(matchId: string, operation: "accept" | "reject" | "cancel", clientActionId: string, version: number): Promise<SoccerSnapshot> {
+    return this.request<SoccerSnapshot>(`/v1/soccer/matches/${encodeURIComponent(matchId)}/${operation}`, { method: "POST", body: JSON.stringify({ client_action_id: clientActionId, version }) });
+  }
+
   async revoke(relationId: string): Promise<{ relation_id: string; status: string }> {
     return this.request<{ relation_id: string; status: string }>(
       `/v1/relations/${encodeURIComponent(relationId)}`,

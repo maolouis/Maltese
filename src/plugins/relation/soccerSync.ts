@@ -6,9 +6,10 @@ export interface SoccerTransport {
   soccerCreate(relationId: string, clientActionId: string): Promise<SoccerSnapshot>;
   soccerAct(matchId: string, command: SoccerCommand): Promise<SoccerSnapshot>;
   soccerResign(matchId: string, clientActionId: string, version: number): Promise<SoccerSnapshot>;
+  soccerInvitation(matchId: string, operation: "accept" | "reject" | "cancel", clientActionId: string, version: number): Promise<SoccerSnapshot>;
 }
 
-type Pending = { kind: "create"; id: string } | { kind: "act"; matchId: string; command: SoccerCommand } | { kind: "resign"; matchId: string; id: string; version: number };
+type Pending = { kind: "create"; id: string } | { kind: "act"; matchId: string; command: SoccerCommand } | { kind: "resign" | "accept" | "reject" | "cancel"; matchId: string; id: string; version: number };
 export interface SoccerSyncState { snapshot: SoccerSnapshot | null; pending: boolean; error: unknown | null }
 
 /** One controller per visible game; snapshots and scores always originate at the server. */
@@ -50,7 +51,7 @@ export class SoccerSync {
   }
 
   create(): Promise<void> {
-    if (!this.running || this.pending || this.current?.status === "playing" || this.busy) return Promise.reject(new Error("soccer_busy"));
+    if (!this.running || this.pending || this.current?.status === "playing" || this.current?.status === "pending" || this.busy) return Promise.reject(new Error("soccer_busy"));
     this.pending = { kind: "create", id: crypto.randomUUID() };
     return this.retry();
   }
@@ -67,6 +68,12 @@ export class SoccerSync {
     return this.retry();
   }
 
+  invitation(kind: "accept" | "reject" | "cancel"): Promise<void> {
+    if (!this.running || this.pending || this.busy || !this.current || this.current.status !== "pending") return Promise.reject(new Error("soccer_busy"));
+    this.pending = { kind, matchId: this.current.match_id, id: crypto.randomUUID(), version: this.current.version };
+    return this.retry();
+  }
+
   async retry(): Promise<void> {
     if (!this.running || !this.pending || this.busy) throw new Error("soccer_busy");
     const pending = this.pending;
@@ -76,7 +83,8 @@ export class SoccerSync {
     try {
       const response = pending.kind === "create" ? await this.api.soccerCreate(this.relationId, pending.id)
         : pending.kind === "act" ? await this.api.soccerAct(pending.matchId, pending.command)
-        : await this.api.soccerResign(pending.matchId, pending.id, pending.version);
+        : pending.kind === "resign" ? await this.api.soccerResign(pending.matchId, pending.id, pending.version)
+        : await this.api.soccerInvitation(pending.matchId, pending.kind, pending.id, pending.version);
       if (this.running && epoch === this.epoch) {
         this.pending = null;
         this.accept(response, pending.kind === "create");
@@ -109,9 +117,10 @@ export class SoccerSync {
     if (!this.busy) {
       this.busy = true;
       try {
-        const result = this.current ? await this.api.soccerGet(this.current.match_id) : await this.api.soccerActive(this.relationId);
+        const terminal = this.current && this.current.status !== "playing" && this.current.status !== "pending";
+        const result = this.current && !terminal ? await this.api.soccerGet(this.current.match_id) : await this.api.soccerActive(this.relationId);
         if (this.running && epoch === this.epoch) {
-          if (result) this.accept(result);
+          if (result) this.accept(result, !!terminal);
           else this.emit(null);
         }
       } catch (error) {
@@ -126,7 +135,7 @@ export class SoccerSync {
   }
 
   private accept(snapshot: SoccerSnapshot, created = false): void {
-    if (snapshot.relation_id !== this.relationId || (this.current && ((snapshot.match_id !== this.current.match_id && !(created && this.current.status !== "playing")) || (snapshot.match_id === this.current.match_id && snapshot.version < this.current.version)))) return;
+    if (snapshot.relation_id !== this.relationId || (this.current && ((snapshot.match_id !== this.current.match_id && !(created && this.current.status !== "playing" && this.current.status !== "pending")) || (snapshot.match_id === this.current.match_id && snapshot.version < this.current.version)))) return;
     this.current = snapshot;
     this.adapter?.render(snapshot);
     this.emit(null);

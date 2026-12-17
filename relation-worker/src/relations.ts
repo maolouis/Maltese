@@ -305,6 +305,7 @@ export async function handleRelationDelete(ctx: RouteContext): Promise<Response>
   const results = await db.batch([
     db.prepare("UPDATE relations SET status = 'revoked', updated_at = ? WHERE relation_id = ? AND status <> 'revoked'").bind(now, relationId),
     db.prepare("UPDATE soccer_matches SET status='aborted', end_reason='revoked', updated_at=? WHERE relation_id=? AND status='playing'").bind(now, relationId),
+    db.prepare("UPDATE soccer_invitations SET state='aborted', version=version+1, updated_at=? WHERE relation_id=? AND state='pending'").bind(now, relationId),
     db.prepare("UPDATE pair_candidates SET state='cancelled', updated_at=? WHERE account_lo=? AND account_hi=? AND state IN ('waiting_reciprocal','awaiting_confirmations')").bind(now, row.account_lo, row.account_hi),
     // 已 active 的历史候选随关系一起落终态，避免配对列表继续显示「已配对」。
     db.prepare("UPDATE pair_candidates SET state='cancelled', updated_at=? WHERE account_lo=? AND account_hi=? AND state='active'").bind(now, row.account_lo, row.account_hi),

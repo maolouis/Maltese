@@ -310,11 +310,12 @@ export default {
       if (method !== "GET") return errorResponse(405, "method_not_allowed", "GET only");
       return soccerRoute({ request, env, url, params: {} }, "", "active");
     }
-    const soccerMatch = /^\/v1\/soccer\/matches\/([0-9a-f-]+)(\/act|\/resign)?$/i.exec(url.pathname);
+    const soccerMatch = /^\/v1\/soccer\/matches\/([0-9a-f-]+)(\/act|\/resign|\/accept|\/reject|\/cancel)?$/i.exec(url.pathname);
     if (soccerMatch) {
       const action = !!soccerMatch[2];
       if (method !== (action ? "POST" : "GET")) return errorResponse(405, "method_not_allowed", action ? "POST only" : "GET only");
-      return soccerRoute({ request, env, url, params: {} }, soccerMatch[1] ?? "", soccerMatch[2] === "/resign" ? "resign" : action ? "act" : "get");
+      const operation = soccerMatch[2]?.slice(1) as "act" | "resign" | "accept" | "reject" | "cancel" | undefined;
+      return soccerRoute({ request, env, url, params: {} }, soccerMatch[1] ?? "", operation ?? "get");
     }
 
     if (url.pathname === "/v1/pairing/code") {

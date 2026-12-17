@@ -111,9 +111,9 @@ test("node server/main.ts 单命令启动 + /health + /readyz", async () => {
   try {
     const startup = await waitForStartup(child, stdoutLines, stderrChunks);
     assert.ok(startup.port > 0);
-    assert.equal(startup.log["tables"], 21);
+    assert.equal(startup.log["tables"], 23);
     assert.equal(startup.log["journal_mode"], "wal");
-    assert.equal(startup.log["user_version"], 3);
+    assert.equal(startup.log["user_version"], 4);
     assert.equal(startup.log["bootstrap_invite_code"], true);
     assert.match(String(startup.log["node_version"]), /^v\d+/);
 
@@ -128,7 +128,7 @@ test("node server/main.ts 单命令启动 + /health + /readyz", async () => {
     const readyBody = (await ready.json()) as { ok: boolean; db: string; user_version: number };
     assert.equal(readyBody.ok, true);
     assert.equal(readyBody.db, "ok");
-    assert.equal(readyBody.user_version, 3);
+    assert.equal(readyBody.user_version, 4);
 
     const allLogs = stdoutLines.join("\n");
     assert.equal(allLogs.includes(BOOTSTRAP), false, "启动日志泄漏 bootstrap 邀请码");

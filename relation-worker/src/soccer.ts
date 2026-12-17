@@ -3,6 +3,7 @@ import { UUID_PATTERN, isPlainObject } from "./contracts.ts";
 import { changedRows, nowSeconds, type D1DatabaseLike } from "./db.ts";
 import { errorResponse, json, readJsonBody, type RouteContext } from "./http.ts";
 import { applySoccerAction, settleSoccerRound, soccerAttacker, type Direction, type SoccerAction, type SoccerRound } from "./soccer-rules.ts";
+import { invitationRoute } from "./soccer-invitations.ts";
 
 const forbidden = () => errorResponse(403, "forbidden", "Active relationship required.");
 const conflict = () => errorResponse(409, "conflict", "Match state or request conflicts.");
@@ -28,12 +29,17 @@ async function matchFor(db: D1DatabaseLike, id: string, account: string): Promis
 
 async function snapshot(db: D1DatabaseLike, m: Match, actor: string): Promise<Response> {
   const rows = await db.prepare("SELECT turn,attacker,shot,save,passed,goal,settled_at FROM soccer_rounds WHERE match_id=? ORDER BY turn").bind(m.match_id).all<Round>();
+  // Match and rounds are separate reads; retry if a concurrent transition
+  // committed between them so a snapshot never mixes versions.
+  const latest = await matchFor(db, m.match_id, actor);
+  if (!latest || latest.relation_status !== "active" || latest.blocked) return forbidden();
+  if (latest.version !== m.version) return snapshot(db, latest, actor);
   const rounds = rows.results.map(r => r.settled_at !== null ? r : {
     ...r, shot: r.attacker === actor ? r.shot : null, save: r.attacker !== actor ? r.save : null,
     shot_ready: r.shot !== null, save_ready: r.save !== null,
   });
   return json({ match_id: m.match_id, relation_id: m.relation_id, status: m.status, turn: m.turn, version: m.version,
-    score_lo: m.score_lo, score_hi: m.score_hi, deadline_at: m.deadline_at, paused_at: m.paused_at,
+    inviter_account: m.first_attacker, score_lo: m.score_lo, score_hi: m.score_hi, deadline_at: m.deadline_at, paused_at: m.paused_at,
     winner_account: m.winner_account, end_reason: m.end_reason, rounds });
 }
 
@@ -91,43 +97,17 @@ async function poll(db: D1DatabaseLike, m: Match, actor: string, now: number): P
   return matchFor(db,m.match_id,actor);
 }
 
-export async function soccerRoute(ctx: RouteContext, id: string, operation: "create" | "active" | "get" | "act" | "resign"): Promise<Response> {
+export async function soccerRoute(ctx: RouteContext, id: string, operation: "create" | "active" | "get" | "act" | "resign" | "accept" | "reject" | "cancel"): Promise<Response> {
   const auth = await authenticate(ctx.request, ctx.env);
   if (!auth.ok) return auth.response;
   const db = ctx.env.DB!;
   const actor = auth.account_id;
   const now = nowSeconds();
-  if (operation === "create") {
-    const body = await readJsonBody(ctx.request, { maxBytes: 2048 });
-    if (!body.ok) return body.response;
-    if (!isPlainObject(body.value) || Object.keys(body.value).sort().join(",") !== "client_action_id,relation_id" || typeof body.value.relation_id !== "string" || typeof body.value.client_action_id !== "string" || !UUID_PATTERN.test(body.value.relation_id) || !UUID_PATTERN.test(body.value.client_action_id)) return invalid();
-    const relationId = body.value.relation_id;
-    const actionId = body.value.client_action_id;
-    const hash = await sha256Hex(JSON.stringify({ relation_id: relationId }));
-    const prior = await db.prepare("SELECT match_id,request_hash FROM soccer_actions WHERE actor=? AND client_action_id=? AND kind='create'").bind(actor, actionId).first<{match_id:string; request_hash:string}>();
-    if (prior) {
-      if (prior.request_hash !== hash) return conflict();
-      const m = await matchFor(db, prior.match_id, actor);
-      return m && m.relation_status === "active" && !m.blocked ? snapshot(db, m, actor) : forbidden();
-    }
-    const matchId = crypto.randomUUID();
-    try {
-      const result = await db.batch([
-        db.prepare(`INSERT INTO soccer_matches(match_id,relation_id,first_attacker,status,deadline_at,last_seen_lo,last_seen_hi,created_at,updated_at)
-          SELECT ?,relation_id,?,'playing',?,?,?,?,? FROM relations r WHERE relation_id=? AND status='active' AND (account_lo=? OR account_hi=?)
-          AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_account=r.account_lo AND b.blocked_account=r.account_hi) OR (b.blocker_account=r.account_hi AND b.blocked_account=r.account_lo))`).bind(matchId, actor, now + 30, now, now, now, now, relationId, actor, actor),
-        db.prepare("INSERT INTO soccer_rounds(match_id,turn,attacker) SELECT match_id,1,first_attacker FROM soccer_matches WHERE match_id=?").bind(matchId),
-        db.prepare("INSERT INTO soccer_actions(match_id,client_action_id,actor,turn,kind,request_hash,created_at) SELECT match_id,?,?,1,'create',?,? FROM soccer_matches WHERE match_id=?").bind(actionId, actor, hash, now, matchId),
-      ]);
-      if (!changedRows(result[0])) return forbidden();
-    } catch {
-      const replay = await db.prepare("SELECT match_id,request_hash FROM soccer_actions WHERE actor=? AND client_action_id=? AND kind='create'").bind(actor, actionId).first<{match_id:string;request_hash:string}>();
-      if (!replay || replay.request_hash !== hash) return conflict();
-      const existing = await matchFor(db,replay.match_id,actor);
-      return existing && existing.relation_status === "active" && !existing.blocked ? snapshot(db,existing,actor) : forbidden();
-    }
-    const m = await matchFor(db, matchId, actor);
-    return m && m.relation_status === "active" && !m.blocked ? snapshot(db, m, actor) : forbidden();
+  if (["create", "active", "get", "accept", "reject", "cancel"].includes(operation)) {
+    const invitation = await invitationRoute(ctx, db, actor, now, operation as "create" | "active" | "get" | "accept" | "reject" | "cancel", id);
+    if (invitation instanceof Response) return invitation;
+    if (typeof invitation === "string") { id = invitation; operation = "get"; }
+    else if (operation !== "active" && operation !== "get") return forbidden();
   }
   if (operation === "active") {
     const relationId = ctx.url.searchParams.get("relation_id") ?? "";
@@ -191,20 +171,26 @@ async function act(ctx: RouteContext, db: D1DatabaseLike, m: Match, actor: strin
   if (Object.keys(b).sort().join(",") !== keys || (b.kind !== "pass" && !["left", "center", "right"].includes(String(b.direction)))) return invalid();
   const actionId = b.client_action_id;
   const hash = await sha256Hex(JSON.stringify({turn:b.turn, version:b.version, kind:b.kind, direction:b.direction ?? null}));
+  const replay = async (): Promise<Response> => {
+    const stored = await db.prepare("SELECT request_hash FROM soccer_actions WHERE match_id=? AND actor=? AND client_action_id=?").bind(m.match_id,actor,actionId).first<{request_hash:string}>();
+    if (!stored || stored.request_hash !== hash) return conflict();
+    const fresh = await matchFor(db,m.match_id,actor);
+    return fresh && fresh.relation_status === "active" && !fresh.blocked ? snapshot(db,fresh,actor) : forbidden();
+  };
   const previous = await db.prepare("SELECT request_hash FROM soccer_actions WHERE match_id=? AND actor=? AND client_action_id=?").bind(m.match_id, actor, actionId).first<{request_hash:string}>();
-  if (previous) return previous.request_hash === hash ? snapshot(db, m, actor) : conflict();
+  if (previous) return previous.request_hash === hash ? replay() : conflict();
   if (m.status === "playing" && (m.paused_at !== null || now - Math.min(m.last_seen_lo,m.last_seen_hi) > 6 || now >= m.deadline_at || now - m.last_seen_lo > 30 || now - m.last_seen_hi > 30)) {
     await poll(db, m, actor, now);
     return conflict();
   }
-  if (m.status !== "playing" || m.turn !== b.turn || m.version !== b.version || now >= m.deadline_at) return conflict();
+  if (m.status !== "playing" || m.turn !== b.turn || m.version !== b.version || now >= m.deadline_at) return replay();
   const row = await db.prepare("SELECT turn,attacker,shot,save,passed,goal,settled_at FROM soccer_rounds WHERE match_id=? AND turn=?").bind(m.match_id,m.turn).first<Round>();
   if (!row) return conflict();
   const defender = row.attacker === m.account_lo ? m.account_hi : m.account_lo;
   const round: SoccerRound = { turn: row.turn, attacker: row.attacker, defender, passed: !!row.passed, shot: row.shot, save: row.save };
   const action = (b.kind === "pass" ? {kind:"pass"} : {kind:b.kind, direction:b.direction}) as SoccerAction;
   const next = applySoccerAction(round, actor, action);
-  if (!next) return conflict();
+  if (!next) return replay();
   const outcome = settleSoccerRound(next, false);
   const scoreLo = m.score_lo + (outcome?.goal && row.attacker === m.account_lo ? 1 : 0);
   const scoreHi = m.score_hi + (outcome?.goal && row.attacker === m.account_hi ? 1 : 0);
@@ -229,7 +215,7 @@ async function act(ctx: RouteContext, db: D1DatabaseLike, m: Match, actor: strin
       const current = replay?.request_hash === hash ? await matchFor(db,m.match_id,actor) : null;
       return current && current.relation_status === "active" && !current.blocked ? snapshot(db,current,actor) : conflict();
     }
-  } catch { return conflict(); }
+  } catch { return replay(); }
   const fresh = await matchFor(db,m.match_id,actor);
   return fresh && fresh.relation_status === "active" && !fresh.blocked ? snapshot(db,fresh,actor) : forbidden();
 }
