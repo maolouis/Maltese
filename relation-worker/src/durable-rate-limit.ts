@@ -22,7 +22,7 @@ export function normalizeClientIp(raw: string | null | undefined): string {
   if (!value) return "local";
   // XFF 首段可能带端口：`198.51.100.7:51234`。
   const portMatch = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(value);
-  if (portMatch) value = portMatch[1];
+  if (portMatch?.[1]) value = portMatch[1];
   // `[2001:db8::1]` / `[2001:db8::1]:443`。
   if (value.startsWith("[")) {
     const end = value.indexOf("]");

@@ -16,6 +16,7 @@ export async function blockAccount(ctx: RouteContext): Promise<Response> {
   const now = nowSeconds();
   try {
     await db.batch([
+      db.prepare("UPDATE soccer_matches SET status='aborted', end_reason='blocked', updated_at=? WHERE status='playing' AND relation_id IN (SELECT relation_id FROM relations WHERE account_lo=? AND account_hi=?)").bind(now, lo, hi),
       db.prepare("INSERT OR IGNORE INTO blocks(blocker_account, blocked_account, created_at) VALUES (?, ?, ?)").bind(auth.account_id, peer, now),
       db.prepare("UPDATE pair_candidates SET state='blocked', updated_at=? WHERE account_lo=? AND account_hi=? AND state IN ('waiting_reciprocal','awaiting_confirmations')").bind(now, lo, hi),
       // 已 active 的历史候选同样落终态：否则 UI 会一边显示「已配对」一边显示「已解绑」。

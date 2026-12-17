@@ -37,8 +37,8 @@ test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在",
     relationId = relations[0]?.relation_id ?? "";
     assert.match(relationId, /^[0-9a-f-]{36}$/);
     assert.equal(relationId, paired.relation_id);
-    assert.equal(first.db.countTables(), 18);
-    assert.equal(first.db.userVersion(), 2);
+    assert.equal(first.db.countTables(), 21);
+    assert.equal(first.db.userVersion(), 3);
   } finally {
     await first.close();
   }
@@ -52,8 +52,8 @@ test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在",
     const ready = await second.fetch("/readyz");
     assert.equal(ready.status, 200);
     assert.equal((await readJson<{ db: string }>(ready)).db, "ok");
-    assert.equal(second.db.countTables(), 18);
-    assert.equal(second.db.userVersion(), 2);
+    assert.equal(second.db.countTables(), 21);
+    assert.equal(second.db.userVersion(), 3);
 
     assert.ok(accountA);
     const list = await second.fetch("/v1/relations", {

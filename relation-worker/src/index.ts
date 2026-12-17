@@ -56,6 +56,7 @@ import { blockAccount } from "./blocks.ts";
 import { submitReport } from "./reports.ts";
 import { reviewReports } from "./report-admin.ts";
 import { accountRoute } from "./account-v2.ts";
+import { soccerRoute } from "./soccer.ts";
 import {
   handleRelationDelete,
   handleRelationList,
@@ -96,6 +97,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       paid_turn: false,
       presence_relay: true,
       webrtc_p2p: true,
+      soccer: true,
     },
     auth: {
       registration: "bootstrap-only",
@@ -110,6 +112,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       code_ttl_seconds: 600,
       ...PAIRING_LIMITS,
     },
+    soccer: { poll_seconds: 2, reconnect_seconds: 30, rounds: 6 },
     limits: {
       sdp_bytes: LIMITS.sdpBytes,
       ice_bytes: LIMITS.iceBytes,
@@ -297,6 +300,21 @@ export default {
     // 桌面端 WebView 与 Workers 不同源：所有 /v1 接口支持 CORS 预检。
     if (rawMethod === "OPTIONS" && (url.pathname.startsWith("/v1/") || url.pathname.startsWith("/v2/"))) {
       return preflightResponse();
+    }
+
+    if (url.pathname === "/v1/soccer/matches") {
+      if (method !== "POST") return errorResponse(405, "method_not_allowed", "POST only");
+      return soccerRoute({ request, env, url, params: {} }, "", "create");
+    }
+    if (url.pathname === "/v1/soccer/matches/active") {
+      if (method !== "GET") return errorResponse(405, "method_not_allowed", "GET only");
+      return soccerRoute({ request, env, url, params: {} }, "", "active");
+    }
+    const soccerMatch = /^\/v1\/soccer\/matches\/([0-9a-f-]+)(\/act|\/resign)?$/i.exec(url.pathname);
+    if (soccerMatch) {
+      const action = !!soccerMatch[2];
+      if (method !== (action ? "POST" : "GET")) return errorResponse(405, "method_not_allowed", action ? "POST only" : "GET only");
+      return soccerRoute({ request, env, url, params: {} }, soccerMatch[1] ?? "", soccerMatch[2] === "/resign" ? "resign" : action ? "act" : "get");
     }
 
     if (url.pathname === "/v1/pairing/code") {

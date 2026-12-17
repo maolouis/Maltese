@@ -37,7 +37,8 @@ import type {
 } from "../src/db.ts";
 import type { Logger } from "./logger.ts";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+export const SOCCER_MIGRATION_FILE = "0003_soccer.sql";
 export const PAIRING_MIGRATION_FILE = "0002_pairing.sql";
 export const MIGRATION_FILE = "0001_init.sql";
 /** `readyProbe()` 成功结果的缓存窗口；失败结果永不复用。 */
@@ -256,7 +257,7 @@ export class SqliteD1 implements D1DatabaseLike {
   }
 
   /**
-   * Atomically upgrade an empty or legacy v1 database to v2. Existing legacy
+   * Atomically upgrade an empty or legacy database to v3. Existing legacy
    * tables are retained, and a newer schema is never silently downgraded.
    */
   migrate(migrationsDir: string, logger?: Logger): MigrationResult {
@@ -267,12 +268,18 @@ export class SqliteD1 implements D1DatabaseLike {
     if (from > 0 && !this.hasTable("accounts")) {
       throw new Error("数据库缺少 accounts 表，疑似损坏；请从备份恢复");
     }
+    if (from >= 2 && !this.hasTable("active_partners")) {
+      throw new Error("Database is missing active_partners");
+    }
     if (from === SCHEMA_VERSION) {
+      for (const table of ["soccer_matches", "soccer_rounds", "soccer_actions"]) {
+        if (!this.hasTable(table)) throw new Error(`Missing ${table} table`);
+      }
       if (!this.hasTable("active_partners")) throw new Error("数据库缺少 active_partners 表，疑似损坏");
       return { from, to: from, applied: false, stampedExisting: false };
     }
     const stampedExisting = from === 0 && this.hasTable("accounts");
-    const files = [MIGRATION_FILE, PAIRING_MIGRATION_FILE];
+    const files = [MIGRATION_FILE, PAIRING_MIGRATION_FILE, SOCCER_MIGRATION_FILE];
     const scripts = files.map((file) => {
       const migrationPath = path.join(migrationsDir, file);
       if (!existsSync(migrationPath)) throw new Error(`找不到迁移文件：${migrationPath}`);
@@ -281,7 +288,8 @@ export class SqliteD1 implements D1DatabaseLike {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (from === 0 && !stampedExisting) this.db.exec(scripts[0]!);
-      this.db.exec(scripts[1]!);
+      if (from < 2) this.db.exec(scripts[1]!);
+      this.db.exec(scripts[2]!);
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
       this.db.exec("COMMIT");
     } catch (error) {

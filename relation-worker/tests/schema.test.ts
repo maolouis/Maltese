@@ -124,7 +124,7 @@ for (const statement of statements) {
 
 test("迁移文件为 0001_init.sql + 0002_pairing.sql（v2 只增不改）", () => {
   const files = readdirSync(path.join(root, "migrations")).filter((file) => file.endsWith(".sql"));
-  assert.deepEqual(files.sort(), ["0001_init.sql", "0002_pairing.sql"]);
+  assert.deepEqual(files.sort(), ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql"]);
   const v2 = readFileSync(path.join(root, "migrations", "0002_pairing.sql"), "utf8");
   assert.equal(/\b(DROP\s+TABLE|DROP\s+COLUMN|ALTER\s+TABLE\s+\w+\s+RENAME)\b/i.test(v2), false, "v2 迁移不允许删表/删列/改名");
   assert.equal(/\bDELETE\s+FROM\s+(relations|accounts|devices)\b/i.test(v2), false, "v2 迁移不允许清业务数据");

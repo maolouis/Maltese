@@ -17,6 +17,8 @@
   </p>
 </div>
 
+关系服务的双犬踢球服务端提供六回合权威结算和断线恢复；接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)。桌面端入口仍在开发中。
+
 ## 这是什么
 
 Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一条线条小狗常驻桌面，把待办、剪贴板、音乐、消息提醒、快捷入口和 AI 聊天收进一个轻量面板。

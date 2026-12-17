@@ -13,7 +13,7 @@ test("legacy relation write endpoints and non-bootstrap registration require upg
     for (const path of ["/v1/relations/invite", "/v1/relations/accept"]) {
       const response = await worker.fetch(new Request(`http://local${path}`, { method: "POST" }), env);
       assert.equal(response.status, 426);
-      assert.equal((await response.json()).error.code, "upgrade_required");
+      assert.equal(((await response.json()) as { error: { code: string } }).error.code, "upgrade_required");
     }
     const response = await worker.fetch(new Request("http://local/v1/auth/register", {
       method: "POST", headers: { "content-type": "application/json" },

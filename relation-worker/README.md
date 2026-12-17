@@ -111,3 +111,8 @@ npm run dev                      # wrangler dev --local
 3. `wrangler secret put BOOTSTRAP_INVITE_CODE`（首个账号的引导码）。
 4. `wrangler d1 migrations apply maltese-relation --remote`。
 5. `wrangler deploy`。
+# T-57 soccer (development)
+
+The worker exposes `POST /v1/soccer/matches`, `GET /v1/soccer/matches/active?relation_id=...`, `GET /v1/soccer/matches/:id`, and `POST /v1/soccer/matches/:id/act`. All require an authenticated member of an active, unblocked relation. Creation accepts `relation_id` and a UUID `client_action_id`; actions accept `client_action_id`, `turn`, `version`, `kind` (`pass`, `shot`, or `save`), and `direction` for shots and saves. Directions are `left`, `center`, or `right`; scores and results are computed only by the server.
+
+Poll every two seconds. Current opponent choices remain hidden until the round settles. A round lasts 30 seconds; a missing shot cannot score, and a shot without a save scores. After six seconds without a participant's heartbeat, the round clock pauses while they reconnect; more than 30 seconds of absence forfeits the match, or yields a draw if both are absent. Timeouts are processed lazily by subsequent requests. Blocking or revoking a relation aborts its active match in the same transaction. There is no leaderboard.
