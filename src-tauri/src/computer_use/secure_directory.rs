@@ -12,7 +12,10 @@ use std::{
 };
 use windows::Win32::{
     Foundation::HANDLE,
-    Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    Storage::FileSystem::{
+        FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO,
+    },
 };
 
 #[repr(C)]
@@ -219,7 +222,8 @@ impl Security {
     }
 }
 
-fn identity(file: &File) -> Result<(u32, u32, u32), &'static str> {
+type Identity = (u32, u32, u32);
+fn identity(file: &File) -> Result<Identity, &'static str> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
         .map_err(|_| "identity_unavailable")?;
@@ -243,12 +247,114 @@ pub fn writable_parent(path: &Path, pinned: &File) -> Result<File, &'static str>
     Ok(parent)
 }
 
-pub fn create(
-    parent: &File,
-    name: &str,
-    path: &Path,
-    security: &Security,
-) -> Result<File, &'static str> {
+struct OwnedDirectory {
+    file: File,
+    identity: Option<Identity>,
+    retain: bool,
+}
+
+/// Holds only handles returned by successful FILE_CREATE calls in this initialization.
+pub struct OwnedDirectories {
+    entries: Vec<OwnedDirectory>,
+    cleanup_error: Option<&'static str>,
+}
+
+impl OwnedDirectories {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            cleanup_error: None,
+        }
+    }
+
+    pub fn create(
+        &mut self,
+        external_parent: &File,
+        parent_index: Option<usize>,
+        name: &str,
+        path: &Path,
+        security: &Security,
+    ) -> Result<usize, &'static str> {
+        let parent = match parent_index {
+            Some(index) => &self.entries.get(index).ok_or("parent_unavailable")?.file,
+            None => external_parent,
+        };
+        let file = create_raw(parent, name, security)?;
+        let initial_identity = identity(&file).ok();
+        self.entries.push(OwnedDirectory {
+            file,
+            identity: initial_identity,
+            retain: false,
+        });
+        let index = self.entries.len() - 1;
+        let result = verify_created(&self.entries[index].file, path, security, initial_identity);
+        if matches!(
+            result,
+            Err("identity_mismatch" | "reparse_or_not_directory")
+        ) {
+            self.entries[index].retain = true;
+        }
+        result?;
+        Ok(index)
+    }
+
+    pub fn cleanup(&mut self) -> Result<(), &'static str> {
+        while let Some(entry) = self.entries.pop() {
+            let result = cleanup_one(&entry);
+            if let Err(error) = result {
+                self.cleanup_error.get_or_insert(error);
+            }
+            // Closing each child before its parent is essential on Windows.
+            drop(entry);
+        }
+        match self.cleanup_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub fn into_handles(mut self) -> Vec<File> {
+        std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|entry| entry.file)
+            .collect()
+    }
+}
+impl Drop for OwnedDirectories {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+fn cleanup_one(entry: &OwnedDirectory) -> Result<(), &'static str> {
+    use std::os::windows::fs::MetadataExt;
+    if entry.retain {
+        return Err("cleanup_identity_mismatch");
+    }
+    let expected = entry.identity.ok_or("cleanup_identity_unavailable")?;
+    let metadata = entry
+        .file
+        .metadata()
+        .map_err(|_| "cleanup_identity_unavailable")?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+        return Err("cleanup_reparse_or_not_directory");
+    }
+    if identity(&entry.file).map_err(|_| "cleanup_identity_unavailable")? != expected {
+        return Err("cleanup_identity_mismatch");
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(entry.file.as_raw_handle()),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|_| "cleanup_not_empty_or_busy")
+}
+
+fn create_raw(parent: &File, name: &str, security: &Security) -> Result<File, &'static str> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
         return Err("invalid_name");
     }
@@ -297,6 +403,15 @@ pub fn create(
     if status.information != 2 {
         return Err("not_created");
     }
+    Ok(file)
+}
+
+fn verify_created(
+    file: &File,
+    path: &Path,
+    security: &Security,
+    initial: Option<Identity>,
+) -> Result<(), &'static str> {
     let metadata = file.metadata().map_err(|_| "metadata_failed")?;
     use std::os::windows::fs::MetadataExt;
     if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
@@ -309,8 +424,26 @@ pub fn create(
         .custom_flags(0x0220_0000)
         .open(path)
         .map_err(|_| "identity_unavailable")?;
-    if identity(&reopened)? != identity(&file)? {
+    let expected = initial.ok_or("identity_unavailable")?;
+    if identity(&reopened)? != expected || identity(file)? != expected {
         return Err("identity_mismatch");
     }
-    Ok(file)
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn create(
+    parent: &File,
+    name: &str,
+    path: &Path,
+    security: &Security,
+) -> Result<File, &'static str> {
+    let mut owned = OwnedDirectories::new();
+    match owned.create(parent, None, name, path, security) {
+        Ok(_) => Ok(owned.into_handles().pop().unwrap()),
+        Err(error) => match owned.cleanup() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(cleanup),
+        },
+    }
 }

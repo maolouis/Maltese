@@ -105,6 +105,15 @@ pub fn create_candidate(
     project: &Path,
     data: &Path,
 ) -> Result<CandidateDirs, &'static str> {
+    create_candidate_inner(base, project, data, |_, _| Ok(()))
+}
+
+fn create_candidate_inner(
+    base: &Path,
+    project: &Path,
+    data: &Path,
+    mut hook: impl FnMut(&str, &Path) -> Result<(), &'static str>,
+) -> Result<CandidateDirs, &'static str> {
     let mut forbidden = vec![project.to_path_buf(), data.to_path_buf()];
     for key in ["WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"] {
         let value = std::env::var_os(key).ok_or("protected_root_unavailable")?;
@@ -128,21 +137,32 @@ pub fn create_candidate(
     )?;
     let security = super::secure_directory::Security::current_user()?;
     let root = base.join(&name);
-    let root_handle = super::secure_directory::create(&parent, &name, &root, &security)?;
-    validate(&root, &forbidden)?;
     let profile = root.join("profile");
     let cache = root.join("cache");
     let downloads = root.join("downloads");
-    for (name, directory) in [
-        ("profile", &profile),
-        ("cache", &cache),
-        ("downloads", &downloads),
-    ] {
-        let handle = super::secure_directory::create(&root_handle, name, directory, &security)?;
-        validate(directory, &forbidden)?;
-        handles.push(handle);
+    let mut owned = super::secure_directory::OwnedDirectories::new();
+    let outcome = (|| {
+        let root_index = owned.create(&parent, None, &name, &root, &security)?;
+        hook("root", &root)?;
+        validate(&root, &forbidden)?;
+        for (name, directory) in [
+            ("profile", &profile),
+            ("cache", &cache),
+            ("downloads", &downloads),
+        ] {
+            owned.create(&parent, Some(root_index), name, directory, &security)?;
+            hook(name, directory)?;
+            validate(directory, &forbidden)?;
+        }
+        Ok::<(), &'static str>(())
+    })();
+    if let Err(error) = outcome {
+        return match owned.cleanup() {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(cleanup_error),
+        };
     }
-    handles.push(root_handle);
+    handles.extend(owned.into_handles());
     Ok(CandidateDirs {
         root,
         profile,
@@ -155,6 +175,125 @@ pub fn create_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn isolated_base(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("f988-{label}-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn failure_after_each_creation_removes_only_owned_empty_directories() {
+        let base = isolated_base("stages");
+        let project = base.join("protected-project");
+        let data = base.join("protected-data");
+        for stage in ["root", "profile", "cache", "downloads"] {
+            let mut root = None;
+            let result = create_candidate_inner(&base, &project, &data, |name, path| {
+                if name == "root" {
+                    root = Some(path.to_path_buf());
+                }
+                if name == stage {
+                    return Err("injected_failure");
+                }
+                Ok(())
+            });
+            assert_eq!(result.err(), Some("injected_failure"));
+            assert!(!root.unwrap().exists(), "owned directories must be removed");
+        }
+        let success = create_candidate(&base, &project, &data).unwrap();
+        let root = success.root.clone();
+        assert!(root.join("downloads").is_dir());
+        drop(success);
+        assert!(
+            root.join("downloads").is_dir(),
+            "success transfers ownership"
+        );
+    }
+
+    #[test]
+    fn collision_and_nonempty_cleanup_preserve_existing_sentinel() {
+        let base = isolated_base("collision");
+        let project = base.join("protected-project");
+        let data = base.join("protected-data");
+        let mut root = None;
+        let result = create_candidate_inner(&base, &project, &data, |stage, path| {
+            if stage == "root" {
+                root = Some(path.to_path_buf());
+                let existing = path.join("profile");
+                fs::create_dir(&existing).unwrap();
+                fs::write(existing.join("sentinel"), b"keep").unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(result.err(), Some("cleanup_not_empty_or_busy"));
+        assert_eq!(
+            fs::read(root.unwrap().join("profile/sentinel")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn junction_collision_does_not_touch_target() {
+        let base = isolated_base("junction");
+        let target = base.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"keep").unwrap();
+        let mut root = None;
+        let result = create_candidate_inner(
+            &base,
+            &base.join("project"),
+            &base.join("data"),
+            |stage, path| {
+                if stage == "root" {
+                    root = Some(path.to_path_buf());
+                    let status = std::process::Command::new("cmd.exe")
+                        .args(["/d", "/c", "mklink", "/J"])
+                        .arg(path.join("profile"))
+                        .arg(&target)
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.err(), Some("cleanup_not_empty_or_busy"));
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"keep");
+        assert!(
+            fs::symlink_metadata(root.unwrap().join("profile"))
+                .unwrap()
+                .file_attributes()
+                & REPARSE_POINT
+                != 0
+        );
+    }
+
+    #[test]
+    fn cleanup_is_repeatable_and_retains_nonempty_directory() {
+        let base = isolated_base("repeat");
+        let pinned = pin_chain(&base).unwrap();
+        let parent =
+            super::super::secure_directory::writable_parent(&base, pinned.last().unwrap()).unwrap();
+        let security = super::super::secure_directory::Security::current_user().unwrap();
+        let mut owned = super::super::secure_directory::OwnedDirectories::new();
+        let empty = base.join("empty");
+        owned
+            .create(&parent, None, "empty", &empty, &security)
+            .unwrap();
+        assert_eq!(owned.cleanup(), Ok(()));
+        assert_eq!(owned.cleanup(), Ok(()));
+        assert!(!empty.exists());
+        let mut occupied = super::super::secure_directory::OwnedDirectories::new();
+        let path = base.join("occupied");
+        occupied
+            .create(&parent, None, "occupied", &path, &security)
+            .unwrap();
+        fs::write(path.join("sentinel"), b"keep").unwrap();
+        assert_eq!(occupied.cleanup(), Err("cleanup_not_empty_or_busy"));
+        assert_eq!(occupied.cleanup(), Err("cleanup_not_empty_or_busy"));
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+    }
 
     fn acl_sddl(path: &Path) -> Vec<u8> {
         let output = std::process::Command::new("powershell.exe")
@@ -190,7 +329,11 @@ mod tests {
         );
         assert_eq!(
             super::super::secure_directory::create(&parent, "fresh", &existing, &security).err(),
-            Some("identity_mismatch")
+            Some("cleanup_identity_mismatch")
+        );
+        assert!(
+            base.join("fresh").is_dir(),
+            "identity mismatch must be retained"
         );
         let mut wrong_acl = super::super::secure_directory::Security::current_user().unwrap();
         wrong_acl.invalidate_expected_for_test();
@@ -203,6 +346,10 @@ mod tests {
             )
             .err(),
             Some("security_mismatch")
+        );
+        assert!(
+            !base.join("bad-acl").exists(),
+            "failed ACL verification must clean the owned empty directory"
         );
         assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"unchanged");
         assert_eq!(acl_sddl(&existing), existing_acl);
