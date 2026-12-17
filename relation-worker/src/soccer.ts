@@ -4,6 +4,7 @@ import { changedRows, nowSeconds, type D1DatabaseLike } from "./db.ts";
 import { errorResponse, json, readJsonBody, type RouteContext } from "./http.ts";
 import { applySoccerAction, settleSoccerRound, soccerAttacker, type Direction, type SoccerAction, type SoccerRound } from "./soccer-rules.ts";
 import { invitationRoute } from "./soccer-invitations.ts";
+import { limitSoccer } from "./soccer-rate-limit.ts";
 
 const forbidden = () => errorResponse(403, "forbidden", "Active relationship required.");
 const conflict = () => errorResponse(409, "conflict", "Match state or request conflicts.");
@@ -103,6 +104,8 @@ export async function soccerRoute(ctx: RouteContext, id: string, operation: "cre
   const db = ctx.env.DB!;
   const actor = auth.account_id;
   const now = nowSeconds();
+  const limited = await limitSoccer(db,ctx.env,ctx.request,actor,operation,id,now);
+  if (limited) return limited;
   if (["create", "active", "get", "accept", "reject", "cancel"].includes(operation)) {
     const invitation = await invitationRoute(ctx, db, actor, now, operation as "create" | "active" | "get" | "accept" | "reject" | "cancel", id);
     if (invitation instanceof Response) return invitation;

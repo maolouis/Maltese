@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { call, jsonHeaders, pairAccounts, register, setupEnv } from "./support/m1-harness.ts";
+import { SOCCER_LIMITS } from "../src/soccer-rate-limit.ts";
+
+test("soccer query, fresh invitation and replay quotas are isolated and bounded", async t => {
+  const {env} = setupEnv();
+  const a = await register(env,"quota-a"), b = await register(env,"quota-b");
+  const {relation_id} = await pairAccounts(env,a,b);
+  env.DISABLE_RATE_LIMIT = "0";
+  let now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const create = {relation_id,client_action_id:crypto.randomUUID()};
+  const post = (body:unknown) => call(env,"/v1/soccer/matches",{method:"POST",headers:jsonHeaders(a.device_token),body:JSON.stringify(body)});
+  assert.equal((await post(create)).status,200);
+  const get = () => call(env,`/v1/soccer/matches/active?relation_id=${relation_id}`,{headers:jsonHeaders(a.device_token)});
+  const queries = await Promise.all(Array.from({length:SOCCER_LIMITS.query + 8},get));
+  assert.equal(queries.filter(r=>r.status===200).length,SOCCER_LIMITS.query);
+  assert.equal(queries.filter(r=>r.status===429).length,8);
+  assert.equal(queries.find(r=>r.status===429)?.headers.get("retry-after"),"60");
+  const replays = await Promise.all(Array.from({length:SOCCER_LIMITS.replay + 1},()=>post(create)));
+  assert.equal(replays.filter(r=>r.status===200).length,SOCCER_LIMITS.replay);
+  assert.equal(replays.filter(r=>r.status===429).length,1);
+  assert.equal((await post({relation_id,client_action_id:crypto.randomUUID()})).status,409);
+  now += 60_000;
+  assert.equal((await get()).status,200);
+  assert.equal((await post(create)).status,200);
+});
+
+test("fresh action and invitation quotas do not share the query or presence bucket", async () => {
+  const {env} = setupEnv();
+  const a = await register(env,"quota-isolate-a"), b = await register(env,"quota-isolate-b");
+  const {relation_id} = await pairAccounts(env,a,b);
+  env.DISABLE_RATE_LIMIT = "0";
+  const send = (path:string, token:string, body:unknown) => call(env,path,{method:"POST",headers:jsonHeaders(token),body:JSON.stringify(body)});
+  const created = await send("/v1/soccer/matches",a.device_token,{relation_id,client_action_id:crypto.randomUUID()});
+  const invitation = await created.json() as {match_id:string;version:number};
+  const path = `/v1/soccer/matches/${invitation.match_id}`;
+  assert.equal((await send(`${path}/accept`,b.device_token,{client_action_id:crypto.randomUUID(),version:0})).status,200);
+  const actions = await Promise.all(Array.from({length:SOCCER_LIMITS.action + 1},()=>send(`${path}/act`,a.device_token,{client_action_id:crypto.randomUUID(),kind:"pass",turn:1,version:-1})));
+  assert.equal(actions.filter(r=>r.status===409).length,SOCCER_LIMITS.action);
+  const limited = actions.find(r=>r.status===429);
+  assert.ok(limited);
+  assert.ok(Number(limited.headers.get("retry-after")) > 0);
+  assert.equal((await call(env,path,{headers:jsonHeaders(a.device_token)})).status,200);
+  assert.notEqual((await call(env,`/v1/presence/${relation_id}`,{headers:jsonHeaders(a.device_token)})).status,429);
+  const invites = await Promise.all(Array.from({length:SOCCER_LIMITS.invitation},()=>send("/v1/soccer/matches",a.device_token,{relation_id,client_action_id:crypto.randomUUID()})));
+  assert.equal(invites.filter(r=>r.status===409).length,SOCCER_LIMITS.invitation-1);
+  assert.equal(invites.filter(r=>r.status===429).length,1);
+});
