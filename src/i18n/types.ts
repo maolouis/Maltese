@@ -719,7 +719,7 @@ export type Translations = {
       closeConfirm: string; ball: string;
       invite: string; incoming: string; outgoing: string; accept: string; reject: string; cancel: string;
       rejected: string; cancelled: string; expired: string;
-      found: string;
+      found: string; leaveWarning: string;
     };
     eyebrow: string;
     title: string;

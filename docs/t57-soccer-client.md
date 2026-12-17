@@ -6,6 +6,8 @@
 
 服务端足球限流按账号使用独立的 60 秒固定窗口：查询 60 次、邀请 30 次、动作 60 次、已记录幂等键重试 120 次；不会消耗 presence 桶。重复键仍需原处理器核验请求内容，重试桶也有限额。超过配额返回 429 和 Retry-After；登录设备共享账号配额，窗口耗尽可能影响同账号其他设备。发现邀请依赖关系页打开，未打开关系页没有后台推送；服务端超时由后续请求惰性推进。
 
+球场内的 429 冷却同时约束查询和命令；尚未确认的命令保留幂等键，冷却期结束后可手动重试。收起的球场在请求被限流时也按 Retry-After 延后查询。
+
 本地测试：`node --test tests/t57-soccer-sync.test.mjs tests/t57-soccer-client-integration.test.mjs` 和 `node --test relation-worker/tests/t57-soccer.test.ts relation-worker/tests/t57-soccer-concurrency.test.ts`。双端模拟连接本地 SQLite 服务端，每局六回合，每个动作重复 100 次并丢失首次响应、逆序交付旧快照、回合间重连；这不替代真实 Windows 双机、真实网络抖动和游戏画面验收。
 
 完整 Rust 代理测试程序需在测试 exe 上嵌入 Common Controls v6 manifest；本阶段使用 Windows SDK mt.exe 后直接运行完整程序的代理测试。

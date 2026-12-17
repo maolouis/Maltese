@@ -17,7 +17,7 @@
   </p>
 </div>
 
-关系页提供双犬踢球：配对双方可发送、接受或拒绝限时邀请，在球场中进行六回合进攻与守门。比分、超时与断线恢复由服务端结算；接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)，客户端设计见 [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
+关系页提供双犬踢球：配对双方需打开关系页才能发现限时邀请，可接受或拒绝邀请并在球场中进行六回合进攻与守门。比分、超时与断线恢复由服务端结算；离开关系页会停止对局同步。接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)，客户端设计见 [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
 
 ## 这是什么
 

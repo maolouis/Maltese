@@ -636,7 +636,7 @@ const en: Translations = {
 
   relation: {
     soccer: {
-      title: "Dog soccer", open: "Open soccer", close: "Leave field", start: "Start match", startHint: "Invitations last 30 seconds. The match starts when your partner opens the field and accepts.",
+      title: "Dog soccer", open: "Open soccer", close: "Leave field", start: "Start match", startHint: "Both players must open the relationship page to see invitations. Invitations last 30 seconds; accepting starts the match.",
       loading: "Syncing match…", retry: "Retry last action", error: "Sync failed. Retry or wait for reconnection.", forbidden: "The relationship is no longer active.", round: "Round",
       you: "You", peer: "Partner", attack: "You attack", defend: "You defend", passed: "Passed", pass: "Pass", shot: "Shoot", save: "Save",
       left: "Left", center: "Center", right: "Right", waiting: "Waiting for your partner…", paused: "Connection interrupted. Waiting for both players…", remaining: "Time left", goal: "Goal!", saved: "No goal",
@@ -644,7 +644,7 @@ const en: Translations = {
       resign: "Resign", resignConfirm: "Resign and end this match?", closeConfirm: "Leaving stops sync; a disconnect over 30 seconds may forfeit the match. Leave?", ball: "Ball",
       invite: "Invite partner", incoming: "Your partner invited you to play", outgoing: "Waiting for your partner to respond…", accept: "Accept", reject: "Decline", cancel: "Cancel invitation",
       rejected: "Invitation declined", cancelled: "Invitation cancelled", expired: "Invitation expired",
-      found: "Invitation or ongoing match found. Open the field to view it.",
+      found: "Soccer invitation received. Open the field to respond.", leaveWarning: "Leaving the relationship page or field stops sync; a disconnect over 30 seconds may forfeit the match. Resigning ends it immediately.",
     },
     eyebrow: "Relation · reciprocal pairing",
     title: "Start with an account",

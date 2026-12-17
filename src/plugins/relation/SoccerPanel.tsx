@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { characterFramesForState } from "../../petCharacters";
 import { useTranslation } from "../../i18n";
 import type { RelationApi, RelationSession, RelationSummary } from "./api";
-import { SoccerSync, type SoccerSyncState } from "./soccerSync";
+import { SoccerSync, soccerRetryDelay, type SoccerSyncState } from "./soccerSync";
+import { isVisibleSoccerInvite } from "./soccerInvitationNotice";
 import type { SoccerAction, SoccerDirection, SoccerSceneAdapter, SoccerSnapshot } from "./soccerTypes";
 import "./SoccerPanel.css";
 
@@ -59,7 +60,8 @@ function Field({ api, relation, self, onClose, waitForWatch }: Props & { onClose
     try { await work(sync); } catch { setLocalError(true); } finally { setWorking(false); }
   };
   const snapshot = state.snapshot;
-  const busy = working || state.pending;
+  const cooling = (state.retryAt ?? 0) > Date.now();
+  const busy = working || state.pending || cooling;
   const forbidden = typeof state.error === "object" && state.error !== null && "status" in state.error && state.error.status === 403;
   const round = snapshot?.rounds.find(item => item.turn === snapshot.turn);
   const settled = snapshot && [...snapshot.rounds].reverse().find(item => item.settled_at !== null);
@@ -75,7 +77,7 @@ function Field({ api, relation, self, onClose, waitForWatch }: Props & { onClose
     <div className="soccer-field__top"><strong>{t.title}</strong><button type="button" onClick={close}>{t.close}</button></div>
     {!ready && <p role="status">{t.loading}</p>}
     {(state.error || localError) && <p role="alert">{forbidden ? t.forbidden : t.error}</p>}
-    {state.pending && <button type="button" disabled={working} onClick={() => void run(sync => sync.retry())}>{t.retry}</button>}
+    {state.pending && <button type="button" disabled={working || cooling} onClick={() => void run(sync => sync.retry())}>{t.retry}</button>}
     {ready && !snapshot && !forbidden && <><p>{t.startHint}</p><button type="button" disabled={busy} onClick={() => void run(sync => sync.create())}>{t.invite}</button></>}
     {snapshot?.status === "pending" && <div className="soccer-field__invite">
       <p role="status">{snapshot.inviter_account === self.account_id ? t.outgoing : t.incoming}</p>
@@ -88,6 +90,7 @@ function Field({ api, relation, self, onClose, waitForWatch }: Props & { onClose
       {scene && <GameScene snapshot={scene} />}
       {settled && <p className="soccer-field__round">{t.round} {settled.turn}: {t.shot} {settled.shot ? t[settled.shot] : "—"} · {t.save} {settled.save ? t[settled.save] : "—"}</p>}
       {snapshot.status === "playing" && <>
+        <p className="soccer-field__round">{t.leaveWarning}</p>
         <p role="status">{snapshot.paused_at !== null ? t.paused : acted ? t.waiting : attacker ? t.attack : t.defend}{round?.passed ? ` · ${t.passed}` : ""}{round?.shot ? ` · ${t.shot} ${t[round.shot]}` : ""}{round?.save ? ` · ${t.save} ${t[round.save]}` : ""}</p>
         {!acted && <div className="soccer-field__controls" aria-label={attacker ? t.shot : t.save}>
           {directions.map(direction => <button key={direction} type="button" disabled={busy || snapshot.paused_at !== null} onClick={() => action({kind:attacker ? "shot" : "save",direction})}>{attacker ? t.shot : t.save} · {t[direction]}</button>)}
@@ -115,9 +118,16 @@ export function SoccerPanel(props: Props) {
       inFlight.current = request;
       void request.then(snapshot => {
         if (!alive) return;
-        if (snapshot) setFound(true);
-        else timer = setTimeout(watch, 10_000);
-      }, () => { if (alive) timer = setTimeout(watch, 10_000); });
+        const valid = isVisibleSoccerInvite(snapshot, props.self.account_id, Date.now());
+        setFound(valid);
+        const expiresAt = valid && snapshot ? snapshot.deadline_at * 1000 : 0;
+        timer = setTimeout(() => { if (expiresAt && Date.now() >= expiresAt) setFound(false); watch(); }, valid ? Math.min(10_000, Math.max(1, expiresAt - Date.now())) : 10_000);
+      }, error => {
+        if (!alive) return;
+        setFound(false);
+        if (typeof error === "object" && error !== null && "status" in error && error.status === 403) return;
+        timer = setTimeout(watch, Math.max(10_000, soccerRetryDelay(error)));
+      });
     };
     setFound(false);
     watch();
