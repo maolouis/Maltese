@@ -140,9 +140,11 @@ mod tests {
     };
 
     fn test_child() -> OwnedJob {
-        let executable = std::env::var_os("COMSPEC").unwrap();
+        let executable = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+            .into_os_string();
         let line = format!(
-            "\"{}\" /d /c ping -n 60 127.0.0.1 >nul",
+            "\"{}\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"",
             executable.to_string_lossy()
         );
         OwnedJob::spawn_hidden(&executable, OsStr::new(&line)).unwrap()

@@ -100,9 +100,11 @@ fn failure_cleanup_stops_owned_process() {
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     };
-    let exe = std::env::var_os("COMSPEC").unwrap();
+    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+        .into_os_string();
     let command = format!(
-        "\"{}\" /d /c ping -n 60 127.0.0.1 >nul",
+        "\"{}\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"",
         exe.to_string_lossy()
     );
     let mut watch = SessionWatch::start(exe, command.into()).unwrap();

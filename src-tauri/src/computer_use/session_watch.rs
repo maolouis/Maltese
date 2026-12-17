@@ -2,7 +2,7 @@
 use super::process_job::OwnedJob;
 use std::{
     ffi::OsString,
-    sync::mpsc::{self, Sender, SyncSender},
+    sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -10,12 +10,13 @@ use std::{
 enum WatchCommand {
     Stop,
     Verify(u16, SyncSender<Result<(), &'static str>>),
-    StopAndCount(SyncSender<Result<u32, &'static str>>),
 }
 
 pub struct SessionWatch {
     stop: Sender<WatchCommand>,
     thread: Option<JoinHandle<()>>,
+    completion: Receiver<Result<u32, &'static str>>,
+    result: Option<Result<u32, &'static str>>,
     pub pid: u32,
 }
 
@@ -33,6 +34,7 @@ impl SessionWatch {
     ) -> Result<Self, &'static str> {
         let (stop, receiver) = mpsc::channel();
         let (ready, started) = mpsc::sync_channel(1);
+        let (finished, completion) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
             if crate::agent_permission::tier_epoch() != epoch {
                 let _ = ready.send(Err("epoch_changed"));
@@ -58,29 +60,20 @@ impl SessionWatch {
                     Ok(WatchCommand::Verify(port, reply)) => {
                         let _ = reply.send(super::browser_identity::verify_listener(&job, port));
                     }
-                    Ok(WatchCommand::StopAndCount(reply)) => {
-                        let result = job.stop().and_then(|_| {
-                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                            loop {
-                                let count = job.active_processes()?;
-                                if count == 0 || std::time::Instant::now() >= deadline {
-                                    return Ok(count);
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                            }
-                        });
-                        let _ = reply.send(result);
-                        return;
-                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
-            let _ = job.stop();
+            let result = job
+                .stop()
+                .and_then(|_| wait_for_zero(Duration::from_secs(5), || job.active_processes()));
+            let _ = finished.send(result);
         });
         match started.recv() {
             Ok(Ok(pid)) => Ok(Self {
                 stop,
                 thread: Some(thread),
+                completion,
+                result: None,
                 pid,
             }),
             Ok(Err(error)) => {
@@ -95,10 +88,7 @@ impl SessionWatch {
     }
 
     pub fn stop(&mut self) {
-        let _ = self.stop.send(WatchCommand::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.stop_and_count();
     }
 
     pub fn verify_listener(&self, port: u16) -> Result<(), &'static str> {
@@ -111,16 +101,24 @@ impl SessionWatch {
     }
 
     pub fn stop_and_count(&mut self) -> Result<u32, &'static str> {
-        let (send, recv) = mpsc::sync_channel(1);
-        self.stop
-            .send(WatchCommand::StopAndCount(send))
-            .map_err(|_| "watcher_stopped")?;
-        let result = recv
-            .recv_timeout(Duration::from_secs(6))
-            .map_err(|_| "watcher_stopped")?;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(result) = self.result {
+            return result;
         }
+        let _ = self.stop.send(WatchCommand::Stop);
+        let result = match self.completion.recv_timeout(Duration::from_secs(6)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("watcher_timeout"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("watcher_stopped"),
+        };
+        if result != Err("watcher_timeout") {
+            if let Some(thread) = self.thread.take() {
+                if thread.join().is_err() {
+                    self.result = Some(Err("watcher_failed"));
+                    return Err("watcher_failed");
+                }
+            }
+        }
+        self.result = Some(result);
         result
     }
 
@@ -135,6 +133,23 @@ impl SessionWatch {
                 Err("audit_unavailable")
             }
         }
+    }
+}
+
+fn wait_for_zero(
+    timeout: Duration,
+    mut query: impl FnMut() -> Result<u32, &'static str>,
+) -> Result<u32, &'static str> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let count = query()?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("job_exit_timeout");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -153,9 +168,11 @@ mod tests {
     };
 
     fn args() -> (OsString, OsString) {
-        let exe = std::env::var_os("COMSPEC").unwrap();
+        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+            .into_os_string();
         let command = format!(
-            "\"{}\" /d /c ping -n 60 127.0.0.1 >nul",
+            "\"{}\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"",
             exe.to_string_lossy()
         );
         (exe, command.into())
@@ -200,6 +217,75 @@ mod tests {
     }
 
     #[test]
+    fn revoked_epoch_retains_verified_exit_result() {
+        let (exe, command) = args();
+        let mut watch = SessionWatch::start(exe, command).unwrap();
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
+        crate::agent_permission::bump_epoch_for_test();
+        assert_eq!(unsafe { WaitForSingleObject(process, 5000) }, WAIT_OBJECT_0);
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(watch.stop_and_count(), Ok(0));
+        assert_eq!(watch.stop_and_count(), Ok(0));
+    }
+
+    #[test]
+    fn query_failure_and_timeout_never_prove_exit() {
+        assert_eq!(
+            wait_for_zero(Duration::ZERO, || Err("job_query_failed")),
+            Err("job_query_failed")
+        );
+        assert_eq!(
+            wait_for_zero(Duration::ZERO, || Ok(1)),
+            Err("job_exit_timeout")
+        );
+        assert_eq!(wait_for_zero(Duration::ZERO, || Ok(0)), Ok(0));
+        for error in ["job_query_failed", "job_exit_timeout"] {
+            let (stop, _) = mpsc::channel();
+            let (sender, completion) = mpsc::sync_channel(1);
+            sender.send(Err(error)).unwrap();
+            let mut watch = SessionWatch {
+                stop,
+                thread: None,
+                completion,
+                result: None,
+                pid: 0,
+            };
+            assert_eq!(watch.stop_and_count(), Err(error));
+            assert_eq!(watch.stop_and_count(), Err(error));
+        }
+    }
+
+    #[test]
+    fn stopping_owned_job_does_not_stop_external_process() {
+        let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        use std::os::windows::process::CommandExt;
+        let mut external = std::process::Command::new(exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let (exe, command) = args();
+        let mut watch = SessionWatch::start(exe, command).unwrap();
+        let result = watch.stop_and_count();
+        let repeated = watch.stop_and_count();
+        let still_running = external.try_wait().unwrap().is_none();
+        let _ = external.kill();
+        let _ = external.wait();
+        assert_eq!(result, Ok(0));
+        assert_eq!(repeated, result);
+        assert!(still_running);
+    }
+
+    #[test]
     fn audit_failure_stops_running_process() {
         let (exe, command) = args();
         let mut watch = SessionWatch::start(exe, command).unwrap();
@@ -231,7 +317,7 @@ mod tests {
         let escaped = marker.to_string_lossy().replace('\'', "''");
         let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-        let script = format!("$p=Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c','ping -n 60 127.0.0.1 >nul' -PassThru; Set-Content -LiteralPath '{escaped}' -Value $p.Id; Wait-Process -Id $p.Id");
+        let script = format!("$p=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '{escaped}' -Value $p.Id; Wait-Process -Id $p.Id");
         let command = format!(
             "\"{}\" -NoProfile -NonInteractive -Command \"{}\"",
             exe.display(),
@@ -256,6 +342,7 @@ mod tests {
                 Err("audit_unavailable")
             ),
             "stop" => watch.stop(),
+            "normal" => assert_eq!(watch.stop_and_count(), Ok(0)),
             "epoch" => crate::agent_permission::bump_epoch_for_test(),
             _ => unreachable!(),
         }
@@ -267,6 +354,8 @@ mod tests {
         }
         assert_eq!(parent_result, WAIT_OBJECT_0);
         assert_eq!(child_result, WAIT_OBJECT_0);
+        assert_eq!(watch.stop_and_count(), Ok(0));
+        assert_eq!(watch.stop_and_count(), Ok(0));
     }
 
     #[test]
@@ -277,6 +366,11 @@ mod tests {
     #[test]
     fn emergency_stop_stops_parent_and_child() {
         assert_tree_stopped("stop");
+    }
+
+    #[test]
+    fn normal_stop_confirms_parent_and_child() {
+        assert_tree_stopped("normal");
     }
 
     #[test]
