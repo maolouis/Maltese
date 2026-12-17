@@ -708,6 +708,19 @@ export type Translations = {
   };
 
   relation: {
+    soccer: {
+      title: string; open: string; close: string; start: string; startHint: string;
+      loading: string; retry: string; error: string; forbidden: string; round: string;
+      you: string; peer: string; attack: string; defend: string; passed: string;
+      pass: string; shot: string; save: string; left: string; center: string; right: string;
+      waiting: string; paused: string; remaining: string; goal: string; saved: string;
+      finished: string; won: string; lost: string; draw: string; resigned: string;
+      disconnected: string; aborted: string; resign: string; resignConfirm: string;
+      closeConfirm: string; ball: string;
+      invite: string; incoming: string; outgoing: string; accept: string; reject: string; cancel: string;
+      rejected: string; cancelled: string; expired: string;
+      found: string;
+    };
     eyebrow: string;
     title: string;
     lead: string;

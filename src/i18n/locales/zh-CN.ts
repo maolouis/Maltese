@@ -638,6 +638,17 @@ const zhCN: Translations = {
   },
 
   relation: {
+    soccer: {
+      title: "双犬踢球", open: "打开踢球", close: "退出球场", start: "开始对局", startHint: "邀请有效期 30 秒；对方打开球场并接受后开始。",
+      loading: "正在同步对局…", retry: "重试上次操作", error: "同步失败，请重试或等待恢复。", forbidden: "关系已失效，球场已关闭。", round: "回合",
+      you: "你", peer: "对方", attack: "你进攻", defend: "你守门", passed: "已传球", pass: "传球", shot: "射门", save: "扑救",
+      left: "左", center: "中", right: "右", waiting: "等待对方操作…", paused: "连接中断，等待双方恢复…", remaining: "剩余时间", goal: "进球！", saved: "未进球",
+      finished: "对局结束", won: "你赢了", lost: "对方获胜", draw: "平局", resigned: "认输结束", disconnected: "因断线结束", aborted: "关系已失效",
+      resign: "认输", resignConfirm: "确定认输并结束本局吗？", closeConfirm: "退出球场会停止同步；断线超过 30 秒可能判负。确定退出吗？", ball: "足球",
+      invite: "邀请对方", incoming: "对方邀请你踢球", outgoing: "等待对方回应邀请…", accept: "接受", reject: "拒绝", cancel: "撤销邀请",
+      rejected: "邀请已拒绝", cancelled: "邀请已撤销", expired: "邀请已过期",
+      found: "发现邀请或未结束的对局，打开球场查看",
+    },
     eyebrow: "关系 · 双向配对",
     title: "先有一个账号",
     lead: "账号只用于配对与状态同步：注册、互相同意后配对、解绑。没有聊天，也不会上传聊天正文。",

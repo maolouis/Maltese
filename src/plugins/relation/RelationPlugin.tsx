@@ -24,7 +24,7 @@ import { PeerRtcClient, type PresenceSignal, type TransportState } from "./rtc";
 import { PeerStatusCard } from "./PeerStatusCard";
 import { IpDisclosure } from "./IpDisclosure";
 import { RemindersPanel } from "./RemindersPanel";
-import { SoccerSync } from "./soccerSync";
+import { SoccerPanel } from "./SoccerPanel";
 import { clearReminderData, pauseReminders } from "./reminderRuntime";
 import { consumePluginSettingsRequest, usePluginSettingsRequest } from "../pluginSettingsRequest";
 import { useTranslation } from "../../i18n";
@@ -148,19 +148,6 @@ export function RelationPlugin() {
   });
   const activeRelation = relations.find((item) => item.status === "active") ?? null;
   const activeRelationId = activeRelation?.relation_id ?? null;
-
-  // The scene can subscribe to this controller independently of relation UI.
-  // Its lifecycle follows the authenticated, active relation page.
-  useEffect(() => {
-    if (!session || pendingRecovery || !activeRelationId) return;
-    const target = new RelationApi(RELATION_BASE, session, (next) => {
-      setSession(next);
-      saveSession(next);
-    });
-    const sync = new SoccerSync(target, activeRelationId, () => {});
-    sync.start();
-    return () => sync.stop();
-  }, [session?.device_token, pendingRecovery, activeRelationId]);
 
   const adoptSession = (next: RelationSession, recoveryCode: string | null) => {
     saveSession(next);
@@ -488,6 +475,8 @@ export function RelationPlugin() {
           onRefresh={() => void trackerRef.current?.refreshPeer()}
         />
       )}
+
+      {activeRelation && <SoccerPanel key={`${activeRelation.relation_id}:${session.device_token}`} api={api} relation={activeRelation} self={session} />}
 
       <RemindersPanel api={api} accountId={session.account_id} />
 
