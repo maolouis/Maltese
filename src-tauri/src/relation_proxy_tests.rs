@@ -359,3 +359,28 @@ fn token_and_header_values_are_constrained() {
     assert!(rid.bytes().all(|byte| hex_digit(byte).is_some()));
     assert_ne!(rid, request_id());
 }
+#[test]
+fn soccer_routes_are_strictly_scoped() {
+    let id = "33333333-3333-4333-8333-333333333333";
+    for (method, path) in [
+        ("POST", "/v1/soccer/matches".to_string()),
+        ("GET", format!("/v1/soccer/matches/active?relation_id={id}")),
+        ("GET", format!("/v1/soccer/matches/{id}")),
+        ("POST", format!("/v1/soccer/matches/{id}/act")),
+        ("POST", format!("/v1/soccer/matches/{id}/resign")),
+    ] {
+        assert!(validate_route(method, &path, None, "rid").is_ok(), "{method} {path}");
+    }
+    for (method, path) in [
+        ("GET", "/v1/soccer/matches/active".to_string()),
+        ("GET", format!("/v1/soccer/matches/active?relation_id={id}&x=1")),
+        ("GET", "/v1/soccer/matches/active?relation_id=bad".to_string()),
+        ("POST", format!("/v1/soccer/matches/{id}")),
+        ("GET", format!("/v1/soccer/matches/{id}/act")),
+        ("POST", format!("/v1/soccer/matches/{id}/act?relation_id={id}")),
+        ("GET", "/v1/soccer/leaderboard".to_string()),
+        ("GET", format!("/v1/soccer/matches/{id}%2f..")),
+    ] {
+        assert!(validate_route(method, &path, None, "rid").is_err(), "{method} {path}");
+    }
+}

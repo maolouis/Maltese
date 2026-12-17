@@ -514,6 +514,11 @@ fn validate_route(
         ("DELETE", ["v1", "relations", id]) if is_uuid(id) => "DELETE /v1/relations/:id",
         ("POST", ["v1", "blocks", id]) if is_uuid(id) => "POST /v1/blocks/:id",
         ("POST", ["v1", "reports"]) => "POST /v1/reports",
+        ("POST", ["v1", "soccer", "matches"]) => "POST /v1/soccer/matches",
+        ("GET", ["v1", "soccer", "matches", "active"]) => "GET /v1/soccer/matches/active",
+        ("GET", ["v1", "soccer", "matches", id]) if is_uuid(id) => "GET /v1/soccer/matches/:id",
+        ("POST", ["v1", "soccer", "matches", id, "act"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/act",
+        ("POST", ["v1", "soccer", "matches", id, "resign"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/resign",
         ("DELETE", ["v1", "devices", id]) if is_uuid(id) => "DELETE /v1/devices/:id",
         ("PUT", ["v1", "presence"]) => "PUT /v1/presence",
         ("GET", ["v1", "presence", id]) if is_uuid(id) => "GET /v1/presence/:id",
@@ -533,14 +538,12 @@ fn validate_route(
         _ => return Err(RelationProxyError::bad_request(request_id)),
     };
 
-    if let Some(raw_query) = query {
-        let allowed_query = matches!(
-            route_label,
-            "GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals"
-        );
-        if !allowed_query || !valid_since_seq(raw_query) {
-            return Err(RelationProxyError::bad_request(request_id));
-        }
+    match (route_label, query) {
+        ("GET /v1/soccer/matches/active", Some(raw)) if raw.strip_prefix("relation_id=").is_some_and(is_uuid) => {}
+        ("GET /v1/soccer/matches/active", _) => return Err(RelationProxyError::bad_request(request_id)),
+        ("GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals", Some(raw)) if valid_since_seq(raw) => {}
+        (_, Some(_)) => return Err(RelationProxyError::bad_request(request_id)),
+        (_, None) => {}
     }
 
     if body.is_some() && method != reqwest::Method::POST && method != reqwest::Method::PUT {
