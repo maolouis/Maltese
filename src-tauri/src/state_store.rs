@@ -250,6 +250,7 @@ pub fn get_native_state() -> Result<NativeStateStatus, String> {
 /// （旧窗口 / 旧进程的写入永远不会压掉更新的状态）。
 #[tauri::command]
 pub fn set_native_pet_renderer(
+    app: tauri::AppHandle,
     expected_revision: u64,
     enabled: bool,
 ) -> Result<NativeStateStatus, String> {
@@ -262,6 +263,14 @@ pub fn set_native_pet_renderer(
         saved.native_pet_renderer,
         current_env().as_deref(),
     ));
+    if current_native_renderer() {
+        crate::native_pet_lifecycle::request_start(&app);
+    } else {
+        crate::native_pet_lifecycle::stop(&app);
+        if crate::ISLAND_SHOWN.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::native_pet_lifecycle::restore_legacy(&app);
+        }
+    }
     Ok(status(
         store,
         LoadedState {

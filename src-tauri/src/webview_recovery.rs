@@ -466,8 +466,11 @@ fn soft_reload_window(app: &AppHandle, label: &str) -> bool {
     if ok {
         force_webview_repaint(&window, "soft_reload");
         if label == crate::WINDOW_LABEL && crate::is_island_shown() {
-            let _ = window.show();
-            let _ = window.set_always_on_top(true);
+            let dispatch = app.clone();
+            let _ = crate::native_pet_lifecycle::legacy_operation(&dispatch, move || {
+                let _ = window.show();
+                let _ = window.set_always_on_top(true);
+            });
         }
     }
     ok

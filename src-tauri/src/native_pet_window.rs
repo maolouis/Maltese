@@ -41,6 +41,7 @@ pub enum Gesture {
     DoubleClick,
     RightClick,
     Drag,
+    GeometryChanged,
 }
 pub struct Drag {
     epoch: u64,
@@ -106,7 +107,7 @@ use std::{
     cell::RefCell,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, RwLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -124,17 +125,37 @@ use windows::{
     },
 };
 
-/// The caller resolves the destination monitor from the intended slot centre.
-pub type MonitorResolver = Box<dyn Fn((i32, i32)) -> Option<(String, u32)> + Send>;
-pub type EventCallback = Box<dyn Fn(Gesture) + Send>;
+/// The application updates this snapshot away from the window thread.
+#[derive(Clone)]
+pub struct MonitorSnapshotEntry {
+    pub key: String,
+    pub dpi: u32,
+    pub rect: Rect,
+}
+pub type MonitorSnapshot = Arc<RwLock<Vec<MonitorSnapshotEntry>>>;
+fn resolve_monitor(monitors: &MonitorSnapshot, point: (i32, i32)) -> Option<(String, u32)> {
+    let monitors = monitors.try_read().ok()?;
+    let x = i64::from(point.0);
+    let y = i64::from(point.1);
+    monitors
+        .iter()
+        .find(|m| {
+            x >= i64::from(m.rect.x)
+                && x < m.rect.right()
+                && y >= i64::from(m.rect.y)
+                && y < m.rect.bottom()
+        })
+        .map(|m| (m.key.clone(), m.dpi))
+}
 
 pub struct WindowConfig {
     pub authority: Arc<Authority>,
     pub boxes: ActionBoxTable,
     pub source_bounds: Rect,
     pub frames: Vec<Frame>,
-    pub resolve_monitor: MonitorResolver,
-    pub on_gesture: EventCallback,
+    pub monitors: MonitorSnapshot,
+    pub events: mpsc::Sender<Gesture>,
+    pub initially_visible: bool,
 }
 #[derive(Default)]
 pub struct WindowMetrics {
@@ -173,7 +194,7 @@ impl WindowState {
             i32::try_from(cx).map_err(|e| e.to_string())?,
             i32::try_from(cy).map_err(|e| e.to_string())?,
         );
-        let Some((key, dpi)) = (self.config.resolve_monitor)(point) else {
+        let Some((key, dpi)) = resolve_monitor(&self.config.monitors, point) else {
             return Ok(());
         };
         if key == slot.monitor_key && dpi == slot.dpi {
@@ -195,7 +216,8 @@ impl WindowState {
             i32::try_from(cx).map_err(|e| e.to_string())?,
             i32::try_from(cy).map_err(|e| e.to_string())?,
         );
-        let (key, dpi) = (self.config.resolve_monitor)(point).ok_or("monitor unavailable")?;
+        let (key, dpi) =
+            resolve_monitor(&self.config.monitors, point).ok_or("monitor unavailable")?;
         let box_old = self
             .config
             .boxes
@@ -227,6 +249,7 @@ impl WindowState {
             .commit(epoch, next)
             .map_err(|e| e.to_string())?
             .visual_rect;
+        let _ = self.config.events.send(Gesture::GeometryChanged);
         Ok(())
     }
     fn present(&mut self, hwnd: HWND) -> Result<(), String> {
@@ -359,7 +382,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         centre.1 + i64::from(state.preview.1),
                     );
                     if let (Ok(x), Ok(y)) = (i32::try_from(dest.0), i32::try_from(dest.1)) {
-                        if let Some((monitor, dpi)) = (state.config.resolve_monitor)((x, y)) {
+                        if let Some((monitor, dpi)) =
+                            resolve_monitor(&state.config.monitors, (x, y))
+                        {
                             if let Ok(slot) = drag.finish(
                                 &state.config.authority,
                                 point,
@@ -368,12 +393,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                                 &state.config.boxes,
                             ) {
                                 state.rect = slot.visual_rect;
-                                (state.config.on_gesture)(Gesture::Drag);
+                                let _ = state.config.events.send(Gesture::Drag);
                             }
                         }
                     }
                 } else {
-                    (state.config.on_gesture)(Gesture::Click);
+                    let _ = state.config.events.send(Gesture::Click);
                 }
             }
             state.preview = (0, 0);
@@ -385,9 +410,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             state.drag = None;
             state.press = None;
             let _ = ReleaseCapture();
-            (state.config.on_gesture)(Gesture::DoubleClick);
+            let _ = state.config.events.send(Gesture::DoubleClick);
         }
-        WM_RBUTTONUP => (state.config.on_gesture)(Gesture::RightClick),
+        WM_RBUTTONUP => {
+            let _ = state.config.events.send(Gesture::RightClick);
+        }
+        WM_APP => {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         WM_DWMCOMPOSITIONCHANGED
         | WM_DWMCOLORIZATIONCOLORCHANGED
         | WM_DISPLAYCHANGE
@@ -530,7 +560,9 @@ impl NativeWindow {
                 let _ = sender.send(Err("SetTimer failed".into()));
                 return;
             }
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if state.borrow().config.initially_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             if sender.send(Ok(hwnd.0 as isize)).is_err() {
                 let _ = DestroyWindow(hwnd);
                 return;
@@ -564,31 +596,103 @@ impl NativeWindow {
     pub fn hwnd(&self) -> isize {
         self.hwnd
     }
+    pub fn show(&self) -> Result<(), String> {
+        unsafe {
+            let hwnd = HWND(self.hwnd as *mut _);
+            let mut result = 0usize;
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_APP,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            ).0 == 0 || !IsWindowVisible(hwnd).as_bool() {
+                return Err("native window did not become visible".into());
+            }
+            Ok(())
+        }
+    }
     pub fn close(mut self) -> Result<(), String> {
-        self.shutdown()
+        let result = self.shutdown();
+        if result.is_err() {
+            // Keep the join handle alive on a detached reaper instead of losing it.
+            if let Some(handle) = self.thread.take() {
+                spawn_joiner(handle);
+            }
+        }
+        result
+    }
+    /// Preserve the join handle on timeout so a background reaper can confirm
+    /// eventual termination instead of mistaking a deadline for a close.
+    pub fn close_or_return(mut self) -> Result<(), (String, Self)> {
+        match self.shutdown() {
+            Ok(()) => Ok(()),
+            Err(error) => Err((error, self)),
+        }
     }
     fn shutdown(&mut self) -> Result<(), String> {
-        if let Some(thread) = self.thread.take() {
-            let post_result = unsafe {
-                PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
-                    WM_CLOSE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-                .map_err(|e| e.to_string())
-            };
-            thread
-                .join()
-                .map_err(|_| "native pet thread panicked".to_string())?;
+        let Some(thread) = self.thread.take() else {
+            // Without a live thread only the window itself can prove closure.
+            if unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))).as_bool() } {
+                return Err("native pet window still exists".into());
+            }
+            return Ok(());
+        };
+        let post_result = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .map_err(|e| e.to_string())
+        };
+        // The UI thread must not wait forever if the window thread is stuck.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !thread.is_finished() {
+            self.thread = Some(thread);
+            return Err("native pet thread did not stop within two seconds".into());
+        }
+        let joined = thread.join();
+        let window_exists = unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))).as_bool() };
+        if window_exists {
+            return Err("native pet window still exists after its thread stopped".into());
+        }
+        if joined.is_err() {
+            return Err("native pet thread panicked".into());
+        }
+        if post_result.is_err() {
             post_result?;
         }
         Ok(())
     }
 }
+fn spawn_joiner(handle: JoinHandle<()>) {
+    if thread::Builder::new()
+        .name("native-pet-close-reaper".into())
+        .spawn(move || {
+            if handle.join().is_err() {
+                eprintln!("NATIVE_PET_WINDOW close_reaper=panicked");
+            }
+        })
+        .is_err()
+    {
+        eprintln!("NATIVE_PET_WINDOW close_reaper_spawn_failed");
+    }
+}
 impl Drop for NativeWindow {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Err(error) = self.shutdown() {
+            if let Some(handle) = self.thread.take() {
+                eprintln!("NATIVE_PET_WINDOW drop_close_unconfirmed error={error}");
+                spawn_joiner(handle);
+            }
+        }
     }
 }
 
@@ -612,6 +716,17 @@ mod tests {
         assert!(!hit_test_scaled(&a, 2, 2, w, (-98, -50)));
         assert!(hit_test_scaled(&a, 2, 2, w, (-100, -48)));
         assert!(!hit_test_scaled(&a, 2, 2, w, (-96, -48)));
+    }
+    #[test]
+    fn monitor_snapshot_never_waits_for_a_writer() {
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(-100, 0, 200, 200),
+        }]));
+        assert_eq!(resolve_monitor(&monitors, (-1, 1)), Some(("m".into(), 96)));
+        let _write = monitors.write().unwrap();
+        assert_eq!(resolve_monitor(&monitors, (-1, 1)), None);
     }
     #[test]
     fn drag_rejects_stale_epoch() {
@@ -652,17 +767,38 @@ mod tests {
             delay_ms: 100,
             bounds: Some(Rect::new(0, 0, 2, 2)),
         };
+        let (events, receiver) = mpsc::channel();
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(0, 0, 1920, 1080),
+        }]));
         let window = NativeWindow::start(WindowConfig {
-            authority,
+            authority: authority.clone(),
             boxes: boxes(),
             source_bounds: Rect::new(0, 0, 2, 2),
             frames: vec![frame],
-            resolve_monitor: Box::new(|_| Some(("m".to_string(), 96))),
-            on_gesture: Box::new(|_| {}),
+            monitors: monitors.clone(),
+            events,
+            initially_visible: false,
         })
         .unwrap();
         let metrics = window.metrics.clone();
         let hwnd = HWND(window.hwnd() as *mut _);
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        window.show().unwrap();
+        let visible_deadline = Instant::now() + Duration::from_secs(2);
+        while !unsafe { IsWindowVisible(hwnd).as_bool() } && Instant::now() < visible_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        unsafe {
+            SendMessageW(hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Gesture::RightClick
+        );
         let hit = |x: u32, y: u32| unsafe {
             SendMessageW(
                 hwnd,
@@ -677,6 +813,7 @@ mod tests {
         assert_eq!(hit(101, 105), HTCLIENT as isize);
         assert_eq!(hit(105, 105), HTCLIENT as isize);
         assert!(metrics.presents.load(Ordering::SeqCst) >= 1);
+        monitors.write().unwrap()[0].key = "new-monitor".into();
         unsafe {
             for message in [
                 WM_DWMCOMPOSITIONCHANGED,
@@ -692,12 +829,76 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(metrics.rebuilds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Gesture::GeometryChanged
+        );
+        assert_eq!(authority.snapshot().unwrap().monitor_key, "new-monitor");
+        let close_started = Instant::now();
         window.close().unwrap();
+        assert!(close_started.elapsed() < Duration::from_secs(3), "native close exceeded its deadline");
         assert_eq!(metrics.destroyed.load(Ordering::SeqCst), 1);
         let after = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
         assert_eq!(
             after, before,
             "GDI handles leaked: before={before} after={after}"
         );
+    }
+    #[test]
+    fn empty_animation_fails_before_window_thread_starts() {
+        let authority = Arc::new(Authority::new(
+            DogSlot::new(Rect::new(10, 10, 8, 8), "m", 96, "idle").unwrap(),
+        ));
+        let (events, _) = mpsc::channel();
+        let result = NativeWindow::start(WindowConfig {
+            authority,
+            boxes: boxes(),
+            source_bounds: Rect::new(0, 0, 2, 2),
+            frames: vec![],
+            monitors: Arc::new(RwLock::new(vec![])),
+            events,
+            initially_visible: false,
+        });
+        assert!(result.is_err());
+    }
+    #[test]
+    fn unresponsive_window_thread_close_is_bounded() {
+        let (release, wait) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(5)); });
+        let window = NativeWindow { hwnd: -1, thread: Some(worker), metrics: Arc::new(WindowMetrics::default()) };
+        let started = Instant::now();
+        assert!(window.close().is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = release.send(());
+    }
+    #[test]
+    fn close_timeout_is_not_success_and_late_stop_is_confirmed() {
+        let (release, wait) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(6)); });
+        let window = NativeWindow { hwnd: -1, thread: Some(worker), metrics: Arc::new(WindowMetrics::default()) };
+        let started = Instant::now();
+        let mut pending = match window.close_or_return() {
+            Ok(()) => panic!("stuck thread must not be reported as closed"),
+            Err((_, window)) => window,
+        };
+        // The first attempt waits for its bounded deadline, never a fake success.
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Still running: a second attempt must keep reporting unconfirmed.
+        pending = match pending.close_or_return() {
+            Ok(()) => panic!("thread still running must stay unconfirmed"),
+            Err((_, window)) => window,
+        };
+        // Release the thread: the late exit is then confirmed through the retained handle.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut confirmed = false;
+        while Instant::now() < deadline {
+            match pending.close_or_return() {
+                Ok(()) => { confirmed = true; break; }
+                Err((_, window)) => pending = window,
+            }
+        }
+        assert!(confirmed, "late thread stop must be confirmed as closed");
     }
 }

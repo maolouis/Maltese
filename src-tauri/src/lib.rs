@@ -10,6 +10,7 @@ mod pet_asset_catalog;
 mod pet_animator;
 mod native_surface;
 mod native_pet_window;
+mod native_pet_lifecycle;
 mod panel_placement;
 mod state_store;
 mod mutex_trace;
@@ -294,9 +295,6 @@ fn spawn_startup_watchdog(app: AppHandle) {
                         "[startup] step=watchdog_main_entered +{}ms",
                         startup_start().elapsed().as_millis()
                     );
-                    if let Ok(window) = main_window(&app_in_main) {
-                        let _ = window.show();
-                    }
                     if let Err(error) = show_island(&app_in_main) {
                         eprintln!("STARTUP_WATCHDOG show_island failed: {error}");
                     }
@@ -1111,6 +1109,10 @@ fn set_island_interaction(
         }
         *state
     });
+    if state_store::current_native_renderer() && matches!(state.mode, IslandMode::Expanded) {
+        native_pet_lifecycle::stop(&app);
+        native_pet_lifecycle::restore_legacy(&app);
+    }
     // 不变量：任何展开/浮层前后，狗槽的屏幕坐标必须不变。
     // 展开前先把当前窗口矩形记下来（收起态狗槽 = 窗口左上角）。
     let rect_before = if collapsing_to_expanded {
@@ -1183,6 +1185,9 @@ fn set_island_interaction(
     let glass = apply_glass_material(&window, state);
     ensure_island_on_screen(&window);
     persist_island_snapshot(&app);
+    if state_store::current_native_renderer() && matches!(state.mode, IslandMode::Collapsed) {
+        native_pet_lifecycle::request_start(&app);
+    }
     glass
 }
 
@@ -1645,7 +1650,7 @@ fn same_mode_directed_measure(layout_mode: &str, side: &str, vertical: &str) -> 
 /// Rust 侧狗槽真值一律用「窗口原点 + 实测偏移」，不再用 panelSide 公式反推。
 ///
 /// T-60 切片 A 起：必须带 `epoch`（来自 `get_geometry_status`）。过期样本直接丢弃；
-/// `native_pet_renderer=true` 时前端 DOM 框再也不能改写狗槽，只记一行日志。
+/// 原生窗口接管期间前端 DOM 框不能改写狗槽；启动失败回退时仍使用旧窗口测量。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn report_pet_slot_offset(
@@ -1660,7 +1665,7 @@ fn report_pet_slot_offset(
     epoch: Option<u64>,
 ) -> Result<(), String> {
     let window = main_window(&app)?;
-    if state_store::current_native_renderer() {
+    if native_pet_lifecycle::owns_geometry() {
         eprintln!("GEOM_MEASURE_IGNORED reason=native-pet-renderer mode={mode}");
         return Ok(());
     }
@@ -1874,7 +1879,7 @@ fn dog_slot_now(window: &WebviewWindow) -> Option<WindowRect> {
 // - 前端 DOM 测量只允许「带 epoch 上报」，epoch 过期一律丢弃，不再反向覆盖狗槽。
 // - 本切片不移动任何窗口；面板只出纯计算结果，落位留给切片 C。
 
-static GEOM_AUTHORITY: OnceLock<geometry_authority::Authority> = OnceLock::new();
+static GEOM_AUTHORITY: OnceLock<Arc<geometry_authority::Authority>> = OnceLock::new();
 /// 狗槽落盘节流：镜像可能随每一帧布局变化，磁盘写最多 1 次/秒，退出时强制 flush。
 static GEOMETRY_SAVED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -2011,15 +2016,15 @@ fn geometry_authority(app: &AppHandle) -> &'static geometry_authority::Authority
             slot.visual_rect.width,
             slot.visual_rect.height
         );
-        geometry_authority::Authority::new(slot)
-    })
+        Arc::new(geometry_authority::Authority::new(slot))
+    }).as_ref()
 }
 
 /// legacy 兼容：把「窗口 + 前端实测偏移」推出来的狗槽镜像进权威（**不移动窗口**）。
-/// 切片 B 接管原生渲染后，镜像路径只在 `native_pet_renderer=false` 时使用。
+/// 切片 B 接管原生渲染后暂停镜像；开关开启但启动失败时保留旧窗口镜像。
 fn sync_geometry_from_window(window: &WebviewWindow) -> Option<geometry_authority::DogSlot> {
     let authority = geometry_authority(window.app_handle());
-    if state_store::current_native_renderer() {
+    if native_pet_lifecycle::owns_geometry() {
         return authority.snapshot().ok();
     }
     let monitor = window.current_monitor().ok().flatten();
@@ -2908,7 +2913,9 @@ fn ensure_island_on_screen(window: &WebviewWindow) {
         *state
     });
     let _ = apply_stage_geometry(window, state, false);
-    let _ = window.show();
+    let app = window.app_handle().clone();
+    let window = window.clone();
+    let _ = native_pet_lifecycle::legacy_operation(&app, move || { let _ = window.show(); });
 }
 
 /// 是否允许这次按下开始一次拖拽。
@@ -3977,6 +3984,13 @@ async fn open_settings_window(app: AppHandle, source: Option<String>) -> Result<
 
 #[tauri::command]
 fn show_island_no_focus(app: AppHandle) -> Result<(), String> {
+    ISLAND_SHOWN.store(true, Ordering::SeqCst);
+    let dispatch = app.clone();
+    native_pet_lifecycle::legacy_operation(&dispatch, move || {
+        if let Err(error) = show_island_no_focus_inner(app) { eprintln!("show island failed: {error}"); }
+    })
+}
+fn show_island_no_focus_inner(app: AppHandle) -> Result<(), String> {
     let window = main_window(&app)?;
     desktop_extras::restore_extra_pets(&app);
     // 窗口已经显示时不要再套用收起态几何：云朵浮层/面板可能正把窗口放大，
@@ -3986,7 +4000,7 @@ fn show_island_no_focus(app: AppHandle) -> Result<(), String> {
         apply_stage_geometry(&window, read_window_state(), false)?;
     }
     window.show().map_err(|error| error.to_string())?;
-    ISLAND_SHOWN.store(true, Ordering::SeqCst);
+    if state_store::current_native_renderer() { native_pet_lifecycle::request_start(&app); }
     Ok(())
 }
 
@@ -4077,7 +4091,7 @@ async fn show_pet_bubble(
     // 小狗被隐藏/最小化时，先让它在桌面上出现（不抢焦点），再浮出气泡。
     if !main.is_visible().unwrap_or(true) {
         let _ = apply_stage_geometry(&main, read_window_state(), false);
-        let _ = main.show();
+        let _ = show_island_no_focus(app.clone());
     }
 
     // T25-4：缩边/位移动画没落定时先等，最多 350ms；超时用当前锚点并留日志便于复现。
@@ -6693,6 +6707,14 @@ fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 }
 
 fn show_island(app: &AppHandle) -> Result<(), String> {
+    ISLAND_SHOWN.store(true, Ordering::SeqCst);
+    let app = app.clone();
+    let dispatch = app.clone();
+    native_pet_lifecycle::legacy_operation(&dispatch, move || {
+        if let Err(error) = show_island_inner(&app) { eprintln!("show island failed: {error}"); }
+    })
+}
+fn show_island_inner(app: &AppHandle) -> Result<(), String> {
     let window = main_window(app)?;
     // 最小化态要先还原并复位「最小化前矩形」，再谈几何：否则下面的
     // apply_stage_geometry 会读到哨兵坐标，把还原位置写坏（最小化漂移）。
@@ -6718,7 +6740,6 @@ fn show_island(app: &AppHandle) -> Result<(), String> {
     // 从托盘 / 第二实例唤起时窗口可能是最小化状态，先还原再 show。
     let _ = window.unminimize();
     window.show().map_err(|error| error.to_string())?;
-    ISLAND_SHOWN.store(true, Ordering::SeqCst);
     // 置顶是层级属性，与位置无关：重新显示后再断言一次，避免被其它窗口压到下面。
     let _ = window.set_always_on_top(true);
     // 焦点失败不算显示失败：窗口已经 show 出来了，没必要让前端重试整个流程。
@@ -6732,6 +6753,7 @@ fn show_island(app: &AppHandle) -> Result<(), String> {
     enforce_slot_invariant(&window, expected_slot_from_state(&window), "show_island");
     // 隐藏时一起收起的 Bongo / 陪伴狗 / 跟随小狗，显示时一并放回来。
     desktop_extras::restore_extra_pets(app);
+    if state_store::current_native_renderer() { native_pet_lifecycle::request_start(app); }
     Ok(())
 }
 
@@ -6746,9 +6768,11 @@ fn ensure_island_visible_after_show(window: WebviewWindow) {
         .spawn(move || {
             for attempt in 1..=ISLAND_VISIBILITY_ATTEMPTS {
                 thread::sleep(ISLAND_VISIBILITY_RETRY_DELAY);
-                if window.show().is_ok() {
-                    let _ = window.set_always_on_top(true);
-                }
+                let app = window.app_handle().clone();
+                let retry_window = window.clone();
+                let _ = native_pet_lifecycle::legacy_operation(&app, move || {
+                    if retry_window.show().is_ok() { let _ = retry_window.set_always_on_top(true); }
+                });
                 if window.is_visible().unwrap_or(false) {
                     eprintln!("island window became visible after {attempt} retry attempts");
                     return;
@@ -6767,6 +6791,7 @@ fn ensure_island_visible_after_show(window: WebviewWindow) {
 fn hide_island(app: &AppHandle) {
     POSITION_ANIMATION_GENERATION.fetch_add(1, Ordering::SeqCst);
     ISLAND_SHOWN.store(false, Ordering::SeqCst);
+    native_pet_lifecycle::stop(app);
     hide_pet_bubble_silent(app);
     if let Ok(window) = main_window(app) {
         let _ = window.hide();
@@ -8953,6 +8978,10 @@ pub fn run() {
                     api.prevent_exit();
                     return;
                 }
+                if !native_pet_lifecycle::shutdown_ready(app) {
+                    api.prevent_exit();
+                    return;
+                }
             }
             // 退出应用时，如果台球还开着，把真实桌面图标放回去（issue #1）。
             if matches!(
@@ -8968,8 +8997,10 @@ pub fn run() {
                     instance_lock::clear_instance_info();
                 }
                 // 退出前再落盘一次最终矩形（启动恢复用）。
+                let native_was_active = native_pet_lifecycle::native_at_exit();
+                native_pet_lifecycle::shutdown(app);
                 persist_island_snapshot(app);
-                if !state_store::current_native_renderer() {
+                if !native_was_active {
                     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
                         let _ = sync_geometry_from_window(&window);
                     }

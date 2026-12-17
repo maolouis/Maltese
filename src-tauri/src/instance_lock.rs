@@ -143,10 +143,6 @@ pub fn spawn_show_request_watcher(app: AppHandle, data_dir: PathBuf) {
             if let Err(error) = crate::show_island(&app) {
                 eprintln!("failed to bring the island to front: {error}");
             }
-            if let Some(window) = app.get_webview_window(crate::WINDOW_LABEL) {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
         });
     if spawned.is_err() {
         eprintln!("failed to spawn instance show-request watcher");

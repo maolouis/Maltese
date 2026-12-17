@@ -21,8 +21,34 @@ pub struct Frame {
 pub struct Animation {
     pub path: PathBuf,
     pub frames: Vec<Frame>,
+    pub source_size: (u32, u32),
 }
 impl Animation {
+    /// Map a source-canvas union to the decoded canvas, including filter fringes.
+    pub fn mapped_bounds(&self, source: Rect) -> Result<Rect, String> {
+        let f = self.frames.first().ok_or("empty animation")?;
+        let (sw, sh) = self.source_size;
+        if sw == 0 || sh == 0 {
+            return Err("empty source canvas".into());
+        }
+        let floor = |v: i64, to: u32, from: u32| (v * i64::from(to)).div_euclid(i64::from(from));
+        let ceil = |v: i64, to: u32, from: u32| -floor(-v, to, from);
+        let left = floor(i64::from(source.x), f.width, sw);
+        let top = floor(i64::from(source.y), f.height, sh);
+        let right = ceil(source.right(), f.width, sw);
+        let bottom = ceil(source.bottom(), f.height, sh);
+        let x = i32::try_from(left).map_err(|_| "mapped bounds overflow")?;
+        let y = i32::try_from(top).map_err(|_| "mapped bounds overflow")?;
+        let w = u32::try_from(right - left).map_err(|_| "mapped bounds overflow")?;
+        let h = u32::try_from(bottom - top).map_err(|_| "mapped bounds overflow")?;
+        let mut bounds = Rect::new(x, y, w, h);
+        for frame in &self.frames {
+            if let Some(b) = frame.bounds {
+                bounds = union(Some(bounds), b);
+            }
+        }
+        Ok(bounds)
+    }
     fn bytes(&self) -> usize {
         self.frames
             .iter()
@@ -197,10 +223,16 @@ impl Catalog {
             // Retry at progressively smaller render sizes if the entire animation
             // does not fit. Only a single source frame and bounded output are live.
             let mut max_edge = u32::MAX;
-            let (frames, bytes) = loop {
+            let (frames, bytes, source_size) = loop {
                 let mut frames = Vec::new();
                 let mut bytes = 0usize;
+                let mut source_size = None;
                 let result = visit(path, |image, delay| {
+                    let dimensions = image.dimensions();
+                    if source_size.is_some_and(|s| s != dimensions) {
+                        return Err("inconsistent frame canvas".into());
+                    }
+                    source_size = Some(dimensions);
                     let image = if image.width().max(image.height()) > max_edge {
                         image::DynamicImage::ImageRgba8(image)
                             .thumbnail(max_edge, max_edge)
@@ -229,7 +261,7 @@ impl Catalog {
                     Ok(())
                 });
                 match result {
-                    Ok(()) => break (frames, bytes),
+                    Ok(()) => break (frames, bytes, source_size.ok_or("empty animation")?),
                     Err(error)
                         if error == "animation exceeds frame cache limit" && max_edge > 1 =>
                     {
@@ -261,6 +293,7 @@ impl Catalog {
                     animation: Animation {
                         path: path.to_owned(),
                         frames,
+                        source_size,
                     },
                     used: self.clock,
                 },
@@ -269,6 +302,29 @@ impl Catalog {
         let entry = self.cache.get_mut(path).unwrap();
         entry.used = self.clock;
         Ok(&entry.animation)
+    }
+    /// Return the frame set and the matching decoded-space action union together.
+    pub fn get_for_action(&mut self, key: &str, path: &Path) -> Result<(Rect, &Animation), String> {
+        if !self
+            .actions
+            .get(key)
+            .is_some_and(|paths| paths.iter().any(|p| p == path))
+        {
+            return Err("asset does not belong to action".into());
+        }
+        let source = self.action_bounds(key)?;
+        let animation = self.get(path)?;
+        Ok((animation.mapped_bounds(source)?, animation))
+    }
+    /// Transfer frame ownership to a renderer without duplicating the cache budget.
+    pub fn take_for_action(&mut self, key: &str, path: &Path) -> Result<(Rect, Animation), String> {
+        let (bounds, _) = self.get_for_action(key, path)?;
+        let entry = self
+            .cache
+            .remove(path)
+            .ok_or("animation disappeared from cache")?;
+        self.bytes -= entry.animation.bytes();
+        Ok((bounds, entry.animation))
     }
     pub fn resident_bytes(&self) -> usize {
         self.bytes
@@ -309,6 +365,49 @@ mod tests {
         }
     }
     #[test]
+    fn representative_gifs_have_stable_bounds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pets/chars/xiaobai");
+        let catalog = Catalog::load(&root).unwrap();
+        for key in ["idle", "walk", "pet"] {
+            let mut bounds = None;
+            let path = &catalog.actions[key][0];
+            visit(path, |image, _| {
+                if let Some(b) = pixel_bounds(&image) {
+                    bounds = Some(union(bounds, b));
+                }
+                Ok(())
+            })
+            .unwrap();
+            let bounds = bounds.unwrap();
+            visit(path, |image, _| {
+                if let Some(b) = pixel_bounds(&image) {
+                    assert!(bounds.contains(&b));
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    #[test]
+    fn transferring_frames_releases_catalog_accounting() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pets/chars/xiaobai");
+        let mut catalog = Catalog::load(&root).unwrap();
+        let path = catalog.actions["walk"][0].clone();
+        // Avoid a full action scan while checking ownership transfer.
+        catalog
+            .bounds
+            .insert("walk".into(), Rect::new(0, 0, 240, 240));
+        let (bounds, animation) = catalog.take_for_action("walk", &path).unwrap();
+        assert_eq!(catalog.resident_bytes(), 0);
+        assert!(animation.bytes() <= FRAME_CACHE_LIMIT);
+        for frame in &animation.frames {
+            if let Some(b) = frame.bounds {
+                assert!(bounds.contains(&b));
+            }
+        }
+    }
+    #[test]
+    #[ignore = "full representative-action scan; run explicitly with --ignored"]
     fn representative_actions_have_stable_union() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/pets/chars/xiaobai");
         let mut catalog = Catalog::load(&root).unwrap();
@@ -348,6 +447,12 @@ mod tests {
         let animation = catalog.get(&path).unwrap();
         assert_eq!(animation.frames.len(), 17);
         assert!(animation.frames[0].width < 540);
+        let mapped = animation.mapped_bounds(Rect::new(0, 0, 540, 539)).unwrap();
+        for frame in &animation.frames {
+            if let Some(b) = frame.bounds {
+                assert!(mapped.contains(&b));
+            }
+        }
         assert!(catalog.resident_bytes() <= FRAME_CACHE_LIMIT);
     }
     #[test]
@@ -384,5 +489,18 @@ mod tests {
         );
         assert_eq!(f.bgra, [25, 50, 100, 128]);
         assert_eq!(f.alpha, [128]);
+    }
+    #[test]
+    fn mapped_bounds_round_outward_and_include_filter_pixels() {
+        let mut image = image::RgbaImage::new(50, 50);
+        image.put_pixel(3, 3, image::Rgba([1, 1, 1, 255]));
+        let animation = Animation {
+            path: PathBuf::new(),
+            frames: vec![frame(image, 100)],
+            source_size: (100, 100),
+        };
+        let mapped = animation.mapped_bounds(Rect::new(9, 11, 11, 11)).unwrap();
+        assert_eq!(mapped, Rect::new(3, 3, 7, 8));
+        assert!(mapped.contains(&animation.frames[0].bounds.unwrap()));
     }
 }
