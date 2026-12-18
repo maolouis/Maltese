@@ -84,7 +84,23 @@ B-8 已接入现有角色配置与动作选择（小白、小鸡毛、duo/shared
 - 契约风险：`Intent::Action` 是对已冻结 `geometry_authority` 契约的 additive 扩展（新增序列化值 `action`，兼容解析 `action-box`），请 owner/审查确认是否接受；旧持久化数据只含旧枚举值，读取不依赖新值。
 - 窗口风险：`apply_loaded_clip` 先插入 `ActionBoxTable` 再 `commit_action_box`；若提交 3 次重试仍失败，表中会留下该动作盒条目但当前片段/几何不变（下次切换可覆盖，键集合受角色/动作枚举限制）。加载错误只记录 `NATIVE_PET_ACTION_DROPPED` 并保留上一个有效片段，不切换动作；若最新动作全部缺失，窗口继续显示旧片段和旧命中。
 - 线程收尾：后台 `native-pet-action-loader` 未纳入 lifecycle `WORKERS` 跟踪；窗口关闭会置位停止标志并断通道，`close()` 等待窗口线程而不等待加载线程返回，加载线程在下次检查时退出，测试以 `loader_stopped` 验证最终停止；若底层解码阻塞，线程退出会延迟。窗口线程永久挂起仍按 B-7 风险处理。
-- 初始非默认选择：`prepare` 按当前选择装载片段，但不会在窗口创建前重写持久化狗槽矩形；若用户在原生开关开启前已切到非默认角色/动作，首次显示沿用旧狗槽矩形，直到下一次动作切换才通过 `Intent::Action` 提交并集盒。默认小白 idle 启动路径与运行期动作切换路径已由单测覆盖。
+- 初始非默认选择（2026-12-18 返工已修复）：原缺陷为预选非默认角色/动作时首次显示沿用旧狗槽矩形，直到下一次动作切换才提交并集盒；现由 `NativeWindow::start` 在创建窗口前用 `commit_action_box` 对齐（详见下节返工记录），由单测与独立 QA 探针覆盖。
 - 其它：`report_native_pet_state` 在旧开关关闭时只记录待选、不启动窗口，但前端每次角色/状态/睡姿变化都会 invoke 一次（`catch` 静默忽略）；`native_pet_lifecycle` 的归一化测试直接修改进程级 `SELECTION` 静态，仅该测试读取它，不影响其它用例。
 
 本轮 08:58 开始、09:41 结束（约 43 分钟），无用户暂停；未推送、合并、发布或改正式开关/正式数据。构建产物与日志仅在本轮 `F:\temp\maltese-t60-b8-20261218-target`、`-tmp`、`-cache`（cache 内含 `b8-dist`）；清理结果见收尾记录。
+
+## B-8 返工：预选非默认动作首次显示（2026-12-18）
+
+独立 QA（`t60-qa-6f89b07`，提交 `6f89b07`）判定 DEFECT-1：预选 `Xiaojimao/sleeping` 后首次显示仍为旧狗槽 `slot_key=idle`、`(100,100,10×10)`，窗口矩形和命中与新动作全帧并集盒 `(102,102,16×12)` 不一致。返工内容：
+
+- 根因：`NativeWindow::start` 直接取 `authority.snapshot().visual_rect` 作为初始窗口矩形，从不把持久化旧狗槽（旧键 `idle` 在动作盒表中只有 `default` 回退，旧盒实际未知）与被预选片段的 `box_key`（如 `xiaojimao:sleep`）对齐；只有运行期 `select → apply_loaded_clip → commit_action_box` 才经 `Intent::Action` 提交并集盒。
+- 修复：把 `WindowState::commit_action_box` 的三次重试提交抽为自由函数 `commit_action_box(authority, boxes, monitors, box_key, legacy_unknown_at_origin)`；运行期调用传 `false`，几何算法与行为不变。`NativeWindow::start` 在帧校验后、创建窗口前比较 `snapshot.action_box_key` 与 `config.box_key`：相同则跳过（幂等，不推进 epoch）；不同则调用 `commit_action_box(..., true)`，旧键在表中无真实条目（解析为 `default`）时按旧可见矩形左上角作为画布锚点，与运行期由同键旧槽反推的锚点一致。提交成功以新槽 `visual_rect` 创建窗口并记录 `NATIVE_PET_INITIAL_ACTION_APPLIED generation=.. box=.. rect=(x,y,w,h) epoch=..`；提交失败记录 `NATIVE_PET_INITIAL_ACTION status=error ...` 并沿用旧槽，不阻断启动。4–8 DIP 与动作全帧并集包围盒契约未改，`ActionBoxTable`、`Intent` 与加载线程未改。
+- 回归测试（`native_pet_window::tests` 新增 2 项，共 13 项）：`preselected_nondefault_multifile_union_first_display_matches_runtime_switch` 使用与 QA 等价的多文件 fixture（`xiaojimao/sleep` 两帧并集 `(2,2,16,12)`，持久化槽 `(100,100,10,10)` 键 `idle`），断言首次显示后 `slot_key=xiaojimao:sleep`、槽与窗口矩形 `(102,102,16,12)`、`epoch=1`、首帧 alpha 命中 `(102,102)/(103,103)=HTCLIENT`、`(107,103)/(115,105)=HTTRANSPARENT`；`matching_initial_action_key_skips_the_action_commit` 断言槽键已匹配预选时启动不产生任何提交（快照完全不变）。
+
+验证（隔离目录 `F:\temp\maltese-t60-b8-rework-20261218`，离线构建，测试副本嵌入 Common Controls v6 清单）：
+
+- `cargo check --tests --locked --offline --target x86_64-pc-windows-msvc` 通过（129.7s）；`cargo test --lib --no-run` 通过（首轮 124.3s，修正 fixture 后增量 18s）。最终测试二进制 `bins\rework-tests.exe` SHA256 `4D8767704C8833A33E7353CF9AC03CA6A6350B292B7527A3F8A3AD3E92F40D6B`。
+- 原始定向模块：native_pet_window 13（含新增 2 项）、pet_characters 5、pet_animator 2、geometry_authority 13、geometry_invariant 5、native_surface 1、native_pet_lifecycle 15、pet_asset_catalog 7（2 ignored）、pet_gifs 6、state_store 11，合计 78 passed、0 failed。
+- 独立 QA 探针 `b8_qa_probe::` 6 项全部通过（2.80s）；其中 `qa_preselected_nondefault_first_display_must_match_union_and_hit` 输出 `QA_PRESELECT observed slot_key=xiaojimao:sleep slot_rect=(102, 102, 16x12) window_rect=(102, 102, 16x12) hit_102_102=1 hit_115_105=-1 applied=0 displayed_gen=2`，与运行期切换对照 `(102,102,16×12)` 一致；其余 5 项仍通过。
+- 代表动作真实素材全帧并集扫描 `representative_actions_have_stable_union` 通过（40.55s）；全量真实素材扫描 `real_assets_union_contains_every_frame_and_is_stable` 本轮未重跑（QA 已在 `6f89b07` 通过，本轮未改素材代码），交回 maltese-qa 复验。前端未改动，本轮未重跑前端门禁。
+- `git diff --check` 通过。本轮约 12:57 开始、13:08 结束（约 11 分钟），仅改 `src-tauri/src/native_pet_window.rs` 与本文件；未联网、未推送、未合并、未发布、未改正式开关或正式数据。构建产物、日志与 QA 探针副本保留在本轮隔离目录，待 maltese-qa 复验后再处理清理。

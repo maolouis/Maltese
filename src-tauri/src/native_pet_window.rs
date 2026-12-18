@@ -286,6 +286,82 @@ fn spawn_action_loader(
         eprintln!("NATIVE_PET_ACTION_LOADER status=spawn_failed error={error}");
     }
 }
+/// 保持画布锚点不变，按新动作的整段并集包围盒提交狗槽。
+/// `legacy_unknown_at_origin` 为真时，若旧 `action_box_key` 在表里
+/// 只有 `default` 回退（如旧版本持久化的 legacy `idle`），
+/// 则视为旧盒未知，把旧可见矩形左上角当作画布锚点；
+/// 用于首次显示，使预选非默认动作与运行期切换得到同一画布锚点。
+fn commit_action_box(
+    authority: &Authority,
+    boxes: &ActionBoxTable,
+    monitors: &MonitorSnapshot,
+    box_key: &str,
+    legacy_unknown_at_origin: bool,
+) -> Result<DogSlot, String> {
+    let mut last_error = String::from("action commit retries exhausted");
+    for attempt in 0..3 {
+        let epoch = match authority.begin(Intent::Action) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        let slot = match authority.snapshot() {
+            Ok(slot) => slot,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        let old_box = if legacy_unknown_at_origin && boxes.resolve(&slot.action_box_key).key == "default" {
+            Some(Rect::new(0, 0, 1, 1))
+        } else {
+            boxes.visual_rect(Rect::new(0, 0, 1, 1), slot.dpi, &slot.action_box_key)
+        };
+        let Some(old_box) = old_box else {
+            last_error = "invalid old action box".into();
+            continue;
+        };
+        let (Some(cx), Some(cy)) = (
+            slot.visual_rect.x.checked_sub(old_box.x),
+            slot.visual_rect.y.checked_sub(old_box.y),
+        ) else {
+            last_error = "invalid canvas anchor".into();
+            continue;
+        };
+        let Some(base_rect) = boxes.visual_rect(Rect::new(cx, cy, 1, 1), slot.dpi, box_key) else {
+            last_error = "invalid new action box".into();
+            continue;
+        };
+        let center = base_rect.center();
+        let (monitor_key, dpi) = match (i32::try_from(center.0), i32::try_from(center.1)) {
+            (Ok(x), Ok(y)) => resolve_monitor(monitors, (x, y))
+                .unwrap_or_else(|| (slot.monitor_key.clone(), slot.dpi)),
+            _ => (slot.monitor_key.clone(), slot.dpi),
+        };
+        let Some(rect) = boxes.visual_rect(Rect::new(cx, cy, 1, 1), dpi, box_key) else {
+            last_error = "invalid scaled action box".into();
+            continue;
+        };
+        let mut next = slot;
+        next.epoch = 0;
+        next.visual_rect = rect;
+        next.monitor_key = monitor_key;
+        next.dpi = dpi;
+        next.action_box_key = box_key.to_string();
+        match authority.commit(epoch, next) {
+            Ok(committed) => return Ok(committed),
+            Err(error) => {
+                last_error = error.to_string();
+                if attempt == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
 impl WindowState {
     fn refresh_monitor(&mut self) -> Result<(), String> {
         let slot = self
@@ -429,76 +505,13 @@ impl WindowState {
     }
     /// 保持画布锚点不变，按新动作的整段并集包围盒提交狗槽。
     fn commit_action_box(&mut self, loaded: &LoadedClip) -> Result<DogSlot, String> {
-        let mut last_error = String::from("action commit retries exhausted");
-        for attempt in 0..3 {
-            let epoch = match self.config.authority.begin(Intent::Action) {
-                Ok(epoch) => epoch,
-                Err(error) => {
-                    last_error = error.to_string();
-                    continue;
-                }
-            };
-            let slot = match self.config.authority.snapshot() {
-                Ok(slot) => slot,
-                Err(error) => {
-                    last_error = error.to_string();
-                    continue;
-                }
-            };
-            let Some(old_box) = self
-                .config
-                .boxes
-                .visual_rect(Rect::new(0, 0, 1, 1), slot.dpi, &slot.action_box_key)
-            else {
-                last_error = "invalid old action box".into();
-                continue;
-            };
-            let (Some(cx), Some(cy)) = (
-                slot.visual_rect.x.checked_sub(old_box.x),
-                slot.visual_rect.y.checked_sub(old_box.y),
-            ) else {
-                last_error = "invalid canvas anchor".into();
-                continue;
-            };
-            let Some(base_rect) = self
-                .config
-                .boxes
-                .visual_rect(Rect::new(cx, cy, 1, 1), slot.dpi, &loaded.box_key)
-            else {
-                last_error = "invalid new action box".into();
-                continue;
-            };
-            let center = base_rect.center();
-            let (monitor_key, dpi) = match (i32::try_from(center.0), i32::try_from(center.1)) {
-                (Ok(x), Ok(y)) => resolve_monitor(&self.config.monitors, (x, y))
-                    .unwrap_or_else(|| (slot.monitor_key.clone(), slot.dpi)),
-                _ => (slot.monitor_key.clone(), slot.dpi),
-            };
-            let Some(rect) = self
-                .config
-                .boxes
-                .visual_rect(Rect::new(cx, cy, 1, 1), dpi, &loaded.box_key)
-            else {
-                last_error = "invalid scaled action box".into();
-                continue;
-            };
-            let mut next = slot;
-            next.epoch = 0;
-            next.visual_rect = rect;
-            next.monitor_key = monitor_key;
-            next.dpi = dpi;
-            next.action_box_key = loaded.box_key.clone();
-            match self.config.authority.commit(epoch, next) {
-                Ok(committed) => return Ok(committed),
-                Err(error) => {
-                    last_error = error.to_string();
-                    if attempt == 2 {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_error)
+        commit_action_box(
+            &self.config.authority,
+            &self.config.boxes,
+            &self.config.monitors,
+            &loaded.box_key,
+            false,
+        )
     }
     fn apply_loaded_clip(&mut self, hwnd: HWND, generation: u64, loaded: LoadedClip) -> bool {
         if loaded.frames.is_empty()
@@ -784,11 +797,40 @@ impl NativeWindow {
                 return Err("invalid frame".into());
             }
         }
-        let rect = config
-            .authority
-            .snapshot()
-            .map_err(|e| e.to_string())?
-            .visual_rect;
+        let slot = config.authority.snapshot().map_err(|e| e.to_string())?;
+        let slot = if slot.action_box_key == config.box_key {
+            slot
+        } else {
+            match commit_action_box(
+                &config.authority,
+                &config.boxes,
+                &config.monitors,
+                &config.box_key,
+                true,
+            ) {
+                Ok(committed) => {
+                    eprintln!(
+                        "NATIVE_PET_INITIAL_ACTION_APPLIED generation={} box={} rect=({},{},{}x{}) epoch={}",
+                        config.generation,
+                        config.box_key,
+                        committed.visual_rect.x,
+                        committed.visual_rect.y,
+                        committed.visual_rect.width,
+                        committed.visual_rect.height,
+                        committed.epoch
+                    );
+                    committed
+                }
+                Err(error) => {
+                    eprintln!(
+                        "NATIVE_PET_INITIAL_ACTION status=error generation={} box={} error={error}",
+                        config.generation, config.box_key
+                    );
+                    slot
+                }
+            }
+        };
+        let rect = slot.visual_rect;
         let frames = std::mem::take(&mut config.frames);
         let initial_generation = config.generation;
         let metrics = Arc::new(WindowMetrics::default());
@@ -1465,6 +1507,127 @@ mod tests {
         assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 1);
         assert_eq!(authority.snapshot().unwrap(), before);
         assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preselected_nondefault_multifile_union_first_display_matches_runtime_switch() {
+        // Regression for the T-60 B-8 DEFECT-1: a preselected non-default
+        // character/action must take its action-wide union box on first display.
+        // Fixture mirror: xiaojimao/sleep a.png opaque (2,2,4,12), b.png opaque
+        // (12,2,6,12) on 20x20 canvases -> full-frame union (2,2,16,12).
+        use crate::pet_characters::test_support::write_png;
+        let root = fixture_dir("preselect-union");
+        write_png(&root.join("chars/xiaobai/idle/idle.png"), 10, 10, Some((0, 0, 10, 10))).unwrap();
+        write_png(&root.join("chars/xiaobai/happy/happy.png"), 20, 20, Some((6, 6, 10, 10))).unwrap();
+        write_png(&root.join("chars/xiaojimao/idle/ji.png"), 14, 14, Some((2, 3, 10, 10))).unwrap();
+        write_png(&root.join("chars/xiaojimao/sleep/a.png"), 20, 20, Some((2, 2, 4, 12))).unwrap();
+        write_png(&root.join("chars/xiaojimao/sleep/b.png"), 20, 20, Some((12, 2, 6, 12))).unwrap();
+        write_png(&root.join("chars/shared/idle/s1.png"), 14, 14, Some((2, 2, 10, 10))).unwrap();
+        write_png(&root.join("chars/shared/sleep/s2.png"), 14, 14, Some((1, 1, 10, 10))).unwrap();
+        let mut library = PetLibrary::load(&root).expect("preselect-union library");
+        let frame = library
+            .select_primary(PetCharacter::Xiaojimao, "sleeping")
+            .expect("preselected xiaojimao sleep");
+        let clip = library.load_clip(&frame).expect("preselected clip");
+        assert_eq!(clip.box_key, "xiaojimao:sleep");
+        assert_eq!(clip.action_box, ActionBox::new(2.0, 2.0, 16.0, 12.0).unwrap());
+        assert_eq!(clip.source_bounds, Rect::new(2, 2, 16, 12));
+        let mut action_boxes = ActionBoxTable::new(clip.action_box);
+        assert!(action_boxes.insert(&clip.box_key, clip.action_box));
+        let authority = Arc::new(Authority::new(
+            DogSlot::new(Rect::new(100, 100, 10, 10), "m", 96, "idle").unwrap(),
+        ));
+        let (events, _receiver) = mpsc::channel();
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(0, 0, 1920, 1080),
+        }]));
+        let box_key = clip.box_key.clone();
+        let window = NativeWindow::start(WindowConfig {
+            authority: authority.clone(),
+            boxes: action_boxes,
+            source_bounds: clip.source_bounds,
+            frames: clip.frames,
+            box_key,
+            generation: 2,
+            monitors,
+            events,
+            initially_visible: false,
+            library: Some(library),
+        })
+        .expect("start preselected window");
+        let metrics = window.metrics.clone();
+        let hwnd = HWND(window.hwnd() as *mut _);
+        let slot = authority.snapshot().unwrap();
+        // Legacy "idle" slot top-left is the canvas anchor: (100,100)+(2,2) -> (102,102,16,12),
+        // the same rect a runtime select(2, Xiaojimao, "sleeping") produces.
+        assert_eq!(slot.action_box_key, "xiaojimao:sleep");
+        assert_eq!(slot.visual_rect, Rect::new(102, 102, 16, 12));
+        assert_eq!(slot.epoch, 1);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr)
+                .expect("GetWindowRect");
+        }
+        assert_eq!((wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top), (102, 102, 16, 12));
+        assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 2);
+        let hit = |x: i32, y: i32| unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(LPARAM((((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize)),
+            )
+            .0
+        };
+        // Frame a is opaque only in columns [2,6): hits follow the new union rect.
+        assert_eq!(hit(102, 102), HTCLIENT as isize);
+        assert_eq!(hit(103, 103), HTCLIENT as isize);
+        assert_eq!(hit(107, 103), HTTRANSPARENT as isize);
+        assert_eq!(hit(115, 105), HTTRANSPARENT as isize);
+        window.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn matching_initial_action_key_skips_the_action_commit() {
+        let root = fixture_dir("preselect-match");
+        let mut library = fixture_library(&root).expect("fixture library");
+        let frame = library
+            .select_primary(PetCharacter::Xiaojimao, "sleeping")
+            .expect("xiaojimao sleeping selection");
+        let clip = library.load_clip(&frame).expect("preselected clip");
+        assert_eq!(clip.action_box, ActionBox::new(4.0, 4.0, 10.0, 10.0).unwrap());
+        let mut action_boxes = ActionBoxTable::new(clip.action_box);
+        assert!(action_boxes.insert(&clip.box_key, clip.action_box));
+        let authority = Arc::new(Authority::new(
+            DogSlot::new(Rect::new(104, 104, 10, 10), "m", 96, "xiaojimao:sleep").unwrap(),
+        ));
+        let before = authority.snapshot().unwrap();
+        let (events, _receiver) = mpsc::channel();
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(0, 0, 1920, 1080),
+        }]));
+        let box_key = clip.box_key.clone();
+        let window = NativeWindow::start(WindowConfig {
+            authority: authority.clone(),
+            boxes: action_boxes,
+            source_bounds: clip.source_bounds,
+            frames: clip.frames,
+            box_key,
+            generation: 2,
+            monitors,
+            events,
+            initially_visible: false,
+            library: Some(library),
+        })
+        .expect("start matching window");
+        assert_eq!(authority.snapshot().unwrap(), before);
+        window.close().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
