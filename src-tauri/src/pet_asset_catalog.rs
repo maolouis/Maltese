@@ -176,6 +176,20 @@ impl Catalog {
             limit: FRAME_CACHE_LIMIT,
         })
     }
+    /// Build a catalog over explicit action buckets (used by small extra pools).
+    pub fn from_actions(mut actions: BTreeMap<String, Vec<PathBuf>>) -> Self {
+        for paths in actions.values_mut() {
+            paths.sort();
+        }
+        Self {
+            actions,
+            bounds: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            limit: FRAME_CACHE_LIMIT,
+        }
+    }
     /// Computes the union lazily, retaining only bounds, never decoded frames.
     pub fn action_bounds(&mut self, key: &str) -> Result<Rect, String> {
         if let Some(b) = self.bounds.get(key) {

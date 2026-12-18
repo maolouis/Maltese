@@ -8,7 +8,7 @@
 
 实验性原生开关开启后，收起态在后台准备小白 idle 动画；原生窗口先创建为隐藏状态，创建成功后隐藏旧窗口并显示原生窗口，失败保留旧窗口。手势通过通道交给后台消费者，拖拽和显示器变化写入同一几何权威并按既有节流入口落盘，退出时先关闭线程再强制刷新。展开或隐藏桌宠会关闭原生窗口；关闭开关后回到旧窗口。显示器使用非阻塞快照，快照更新时本次拖拽会放弃提交。
 
-目前只接入小白 idle 帧，角色选择、完整动作状态机、原生面板定位、真实跨屏/DPI 和私有工作集尚未验收。右键和双击暂借旧快捷面板事件，面板生命周期留给切片 C。开关默认关闭；这一实验路径尚未完成 Slice B 的完整验收。
+B-8 已接入现有角色配置与动作选择（小白、小鸡毛、duo/shared 素材、动作切换与缺失回退，详见文末）；完整动作状态机、原生面板定位、真实跨屏/DPI 和私有工作集尚未验收。右键和双击暂借旧快捷面板事件，面板生命周期留给切片 C。开关默认关闭；这一实验路径尚未完成 Slice B 的完整验收。
 
 几何持久化路径在原生窗口实际接管时不再把 WebView 矩形镜像进狗槽；开关开启但启动失败时仍由旧窗口提供测量。保存串行化且仅当保存的 epoch 仍为当前 epoch 时清除脏标记，退出时旧模式重新采集狗槽后再强制写入。`GEOMETRY_SAVE` 记录实际写入的狗槽，`GEOM_WRITE` 记录的是旧窗口矩形，二者字段含义不同。
 
@@ -61,3 +61,30 @@
 - `cargo test --no-run`（全目标）在仓库既有示例 `doubao_acp_selftest` 报 `unresolved import crate::doubao_permission` 等错误（本轮未改该示例），故测试二进制用 `--lib` 构建；其余 742 项库测试未全量运行。
 - 风险：原生窗口线程若永久挂起，gate 会保持关闭未确认，旧窗不恢复、几何屏障锁定、退出持续延迟（不会强杀线程）；UI 线程若超过 2 秒不能执行 hide，会按隐藏失败回退（关候选、恢复旧窗），可能闪烁一次；恢复时旧窗 `show()` 失败会保留 `RESTORING` 屏障（需隐藏态 stop 或下一次恢复成功才解除）；worker panic 会释放槽位但不会自动重启，需下一次触发。
 - 本轮约 00:19 开始、01:00 结束，约 41 分钟，无用户暂停；未推送、合并或发布。前轮 `maltese-t60-handoff-42a880-target`、`maltese-t60-handoff-42a880-cache` 与更早 F 盘目录全部保留，未重试曾被拒的清理；本轮仅在上两个目录内新增日志、`pet-tests-b7-final{1,2,3,4}.exe`、`b7-dist` 与 `b7-dist-final`，未改依赖或权限。
+
+## B-8 接入原生角色与动作帧（2026-12-18）
+
+- 角色/动作配置：新增 `src-tauri/src/pet_characters.rs`，镜像 `src/petCharacters.ts`、`src/petDuoEmotionTags.ts` 与共享池的 `STATE_TO_ACTION`、`ACTION_FALLBACK`、`FIXED_SHARED_FILES`、`EXTRA_POOLS`（stickers manifest / legacy rest.gif→relax）、`STATE_DUO_EMOTIONS` 与 `duo_frame_emotions`。`PetLibrary::load` 装载 `chars/xiaobai`、`chars/xiaojimao`、`chars/shared` 及 stickers/legacy 附加池；`select_frames`/`select_primary` 复刻 `characterFramePaths`，`load_clip` 用 `Catalog::take_for_action` 与动作级并集 `action_box` 生成整段 `LoadedClip`（`box_key = "<pool>:<action>"`），保持原 GIF 全帧并集与画布坐标，不裁剪帧数据。
+- 原生窗口：`WindowConfig` 增加 `box_key`、`generation`、`library`；`WindowState` 以单个 `Clip{generation,box_key,source_bounds,frames,delays}` 同时驱动 `present` 与 `WM_NCHITTEST`，显示帧与命中同代。`select` 将带代次的角色/状态命令排入窗口线程；`native-pet-action-loader` 后台线程只做选择和加载并回传结果；窗口线程只接受 `generation == requested_generation && > applied_generation` 的结果，过期/已应用结果计入 `stale_loads` 并丢弃。关闭（`WM_CLOSE`/`WM_DESTROY`/`WindowState::drop`）置位 `loader_closed` 并断开通道，在途加载结果不会尝试改窗口或几何。
+- 动作切换几何：`apply_loaded_clip` 插入 `ActionBoxTable` 后通过新增的 `Intent::Action`（additive 扩展，序列化名 `action`、兼容解析 `action-box`）原子提交狗槽；`commit_action_box` 用旧动作盒反推画布锚点，再按新动作并集盒（并按中心解析到的显示器 DPI）计算 `visual_rect`，更新 `box_key` 并重建表面；同动作逐帧播放不改几何。`Animator::reset_playback` 在新片段应用时归零帧号和累计时间但保留状态。
+- 生命周期与前端桥接：`native_pet_lifecycle` 新增 `SELECTION`/`report_selection`，未知角色忽略、空/超长状态归一为 `idle`、代次单调递增；无活跃窗口时只更新待选，`prepare` 按当前选择装载库与片段，窗口注册前若选择代次更新则补发 `select`。`lib.rs` 新增并注册 `report_native_pet_state(character, state)`；`App.tsx` 在 `displayedPetGifSrc` 后增加 `useEffect`，Tauri 环境下在角色/状态/睡姿变化时上报 `showingSleepPose ? "sleeping" : petState`。正式开关未改动。
+
+验证（隔离测试副本嵌入 Common Controls v6 manifest；最终二进制 `pet-tests-b8-5.exe`，全量素材扫描运行于同源码且仅 `lib.rs` 注释归属不同的 `pet-tests-b8-4.exe`）：
+
+- Windows MSVC `cargo check --tests --locked --target x86_64-pc-windows-msvc` 通过（最终 15.32s；首轮 25.44s）；`cargo test --lib --no-run --locked --target x86_64-pc-windows-msvc` 通过（31.87s）。
+- 单测：pet_characters 5、native_pet_lifecycle 15、pet_animator 2、geometry_authority 13、geometry_invariant 5、pet_asset_catalog 7、native_surface 1、pet_gifs 6、state_store 11、native_pet_window 11（真实 HWND；含新增动作切换几何/命中同代、stale 异步加载不覆盖新选择、关闭后在途加载不复活窗口/几何 3 项）全部通过。
+- 真实素材全量扫描 `pet_asset_catalog::tests::representative_actions_have_stable_union`（43.42s）与 `real_assets_union_contains_every_frame_and_is_stable`（290.65s）通过。
+- `tsc --noEmit` 通过；标准 Vite 默认配置构建通过（输出目录重定向到 F 盘任务 cache，30.83s）；`git diff --check` 通过。
+
+未测项与风险：
+
+- 未验证完整 Tauri 应用：真实主窗口 + WebView + 原生窗口的实际交接、真实前端 invoke `report_native_pet_state` 的 IPC 路径、真实 `ExitRequested`/`app.exit(0)`、以及真实主窗口隐藏失败回退只有代码审读与模拟单测，没有启动完整应用验收；独立 HWND 单测不等于完整应用验收。
+- 未做真实跨屏/混合 DPI 拖拽或跨屏动作切换；完整动画状态机、原生面板、切片 C 与 D 守护策略未扩展；私有工作集未测。
+- `cargo test --no-run`（全目标）仍受仓库既有示例 `doubao_acp_selftest` 的 unresolved import 阻塞，故只构建 `--lib`；其余库测试未全量运行。
+- 契约风险：`Intent::Action` 是对已冻结 `geometry_authority` 契约的 additive 扩展（新增序列化值 `action`，兼容解析 `action-box`），请 owner/审查确认是否接受；旧持久化数据只含旧枚举值，读取不依赖新值。
+- 窗口风险：`apply_loaded_clip` 先插入 `ActionBoxTable` 再 `commit_action_box`；若提交 3 次重试仍失败，表中会留下该动作盒条目但当前片段/几何不变（下次切换可覆盖，键集合受角色/动作枚举限制）。加载错误只记录 `NATIVE_PET_ACTION_DROPPED` 并保留上一个有效片段，不切换动作；若最新动作全部缺失，窗口继续显示旧片段和旧命中。
+- 线程收尾：后台 `native-pet-action-loader` 未纳入 lifecycle `WORKERS` 跟踪；窗口关闭会置位停止标志并断通道，`close()` 等待窗口线程而不等待加载线程返回，加载线程在下次检查时退出，测试以 `loader_stopped` 验证最终停止；若底层解码阻塞，线程退出会延迟。窗口线程永久挂起仍按 B-7 风险处理。
+- 初始非默认选择：`prepare` 按当前选择装载片段，但不会在窗口创建前重写持久化狗槽矩形；若用户在原生开关开启前已切到非默认角色/动作，首次显示沿用旧狗槽矩形，直到下一次动作切换才通过 `Intent::Action` 提交并集盒。默认小白 idle 启动路径与运行期动作切换路径已由单测覆盖。
+- 其它：`report_native_pet_state` 在旧开关关闭时只记录待选、不启动窗口，但前端每次角色/状态/睡姿变化都会 invoke 一次（`catch` 静默忽略）；`native_pet_lifecycle` 的归一化测试直接修改进程级 `SELECTION` 静态，仅该测试读取它，不影响其它用例。
+
+本轮 08:58 开始、09:41 结束（约 43 分钟），无用户暂停；未推送、合并、发布或改正式开关/正式数据。构建产物与日志仅在本轮 `F:\temp\maltese-t60-b8-20261218-target`、`-tmp`、`-cache`（cache 内含 `b8-dist`）；清理结果见收尾记录。

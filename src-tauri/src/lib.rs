@@ -8,6 +8,7 @@ mod geometry_invariant;
 mod geometry_authority;
 mod pet_asset_catalog;
 mod pet_animator;
+mod pet_characters;
 mod native_surface;
 mod native_pet_window;
 mod native_pet_lifecycle;
@@ -1644,6 +1645,12 @@ fn same_mode_directed_measure(layout_mode: &str, side: &str, vertical: &str) -> 
                     })
             })
         })
+}
+
+/// T-60 切片 B-8：记录前端当前角色与状态，供原生窗口切换动作；窗口未启动时只更新待选。
+#[tauri::command]
+fn report_native_pet_state(character: String, state: String) {
+    native_pet_lifecycle::report_selection(&character, &state);
 }
 
 /// 前端在浮层/展开后上报狗槽相对窗口的实测偏移（CSS px）。
@@ -8719,6 +8726,7 @@ pub fn run() {
             island_geometry_selftest,
             reset_island_size,
             report_pet_slot_offset,
+            report_native_pet_state,
             set_monitor_preferences,
             qq_mail::get_qq_mail_state,
             qq_mail::connect_qq_mail,

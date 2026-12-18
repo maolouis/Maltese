@@ -1800,6 +1800,14 @@ export function IslandShell({
   const [clickedFrame, setClickedFrame] = useState<string | null>(null);
   const basePetGifSrc = showingSleepPose ? tuckedGifSrc : petCarouselSrc;
   const displayedPetGifSrc = clickedFrame ?? basePetGifSrc;
+  // T-60 B-8：把当前生效的角色与状态同步给原生渲染器；旧模式只记住选择，不启动窗口。
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke("report_native_pet_state", {
+      character: petCharacter,
+      state: showingSleepPose ? "sleeping" : petState,
+    }).catch(() => undefined);
+  }, [petCharacter, petState, showingSleepPose]);
   // 只让「真正看得见的狗」接收鼠标事件，抠位里的空白处不再误触。
   const petHitBox = usePetHitBox(displayedPetGifSrc);
   const playNextExpression = () => {

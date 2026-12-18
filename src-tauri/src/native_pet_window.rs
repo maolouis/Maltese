@@ -1,6 +1,7 @@
 //! Input primitives shared by a future native window procedure.
 #![allow(dead_code)]
 use crate::geometry_authority::{ActionBoxTable, Authority, DogSlot, GeometryError, Intent, Rect};
+use crate::pet_characters::{LoadedClip, PetCharacter, PetLibrary};
 
 pub fn hit_test(alpha: &[u8], width: u32, height: u32, x: i32, y: i32) -> bool {
     if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
@@ -106,7 +107,7 @@ use crate::{
 use std::{
     cell::RefCell,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, RwLock,
     },
     thread::{self, JoinHandle},
@@ -153,34 +154,137 @@ pub struct WindowConfig {
     pub boxes: ActionBoxTable,
     pub source_bounds: Rect,
     pub frames: Vec<Frame>,
+    /// 当前动作键（与 boxes / 狗槽 action_box_key 对应），例如 `xiaobai:idle`。
+    pub box_key: String,
+    /// 当前动画代次；异步加载结果只在代次仍为最新时生效。
+    pub generation: u64,
     pub monitors: MonitorSnapshot,
     pub events: mpsc::Sender<Gesture>,
     pub initially_visible: bool,
+    /// 角色/动作选择库；None 表示固定单帧测试窗口。
+    pub library: Option<PetLibrary>,
 }
 #[derive(Default)]
 pub struct WindowMetrics {
     pub presents: AtomicUsize,
     pub rebuilds: AtomicUsize,
     pub destroyed: AtomicUsize,
+    pub stale_loads: AtomicUsize,
+    pub clips_applied: AtomicUsize,
+    pub displayed_generation: AtomicU64,
+    pub loader_stopped: AtomicBool,
 }
 pub struct NativeWindow {
     hwnd: isize,
     thread: Option<JoinHandle<()>>,
+    commands: mpsc::Sender<WindowCommand>,
+    loader_closed: Arc<AtomicBool>,
+    initial_generation: u64,
     pub metrics: Arc<WindowMetrics>,
+}
+enum WindowCommand {
+    Select {
+        generation: u64,
+        character: PetCharacter,
+        state: String,
+    },
+}
+struct LoadRequest {
+    generation: u64,
+    character: PetCharacter,
+    state: String,
+}
+struct LoaderResult {
+    generation: u64,
+    outcome: Result<LoadedClip, String>,
+}
+struct Clip {
+    generation: u64,
+    box_key: String,
+    source_bounds: Rect,
+    frames: Vec<Frame>,
+    delays: Vec<Duration>,
 }
 struct WindowState {
     config: WindowConfig,
     surface: Surface,
     rect: Rect,
-    frames: Vec<Frame>,
+    clip: Clip,
     animator: Animator,
-    delays: Vec<Duration>,
+    requested_generation: u64,
+    applied_generation: u64,
+    commands: mpsc::Receiver<WindowCommand>,
+    loader_tx: Option<mpsc::Sender<LoadRequest>>,
+    loader_results: Option<mpsc::Receiver<LoaderResult>>,
+    loader_closed: Option<Arc<AtomicBool>>,
     last_tick: Instant,
     recovery: Recovery,
     drag: Option<Drag>,
     press: Option<(i32, i32)>,
     preview: (i32, i32),
     metrics: Arc<WindowMetrics>,
+}
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        if let Some(closed) = &self.loader_closed {
+            closed.store(true, Ordering::SeqCst);
+        }
+        self.loader_tx.take();
+        self.loader_results.take();
+    }
+}
+/// 后台解码线程：按需扫描/加载选中的动作帧，只回传结果，从不直接触碰窗口、
+/// 几何权威或持久化。窗口销毁后通过 closed 标志与断开的通道自然退出。
+fn spawn_action_loader(
+    mut library: PetLibrary,
+    closed: Arc<AtomicBool>,
+    metrics: Arc<WindowMetrics>,
+    requests: mpsc::Receiver<LoadRequest>,
+    results: mpsc::Sender<LoaderResult>,
+) {
+    let loader_metrics = metrics.clone();
+    let spawned = thread::Builder::new()
+        .name("native-pet-action-loader".into())
+        .spawn(move || {
+            loop {
+                let Ok(mut request) = requests.recv() else {
+                    break;
+                };
+                // 只保留最新请求；较早的排队的加载不再浪费解码时间。
+                while let Ok(newer) = requests.try_recv() {
+                    request = newer;
+                }
+                if closed.load(Ordering::SeqCst) {
+                    eprintln!("NATIVE_PET_ACTION_LOAD status=skipped reason=closed generation={}", request.generation);
+                    break;
+                }
+                let outcome = match library.select_primary(request.character, &request.state) {
+                    Ok(frame) => library.load_clip(&frame),
+                    Err(error) => Err(error),
+                };
+                if closed.load(Ordering::SeqCst) {
+                    eprintln!("NATIVE_PET_ACTION_LOAD status=discarded reason=closed generation={}", request.generation);
+                    break;
+                }
+                if results
+                    .send(LoaderResult {
+                        generation: request.generation,
+                        outcome,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            loader_metrics
+                .loader_stopped
+                .store(true, Ordering::SeqCst);
+            eprintln!("NATIVE_PET_ACTION_LOADER status=stopped");
+        });
+    if let Err(error) = spawned {
+        metrics.loader_stopped.store(true, Ordering::SeqCst);
+        eprintln!("NATIVE_PET_ACTION_LOADER status=spawn_failed error={error}");
+    }
 }
 impl WindowState {
     fn refresh_monitor(&mut self) -> Result<(), String> {
@@ -252,8 +356,203 @@ impl WindowState {
         let _ = self.config.events.send(Gesture::GeometryChanged);
         Ok(())
     }
+    fn pump_commands(&mut self) {
+        loop {
+            let Ok(command) = self.commands.try_recv() else {
+                break;
+            };
+            let WindowCommand::Select {
+                generation,
+                character,
+                state,
+            } = command;
+            if generation <= self.requested_generation {
+                eprintln!(
+                    "NATIVE_PET_ACTION_REQUEST status=ignored reason=stale generation={generation} latest={}",
+                    self.requested_generation
+                );
+                continue;
+            }
+            let Some(tx) = &self.loader_tx else {
+                eprintln!("NATIVE_PET_ACTION_REQUEST status=ignored reason=no-library generation={generation}");
+                continue;
+            };
+            self.requested_generation = generation;
+            if tx
+                .send(LoadRequest {
+                    generation,
+                    character,
+                    state: state.clone(),
+                })
+                .is_ok()
+            {
+                eprintln!(
+                    "NATIVE_PET_ACTION_REQUEST generation={generation} character={} state={state}",
+                    character.as_str()
+                );
+            } else {
+                eprintln!("NATIVE_PET_ACTION_REQUEST status=ignored reason=loader-closed generation={generation}");
+            }
+        }
+    }
+    fn pump_loader_results(&mut self, hwnd: HWND) {
+        loop {
+            let received = match &self.loader_results {
+                Some(results) => results.try_recv(),
+                None => break,
+            };
+            let Ok(result) = received else {
+                break;
+            };
+            if result.generation != self.requested_generation
+                || result.generation <= self.applied_generation
+            {
+                self.metrics.stale_loads.fetch_add(1, Ordering::SeqCst);
+                eprintln!(
+                    "NATIVE_PET_ACTION_DROPPED reason=stale generation={} latest={} applied={}",
+                    result.generation, self.requested_generation, self.applied_generation
+                );
+                continue;
+            }
+            match result.outcome {
+                Ok(loaded) => {
+                    let _ = self.apply_loaded_clip(hwnd, result.generation, loaded);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "NATIVE_PET_ACTION_DROPPED reason=load-error generation={} error={error}",
+                        result.generation
+                    );
+                }
+            }
+        }
+    }
+    /// 保持画布锚点不变，按新动作的整段并集包围盒提交狗槽。
+    fn commit_action_box(&mut self, loaded: &LoadedClip) -> Result<DogSlot, String> {
+        let mut last_error = String::from("action commit retries exhausted");
+        for attempt in 0..3 {
+            let epoch = match self.config.authority.begin(Intent::Action) {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            let slot = match self.config.authority.snapshot() {
+                Ok(slot) => slot,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            let Some(old_box) = self
+                .config
+                .boxes
+                .visual_rect(Rect::new(0, 0, 1, 1), slot.dpi, &slot.action_box_key)
+            else {
+                last_error = "invalid old action box".into();
+                continue;
+            };
+            let (Some(cx), Some(cy)) = (
+                slot.visual_rect.x.checked_sub(old_box.x),
+                slot.visual_rect.y.checked_sub(old_box.y),
+            ) else {
+                last_error = "invalid canvas anchor".into();
+                continue;
+            };
+            let Some(base_rect) = self
+                .config
+                .boxes
+                .visual_rect(Rect::new(cx, cy, 1, 1), slot.dpi, &loaded.box_key)
+            else {
+                last_error = "invalid new action box".into();
+                continue;
+            };
+            let center = base_rect.center();
+            let (monitor_key, dpi) = match (i32::try_from(center.0), i32::try_from(center.1)) {
+                (Ok(x), Ok(y)) => resolve_monitor(&self.config.monitors, (x, y))
+                    .unwrap_or_else(|| (slot.monitor_key.clone(), slot.dpi)),
+                _ => (slot.monitor_key.clone(), slot.dpi),
+            };
+            let Some(rect) = self
+                .config
+                .boxes
+                .visual_rect(Rect::new(cx, cy, 1, 1), dpi, &loaded.box_key)
+            else {
+                last_error = "invalid scaled action box".into();
+                continue;
+            };
+            let mut next = slot;
+            next.epoch = 0;
+            next.visual_rect = rect;
+            next.monitor_key = monitor_key;
+            next.dpi = dpi;
+            next.action_box_key = loaded.box_key.clone();
+            match self.config.authority.commit(epoch, next) {
+                Ok(committed) => return Ok(committed),
+                Err(error) => {
+                    last_error = error.to_string();
+                    if attempt == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+    fn apply_loaded_clip(&mut self, hwnd: HWND, generation: u64, loaded: LoadedClip) -> bool {
+        if loaded.frames.is_empty()
+            || loaded.source_bounds.width == 0
+            || loaded.source_bounds.height == 0
+        {
+            eprintln!("NATIVE_PET_ACTION_DROPPED reason=invalid-clip generation={generation}");
+            return false;
+        }
+        if !self.config.boxes.insert(&loaded.box_key, loaded.action_box) {
+            eprintln!(
+                "NATIVE_PET_ACTION_DROPPED reason=invalid-box-key generation={generation} box={}",
+                loaded.box_key
+            );
+            return false;
+        }
+        let slot = match self.commit_action_box(&loaded) {
+            Ok(slot) => slot,
+            Err(error) => {
+                eprintln!("NATIVE_PET_ACTION_DROPPED reason=commit-failed generation={generation} error={error}");
+                return false;
+            }
+        };
+        self.rect = slot.visual_rect;
+        self.animator.reset_playback();
+        let LoadedClip {
+            frames,
+            delays,
+            source_bounds,
+            box_key,
+            ..
+        } = loaded;
+        self.clip = Clip {
+            generation,
+            box_key: box_key.clone(),
+            source_bounds,
+            frames,
+            delays,
+        };
+        self.applied_generation = generation;
+        self.metrics.clips_applied.fetch_add(1, Ordering::SeqCst);
+        let _ = self.config.events.send(Gesture::GeometryChanged);
+        eprintln!(
+            "NATIVE_PET_ACTION_APPLIED generation={generation} box={box_key} rect=({},{},{}x{})",
+            slot.visual_rect.x, slot.visual_rect.y, slot.visual_rect.width, slot.visual_rect.height
+        );
+        if let Err(error) = self.rebuild(hwnd) {
+            eprintln!("NATIVE_SURFACE_REBUILD status=error error={error}");
+        }
+        true
+    }
     fn present(&mut self, hwnd: HWND) -> Result<(), String> {
-        let frame = &self.frames[self.animator.frame()];
+        let clip = &self.clip;
+        let frame = &clip.frames[self.animator.frame() % clip.frames.len()];
         let width = self.rect.width as usize;
         let height = self.rect.height as usize;
         let mut pixels = vec![
@@ -263,7 +562,7 @@ impl WindowState {
                 .and_then(|n| n.checked_mul(4))
                 .ok_or("surface too large")?
         ];
-        let bounds = self.config.source_bounds;
+        let bounds = clip.source_bounds;
         for y in 0..height {
             let sy = i64::from(bounds.y) + (y as i64 * i64::from(bounds.height) / height as i64);
             for x in 0..width {
@@ -277,11 +576,15 @@ impl WindowState {
                 pixels[dest..dest + 4].copy_from_slice(&frame.bgra[source..source + 4]);
             }
         }
+        let generation = clip.generation;
         self.surface.present(
             hwnd,
             (self.rect.x + self.preview.0, self.rect.y + self.preview.1),
             &pixels,
         )?;
+        self.metrics
+            .displayed_generation
+            .store(generation, Ordering::SeqCst);
         self.metrics.presents.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -307,6 +610,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_CLOSE {
+        if let Ok(mut state) = (*ptr).try_borrow_mut() {
+            if let Some(closed) = &state.loader_closed {
+                closed.store(true, Ordering::SeqCst);
+            }
+            state.loader_tx.take();
+            state.loader_results.take();
+        }
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
@@ -323,11 +633,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 (l.0 as u32 as u16 as i16) as i32,
                 ((l.0 as u32 >> 16) as u16 as i16) as i32,
             );
-            let frame = &state.frames[state.animator.frame()];
+            let clip = &state.clip;
+            let frame = &clip.frames[state.animator.frame() % clip.frames.len()];
             let mut rect = state.rect;
             rect.x += state.preview.0;
             rect.y += state.preview.1;
-            let bounds = state.config.source_bounds;
+            let bounds = clip.source_bounds;
             let x = i64::from(point.0) - i64::from(rect.x);
             let y = i64::from(point.1) - i64::from(rect.y);
             let hit = if x >= 0 && y >= 0 && x < i64::from(rect.width) && y < i64::from(rect.height)
@@ -426,13 +737,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             eprintln!("NATIVE_SURFACE_RECOVERY event={msg} status=scheduled");
         }
         WM_TIMER => {
+            state.pump_commands();
+            state.pump_loader_results(hwnd);
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(state.last_tick);
             state.last_tick = now;
-            let WindowState {
-                animator, delays, ..
-            } = &mut *state;
-            animator.advance(elapsed, delays);
+            let WindowState { animator, clip, .. } = &mut *state;
+            animator.advance(elapsed, &clip.delays);
             if state.recovery.due(now) {
                 if let Err(e) = state.refresh_monitor() {
                     eprintln!("NATIVE_SURFACE_DPI status=error error={e}");
@@ -445,6 +756,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         WM_DESTROY => {
+            if let Some(closed) = &state.loader_closed {
+                closed.store(true, Ordering::SeqCst);
+            }
+            state.loader_tx.take();
             state.metrics.destroyed.fetch_add(1, Ordering::SeqCst);
             PostQuitMessage(0);
             return LRESULT(0);
@@ -475,8 +790,12 @@ impl NativeWindow {
             .map_err(|e| e.to_string())?
             .visual_rect;
         let frames = std::mem::take(&mut config.frames);
+        let initial_generation = config.generation;
         let metrics = Arc::new(WindowMetrics::default());
         let thread_metrics = metrics.clone();
+        let loader_closed = Arc::new(AtomicBool::new(false));
+        let thread_closed = loader_closed.clone();
+        let (commands, command_receiver) = mpsc::channel();
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -529,13 +848,41 @@ impl NativeWindow {
                 .iter()
                 .map(|f| Duration::from_millis(u64::from(f.delay_ms)))
                 .collect();
+            let mut loader_tx_state = None;
+            let mut loader_results_state = None;
+            if let Some(library) = config.library.take() {
+                let (requests_tx, requests_rx) = mpsc::channel();
+                let (results_tx, results_rx) = mpsc::channel();
+                spawn_action_loader(
+                    library,
+                    thread_closed.clone(),
+                    thread_metrics.clone(),
+                    requests_rx,
+                    results_tx,
+                );
+                loader_tx_state = Some(requests_tx);
+                loader_results_state = Some(results_rx);
+            }
+            let clip = Clip {
+                generation: config.generation,
+                box_key: config.box_key.clone(),
+                source_bounds: config.source_bounds,
+                frames,
+                delays,
+            };
+            let initial_generation = clip.generation;
             let mut state = Box::new(RefCell::new(WindowState {
                 config,
                 surface,
                 rect,
-                frames,
+                clip,
                 animator: Animator::default(),
-                delays,
+                requested_generation: initial_generation,
+                applied_generation: initial_generation,
+                commands: command_receiver,
+                loader_tx: loader_tx_state,
+                loader_results: loader_results_state,
+                loader_closed: Some(thread_closed),
                 last_tick: Instant::now(),
                 recovery: Recovery::default(),
                 drag: None,
@@ -581,6 +928,9 @@ impl NativeWindow {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 thread: Some(thread),
+                commands,
+                loader_closed,
+                initial_generation,
                 metrics,
             }),
             Ok(Err(e)) => {
@@ -595,6 +945,19 @@ impl NativeWindow {
     }
     pub fn hwnd(&self) -> isize {
         self.hwnd
+    }
+    /// Generation of the clip that was loaded synchronously during prepare.
+    pub fn generation(&self) -> u64 {
+        self.initial_generation
+    }
+    /// Queue a character/state selection; the window thread ignores older
+    /// generations and only applies the latest successfully loaded clip.
+    pub fn select(&self, generation: u64, character: PetCharacter, state: &str) {
+        let _ = self.commands.send(WindowCommand::Select {
+            generation,
+            character,
+            state: state.to_string(),
+        });
     }
     pub fn show(&self) -> Result<(), String> {
         unsafe {
@@ -633,6 +996,7 @@ impl NativeWindow {
         }
     }
     fn shutdown(&mut self) -> Result<(), String> {
+        self.loader_closed.store(true, Ordering::SeqCst);
         let Some(thread) = self.thread.take() else {
             // Without a live thread only the window itself can prove closure.
             if unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))).as_bool() } {
@@ -700,8 +1064,66 @@ impl Drop for NativeWindow {
 mod tests {
     use super::*;
     use crate::geometry_authority::ActionBox;
+    use crate::pet_characters::{test_support::fixture_library, TestGate};
     fn boxes() -> ActionBoxTable {
         ActionBoxTable::new(ActionBox::new(10.0, 20.0, 100.0, 100.0).unwrap())
+    }
+    fn fixture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "maltese-native-window-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture root");
+        dir
+    }
+    fn start_fixture_window(
+        tag: &str,
+        gate: Option<Arc<TestGate>>,
+    ) -> (NativeWindow, Arc<Authority>, mpsc::Receiver<Gesture>, std::path::PathBuf) {
+        let root = fixture_dir(tag);
+        let mut library = fixture_library(&root).expect("fixture library");
+        let frame = library
+            .select_primary(PetCharacter::Xiaobai, "idle")
+            .expect("fixture idle selection");
+        let clip = library.load_clip(&frame).expect("fixture initial clip");
+        library.test_gate = gate;
+        let mut action_boxes = ActionBoxTable::new(clip.action_box);
+        assert!(action_boxes.insert(&clip.box_key, clip.action_box));
+        let authority = Arc::new(Authority::new(
+            DogSlot::new(Rect::new(100, 100, 10, 10), "m", 96, "idle").unwrap(),
+        ));
+        let (events, receiver) = mpsc::channel();
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(0, 0, 1920, 1080),
+        }]));
+        let box_key = clip.box_key.clone();
+        let window = NativeWindow::start(WindowConfig {
+            authority: authority.clone(),
+            boxes: action_boxes,
+            source_bounds: clip.source_bounds,
+            frames: clip.frames,
+            box_key,
+            generation: 1,
+            monitors,
+            events,
+            initially_visible: false,
+            library: Some(library),
+        })
+        .unwrap();
+        (window, authority, receiver, root)
+    }
+    fn wait_for(predicate: impl Fn() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
     }
     #[test]
     fn alpha_boundary_and_outside() {
@@ -778,9 +1200,12 @@ mod tests {
             boxes: boxes(),
             source_bounds: Rect::new(0, 0, 2, 2),
             frames: vec![frame],
+            box_key: "idle".into(),
+            generation: 1,
             monitors: monitors.clone(),
             events,
             initially_visible: false,
+            library: None,
         })
         .unwrap();
         let metrics = window.metrics.clone();
@@ -855,9 +1280,12 @@ mod tests {
             boxes: boxes(),
             source_bounds: Rect::new(0, 0, 2, 2),
             frames: vec![],
+            box_key: "idle".into(),
+            generation: 1,
             monitors: Arc::new(RwLock::new(vec![])),
             events,
             initially_visible: false,
+            library: None,
         });
         assert!(result.is_err());
     }
@@ -865,7 +1293,7 @@ mod tests {
     fn unresponsive_window_thread_close_is_bounded() {
         let (release, wait) = mpsc::channel::<()>();
         let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(5)); });
-        let window = NativeWindow { hwnd: -1, thread: Some(worker), metrics: Arc::new(WindowMetrics::default()) };
+        let window = NativeWindow { hwnd: -1, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
         let started = Instant::now();
         assert!(window.close().is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -875,7 +1303,7 @@ mod tests {
     fn close_timeout_is_not_success_and_late_stop_is_confirmed() {
         let (release, wait) = mpsc::channel::<()>();
         let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(6)); });
-        let window = NativeWindow { hwnd: -1, thread: Some(worker), metrics: Arc::new(WindowMetrics::default()) };
+        let window = NativeWindow { hwnd: -1, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
         let started = Instant::now();
         let mut pending = match window.close_or_return() {
             Ok(()) => panic!("stuck thread must not be reported as closed"),
@@ -900,5 +1328,143 @@ mod tests {
             }
         }
         assert!(confirmed, "late thread stop must be confirmed as closed");
+    }
+
+    #[test]
+    fn hwnd_action_switch_commits_geometry_and_matches_hit_generation() {
+        let (window, authority, events, root) = start_fixture_window("switch", None);
+        let metrics = window.metrics.clone();
+        let hwnd = HWND(window.hwnd() as *mut _);
+        window.show().unwrap();
+        assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 1);
+        let hit = |x: u32, y: u32| unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(LPARAM(((y << 16) | x) as isize)),
+            )
+            .0
+        };
+        assert_eq!(hit(101, 101), HTCLIENT as isize);
+
+        // Xiaobai happy: action box (6,6,10,10) around the same canvas anchor (100,100).
+        window.select(2, PetCharacter::Xiaobai, "happy");
+        assert!(wait_for(
+            || metrics.clips_applied.load(Ordering::SeqCst) == 1,
+            Duration::from_secs(3)
+        ));
+        assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 2);
+        let slot = authority.snapshot().unwrap();
+        assert_eq!(slot.action_box_key, "xiaobai:happy");
+        assert_eq!(slot.visual_rect, Rect::new(106, 106, 10, 10));
+        assert_eq!(slot.monitor_key, "m");
+        assert_eq!(slot.dpi, 96);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Gesture::GeometryChanged
+        );
+        assert_eq!(hit(109, 109), HTCLIENT as isize);
+        assert_eq!(hit(102, 102), HTTRANSPARENT as isize);
+        assert_eq!(hit(111, 111), HTCLIENT as isize);
+        assert_eq!(hit(116, 111), HTTRANSPARENT as isize);
+
+        // Switching to Xiaojimao idle keeps the canvas origin: box (2,3,10,10) -> (102,103,10,10).
+        window.select(3, PetCharacter::Xiaojimao, "idle");
+        assert!(wait_for(
+            || metrics.displayed_generation.load(Ordering::SeqCst) == 3,
+            Duration::from_secs(3)
+        ));
+        let slot = authority.snapshot().unwrap();
+        assert_eq!(slot.action_box_key, "xiaojimao:idle");
+        assert_eq!(slot.visual_rect, Rect::new(102, 103, 10, 10));
+        assert_eq!(hit(103, 104), HTCLIENT as isize);
+        assert_eq!(hit(101, 103), HTTRANSPARENT as isize);
+        assert_eq!(hit(102, 102), HTTRANSPARENT as isize);
+        assert_eq!(metrics.stale_loads.load(Ordering::SeqCst), 0);
+        window.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_async_load_cannot_overwrite_newer_selection() {
+        let gate = TestGate::closed();
+        let (window, authority, _events, root) = start_fixture_window("stale", Some(gate.clone()));
+        let metrics = window.metrics.clone();
+        let hwnd = HWND(window.hwnd() as *mut _);
+        window.show().unwrap();
+        window.select(2, PetCharacter::Xiaobai, "happy");
+        assert!(
+            gate.wait_entered(Duration::from_secs(2)),
+            "loader did not enter the gated load"
+        );
+        window.select(3, PetCharacter::Xiaojimao, "idle");
+        // Let the window timer consume the newer command before the older load finishes.
+        thread::sleep(Duration::from_millis(60));
+        gate.open();
+        assert!(wait_for(
+            || metrics.displayed_generation.load(Ordering::SeqCst) == 3,
+            Duration::from_secs(3)
+        ));
+        assert_eq!(
+            metrics.clips_applied.load(Ordering::SeqCst),
+            1,
+            "the superseded generation must never be applied"
+        );
+        assert!(metrics.stale_loads.load(Ordering::SeqCst) >= 1);
+        let slot = authority.snapshot().unwrap();
+        assert_eq!(slot.action_box_key, "xiaojimao:idle");
+        assert_eq!(slot.visual_rect, Rect::new(102, 103, 10, 10));
+        let hit = |x: u32, y: u32| unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(LPARAM(((y << 16) | x) as isize)),
+            )
+            .0
+        };
+        assert_eq!(hit(103, 104), HTCLIENT as isize);
+        assert_eq!(hit(101, 103), HTTRANSPARENT as isize);
+        window.close().unwrap();
+        assert!(wait_for(
+            || metrics.loader_stopped.load(Ordering::SeqCst),
+            Duration::from_secs(2)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_discards_inflight_action_and_never_revives_window_or_geometry() {
+        let gate = TestGate::closed();
+        let (window, authority, _events, root) = start_fixture_window("exit", Some(gate.clone()));
+        let metrics = window.metrics.clone();
+        let hwnd = HWND(window.hwnd() as *mut _);
+        window.show().unwrap();
+        window.select(2, PetCharacter::Xiaobai, "happy");
+        assert!(gate.wait_entered(Duration::from_secs(2)));
+        let before = authority.snapshot().unwrap();
+        let applied_before = metrics.clips_applied.load(Ordering::SeqCst);
+        window.close().unwrap();
+        assert_eq!(metrics.destroyed.load(Ordering::SeqCst), 1);
+        assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
+        gate.open();
+        assert!(
+            wait_for(
+                || metrics.loader_stopped.load(Ordering::SeqCst),
+                Duration::from_secs(2)
+            ),
+            "loader must stop after the window closed"
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            metrics.clips_applied.load(Ordering::SeqCst),
+            applied_before,
+            "an in-flight load finishing after close must be discarded"
+        );
+        assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 1);
+        assert_eq!(authority.snapshot().unwrap(), before);
+        assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

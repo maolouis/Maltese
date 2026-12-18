@@ -45,6 +45,11 @@ impl Animator {
             self.elapsed = Duration::ZERO;
         }
     }
+    /// Restart playback from frame 0 for a freshly loaded clip without changing the state.
+    pub fn reset_playback(&mut self) {
+        self.frame = 0;
+        self.elapsed = Duration::ZERO;
+    }
     /// Advance using decoded frame durations, including all frames skipped during a stall.
     pub fn advance(&mut self, elapsed: Duration, delays: &[Duration]) {
         if delays.is_empty() {
@@ -79,6 +84,22 @@ mod tests {
         a.set_state(State::Pet);
         assert_eq!(a.frame(), 0);
         a.advance(Duration::from_millis(100), &delays);
+        assert_eq!(a.frame(), 1);
+    }
+
+    #[test]
+    fn reset_playback_restarts_frame_and_elapsed_without_changing_state() {
+        let mut a = Animator::default();
+        a.set_state(State::Pet);
+        let delays = [Duration::from_millis(100), Duration::from_millis(200)];
+        a.advance(Duration::from_millis(150), &delays);
+        assert_eq!(a.frame(), 1);
+        a.reset_playback();
+        assert_eq!(a.frame(), 0);
+        assert_eq!(a.state(), State::Pet);
+        a.advance(Duration::from_millis(50), &delays);
+        assert_eq!(a.frame(), 0, "elapsed must restart from zero");
+        a.advance(Duration::from_millis(60), &delays);
         assert_eq!(a.frame(), 1);
     }
 }

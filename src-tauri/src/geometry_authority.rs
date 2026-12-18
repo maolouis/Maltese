@@ -182,6 +182,7 @@ impl fmt::Display for GeometryError {
 }
 
 /// 谁在改狗槽。`PanelChange` 是 legacy 面板测量纠偏，切片 C 之后不再由前端发起。
+/// `Action` 是 T-60 B-8 新增的动作包围盒切换（保持画布锚点不变，只改 action_box_key）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Drag,
@@ -189,6 +190,7 @@ pub enum Intent {
     Wander,
     MonitorOrDpiChange,
     PanelChange,
+    Action,
 }
 
 impl Intent {
@@ -199,6 +201,7 @@ impl Intent {
             Self::Wander => "wander",
             Self::MonitorOrDpiChange => "monitorOrDpiChange",
             Self::PanelChange => "panelChange",
+            Self::Action => "action",
         }
     }
 
@@ -209,6 +212,7 @@ impl Intent {
             "wander" => Some(Self::Wander),
             "monitorOrDpiChange" | "monitor-or-dpi-change" => Some(Self::MonitorOrDpiChange),
             "panelChange" | "panel-change" => Some(Self::PanelChange),
+            "action" | "action-box" => Some(Self::Action),
             _ => None,
         }
     }
@@ -1055,5 +1059,30 @@ mod tests {
         assert_eq!((value.x, value.y), (-259, 859));
         commit("unit-test", 0, None, None);
         record("unit-test", None, Some(value));
+    }
+
+    #[test]
+    fn action_intent_roundtrips_and_pool_action_boxes_resolve_exactly() {
+        assert_eq!(Intent::Action.as_str(), "action");
+        assert_eq!(Intent::parse("action"), Some(Intent::Action));
+        assert_eq!(Intent::parse("action-box"), Some(Intent::Action));
+        let mut table = ActionBoxTable::new(ActionBox::new(0.0, 0.0, 4.0, 4.0).unwrap());
+        assert!(table.insert("xiaobai:idle", ActionBox::new(1.0, 2.0, 4.0, 4.0).unwrap()));
+        assert!(table.insert("xiaobai:happy", ActionBox::new(5.0, 6.0, 8.0, 8.0).unwrap()));
+        assert!(!table.insert("bad key!", ActionBox::new(0.0, 0.0, 1.0, 1.0).unwrap()));
+        let exact = table.resolve("xiaobai:happy");
+        assert!(!exact.fallback);
+        assert_eq!(
+            table.visual_rect(rect(100, 200, 1, 1), 96, "xiaobai:happy"),
+            Some(rect(105, 206, 8, 8))
+        );
+        // Unknown/persisted legacy keys fall back to the initial action box.
+        let fallback = table.resolve("idle");
+        assert!(fallback.fallback);
+        assert_eq!(fallback.key, "default");
+        assert_eq!(
+            table.visual_rect(rect(100, 200, 1, 1), 96, "idle"),
+            Some(rect(100, 200, 4, 4))
+        );
     }
 }

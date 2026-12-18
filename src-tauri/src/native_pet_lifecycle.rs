@@ -1,8 +1,8 @@
 //! Owns the experimental native pet lifecycle. The legacy window remains the fallback.
 use crate::{
-    geometry_authority::{self, ActionBox, ActionBoxTable, Rect},
+    geometry_authority::{self, ActionBoxTable, Rect},
     native_pet_window::{Gesture, MonitorSnapshotEntry, NativeWindow, WindowConfig},
-    pet_asset_catalog::Catalog,
+    pet_characters::{PetCharacter, PetLibrary},
 };
 use std::{
     cell::RefCell,
@@ -291,6 +291,58 @@ fn window() -> &'static Mutex<Option<NativeWindow>> {
 pub fn active() -> bool {
     window().lock().map(|w| w.is_some()).unwrap_or(false)
 }
+#[derive(Clone)]
+struct Selection {
+    generation: u64,
+    character: PetCharacter,
+    state: String,
+}
+static SELECTION: OnceLock<Mutex<Selection>> = OnceLock::new();
+fn selection() -> &'static Mutex<Selection> {
+    SELECTION.get_or_init(|| {
+        Mutex::new(Selection {
+            generation: 0,
+            character: PetCharacter::Xiaobai,
+            state: "idle".to_string(),
+        })
+    })
+}
+fn current_selection() -> Selection {
+    selection()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+/// Frontend reports the effective pet character/state. The latest selection is
+/// kept even while no native window is active so the next `prepare` uses it;
+/// an active window receives a generation-stamped select command.
+pub fn report_selection(character: &str, state: &str) {
+    let Some(character) = PetCharacter::parse(character) else {
+        eprintln!("NATIVE_PET_SELECTION status=ignored reason=unknown-character character={character:?}");
+        return;
+    };
+    let trimmed = state.trim();
+    let state = if trimmed.is_empty() || trimmed.len() > 64 {
+        "idle".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let (generation, character, state) = {
+        let mut current = selection().lock().unwrap_or_else(|e| e.into_inner());
+        current.generation = current.generation.saturating_add(1);
+        current.character = character;
+        current.state = state;
+        (current.generation, current.character, current.state.clone())
+    };
+    eprintln!(
+        "NATIVE_PET_SELECTION generation={generation} character={} state={state}",
+        character.as_str()
+    );
+    let guard = window().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(native) = guard.as_ref() {
+        native.select(generation, character, &state);
+    }
+}
 fn geometry_locked(close_unconfirmed: bool, restoring: bool, state: u8) -> bool {
     close_unconfirmed || restoring || matches!(state, HANDOFF | NATIVE)
 }
@@ -422,28 +474,28 @@ fn prepare(
     } else {
         base.into()
     };
-    let mut catalog = Catalog::load(&root.join("chars/xiaobai"))?;
-    let path = catalog
-        .actions
-        .get("idle")
-        .and_then(|v| v.first())
-        .cloned()
-        .ok_or("idle asset missing")?;
-    let (source_bounds, animation) = catalog.take_for_action("idle", &path)?;
-    let slot = authority.snapshot().map_err(|e| e.to_string())?;
-    let width = geometry_authority::px_to_dip(slot.visual_rect.width as i32, slot.dpi);
-    let height = geometry_authority::px_to_dip(slot.visual_rect.height as i32, slot.dpi);
-    let action = ActionBox::new(0.0, 0.0, width, height).ok_or("invalid slot action box")?;
+    let mut library = PetLibrary::load(&root)?;
+    let selected = current_selection();
+    let frame = library.select_primary(selected.character, &selected.state)?;
+    let loaded = library.load_clip(&frame)?;
+    let mut boxes = ActionBoxTable::new(loaded.action_box);
+    if !boxes.insert(&loaded.box_key, loaded.action_box) {
+        return Err("invalid action box key".into());
+    }
+    let generation = selected.generation;
     let (events, receiver) = mpsc::channel();
     Ok((
         WindowConfig {
             authority,
-            boxes: ActionBoxTable::new(action),
-            source_bounds,
-            frames: animation.frames,
+            boxes,
+            source_bounds: loaded.source_bounds,
+            frames: loaded.frames,
+            box_key: loaded.box_key,
+            generation,
             monitors: Arc::new(RwLock::new(monitors(app)?)),
             events,
             initially_visible: false,
+            library: Some(library),
         },
         receiver,
     ))
@@ -575,6 +627,10 @@ fn run_worker(
                 return Err("cancelled".into());
             }
             START_WANTED.store(false, Ordering::SeqCst);
+            let latest = current_selection();
+            if latest.generation > native.generation() {
+                native.select(latest.generation, latest.character, &latest.state);
+            }
             *guard = Some(native);
             Ok(())
         },
@@ -1015,5 +1071,28 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(legacy.get() && !native.get());
+    }
+
+    #[test]
+    fn selection_report_normalizes_state_and_advances_generation() {
+        let before = current_selection();
+        report_selection("xiaojimao", "sleeping");
+        let after = current_selection();
+        assert_eq!(after.character, PetCharacter::Xiaojimao);
+        assert_eq!(after.state, "sleeping");
+        assert_eq!(after.generation, before.generation + 1);
+
+        // Unknown characters are ignored without advancing the generation.
+        report_selection("unknown-dog", "pet");
+        let unchanged = current_selection();
+        assert_eq!(unchanged.character, after.character);
+        assert_eq!(unchanged.state, after.state);
+        assert_eq!(unchanged.generation, after.generation);
+
+        report_selection("duo", "   ");
+        let normalized = current_selection();
+        assert_eq!(normalized.character, PetCharacter::Duo);
+        assert_eq!(normalized.state, "idle");
+        assert_eq!(normalized.generation, after.generation + 1);
     }
 }
