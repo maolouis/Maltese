@@ -107,6 +107,7 @@ fn failure_cleanup_stops_owned_process() {
         "\"{}\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"",
         exe.to_string_lossy()
     );
+    let _epoch = super::epoch_test_lock();
     let mut watch = SessionWatch::start(exe, command.into()).unwrap();
     let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
     assert_eq!(

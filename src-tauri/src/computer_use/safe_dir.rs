@@ -20,7 +20,21 @@ pub struct CandidateDirs {
     pub profile: PathBuf,
     pub cache: PathBuf,
     pub downloads: PathBuf,
+    owned: super::secure_directory::OwnedDirectories,
     _handles: Vec<File>,
+}
+
+impl CandidateDirs {
+    /// Reclaim only directories exclusively created by this candidate whose
+    /// handle identity and attributes still match and which are empty.
+    pub fn cleanup(&mut self) -> Result<(), &'static str> {
+        self.owned.cleanup()
+    }
+
+    #[cfg(test)]
+    pub fn corrupt_first_identity_for_test(&mut self) {
+        self.owned.corrupt_first_identity_for_test();
+    }
 }
 
 /// Open every ancestor without following reparse points and hold handles without
@@ -124,7 +138,7 @@ fn create_candidate_inner(
     forbidden.push(local.join("Google/Chrome/User Data"));
     forbidden.push(local.join("Microsoft/Edge/User Data"));
     validate(base, &forbidden)?;
-    let mut handles = pin_chain(base)?;
+    let handles = pin_chain(base)?;
     let mut name = String::from("maltese-computer-");
     for _ in 0..4 {
         let value =
@@ -162,12 +176,13 @@ fn create_candidate_inner(
             Err(cleanup_error) => Err(cleanup_error),
         };
     }
-    handles.extend(owned.into_handles());
+    let owned = owned.into_retained();
     Ok(CandidateDirs {
         root,
         profile,
         cache,
         downloads,
+        owned,
         _handles: handles,
     })
 }

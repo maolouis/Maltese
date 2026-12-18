@@ -257,6 +257,7 @@ struct OwnedDirectory {
 pub struct OwnedDirectories {
     entries: Vec<OwnedDirectory>,
     cleanup_error: Option<&'static str>,
+    cleanup_on_drop: bool,
 }
 
 impl OwnedDirectories {
@@ -264,6 +265,21 @@ impl OwnedDirectories {
         Self {
             entries: Vec::new(),
             cleanup_error: None,
+            cleanup_on_drop: true,
+        }
+    }
+
+    /// Transfer ownership to a live session. Dropping the session must not
+    /// implicitly delete directories; cleanup is an explicit, verified step.
+    pub fn into_retained(mut self) -> Self {
+        self.cleanup_on_drop = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn corrupt_first_identity_for_test(&mut self) {
+        if let Some(entry) = self.entries.first_mut() {
+            entry.identity = Some((0, 0, 0));
         }
     }
 
@@ -322,7 +338,9 @@ impl OwnedDirectories {
 }
 impl Drop for OwnedDirectories {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        if self.cleanup_on_drop {
+            let _ = self.cleanup();
+        }
     }
 }
 

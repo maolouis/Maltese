@@ -100,6 +100,20 @@ impl SessionWatch {
             .map_err(|_| "watcher_stopped")?
     }
 
+    #[cfg(test)]
+    pub(super) fn with_stop_result_for_test(result: Result<u32, &'static str>) -> Self {
+        let (stop, _) = mpsc::channel();
+        let (sender, completion) = mpsc::sync_channel(1);
+        sender.send(result).unwrap();
+        Self {
+            stop,
+            thread: None,
+            completion,
+            result: None,
+            pid: 0,
+        }
+    }
+
     pub fn stop_and_count(&mut self) -> Result<u32, &'static str> {
         if let Some(result) = self.result {
             return result;
@@ -180,6 +194,7 @@ mod tests {
 
     #[test]
     fn stale_epoch_cannot_start_process() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let (exe, command) = args();
         assert!(SessionWatch::start_at_epoch(
             exe,
@@ -191,6 +206,7 @@ mod tests {
 
     #[test]
     fn emergency_stop_joins_watcher_and_stops_process() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let (exe, command) = args();
         let mut watch = SessionWatch::start(exe, command).unwrap();
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
@@ -204,6 +220,7 @@ mod tests {
 
     #[test]
     fn real_epoch_change_stops_running_process() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let (exe, command) = args();
         let mut watch = SessionWatch::start(exe, command).unwrap();
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
@@ -218,6 +235,7 @@ mod tests {
 
     #[test]
     fn revoked_epoch_retains_verified_exit_result() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let (exe, command) = args();
         let mut watch = SessionWatch::start(exe, command).unwrap();
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
@@ -260,6 +278,7 @@ mod tests {
 
     #[test]
     fn stopping_owned_job_does_not_stop_external_process() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
         use std::os::windows::process::CommandExt;
@@ -287,6 +306,7 @@ mod tests {
 
     #[test]
     fn audit_failure_stops_running_process() {
+        let _epoch = crate::computer_use::epoch_test_lock();
         let (exe, command) = args();
         let mut watch = SessionWatch::start(exe, command).unwrap();
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, watch.pid).unwrap() };
@@ -302,6 +322,7 @@ mod tests {
     }
 
     fn assert_tree_stopped(mode: &str) {
+        let _epoch = crate::computer_use::epoch_test_lock();
         use std::{
             fs,
             time::{Instant, SystemTime, UNIX_EPOCH},

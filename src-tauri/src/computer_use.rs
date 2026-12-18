@@ -16,6 +16,7 @@ mod process_job;
 mod proxy;
 mod safe_dir;
 mod secure_directory;
+mod session_lifecycle;
 mod session_watch;
 #[cfg(test)]
 mod proxy_test;
@@ -76,6 +77,15 @@ pub enum AllowedKey {
 pub struct ComputerUseAvailability {
     pub available: bool,
     pub reason: &'static str,
+}
+
+/// Serializes T-58 tests that start a SessionWatch or mutate the global
+/// permission epoch so parallel test threads cannot revoke each other.
+#[cfg(test)]
+pub(super) fn epoch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Never infer OS isolation from firewall configuration or a proxy setting.

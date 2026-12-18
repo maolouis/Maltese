@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TransportError {
     Timeout,
     Disconnected,
@@ -19,6 +19,15 @@ pub struct CdpTransport {
 impl CdpTransport {
     pub async fn close(&mut self) {
         let _ = self.socket.close(None).await;
+    }
+
+    /// Close the socket with an explicit bound so a wedged peer cannot hide
+    /// whether the transport was actually released.
+    pub async fn close_bounded(&mut self, timeout: Duration) -> Result<(), TransportError> {
+        tokio::time::timeout(timeout, self.socket.close(None))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(|_| TransportError::Disconnected)
     }
     pub async fn connect(url: &str, timeout: Duration) -> Result<Self, TransportError> {
         let (socket, _) = tokio::time::timeout(timeout, connect_async(url))
@@ -98,6 +107,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["ok"], true);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_bounded_completes_on_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(message) = socket.next().await {
+                if matches!(message, Ok(Message::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+            let _ = socket.close(None).await;
+        });
+        let mut client = CdpTransport::connect(&format!("ws://{address}"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(client.close_bounded(Duration::from_secs(2)).await, Ok(()));
         server.await.unwrap();
     }
 }
