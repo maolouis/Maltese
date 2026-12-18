@@ -159,7 +159,9 @@ impl Drop for ActionLease {
 }
 
 /// Owns the pieces of one closed computer-use session. It is deliberately not
-/// exposed to Tauri commands; only tests construct it in this stage.
+/// exposed to Tauri commands: production availability stays closed, so the
+/// only construction sites are the test-only Edge POC launch chain in
+/// `super::browser_launch` and the offline lifecycle tests.
 pub struct SessionLifecycle {
     dirs: CandidateDirs,
     watch: SessionWatch,
@@ -191,6 +193,28 @@ impl SessionLifecycle {
             result: None,
             stopping: false,
         }
+    }
+
+    /// Binds the transport once a connection exists. A second transport is
+    /// rejected so a live connection cannot be overwritten before its bounded
+    /// close has run.
+    pub fn attach_transport(
+        &mut self,
+        transport: Box<dyn SessionTransport>,
+    ) -> Result<(), &'static str> {
+        if self.result.is_some() || self.stopping {
+            return Err("session_stopped");
+        }
+        if self.transport.is_some() {
+            return Err("transport_already_attached");
+        }
+        self.transport = Some(transport);
+        Ok(())
+    }
+
+    /// Delegates listener ownership verification to the owned job watcher.
+    pub fn verify_listener(&self, port: u16) -> Result<(), &'static str> {
+        self.watch.verify_listener(port)
     }
 
     #[cfg(test)]
@@ -663,6 +687,42 @@ mod tests {
         assert_eq!(closes.load(Ordering::SeqCst), 1);
         assert_exited(fixture.pid, process);
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn transport_attached_after_start_is_closed_on_stop() {
+        let _epoch = crate::computer_use::epoch_test_lock();
+        let mut fixture = build_session("attach-transport", None);
+        let process = open_for_wait(fixture.pid);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(
+            fixture.session.verify_listener(probe_port),
+            Err("listener_mismatch")
+        );
+        let (transport, closes) = MockTransport::boxed(MockClose::Ok);
+        assert_eq!(fixture.session.attach_transport(transport), Ok(()));
+        let (extra, extra_closes) = MockTransport::boxed(MockClose::Ok);
+        assert_eq!(
+            fixture.session.attach_transport(extra),
+            Err("transport_already_attached")
+        );
+        assert_eq!(fixture.session.stop().await, Ok(()));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(extra_closes.load(Ordering::SeqCst), 0);
+        assert_exited(fixture.pid, process);
+        assert!(!fixture.root.exists(), "owned empty directories must be reclaimed");
+        let (late, late_closes) = MockTransport::boxed(MockClose::Ok);
+        assert_eq!(
+            fixture.session.attach_transport(late),
+            Err("session_stopped")
+        );
+        assert_eq!(late_closes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.session.verify_listener(probe_port),
+            Err("watcher_stopped")
+        );
     }
 
     #[tokio::test]

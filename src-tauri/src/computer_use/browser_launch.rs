@@ -3,7 +3,8 @@
 use super::{
     browser_identity,
     proxy_observer::TestProxy,
-    safe_dir::{self, CandidateDirs},
+    safe_dir,
+    session_lifecycle::SessionLifecycle,
     session_watch::SessionWatch,
 };
 use std::{
@@ -12,15 +13,14 @@ use std::{
 };
 
 struct BrowserPoc {
-    _dirs: CandidateDirs,
+    lifecycle: SessionLifecycle,
     proxy: TestProxy,
-    watch: SessionWatch,
     endpoint: browser_identity::DevToolsEndpoint,
     test_url: String,
 }
 
 impl BrowserPoc {
-    fn start(exe: &Path) -> Result<Self, &'static str> {
+    async fn start(exe: &Path) -> Result<Self, &'static str> {
         if !exe.is_file()
             || !crate::browser_discovery::supported_major(
                 crate::browser_discovery::browser_major_version(exe),
@@ -56,28 +56,29 @@ impl BrowserPoc {
             return Err("path_invalid");
         }
         let command = format!("\"{exe_text}\" --headless=new --disable-gpu --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-extensions --disable-quic --remote-debugging-port=0 \"--user-data-dir={profile}\" \"--disk-cache-dir={cache}\" --proxy-server=http://{} \"--proxy-bypass-list=<-loopback>\" \"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost\" about:blank", proxy.address());
-        let mut watch = SessionWatch::start(exe.as_os_str().to_os_string(), command.into())?;
+        let active_port_file = dirs.profile.join("DevToolsActivePort");
+        let watch = SessionWatch::start(exe.as_os_str().to_os_string(), command.into())?;
+        let mut lifecycle = SessionLifecycle::new(dirs, watch, None);
         let deadline = Instant::now() + Duration::from_secs(15);
         let endpoint = loop {
-            if let Ok(text) = std::fs::read_to_string(dirs.profile.join("DevToolsActivePort")) {
+            if let Ok(text) = std::fs::read_to_string(&active_port_file) {
                 if let Ok(endpoint) = browser_identity::parse_active_port(&text) {
-                    if watch.verify_listener(endpoint.port).is_ok() {
+                    if lifecycle.verify_listener(endpoint.port).is_ok() {
                         break endpoint;
                     }
                 }
             }
             if Instant::now() >= deadline {
-                if watch.stop_and_count()? != 0 {
-                    return Err("job_not_empty");
-                }
-                return Err("debug_endpoint_unverified");
+                return Err(match lifecycle.stop().await {
+                    Ok(()) => "debug_endpoint_unverified",
+                    Err(error) => error,
+                });
             }
-            std::thread::sleep(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
         Ok(Self {
-            _dirs: dirs,
+            lifecycle,
             proxy,
-            watch,
             endpoint,
             test_url,
         })
@@ -91,6 +92,16 @@ fn finish_watch(
     if watch.stop_and_count()? != 0 {
         return Err("job_not_empty");
     }
+    outcome
+}
+
+/// The launch chain closes through the same lifecycle stop as the offline
+/// tests: transport first, then the owned job, then verified directory cleanup.
+async fn finish_lifecycle(
+    lifecycle: &mut SessionLifecycle,
+    outcome: Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    lifecycle.stop().await?;
     outcome
 }
 
@@ -128,7 +139,7 @@ async fn edge_headless_focus_job_and_cdp_poc() {
     let edge = Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
     assert!(edge.is_file(), "Edge missing");
     let before = unsafe { GetForegroundWindow() };
-    let mut browser = BrowserPoc::start(edge).expect("isolated Edge startup");
+    let mut browser = BrowserPoc::start(edge).await.expect("isolated Edge startup");
     let url = format!(
         "ws://127.0.0.1:{}{}",
         browser.endpoint.port, browser.endpoint.path
@@ -137,11 +148,11 @@ async fn edge_headless_focus_job_and_cdp_poc() {
         if unsafe { GetForegroundWindow() } != before {
             return Err("foreground_changed");
         }
-        browser.watch.verify_listener(browser.endpoint.port)?;
+        browser.lifecycle.verify_listener(browser.endpoint.port)?;
         let mut cdp = crate::cdp_transport::CdpTransport::connect(&url, Duration::from_secs(3))
             .await
             .map_err(|_| "cdp_connect_failed")?;
-        browser.watch.verify_listener(browser.endpoint.port)?;
+        browser.lifecycle.verify_listener(browser.endpoint.port)?;
         let result = cdp
             .request(
                 "Browser.getVersion",
@@ -154,7 +165,7 @@ async fn edge_headless_focus_job_and_cdp_poc() {
             return Err("version_missing");
         }
         let mut observer = super::cdp_observer::Observer::connect(&url).await?;
-        browser.watch.verify_listener(browser.endpoint.port)?;
+        browser.lifecycle.verify_listener(browser.endpoint.port)?;
         observer
             .observe_navigation(&browser.test_url, || browser.proxy.arm())
             .await?;
@@ -168,11 +179,11 @@ async fn edge_headless_focus_job_and_cdp_poc() {
         if unsafe { GetForegroundWindow() } != before {
             return Err("foreground_changed");
         }
-        cdp.close().await;
+        browser.lifecycle.attach_transport(Box::new(cdp))?;
         Ok(())
     }
     .await;
-    let outcome = finish_watch(&mut browser.watch, outcome);
+    let outcome = finish_lifecycle(&mut browser.lifecycle, outcome).await;
     assert_eq!(
         unsafe { GetForegroundWindow() },
         before,
