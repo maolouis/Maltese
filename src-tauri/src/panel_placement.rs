@@ -16,6 +16,16 @@
 // 等切片 A 不调用，只由单测覆盖，故整体允许 dead_code。
 #![allow(dead_code)]
 
+mod measurement;
+
+// C-1 先把测量决策面收口在本模块；窗口接线前由独立子模块测试消费。
+#[allow(unused_imports)]
+pub use measurement::{
+    resolve_panel_measurement, ExecutablePlacement, PanelMeasurement, PanelResolution,
+    PanelResolutionError, PanelScreenStamp, ScrollConstraint, UnavailablePlacement,
+    UnavailableReason,
+};
+
 use crate::geometry_authority::{
     dip_to_px, px_to_dip, Rect, GAP_MAX_DIP, GAP_MIN_DIP, GAP_TARGET_DIP,
 };
