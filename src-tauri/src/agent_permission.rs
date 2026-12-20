@@ -371,8 +371,7 @@ pub fn apply_tier_at(
             "{cli_id} 暂无工具协议，固定严格档，不能修改权限档位。"
         ));
     }
-    static APPLY_LOCK: Mutex<()> = Mutex::new(());
-    let _apply_guard = APPLY_LOCK.lock().map_err(|_| "权限状态不可用".to_string())?;
+    let _apply_guard = POLICY_LOCK.lock().map_err(|_| "权限状态不可用".to_string())?;
     let mut supported = code_supported_tiers(&cli_id);
     if !allow_all { supported.retain(|tier| *tier != AgentTier::All); }
     if !supported.contains(&tier) {
@@ -453,6 +452,29 @@ pub fn apply_tier_at(
     Ok(resolve_policy_at(&cli_id, root))
 }
 
+static POLICY_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug)]
+pub struct ChatPolicySnapshot {
+    pub policy: ResolvedPolicy,
+    pub confirmed: bool,
+    pub epoch: u64,
+}
+
+pub fn chat_policy_snapshot(cli_id: &str, force_strict: bool) -> Result<ChatPolicySnapshot, String> {
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable".to_string())?;
+    let mut policy = resolve_policy(cli_id);
+    let confirmed = all_confirmed_this_run();
+    policy.tier = effective_chat_tier(&policy, force_strict)?;
+    Ok(ChatPolicySnapshot { policy, confirmed, epoch: tier_epoch() })
+}
+
+pub fn with_current_epoch<T>(epoch: u64, f: impl FnOnce() -> T) -> Result<T, String> {
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable".to_string())?;
+    if tier_epoch() != epoch { return Err("Agent permission changed; turn aborted".to_string()); }
+    Ok(f())
+}
+
 static TIER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 pub fn tier_epoch() -> u64 {
@@ -477,6 +499,11 @@ pub fn mark_all_confirmed_this_run() {
 
 pub fn all_confirmed_this_run() -> bool {
     ALL_CONFIRMED_THIS_RUN.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_all_confirmation_for_test(value: bool) {
+    ALL_CONFIRMED_THIS_RUN.store(value, Ordering::SeqCst);
 }
 
 /// 聊天前的运行时判定：重启后未确认的 `all` 不允许静默执行。
@@ -966,6 +993,7 @@ pub fn set_read_roots_at(
     roots: &[String],
     root: &Path,
 ) -> Result<ResolvedPolicy, String> {
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable".to_string())?;
     let cli_id = normalize_cli_id(cli_id);
     if cli_id != "doubao" {
         return Err("只有豆包 CLI 支持工具权限，DSH / 本地模型固定严格档。".to_string());

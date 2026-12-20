@@ -595,7 +595,7 @@ export function PetChat() {
       chatConfig.thinkingDepth,
       chatConfig.topP,
     ],
-  );  const send = useCallback(async (overrideText?: string) => {
+  );  const send = useCallback(async (overrideText?: string, retry = false) => {
     const rawInput =
       overrideText !== undefined
         ? overrideText
@@ -836,6 +836,7 @@ export function PetChat() {
         try {
           const { reply, toolNotes } = await streamDoubaoChat({
             requestId,
+            source: retry ? "retry" : "chat",
             message: text,
             sessionId: doubaoSessionId,
             character: promptCharacter,
@@ -1098,7 +1099,7 @@ export function PetChat() {
     setError(null);
     setErrorAction(null);
     setDraft("");
-    void send(failedPrompt);
+    void send(failedPrompt, true);
   }, [busy, failedPrompt, send]);
 
   /** 错误区「改用 DSH / 本地模型」：写回配置，各窗口同步，清掉错误动作。 */

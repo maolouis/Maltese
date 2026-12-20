@@ -36,7 +36,7 @@ use crate::doubao_acp::{
 };
 use crate::doubao_cli_status::run_capture;
 use crate::{
-    agent_permission::{AgentTier, ResolvedPolicy},
+    agent_permission::{AgentTier, ChatPolicySnapshot},
     doubao_permission::{permission_action_for, DoubaoGate},
 };
 
@@ -161,9 +161,14 @@ pub fn doubao_chat_cancel(request_id: String) {
     mark_cancelled(&request_id);
 }
 
+fn interactive_source(source: Option<&str>, window: &str, request_id: Option<&str>) -> bool {
+    source == Some("chat") && window == "main" && request_id.is_some_and(|id| !id.trim().is_empty())
+}
+
 #[tauri::command]
 pub async fn doubao_chat(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     message: String,
     session_id: Option<String>,
     character: String,
@@ -181,7 +186,7 @@ pub async fn doubao_chat(
     if message.chars().count() > MAX_MESSAGE_CHARS {
         return Err(format!("一次最多说 {MAX_MESSAGE_CHARS} 个字。"));
     }
-    let _ = source;
+    let force_strict = !interactive_source(source.as_deref(), window.label(), request_id.as_deref());
     tauri::async_runtime::spawn_blocking(move || {
         chat(
             &app,
@@ -193,7 +198,8 @@ pub async fn doubao_chat(
             request_id.as_deref(),
             model.as_deref(),
             effort.as_deref(),
-            false,
+            source.as_deref(),
+            force_strict,
         )
     })
     .await
@@ -219,6 +225,7 @@ pub(crate) async fn generate_video_comment(
             Some("video-comment"),
             model.as_deref(),
             effort.as_deref(),
+            Some("video-comment"),
             true,
         )
         .map(|reply| reply.text)
@@ -272,14 +279,15 @@ fn chat(
     request_id: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    source: Option<&str>,
     force_strict: bool,
 ) -> Result<DoubaoChatReply, String> {
     let cli = doubao_cli()?;
     let workspace = chat_workspace()?;
     // T-46：档位在开轮时快照；中途降级由 run 循环比对 epoch 后 cancel + 强杀。
-    let mut policy = crate::agent_permission::policy_for_chat("doubao");
+    let mut snapshot = crate::agent_permission::chat_policy_snapshot("doubao", force_strict || source != Some("chat"))?;
     // P1-3：公网视频评论永不继承聊天页的只读/读写档，避免元数据 Prompt Injection 触达本机文件。
-    let mut tier = crate::agent_permission::effective_chat_tier(&policy, force_strict)?;
+    let mut tier = snapshot.policy.tier;
     let mut permission_notice: Option<String> = None;
     if tier != AgentTier::Strict {
         if let Err(error) = crate::agent_audit::ensure_available() {
@@ -289,7 +297,7 @@ fn chat(
             ));
         }
     }
-    policy.tier = tier;
+    snapshot.policy.tier = tier;
     let sticker_part = if sticker {
         format!("\n\n{STICKER_INSTRUCTION}")
     } else {
@@ -325,7 +333,7 @@ fn chat(
         effort,
         app,
         request_id,
-        &policy,
+        &snapshot,
         permission_notice,
     )
 }
@@ -454,7 +462,7 @@ fn run_acp(
     effort: Option<&str>,
     app: &AppHandle,
     request_id: Option<&str>,
-    policy: &ResolvedPolicy,
+    snapshot: &ChatPolicySnapshot,
     initial_notice: Option<String>,
 ) -> Result<DoubaoChatReply, String> {
     let mut startup = None;
@@ -462,7 +470,7 @@ fn run_acp(
     loop {
         // 2.38.4 不返回 modes；只读/读写档必须显式预研 default。
         let attempt_startup = startup.or_else(|| {
-            crate::agent_permission::mode_requires_default(policy.tier).then_some(PermissionStartup::Default)
+            crate::agent_permission::mode_requires_default(snapshot.policy.tier).then_some(PermissionStartup::Default)
         });
         match run_acp_attempt(
             cli,
@@ -474,7 +482,7 @@ fn run_acp(
             app,
             request_id,
             attempt_startup,
-            policy,
+            snapshot,
             initial_notice.clone(),
         ) {
             Ok(reply) => return Ok(reply),
@@ -508,11 +516,12 @@ fn run_acp_attempt(
     app: &AppHandle,
     request_id: Option<&str>,
     startup: Option<PermissionStartup>,
-    policy: &ResolvedPolicy,
+    snapshot: &ChatPolicySnapshot,
     initial_notice: Option<String>,
 ) -> Result<DoubaoChatReply, AttemptError> {
+    crate::agent_permission::with_current_epoch(snapshot.epoch, || ()).map_err(AttemptError::Fatal)?;
     let client = AcpClient::spawn(cli, workspace, startup)?;
-    let mut run = AcpRun::new(client, app, request_id, request_id, policy, workspace.to_path_buf());
+    let mut run = AcpRun::new(client, app, request_id, request_id, snapshot, workspace.to_path_buf());
     if let Some(notice) = initial_notice {
         run.notices.push(notice);
     }
@@ -560,14 +569,14 @@ fn run_acp_attempt(
             "cliId": "doubao",
             "effectiveMode": run.gate.effective_mode,
             "modeSource": run.gate.mode_source,
-            "tier": policy.tier.as_str(),
+            "tier": snapshot.policy.tier.as_str(),
         }),
     );
     let session_id = session.info.session_id;
 
     // 3) prompt
     let prompt_id = next_request_id();
-    run.client
+    crate::agent_permission::with_current_epoch(snapshot.epoch, || run.client
         .send_request(
             prompt_id,
             "session/prompt",
@@ -576,7 +585,7 @@ fn run_acp_attempt(
                 "prompt": [{ "type": "text", "text": prompt }]
             }),
         )
-        .map_err(|error| {
+        ).map_err(|error| { run.kill(); AttemptError::Fatal(error) })?.map_err(|error| {
             run.kill();
             error
         })?;

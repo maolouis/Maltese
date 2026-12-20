@@ -661,3 +661,14 @@ fn forced_strict_overrides_read_write_for_video_comments() {
     assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::ReadWrite);
     assert_eq!(effective_chat_tier(&policy, true).unwrap(), AgentTier::Strict);
 }
+
+#[test]
+fn downgrade_invalidates_original_epoch_before_action() {
+    let root = temp_dir("snapshot-revoke");
+    let epoch = { let _guard = POLICY_LOCK.lock().unwrap(); tier_epoch() };
+    let thread = std::thread::spawn(move || apply_tier_at("doubao", AgentTier::Strict, true, None, &root).unwrap());
+    thread.join().unwrap();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    assert!(with_current_epoch(epoch, || ran.store(true, Ordering::SeqCst)).is_err());
+    assert!(!ran.load(Ordering::SeqCst));
+}
