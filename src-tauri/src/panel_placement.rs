@@ -16,6 +16,7 @@
 // 等切片 A 不调用，只由单测覆盖，故整体允许 dead_code。
 #![allow(dead_code)]
 
+mod lifecycle;
 mod measurement;
 
 // C-1 先把测量决策面收口在本模块；窗口接线前由独立子模块测试消费。
@@ -24,6 +25,14 @@ pub use measurement::{
     resolve_panel_measurement, ExecutablePlacement, PanelMeasurement, PanelResolution,
     PanelResolutionError, PanelScreenStamp, ScrollConstraint, UnavailablePlacement,
     UnavailableReason,
+};
+
+// C-2 面板开合/保活/销毁保护的纯状态机；真实窗口接线留给后续切片。
+#[allow(unused_imports)]
+pub use lifecycle::{
+    CreateCompletion, MeasurementOutcome, MeasurementResult, MeasurementTicket, PanelGeneration,
+    PanelLifecycle, PanelLifecycleEffect, PanelLifecycleState, PersistenceState, RetentionReason,
+    RetentionState, TtlTicket,
 };
 
 use crate::geometry_authority::{
