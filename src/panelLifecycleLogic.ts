@@ -2,7 +2,8 @@
 export type Persistence = 'idle' | 'inFlight' | 'timedOut' | 'failed';
 export type Retention = { requestGenerating: boolean; editing: boolean; unsavedChanges: boolean; persistence: Persistence };
 export function isPanelView(search: string, label?: string): boolean {
-  return new URLSearchParams(search).get('view') === 'panel' || label === 'panel';
+  const params = new URLSearchParams(search);
+  return params.get('window') === 'panel' || params.get('view') === 'panel' || label === 'panel';
 }
 export function sameStamp(a: Stamp | null, b: Stamp): boolean {
   return !!a && a.generation === b.generation && a.ticket === b.ticket && a.epoch === b.epoch;

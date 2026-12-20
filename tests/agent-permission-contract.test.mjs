@@ -94,7 +94,13 @@ test("T-46 全部档：二次确认 token + 重启后必须重新确认", () => 
   assert.match(perm, /pub fn runtime_tier/);
   assert.match(perm, /重启后需要重新确认/);
   assert.match(probe, /agent_permission_set_tier/);
-  assert.match(probe, /ALL_TIER_ENABLED/);
+  assert.match(perm, /pub const ALL_TIER_ENABLED: bool = true;/);
+  assert.match(perm, /settings_caller\(&window\)/);
+  assert.match(perm, /consume_confirm_for\(token, owner\)/);
+  assert.match(perm, /self_protected/);
+  assert.match(perm, /record_tier_changed/);
+  assert.match(read("src-tauri/src/doubao_chat.rs"), /force_strict \|\| source != Some\("chat"\)/);
+  assert.match(perm, /if force_strict \{\s*Ok\(AgentTier::Strict\)/);
 });
 
 test("T-46 审计：JSONL/8MB 分片/30 天/200MB/哈希链，且不落 prompt 正文", () => {

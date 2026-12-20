@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
 function read(relative) {
@@ -69,9 +69,14 @@ test("工具拦截 200ms + 高危 0ms + 三段 PromptWatch 常量", () => {
 });
 
 test("P0-1 单进程收尾：不绑 Job Object、不按进程树杀、不误杀共享守护进程", () => {
-  // 2.0.11 起彻底移除 Job Object 绑定：KILL_ON_JOB_CLOSE 会被子进程继承，
+  // 2.0.11 起 ACP 不再绑定 Job Object：KILL_ON_JOB_CLOSE 会被子进程继承，
   // 句柄一关就连带杀掉 CLI 全机共享的 `doubao.exe --type=service`。
-  assert.doesNotMatch(cargo, /Win32_System_JobObjects/, "Cargo 不得再启用 JobObjects feature");
+  // T-58 uses a Job for its isolated experimental browser, never for ACP.
+  assert.match(cargo, /Win32_System_JobObjects/);
+  const computerUse = readdirSync(new URL('../src-tauri/src/computer_use/', import.meta.url))
+    .filter(name => name.endsWith('.rs'))
+    .map(name => read(`src-tauri/src/computer_use/${name}`)).join('\n') + read('src-tauri/src/computer_use.rs');
+  assert.doesNotMatch(computerUse, /\b(?:SendInput|SetWindowsHookEx[AW]?|SetForegroundWindow|BringWindowToTop|SetFocus)\s*\(/);
   assert.doesNotMatch(acp, /CreateJobObjectW/, "不得再创建 Job Object");
   assert.doesNotMatch(acp, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/, "不得再设置 kill-on-close");
   assert.doesNotMatch(acp, /AssignProcessToJobObject/, "不得再把子进程塞进 Job");

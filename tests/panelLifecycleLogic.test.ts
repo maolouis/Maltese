@@ -24,6 +24,7 @@ test('failed persistence and unsaved edits block destruction', () => {
 });
 test('detects panel by query or label without affecting main', () => {
   assert.equal(isPanelView('?view=panel'), true);
+  assert.equal(isPanelView('?window=panel'), true);
   assert.equal(isPanelView('', 'panel'), true);
   assert.equal(isPanelView('', 'main'), false);
   assert.equal(isPanelView('?window=settings'), false);

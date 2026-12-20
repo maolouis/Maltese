@@ -386,7 +386,7 @@ fn spec_for(label: &str) -> Option<WindowSpec> {
     match label {
         "translation" => Some(translation()),
         "bubble" => Some(bubble()),
-        "panel" => { let mut spec = overlay("panel", "index.html?view=panel", 400.0, 520.0); spec.focusable = true; Some(spec) },
+        "panel" => { let mut spec = overlay("panel", "index.html?window=panel", 400.0, 520.0); spec.focusable = true; Some(spec) },
         // 设置窗口的备用 label：首个 label 建窗失败（WebView2 profile 被占，
         // manager 里留下无法移除的死壳）时换 label 重建，见 open_settings_window。
         "settings" => Some(settings("settings")),

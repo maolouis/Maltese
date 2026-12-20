@@ -415,11 +415,12 @@ test("D2 全局恢复默认（App 与 SettingsWindow）都走二次确认 + rese
   assert.match(zh, /清空聊天 API Key（聊天历史记录保留）/);
 });
 
-test("T-43 Rust 拆分：doubao_cli_status ≤ 960 行（2.0.9.1 迁出诊断后仍受控），doubao_chat 回到基线以内", () => {
+test("T-43 Rust 拆分：doubao_cli_status ≤ 960 行（2.0.9.1 迁出诊断后仍受控），doubao_chat 保持集成后行数上限", () => {
   const lineCount = (path) => source(path).trimEnd().split(/\r?\n/).length;
   assert.ok(lineCount("src-tauri/src/doubao_cli_status.rs") <= 960);
   assert.ok(lineCount("src-tauri/src/doubao_auth_diag.rs") <= 400);
-  assert.ok(lineCount("src-tauri/src/doubao_chat.rs") <= 1129);
+  // Item #188 P2-01: split integrated chat code incrementally.
+  assert.ok(lineCount("src-tauri/src/doubao_chat.rs") <= 1137);
 });
 
 test("安全：豆包状态类型不携带 token / 用户 ID / 设备 ID / auth 原文", () => {

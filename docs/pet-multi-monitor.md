@@ -339,3 +339,8 @@ lockCorner / apply_stage_geometry 默认锚点）。任何一环在启动顺序�
 **验收（待构建窗口放行后执行）**：展开态下退出 → 重启 → `STARTUP_RESTORE … mode=collapsed rect=…`
 且 `GetWindowRect` 等于退出前狗槽；副屏设置下重复 5 次。
 
+
+
+### Native draft panel route
+
+The panel window uses `index.html?window=panel`, matching other lazy windows. The frontend also accepts the earlier `?view=panel` route and the Tauri `panel` window label so startup continues to select the panel view.
