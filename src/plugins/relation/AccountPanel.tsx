@@ -5,9 +5,10 @@
 // - 密码只在内存里暂存，提交后立刻清空，不写 localStorage；
 // - 所有错误都经过 describeError，绝不回显端点、IP 或服务端原文。
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { KeyRound, LogIn, ShieldAlert, ShieldCheck, UserPlus } from "lucide-react";
 import { useTranslation } from "../../i18n";
+import { watchRecoveryVisibility } from "./recoveryVisibility";
 import {
   RelationApi,
   describeError,
@@ -35,6 +36,21 @@ interface SessionResult {
 
 export function AccountPanel({ api, hasSession, initialMode, onSession, onClose, requestEpoch }: AccountPanelProps) {
   const t = useTranslation().relation;
+  const recoveryInput = useRef<HTMLInputElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    const clear = () => {
+      if (recoveryInput.current) recoveryInput.current.value = "";
+      setRecoveryCode("");
+    };
+    const stop = watchRecoveryVisibility(window, document, clear);
+    return () => {
+      mounted.current = false;
+      if (recoveryInput.current) recoveryInput.current.value = "";
+      stop();
+    };
+  }, []);
   const [mode, setMode] = useState<AccountMode>(initialMode ?? "register");
   const [displayName, setDisplayName] = useState("");
   const [deviceName, setDeviceName] = useState("");
@@ -73,6 +89,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose,
   const submit = async () => {
     const problem = validate();
     if (problem) {
+      resetSecrets();
       setError(problem);
       return;
     }
@@ -114,8 +131,9 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose,
         result = { session: api.session, recoveryCode: attached.recovery_code };
       }
       resetSecrets();
-      onSession(result.session, result.recoveryCode, epoch);
+      if (mounted.current) onSession(result.session, result.recoveryCode, epoch);
     } catch (reason) {
+      resetSecrets();
       setError(describeError(reason, t.errors));
     } finally {
       setBusy(false);
@@ -222,6 +240,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose,
         <label className="relation__field">
           <span>{t.recoveryCode}</span>
           <input
+            ref={recoveryInput}
             value={recoveryCode}
             spellCheck={false}
             placeholder={t.recoveryCodeHint}

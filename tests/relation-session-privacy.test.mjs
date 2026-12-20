@@ -95,3 +95,12 @@ test("late account responses cannot restore a recovery code after hiding or logo
   assert.equal(recoveryRequestIsCurrent(epoch, epoch.current, "visible"), true);
   stop();
 });
+
+test("legacy session is removed when sanitizing write exceeds quota", async () => {
+  const key = "maltese-relation:session";
+  let raw = JSON.stringify({account_id:"12345678-1234-1234-1234-123456789abc", display_name:"test", device_token:"a".repeat(64), refresh_token:"b".repeat(64), recovery_code:"secret"});
+  globalThis.window = { localStorage: { getItem: () => raw, setItem: () => { throw new Error("quota"); }, removeItem: k => { assert.equal(k, key); raw = null; } } };
+  const { loadSession } = await import("../src/plugins/relation/api.ts");
+  assert.equal(loadSession(), null);
+  assert.equal(raw, null);
+});

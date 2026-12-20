@@ -373,10 +373,11 @@ fn apply_tier_inner(
     }
     let _apply_guard = POLICY_LOCK.lock().map_err(|_| "权限状态不可用".to_string())?;
     let previous_tier = resolve_policy_at(&cli_id, root).tier;
+    let previous_effective = if previous_tier == AgentTier::All && !all_confirmed_this_run() { AgentTier::Strict } else { previous_tier };
     if let Some(caller) = caller {
         match caller {
             TierCaller::Settings(owner) => ensure_owner_current(owner)?,
-            TierCaller::Main if tier <= previous_tier && tier != AgentTier::All => {},
+            TierCaller::Main if tier == AgentTier::Strict => {},
             _ => return Err("Only the settings window may elevate permissions".into()),
         }
     }
@@ -457,7 +458,7 @@ fn apply_tier_inner(
     // Downgrades publish first and treat audit as best effort.
     let token_hash = confirm_token.map(|token| crate::agent_tools::short_hash(token, 8));
     let mut audit = Some(audit);
-    if tier > previous_tier || tier == AgentTier::All {
+    if tier > previous_effective || tier == AgentTier::All {
         audit.take().expect("audit callback")(&cli_id, previous_tier, tier, token_hash.as_deref())
             .map_err(|error| format!("Audit failed; permission was not elevated: {error}"))?;
     }
@@ -870,7 +871,7 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
             ToolKind::Other | ToolKind::Unknown => Decision::deny("unknown_kind"),
         },
         AgentTier::All => {
-            if kind == ToolKind::Unknown { return Decision::deny("unknown_kind"); }
+            if matches!(kind, ToolKind::Unknown | ToolKind::Other) { return Decision::deny("unknown_kind"); }
             if kind == ToolKind::Move && locations.len() < 2 { return Decision::deny("path_unknown"); }
             let paths = match normalized_tool_paths(ctx, kind, locations) {
                 Ok(paths) => paths,
@@ -931,6 +932,7 @@ pub fn effective_kind(tool_kind: &str, raw_input: Option<&Value>) -> ToolKind {
     if direct != ToolKind::Unknown && direct != ToolKind::Other {
         return direct;
     }
+    if !tool_kind.trim().is_empty() { return direct; }
     if let Some(raw) = raw_input.and_then(Value::as_object) {
         for key in ["kind", "tool", "toolName", "name"] {
             if let Some(value) = raw.get(key).and_then(Value::as_str) {
@@ -940,19 +942,7 @@ pub fn effective_kind(tool_kind: &str, raw_input: Option<&Value>) -> ToolKind {
                 }
             }
         }
-        // 空/未知 kind 但携带命令或文件目标：按高危处理，避免漏掉 0ms 强杀。
-        if ["command", "cmd", "script", "shell"]
-            .iter()
-            .any(|key| raw.contains_key(*key))
-        {
-            return ToolKind::Execute;
-        }
-        if ["path", "paths", "file_path", "target", "destination", "source"]
-            .iter()
-            .any(|key| raw.contains_key(*key))
-        {
-            return ToolKind::Edit;
-        }
+
     }
     direct
 }
@@ -1122,12 +1112,21 @@ pub fn set_read_roots(cli_id: &str, roots: &[String]) -> Result<ResolvedPolicy, 
     set_read_roots_at(cli_id, roots, &data_root())
 }
 
+pub fn set_read_roots_from_window(cli_id: &str, roots: &[String], owner: SettingsIdentity) -> Result<ResolvedPolicy, String> {
+    set_read_roots_inner(cli_id, roots, &data_root(), Some(&owner))
+}
+
 pub fn set_read_roots_at(
     cli_id: &str,
     roots: &[String],
     root: &Path,
 ) -> Result<ResolvedPolicy, String> {
+    set_read_roots_inner(cli_id, roots, root, None)
+}
+
+fn set_read_roots_inner(cli_id: &str, roots: &[String], root: &Path, owner: Option<&SettingsIdentity>) -> Result<ResolvedPolicy, String> {
     let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable".to_string())?;
+    if let Some(owner) = owner { ensure_owner_current(owner)?; }
     let cli_id = normalize_cli_id(cli_id);
     if cli_id != "doubao" {
         return Err("只有豆包 CLI 支持工具权限，DSH / 本地模型固定严格档。".to_string());
@@ -1169,6 +1168,11 @@ pub fn set_read_roots_at(
         updated_at: None,
     });
     let changed = entry.read_roots != clean;
+    let expanded = clean.iter().any(|new| !entry.read_roots.iter().any(|old| path_within(Path::new(old), Path::new(new))));
+    if expanded {
+        crate::agent_audit::AuditWriter::new(root.join(AUDIT_DIR_NAME))?
+            .write_audit_event("read_roots_changed", "expanded")?;
+    }
     entry.read_roots = clean;
     entry.updated_at = Some(now_rfc3339());
     save_policy_file_at(&file, root)?;

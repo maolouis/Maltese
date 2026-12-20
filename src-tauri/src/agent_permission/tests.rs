@@ -762,3 +762,55 @@ fn slow_downgrade_audit_does_not_hold_policy_lock() {
     checker.join().unwrap();
     assert!(checked.unwrap().is_ok());
 }
+
+#[test]
+fn unidentified_capabilities_are_denied_even_with_raw_input() {
+    let root = temp_dir("unidentified");
+    let workspace = workspace(&root);
+    let policy = PolicyContext { tier: AgentTier::All, workspace: &workspace, read_roots: &[], data_root: &root };
+    for name in ["strange_tool", "other"] {
+        for raw in [json!({}), json!({"kind":"read", "path":"secret"}), json!({"command":"whoami"})] {
+            let kind = effective_kind(name, Some(&raw));
+            assert!(!decide_tool(&policy, kind, &[]).allowed);
+        }
+    }
+}
+#[test]
+fn roots_require_current_settings_and_audit_before_expansion() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let base = temp_dir("roots-authority");
+    let root = base.join("data");
+    let permitted = base.join("permitted");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&permitted).unwrap();
+    let a = SettingsIdentity { label: "settings".into(), generation: 21001, hwnd: 10 };
+    let b = SettingsIdentity { label: "settings".into(), generation: 21002, hwnd: 10 };
+    settings_owners().lock().unwrap().insert(a.label.clone(), a.clone());
+    let roots = vec![permitted.to_string_lossy().to_string()];
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&b)).is_err());
+    fs::write(root.join(AUDIT_DIR_NAME), b"blocked").unwrap();
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a)).is_err());
+    assert!(resolve_policy_at("doubao", &root).read_roots.is_empty());
+    fs::remove_file(root.join(AUDIT_DIR_NAME)).unwrap();
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a)).is_ok());
+    settings_owners().lock().unwrap().insert(b.label.clone(), b.clone());
+    assert!(set_read_roots_inner("doubao", &[], &root, Some(&a)).is_err());
+    assert!(set_read_roots_inner("doubao", &[], &root, Some(&b)).is_ok());
+    invalidate_settings_window(&b, true);
+}
+
+#[test]
+fn unconfirmed_all_to_read_write_requires_settings_and_successful_audit() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let root = temp_dir("restart-all-audit");
+    let (token, _) = issue_all_confirm();
+    apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_,_,_,_| Ok(())).unwrap();
+    set_all_confirmation_for_test(false);
+    assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| Ok(())).is_err());
+    let owner = SettingsIdentity { label: "settings".into(), generation: 22001, hwnd: 10 };
+    settings_owners().lock().unwrap().insert(owner.label.clone(), owner.clone());
+    assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Settings(owner.clone())), |_,_,_,_| Err("injected".into())).is_err());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::All);
+    assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Settings(owner.clone())), |_,_,_,_| Ok(())).is_ok());
+    invalidate_settings_window(&owner, true);
+}

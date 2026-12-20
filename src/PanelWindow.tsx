@@ -31,6 +31,7 @@ export default function PanelWindow() {
         const value = await c.load();
         if (active) {
           setDraft(value.data ?? '');
+          setFailed(value.dirty);
           state.current = retentionForLoadedDraft(value.dirty);
           if (value.dirty) {
             await c.retention(state.current);

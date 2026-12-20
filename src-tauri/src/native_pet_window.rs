@@ -49,32 +49,26 @@ fn drag_threshold_exceeded(start: (i32, i32), point: (i32, i32)) -> bool {
         || (i64::from(point.1) - i64::from(start.1)).abs() > 3
 }
 pub struct Drag {
-    epoch: u64,
+    guard: IntentGuard,
     start: (i32, i32),
     slot: DogSlot,
 }
 impl Drag {
-    pub fn begin(authority: &Authority, start: (i32, i32)) -> Result<Self, GeometryError> {
-        let epoch = authority.begin(Intent::Drag)?;
-        let slot = match authority.snapshot() {
-            Ok(slot) => slot,
-            Err(error) => { let _ = authority.cancel(epoch); return Err(error); }
-        };
-        Ok(Self { epoch, start, slot })
+    pub fn begin(authority: &Arc<Authority>, start: (i32, i32), events: Option<mpsc::Sender<Gesture>>) -> Result<Self, GeometryError> {
+        let guard = IntentGuard::begin(authority, Intent::Drag, events)?;
+        let slot = authority.snapshot()?;
+        Ok(Self { guard, start, slot })
     }
-    pub fn cancel(self, authority: &Authority) {
-        let _ = authority.cancel(self.epoch);
-    }
+    pub fn cancel(self, _authority: &Authority) { drop(self); }
     /// Commit the target monitor, DPI and action box atomically.
     pub fn finish(
         self,
-        authority: &Authority,
+        _authority: &Authority,
         point: (i32, i32),
         monitor_key: String,
         dpi: u32,
         boxes: &ActionBoxTable,
     ) -> Result<DogSlot, GeometryError> {
-        let epoch = self.epoch;
         let result = (|| {
         let dx = point
             .0
@@ -108,9 +102,8 @@ impl Drag {
         slot.visual_rect = rect;
         slot.monitor_key = monitor_key;
         slot.dpi = dpi;
-        authority.commit(epoch, slot)
+        self.guard.commit(slot)
         })();
-        if result.is_err() { let _ = authority.cancel(epoch); }
         result
     }
 }
@@ -307,16 +300,34 @@ fn spawn_action_loader(
 /// 只有 `default` 回退（如旧版本持久化的 legacy `idle`），
 /// 则视为旧盒未知，把旧可见矩形左上角当作画布锚点；
 /// 用于首次显示，使预选非默认动作与运行期切换得到同一画布锚点。
+struct IntentGuard {
+    authority: Arc<Authority>,
+    epoch: u64,
+    events: Option<mpsc::Sender<Gesture>>,
+}
+impl IntentGuard {
+    fn begin(authority: &Arc<Authority>, intent: Intent, events: Option<mpsc::Sender<Gesture>>) -> Result<Self, GeometryError> {
+        Ok(Self { authority: authority.clone(), epoch: authority.begin(intent)?, events })
+    }
+    fn commit(self, slot: DogSlot) -> Result<DogSlot, GeometryError> { self.authority.commit(self.epoch, slot) }
+}
+impl Drop for IntentGuard {
+    fn drop(&mut self) {
+        let _ = self.authority.cancel(self.epoch);
+        if let Some(events) = &self.events { let _ = events.send(Gesture::GeometryChanged); }
+    }
+}
 fn prepare_action_box(
-    authority: &Authority,
+    authority: &Arc<Authority>,
     boxes: &ActionBoxTable,
     monitors: &MonitorSnapshot,
     box_key: &str,
     legacy_unknown_at_origin: bool,
-) -> Result<(u64, DogSlot), String> {
+    events: Option<mpsc::Sender<Gesture>>,
+) -> Result<(IntentGuard, DogSlot), String> {
     let mut last_error = String::from("action commit retries exhausted");
     for _attempt in 0..3 {
-        let epoch = match authority.begin(Intent::Action) {
+        let guard = match IntentGuard::begin(authority, Intent::Action, events.clone()) {
             Ok(epoch) => epoch,
             Err(error) => {
                 last_error = error.to_string();
@@ -366,25 +377,27 @@ fn prepare_action_box(
         next.monitor_key = monitor_key;
         next.dpi = dpi;
         next.action_box_key = box_key.to_string();
-        return Ok((epoch, next));
+        return Ok((guard, next));
     }
     Err(last_error)
 }
 fn commit_action_box(
-    authority: &Authority,
+    authority: &Arc<Authority>,
     boxes: &ActionBoxTable,
     monitors: &MonitorSnapshot,
     box_key: &str,
     legacy_unknown_at_origin: bool,
+    events: Option<mpsc::Sender<Gesture>>,
 ) -> Result<DogSlot, String> {
-    let (epoch, next) = prepare_action_box(
+    let (guard, next) = prepare_action_box(
         authority,
         boxes,
         monitors,
         box_key,
         legacy_unknown_at_origin,
+        events,
     )?;
-    authority.commit(epoch, next).map_err(|error| error.to_string())
+    guard.commit(next).map_err(|error| error.to_string())
 }
 impl WindowState {
     fn refresh_monitor(&mut self) -> Result<(), String> {
@@ -405,10 +418,7 @@ impl WindowState {
             self.rect = slot.visual_rect;
             return Ok(());
         }
-        let epoch = self
-            .config
-            .authority
-            .begin(Intent::MonitorOrDpiChange)
+        let guard = IntentGuard::begin(&self.config.authority, Intent::MonitorOrDpiChange, Some(self.config.events.clone()))
             .map_err(|e| e.to_string())?;
         let slot = self
             .config
@@ -447,10 +457,7 @@ impl WindowState {
         next.monitor_key = key;
         next.dpi = dpi;
         next.visual_rect = rect;
-        self.rect = self
-            .config
-            .authority
-            .commit(epoch, next)
+        self.rect = guard.commit(next)
             .map_err(|e| e.to_string())?
             .visual_rect;
         let _ = self.config.events.send(Gesture::GeometryChanged);
@@ -535,6 +542,7 @@ impl WindowState {
             &self.config.monitors,
             &loaded.box_key,
             false,
+            Some(self.config.events.clone()),
         )
     }
     fn apply_loaded_clip(&mut self, hwnd: HWND, generation: u64, loaded: LoadedClip) -> bool {
@@ -707,7 +715,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_MOUSEMOVE => {
             if let (Some(start), Some(point)) = (state.press, cursor()) {
                 if state.drag.is_none() && drag_threshold_exceeded(start, point) {
-                    state.drag = Drag::begin(&state.config.authority, start).ok();
+                    state.drag = Drag::begin(&state.config.authority, start, Some(state.config.events.clone())).ok();
                 }
                 if state.drag.is_none() { return LRESULT(0); }
                 state.preview = (
@@ -722,7 +730,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let press = state.press.take();
             let drag = state.drag.take().or_else(|| match (press, point) {
                 (Some(start), Some(end)) if drag_threshold_exceeded(start, end) =>
-                    Drag::begin(&state.config.authority, start).ok(),
+                    Drag::begin(&state.config.authority, start, Some(state.config.events.clone())).ok(),
                 _ => None,
             });
             let _ = ReleaseCapture();
@@ -857,6 +865,7 @@ impl NativeWindow {
                 &config.monitors,
                 &config.box_key,
                 true,
+                Some(config.events.clone()),
             ) {
                 Ok(prepared) => Some(prepared),
                 Err(error) => {
@@ -875,7 +884,6 @@ impl NativeWindow {
         let rect = slot.visual_rect;
         let frames = std::mem::take(&mut config.frames);
         let initial_generation = config.generation;
-        let commit_authority = config.authority.clone();
         let initial_box_key = config.box_key.clone();
         let metrics = Arc::new(WindowMetrics::default());
         let thread_metrics = metrics.clone();
@@ -1019,8 +1027,8 @@ impl NativeWindow {
         });
         match receiver.recv() {
             Ok(Ok(hwnd)) => {
-                if let Some((epoch, next)) = prepared_action {
-                    match commit_authority.commit(epoch, next) {
+                if let Some((guard, next)) = prepared_action {
+                    match guard.commit(next) {
                         Ok(committed) => eprintln!(
                             "NATIVE_PET_INITIAL_ACTION_APPLIED generation={} box={} rect=({},{},{}x{}) epoch={}",
                             initial_generation,
@@ -1184,6 +1192,29 @@ mod tests {
     use crate::geometry_authority::ActionBox;
     use crate::pet_characters::{test_support::fixture_library, TestGate};
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn cancelled_guard_settles_without_overwriting_newer_geometry() {
+        let authority = Arc::new(Authority::new(DogSlot::new(Rect::new(10, 20, 30, 40), "m", 96, "idle").unwrap()));
+        let (tx, rx) = mpsc::channel();
+        let before = authority.snapshot().unwrap();
+        let guard = IntentGuard::begin(&authority, Intent::Action, Some(tx.clone())).unwrap();
+        drop(guard);
+        let after = authority.snapshot().unwrap();
+        assert_eq!(before.visual_rect, after.visual_rect);
+        let stats = authority.stats().unwrap();
+        assert_eq!(stats.slot_epoch, stats.issued_epoch);
+        assert_eq!(rx.try_recv().unwrap(), Gesture::GeometryChanged);
+        let old = IntentGuard::begin(&authority, Intent::Action, Some(tx)).unwrap();
+        let newer = IntentGuard::begin(&authority, Intent::Drag, None).unwrap();
+        let mut slot = after.clone();
+        slot.epoch = 0;
+        slot.visual_rect.x += 20;
+        newer.commit(slot).unwrap();
+        drop(old);
+        assert_eq!(authority.snapshot().unwrap().visual_rect.x, 30);
+        let stats = authority.stats().unwrap();
+        assert_eq!(stats.slot_epoch, stats.issued_epoch);
+    }
     fn boxes() -> ActionBoxTable {
         ActionBoxTable::new(ActionBox::new(10.0, 20.0, 100.0, 100.0).unwrap())
     }
@@ -1272,8 +1303,8 @@ mod tests {
     #[test]
     fn drag_rejects_stale_epoch() {
         let slot = DogSlot::new(Rect::new(50, 60, 100, 100), "m", 96, "idle").unwrap();
-        let a = Authority::new(slot);
-        let drag = Drag::begin(&a, (0, 0)).unwrap();
+        let a = Arc::new(Authority::new(slot));
+        let drag = Drag::begin(&a, (0, 0), None).unwrap();
         a.begin(Intent::Tuck).unwrap();
         assert!(drag.finish(&a, (10, 10), "m".into(), 96, &boxes()).is_err());
         assert_eq!(a.snapshot().unwrap().visual_rect.x, 50);
@@ -1281,21 +1312,21 @@ mod tests {
     #[test]
     fn click_then_double_click_does_not_issue_epoch_and_cancel_settles_drag() {
         let slot = DogSlot::new(Rect::new(50, 60, 100, 100), "m", 96, "idle").unwrap();
-        let authority = Authority::new(slot);
+        let authority = Arc::new(Authority::new(slot));
         for point in [(0, 0), (2, -3), (0, 0)] {
             assert!(!drag_threshold_exceeded((0, 0), point));
         }
         assert_eq!(authority.stats().unwrap().issued_epoch, authority.snapshot().unwrap().epoch);
         assert!(drag_threshold_exceeded((0, 0), (4, 0)));
-        let drag = Drag::begin(&authority, (0, 0)).unwrap();
+        let drag = Drag::begin(&authority, (0, 0), None).unwrap();
         drag.cancel(&authority);
         assert_eq!(authority.stats().unwrap().issued_epoch, authority.snapshot().unwrap().epoch);
     }
     #[test]
     fn drag_commits_monitor_dpi_and_box_together() {
         let slot = DogSlot::new(Rect::new(50, 60, 100, 100), "m", 96, "idle").unwrap();
-        let a = Authority::new(slot);
-        let drag = Drag::begin(&a, (0, 0)).unwrap();
+        let a = Arc::new(Authority::new(slot));
+        let drag = Drag::begin(&a, (0, 0), None).unwrap();
         let moved = drag
             .finish(&a, (-100, 10), "other".into(), 144, &boxes())
             .unwrap();
@@ -1755,6 +1786,7 @@ mod tests {
             &monitors,
             &clip.box_key,
             true,
+            None,
         )
         .expect("prepare action geometry");
         assert_eq!(pending.visual_rect, Rect::new(104, 104, 10, 10));

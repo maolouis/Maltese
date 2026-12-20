@@ -160,3 +160,5 @@ The proactive chat self-test closes the island before running. The same action i
 启用原生渲染时，仅迁移必要的位置与语言偏好。启动时会清理状态文件中旧版遗留的完整本地存储快照。
 
 原生草稿面板使用 `?window=panel` 入口，并兼容原有 `?view=panel` 入口。
+
+草稿恢复时，未完成持久化的内容保持可编辑和可重试，直到保存成功；关系账号旧会话会移除历史恢复码字段。

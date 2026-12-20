@@ -385,10 +385,10 @@ export function loadSession(): RelationSession | null {
         ? { device_id: parsed.device_id }
         : {}),
     });
-    if (raw !== JSON.stringify(clean)) saveSession(clean);
+    if (raw !== JSON.stringify(clean)) window.localStorage.setItem(SESSION_KEY, JSON.stringify(clean));
     return clean;
   } catch {
-    try { window.localStorage.removeItem(SESSION_KEY); } catch { /* Storage unavailable. */ }
+    try { window.localStorage.removeItem(SESSION_KEY); } catch { console.error("Failed to clear stored relation session"); }
     return null;
   }
 }

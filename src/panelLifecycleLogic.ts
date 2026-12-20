@@ -16,5 +16,5 @@ export function blocksDestruction(r: Retention): boolean {
   return r.requestGenerating || r.editing || r.unsavedChanges || r.persistence !== 'idle';
 }
 export function retentionForLoadedDraft(dirty: boolean): Retention {
-  return { requestGenerating: false, editing: dirty, unsavedChanges: dirty, persistence: 'idle' };
+  return { requestGenerating: false, editing: dirty, unsavedChanges: dirty, persistence: dirty ? 'failed' : 'idle' };
 }

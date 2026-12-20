@@ -32,4 +32,6 @@ test('detects panel by query or label without affecting main', () => {
 test('only recovered dirty drafts block destruction on reopen', () => {
   assert.equal(blocksDestruction(retentionForLoadedDraft(false)), false);
   assert.equal(blocksDestruction(retentionForLoadedDraft(true)), true);
+  assert.equal(retentionForLoadedDraft(true).persistence, 'failed');
+  assert.equal(retentionForLoadedDraft(false).persistence, 'idle');
 });

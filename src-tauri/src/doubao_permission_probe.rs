@@ -209,7 +209,9 @@ pub async fn agent_permission_set_tier(
     let parsed = crate::agent_permission::AgentTier::parse(&tier)
         .ok_or_else(|| format!("未知档位：{tier}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        let current_tier = crate::agent_permission::resolve_policy(&cli_id).tier;
+        let current_policy = crate::agent_permission::resolve_policy(&cli_id);
+        let current_tier = crate::agent_permission::runtime_tier(&current_policy)
+            .unwrap_or(crate::agent_permission::AgentTier::Strict);
         if parsed > current_tier && cli_id == "doubao"
             && matches!(
                 parsed,
@@ -252,12 +254,14 @@ pub async fn agent_permission_set_tier(
 #[tauri::command]
 pub fn agent_permission_set_read_roots(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     cli_id: Option<String>,
     paths: Vec<String>,
 ) -> Result<crate::agent_permission::AgentPermissionStatus, String> {
     use tauri::Emitter;
     let cli_id = cli_id.unwrap_or_else(|| "doubao".to_string());
-    let policy = crate::agent_permission::set_read_roots(&cli_id, &paths)?;
+    let owner = crate::agent_permission::settings_caller(&window)?;
+    let policy = crate::agent_permission::set_read_roots_from_window(&cli_id, &paths, owner)?;
     let status = crate::agent_permission::status_for(&policy.cli_id);
     let _ = app.emit(crate::agent_permission::PERMISSIONS_EVENT, &status);
     Ok(status)
