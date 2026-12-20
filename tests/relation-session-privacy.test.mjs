@@ -75,3 +75,23 @@ test("window hiding, blur and page exit clear recovery state and detach listener
   pending = "secret"; doc.visibilityState = "hidden"; doc.dispatchEvent(new Event("visibilitychange")); assert.equal(pending, null);
   stop(); pending = "secret"; win.dispatchEvent(new Event("maltese-plugin-hide")); doc.dispatchEvent(new Event("visibilitychange")); assert.equal(pending, "secret");
 });
+
+test("late account responses cannot restore a recovery code after hiding or logout", async () => {
+  const { recoveryRequestIsCurrent, watchRecoveryVisibility } = await import("../src/plugins/relation/recoveryVisibility.ts");
+  const win = new EventTarget(), doc = new EventTarget(), epoch = { current: 0 };
+  doc.visibilityState = "visible";
+  let pending = null;
+  const clear = () => { epoch.current++; pending = null; };
+  const stop = watchRecoveryVisibility(win, doc, clear);
+  for (const event of ["maltese-plugin-hide", "blur", "pagehide"]) {
+    const started = epoch.current;
+    win.dispatchEvent(new Event(event));
+    if (recoveryRequestIsCurrent(epoch, started, doc.visibilityState)) pending = "secret";
+    assert.equal(pending, null, event);
+  }
+  const started = epoch.current; clear();
+  assert.equal(recoveryRequestIsCurrent(epoch, started, "visible"), false);
+  assert.equal(recoveryRequestIsCurrent(epoch, epoch.current, "hidden"), false);
+  assert.equal(recoveryRequestIsCurrent(epoch, epoch.current, "visible"), true);
+  stop();
+});

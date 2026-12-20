@@ -12,3 +12,7 @@ export function watchRecoveryVisibility(win: Window, doc: Document, clear: () =>
     doc.removeEventListener("visibilitychange", onVisibility);
   };
 }
+
+export function recoveryRequestIsCurrent(epoch: { current: number }, started: number, visibility: DocumentVisibilityState): boolean {
+  return epoch.current === started && visibility === "visible";
+}

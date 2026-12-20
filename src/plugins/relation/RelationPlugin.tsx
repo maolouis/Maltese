@@ -17,7 +17,7 @@ import {
   type RelationSummary,
 } from "./api";
 import { AccountPanel, RecoveryCard } from "./AccountPanel";
-import { watchRecoveryVisibility } from "./recoveryVisibility";
+import { recoveryRequestIsCurrent, watchRecoveryVisibility } from "./recoveryVisibility";
 import { PairingPanel } from "./PairingPanel";
 import { AdminSettings } from "./AdminSettings";
 import { PresenceTracker, readLocalPresence, type LocalPresence } from "./presence";
@@ -110,8 +110,10 @@ export function RelationPlugin() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingRecovery, setPendingRecovery] = useState<string | null>(() => { clearLegacyPendingRecovery(); return null; });
+  const recoveryEpoch = useRef(0);
+  const clearRecovery = () => { recoveryEpoch.current += 1; setPendingRecovery(null); clearLegacyPendingRecovery(); };
   useEffect(() => {
-    const clear = () => { setPendingRecovery(null); clearLegacyPendingRecovery(); };
+    const clear = clearRecovery;
     const stop = watchRecoveryVisibility(window, document, clear);
     return () => { stop(); clear(); };
   }, []);
@@ -146,7 +148,8 @@ export function RelationPlugin() {
   const activeRelation = relations.find((item) => item.status === "active") ?? null;
   const activeRelationId = activeRelation?.relation_id ?? null;
 
-  const adoptSession = (next: RelationSession, recoveryCode: string | null) => {
+  const adoptSession = (next: RelationSession, recoveryCode: string | null, epoch: number) => {
+    if (!recoveryRequestIsCurrent(recoveryEpoch, epoch, document.visibilityState)) return;
     saveSession(next);
     setSession(next);
     setAccountOpen(false);
@@ -392,8 +395,7 @@ export function RelationPlugin() {
     rtcRef.current = null;
     if (session) clearReminderData(session.account_id);
     clearSession();
-    clearLegacyPendingRecovery();
-    setPendingRecovery(null);
+    clearRecovery();
     setSession(null);
     setRelations([]);
     setPeer(null);
@@ -416,7 +418,7 @@ export function RelationPlugin() {
           {pendingRecovery ? (
             <RecoveryCard code={pendingRecovery} onAcknowledge={acknowledgeRecovery} />
           ) : (
-            <AccountPanel api={api} hasSession={false} onSession={adoptSession} />
+            <AccountPanel api={api} hasSession={false} onSession={adoptSession} requestEpoch={() => recoveryEpoch.current} />
           )}
         </div>
         {error && <p className="relation__error" role="alert">{error}</p>}
@@ -564,7 +566,8 @@ export function RelationPlugin() {
                 hasSession
                 initialMode="attach"
                 onSession={adoptSession}
-                onClose={() => setAccountOpen(false)}
+                requestEpoch={() => recoveryEpoch.current}
+                onClose={() => { clearRecovery(); setAccountOpen(false); }}
               />
             ) : (
               <button type="button" className="relation__link" onClick={() => setAccountOpen(true)}>

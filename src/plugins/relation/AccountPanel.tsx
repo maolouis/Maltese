@@ -23,7 +23,8 @@ interface AccountPanelProps {
   /** 已登录时才允许「旧账号接入」。 */
   hasSession: boolean;
   initialMode?: AccountMode;
-  onSession: (session: RelationSession, recoveryCode: string | null) => void;
+  onSession: (session: RelationSession, recoveryCode: string | null, epoch: number) => void;
+  requestEpoch: () => number;
   onClose?: () => void;
 }
 
@@ -32,7 +33,7 @@ interface SessionResult {
   recoveryCode: string | null;
 }
 
-export function AccountPanel({ api, hasSession, initialMode, onSession, onClose }: AccountPanelProps) {
+export function AccountPanel({ api, hasSession, initialMode, onSession, onClose, requestEpoch }: AccountPanelProps) {
   const t = useTranslation().relation;
   const [mode, setMode] = useState<AccountMode>(initialMode ?? "register");
   const [displayName, setDisplayName] = useState("");
@@ -75,6 +76,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
       setError(problem);
       return;
     }
+    const epoch = requestEpoch();
     setBusy(true);
     setError("");
     try {
@@ -112,7 +114,7 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
         result = { session: api.session, recoveryCode: attached.recovery_code };
       }
       resetSecrets();
-      onSession(result.session, result.recoveryCode);
+      onSession(result.session, result.recoveryCode, epoch);
     } catch (reason) {
       setError(describeError(reason, t.errors));
     } finally {
