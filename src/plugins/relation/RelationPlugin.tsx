@@ -17,6 +17,7 @@ import {
   type RelationSummary,
 } from "./api";
 import { AccountPanel, RecoveryCard } from "./AccountPanel";
+import { watchRecoveryVisibility } from "./recoveryVisibility";
 import { PairingPanel } from "./PairingPanel";
 import { AdminSettings } from "./AdminSettings";
 import { PresenceTracker, readLocalPresence, type LocalPresence } from "./presence";
@@ -109,7 +110,11 @@ export function RelationPlugin() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingRecovery, setPendingRecovery] = useState<string | null>(() => { clearLegacyPendingRecovery(); return null; });
-  useEffect(() => () => { setPendingRecovery(null); clearLegacyPendingRecovery(); }, []);
+  useEffect(() => {
+    const clear = () => { setPendingRecovery(null); clearLegacyPendingRecovery(); };
+    const stop = watchRecoveryVisibility(window, document, clear);
+    return () => { stop(); clear(); };
+  }, []);
   const [acked, setAcked] = useState(recoveryAcked);
   const [accountOpen, setAccountOpen] = useState(false);
   const [busyAction, setBusyAction] = useState("");

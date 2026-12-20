@@ -217,6 +217,7 @@ export function PluginWindow() {
 
   const hide = () => {
     if (!isTauri()) return;
+    window.dispatchEvent(new Event("maltese-plugin-hide"));
     void getCurrentWindow().hide();
   };
 

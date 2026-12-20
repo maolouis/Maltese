@@ -60,3 +60,18 @@ test("actual register, recover and refresh responses cross the storage boundary"
     for (const value of [...localStorage.values(), ...sessionStorage.values()]) assert(!value.includes("secret") && !value.includes("recovery_code"));
   } finally { globalThis.fetch = oldFetch; }
 });
+
+test("window hiding, blur and page exit clear recovery state and detach listeners", async () => {
+  const { watchRecoveryVisibility } = await import("../src/plugins/relation/recoveryVisibility.ts");
+  const win = new EventTarget(), doc = new EventTarget();
+  doc.visibilityState = "visible";
+  let pending = "secret";
+  const stop = watchRecoveryVisibility(win, doc, () => { pending = null; });
+  doc.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(pending, "secret");
+  for (const kind of ["maltese-plugin-hide", "blur", "pagehide"]) {
+    pending = "secret"; win.dispatchEvent(new Event(kind)); assert.equal(pending, null, kind);
+  }
+  pending = "secret"; doc.visibilityState = "hidden"; doc.dispatchEvent(new Event("visibilitychange")); assert.equal(pending, null);
+  stop(); pending = "secret"; win.dispatchEvent(new Event("maltese-plugin-hide")); doc.dispatchEvent(new Event("visibilitychange")); assert.equal(pending, "secret");
+});
