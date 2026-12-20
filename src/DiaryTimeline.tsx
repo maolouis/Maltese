@@ -1,25 +1,19 @@
 import { useMemo } from "react";
+import { recentDiaryEvents, type DiaryEvent } from "./diaryEvents";
 import "./DiaryTimeline.css";
 
-export type DiaryEvent = {
-  id: string;
-  date: string;
-  at: number;
-  kind: "pet" | "todo";
-  text: string;
-  /** T-48：主动聊天写入的日记条目，构造主动上下文时跳过，避免自反馈。 */
-  source?: "proactive";
-};
+export { recentDiaryEvents, type DiaryEvent } from "./diaryEvents";
 
 type Props = {
   events: DiaryEvent[];
   title: string;
   empty: string;
   localeTag: string;
+  variant?: "compact" | "full";
 };
 
 // 日记页里的小狗日记：把摸头、开始/完成待办按时间排成一条记录。
-export function DiaryTimeline({ events, title, empty, localeTag }: Props) {
+export function DiaryTimeline({ events, title, empty, localeTag, variant = "compact" }: Props) {
   const formatter = useMemo(
     () =>
       new Intl.DateTimeFormat(localeTag, {
@@ -30,10 +24,10 @@ export function DiaryTimeline({ events, title, empty, localeTag }: Props) {
       }),
     [localeTag],
   );
-  const visible = events.slice(-120).reverse();
+  const visible = useMemo(() => recentDiaryEvents(events, variant === "full" ? 500 : 120), [events, variant]);
 
   return (
-    <section className="diary-timeline" aria-label={title}>
+    <section className={`diary-timeline diary-timeline--${variant}`} aria-label={title}>
       <header className="diary-timeline__head">
         <span>{title}</span>
         <span className="diary-timeline__count">{visible.length}</span>

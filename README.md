@@ -136,3 +136,6 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 > 数据默认存放在安装目录 `data/`；安装目录只读时回退到 `%LOCALAPPDATA%\com.maolouis.maltese\data`，可用 `MALTESE_DATA_DIR` 覆盖。
 
 The proactive chat self-test closes the island before running. The same action is available in the embedded and separate settings windows and still respects the hourly limit and proactive level.
+# 小狗日记
+
+展开小狗后可使用顶栏的 📖 按钮，或从系统托盘菜单直接打开小狗日记，查看最近 500 条互动和待办记录。主动聊天是否写入日记可在设置中控制。

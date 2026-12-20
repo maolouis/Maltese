@@ -726,8 +726,9 @@ const en: Translations = {
   },
 
   diary: {
+    close: "Close puppy diary",
     title: "Puppy diary",
-    empty: "Nothing here yet. Pet the puppy or finish a task to start the diary.",
+    empty: "No entries yet. Pet interactions and todos are recorded automatically; proactive chat recording can be controlled in settings.",
     started: (taskTitle) => `Started "${taskTitle}"`,
     paused: (taskTitle, elapsed) => `Paused "${taskTitle}" after ${elapsed}`,
     completed: (taskTitle, elapsed) => `Finished "${taskTitle}" in ${elapsed}`,

@@ -729,8 +729,9 @@ const zhCN: Translations = {
   },
 
   diary: {
+    close: "关闭小狗日记",
     title: "小狗日记",
-    empty: "今天还没有记录，摸摸小狗或完成一个待办试试。",
+    empty: "还没有记录。小狗互动和待办会自动记录，主动聊天可在设置中选择是否记录。",
     started: (taskTitle) => `开始做「${taskTitle}」`,
     paused: (taskTitle, elapsed) => `暂停「${taskTitle}」，已计时 ${elapsed}`,
     completed: (taskTitle, elapsed) => `完成「${taskTitle}」，累计计时 ${elapsed}`,

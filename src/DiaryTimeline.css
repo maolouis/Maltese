@@ -37,6 +37,20 @@
   letter-spacing: 0.02em;
 }
 
+.diary-timeline--full {
+  height: 100%;
+  max-height: none;
+  padding: 14px;
+}
+
+.diary-timeline--full .diary-timeline__list {
+  flex: 1 1 auto;
+}
+
+.diary-view { position: relative; height: 100%; min-height: 0; }
+.diary-view__close { position: absolute; z-index: 1; right: 12px; top: 8px; border: 0; background: transparent; cursor: pointer; font-size: 20px; }
+.diary-view .diary-timeline__head { padding-right: 28px; }
+
 .diary-timeline__count {
   min-width: 20px;
   padding: 0 5px;

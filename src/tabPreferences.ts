@@ -66,7 +66,7 @@ export type TabPreferenceStorage = {
   setItem: (key: string, value: string) => void;
 };
 
-export const TRANSIENT_PAGES = ["layout", "qq", "onboarding"] as const;
+export const TRANSIENT_PAGES = ["layout", "qq", "onboarding", "diary"] as const;
 
 export function pluginTabId(pluginId: string): PluginTabId {
   return `${PLUGIN_TAB_PREFIX}${pluginId}`;
