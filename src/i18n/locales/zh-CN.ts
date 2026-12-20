@@ -1,6 +1,7 @@
 import type { Translations } from "../types";
 
 const zhCN: Translations = {
+  panelDraft: { title: "草稿", placeholder: "写下草稿…", save: "保存", saving: "正在保存…", failed: "保存失败，草稿仍在这里，请重试。", loading: "正在加载…", error: "面板连接失败" },
   localeLabel: "简体中文",
   localeTag: "zh-CN",
   computerUseLocked: "电脑操控尚未上线：系统级网络防旁路尚未实证，联网自动操控保持关闭。",

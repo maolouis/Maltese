@@ -514,4 +514,4 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 
 Both settings surfaces send one request to the main window. The main window collapses the island and waits for the collapsed state before starting the existing forced tick; a bounded timeout reports failure, and concurrent requests are suppressed. The normal hourly limit, zero-level restriction and independent recording switches still apply.
 
-??????????????????????????????????
+全部权限的确认仅接受设置窗口发起的请求；电脑操控在生产环境固定关闭。

@@ -1,0 +1,6 @@
+html:has(.panel-draft), body:has(.panel-draft), #root:has(.panel-draft) { margin: 0; width: 100%; height: 100%; background: transparent; }
+.panel-draft { box-sizing: border-box; width: 360px; padding: 16px; border-radius: 14px; background: #f5faf3; color: #263329; font: 14px sans-serif; }
+.panel-draft header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.panel-draft button { cursor: pointer; }
+.panel-draft textarea { display: block; box-sizing: border-box; width: 100%; height: 200px; resize: none; margin-bottom: 12px; padding: 8px; border: 1px solid #a8c4a1; border-radius: 8px; font: inherit; }
+.panel-draft p { overflow-wrap: anywhere; }

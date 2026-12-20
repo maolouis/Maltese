@@ -1,6 +1,7 @@
 import type { Translations } from "../types";
 
 const en: Translations = {
+  panelDraft: { title: "Draft", placeholder: "Write a draft...", save: "Save", saving: "Saving...", failed: "Save failed. Your draft remains here; retry to save it.", loading: "Loading...", error: "Panel connection failed" },
   localeLabel: "English",
   localeTag: "en",
   computerUseLocked: "Computer use is unavailable: OS-level outbound bypass prevention has not been verified. Online automation remains disabled.",

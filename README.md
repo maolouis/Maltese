@@ -108,6 +108,8 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
 | 插件开发 | [docs/plugins.md](docs/plugins.md) |
 | 数据目录与迁移 | [docs/data-directory-plan.md](docs/data-directory-plan.md) |
+| 原生桌宠 / 面板紧贴的底座契约（T-60、T-59 切片 A） | [docs/t60-slice-a-contracts.md](docs/t60-slice-a-contracts.md) |
+| 原生桌宠窗口实验与当前边界（默认关闭；交接、关闭确认与退出收尾） | [docs/t60-slice-b-native-pet.md](docs/t60-slice-b-native-pet.md) |
 | 启动卡死、快捷键失效 | [docs/diagnostics/startup-hang-playbook.md](docs/diagnostics/startup-hang-playbook.md) · [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md) |
 | 待办进度与已知问题 | [docs/TODO.md](docs/TODO.md) |
 
@@ -147,4 +149,12 @@ The proactive chat self-test closes the island before running. The same action i
 
 窗口隐藏或失焦后，迟到的账号响应不会重新展示恢复码。
 
-??????????????????????????????????????
+电脑操控在生产环境固定关闭；全部权限需在设置窗口确认风险。
+
+<!-- T-59 C-3a -->
+原生桌宠模式提供独立的草稿面板；旧渲染模式仍为默认设置。
+草稿保存失败时可继续编辑并重试；恢复到旧渲染窗口后会重新测量布局。
+
+### 原生状态迁移
+
+启用原生渲染时，仅迁移必要的位置与语言偏好。启动时会清理状态文件中旧版遗留的完整本地存储快照。
