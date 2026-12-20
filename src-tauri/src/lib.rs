@@ -7737,17 +7737,52 @@ mod tests {
 
     #[test]
     fn expanded_panel_side_uses_target_monitor_bounds_when_secondary_left_is_negative() {
-        // 左侧副屏 work area: -1920..0，狗槽 259 宽，面板想要 727 宽
+        // 左侧副屏 work area: -1920..0（负坐标屏），狗槽 259 宽，面板想要 727 宽。
+        // 公式（expanded_panel_side，MARGIN=8，两侧都要装下整窗 = 狗槽 + 间隙 + 面板）：
+        //   right_space = max(work_right - 8 - dog_x, 0)            // 窗口左沿 = dog_x
+        //   left_space  = max(dog_x + slot_w - (work_left + 8), 0)  // 窗口右沿 = 狗槽右沿
         let left = -1920;
         let right = 0;
-        // 副屏居中原位（狗在 -1090）：右侧还有 1090px → 朝右
+        // ① 副屏居中原位（狗在 -1090）：right = 0-8+1090 = 1082 ≥ 727 → 朝右（左侧不用算）。
         assert_eq!(expanded_panel_side(-1090, 259, 727, left, right), "right");
-        // 靠副屏右边缘（狗在 -259）：右侧只有 259px → 必须翻到左侧
+        // ② 靠副屏右边缘（狗在 -259）：right = 0-8+259 = 251 < 727；
+        //    left = -259+259-(-1920+8) = 1912 ≥ 727 → 翻到左侧。
         assert_eq!(expanded_panel_side(-259, 259, 727, left, right), "left");
-        // 靠副屏左边缘（狗在 -1900）：右侧 1900px → 朝右
+        // ③ 靠副屏左边缘（狗在 -1900）：right = 0-8+1900 = 1892 ≥ 727 → 朝右。
         assert_eq!(expanded_panel_side(-1900, 259, 727, left, right), "right");
-        // 屏太窄、两侧都放不下 → 选空间大的一侧（不跨屏，最终由 clamp 兜底）
-        assert_eq!(expanded_panel_side(-300, 259, 3000, -700, 0), "right");
+        // ④ 屏太窄、两侧都放不下 → 选空间大的一侧（不跨屏，最终由 clamp 兜底）。
+        //    旧断言写的是 "right"，但手算结果是反的：
+        //      right = 0-8+300 = 292
+        //      left  = -300+259-(-700+8) = -41+692 = 651
+        //    292 < 3000 且 651 < 3000 → 进「选大的一侧」分支，651 ≥ 292 → "left"。
+        //    实现自 f9c7a0e 起未变（`git log -S` 无相关改动），是期望值手算写反，故修正为 "left"。
+        assert_eq!(expanded_panel_side(-300, 259, 3000, -700, 0), "left");
+        //    换算成「降级后哪边浪费更少」同样成立：left 溢出 3000-651 = 2349，
+        //    right 溢出 3000-292 = 2708；T-60 切片 A 的 `panel_placement::place`
+        //    按 `overflow_px` 升序挑方向，也会落到 left，两条链路口径一致。
+        assert!(3000 - 651 < 3000 - 292);
+    }
+
+    #[test]
+    fn expanded_panel_side_breaks_ties_toward_right() {
+        // 两侧空间相等且都放不下时固定选右（确定性），避免同输入在两条链路上抖方向。
+        //   right = 1000-8-401 = 591；left = 401+198-8 = 591；相等 → "right"。
+        assert_eq!(expanded_panel_side(401, 198, 800, 0, 1000), "right");
+        // 主屏/副屏公式对负坐标是单纯平移，不含任何截断：整块工作区右移 1920 后结论不变。
+        assert_eq!(
+            expanded_panel_side(401 - 1920, 198, 800, -1920, 1000 - 1920),
+            "right"
+        );
+        assert_eq!(
+            expanded_panel_side(925 - 1920, 198, 800, -1920, 2048 - 1920),
+            "right"
+        );
+        // 参数顺序回归：第 2 个参数是狗槽宽、第 4/5 个是目标屏 left/right。
+        // 若把槽宽和期望宽写反（198/800 互换），左右空间会整体变形，结论随之出错。
+        assert_ne!(
+            expanded_panel_side(650, 198, 800, 0, 1000),
+            expanded_panel_side(650, 800, 198, 0, 1000)
+        );
     }
 
     #[test]

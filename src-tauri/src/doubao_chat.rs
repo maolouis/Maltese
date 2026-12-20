@@ -1100,11 +1100,10 @@ fn list_models() -> Result<Vec<String>, String> {
     let output = run_capture(&cli, &["model", "list", "--json"])?;
     let mut names = Vec::new();
     for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        // 走统一的单行归类：非 JSON 噪声（横幅/进度条）跳过，合法 JSON 一律照常解析。
+        let crate::doubao_stream::StreamLine::Event(value) =
+            crate::doubao_stream::classify_line(line)
+        else {
             continue;
         };
         if value.get("is_error").and_then(Value::as_bool) == Some(true) {
