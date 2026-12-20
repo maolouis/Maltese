@@ -4,6 +4,7 @@ use super::{PanelLifecycle, PanelLifecycleEffect, PersistenceState};
 #[derive(Default)]
 pub struct PendingDraft {
     bytes: Option<Vec<u8>>,
+    revision: u64,
 }
 
 impl PendingDraft {
@@ -35,6 +36,7 @@ impl PendingDraft {
         match result {
             Ok(()) => {
                 self.bytes = None;
+                self.revision = self.revision.saturating_add(1);
                 retention.unsaved_changes = false;
                 retention.persistence = PersistenceState::Idle;
                 Ok(lifecycle.update_retention(retention))
@@ -101,6 +103,63 @@ mod tests {
         assert_eq!(pending.bytes(), None);
         assert!(!lifecycle.retention().is_blocked());
     }
+
+    #[test]
+    fn retry_after_each_failed_write_keeps_latest_bytes_and_revision() {
+        for fail_journal in [true, false] {
+            let mut lifecycle = PanelLifecycle::new(10);
+            let mut pending = PendingDraft::default();
+            assert!(pending.save_with(&mut lifecycle, b"old".to_vec(), |journal, _| {
+                if journal == fail_journal { Err("disk full".into()) } else { Ok(()) }
+            }).is_err());
+            assert!(retention_preserves_pending(true, true, PersistenceState::Failed));
+            assert!(retention_preserves_pending(true, true, PersistenceState::InFlight));
+            assert!(!retention_preserves_pending(true, false, PersistenceState::Idle));
+            assert_eq!(pending.revision, 0);
+            let mut written = Vec::new();
+            pending.save_with(&mut lifecycle, b"new".to_vec(), |_, bytes| {
+                written.push(bytes.to_vec()); Ok(())
+            }).unwrap();
+            assert_eq!(written, vec![b"new".to_vec(), b"new".to_vec()]);
+            assert_eq!(pending.revision, 1);
+            assert!(pending.bytes().is_none());
+        }
+    }
+
+    #[test]
+    fn access_bounds_and_clean_reopen() {
+        assert!(authorized("panel", true));
+        assert!(authorized("main", false));
+        assert!(!authorized("plugin", false));
+        assert!(!authorized("main", true));
+        assert!(valid_draft_size(&"x".repeat(MAX_DRAFT_BYTES)));
+        assert!(!valid_draft_size(&"中".repeat(MAX_DRAFT_BYTES / 3 + 1)));
+        let root = crate::state_store::unique_path(&std::env::temp_dir().join("panel-draft-test"), "case");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("panel-draft.json.journal"), "saved").unwrap();
+        let recovered = load_draft_files(&root, 1).unwrap();
+        assert!(recovered.dirty);
+        std::fs::write(root.join("panel-draft.json"), "saved").unwrap();
+        let clean = load_draft_files(&root, 1).unwrap();
+        assert!(!clean.dirty);
+        assert_eq!(clean.source, "journal");
+        assert_eq!(clean.data.as_deref(), Some("saved"));
+    }
+    #[test]
+    fn geometry_change_does_not_revoke_draft_generation() {
+        use crate::geometry_authority::{Authority, DogSlot, Intent, Rect};
+        let mut lifecycle = PanelLifecycle::new(10);
+        lifecycle.open();
+        let generation = lifecycle.generation().get();
+        let authority = Authority::new(DogSlot::new(Rect::new(10, 10, 100, 100), "m", 96, "idle").unwrap());
+        let epoch = authority.begin(Intent::Drag).unwrap();
+        authority.cancel(epoch).unwrap();
+        assert!(valid_generation(&lifecycle, generation));
+        let mut pending = PendingDraft::default();
+        pending.save_with(&mut lifecycle, b"draft".to_vec(), |_, _| Ok(())).unwrap();
+        assert_eq!(pending.revision, 1);
+        assert!(lifecycle.request_measurement().is_some());
+    }
 }
 
 use super::{
@@ -111,6 +170,11 @@ use serde::Serialize;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
+const MAX_DRAFT_BYTES: usize = 256 * 1024;
+fn valid_draft_size(data: &str) -> bool { data.len() <= MAX_DRAFT_BYTES }
+fn retention_preserves_pending(pending: bool, unsaved: bool, persistence: PersistenceState) -> bool {
+    !pending || (unsaved && persistence != PersistenceState::Idle)
+}
 
 static CONTROLLER: OnceLock<Mutex<PanelLifecycle>> = OnceLock::new();
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -138,6 +202,7 @@ pub struct PanelReply {
     epoch: u64,
     monitor: Option<crate::GeometryMonitorView>,
     placement: Option<super::ExecutablePlacement>,
+    draft_revision: u64,
 }
 fn reply(
     app: &AppHandle,
@@ -155,7 +220,18 @@ fn reply(
         epoch: slot.epoch,
         monitor,
         placement: state.placement().cloned(),
+        draft_revision: draft().lock().map_err(|e| e.to_string())?.revision,
     })
+}
+fn authorized(label: &str, panel_only: bool) -> bool {
+    label == "panel" || (!panel_only && label == "main")
+}
+fn require_window(window: &tauri::WebviewWindow, panel_only: bool) -> Result<(), String> {
+    if authorized(window.label(), panel_only) { Ok(()) } else { Err("unauthorized panel caller".into()) }
+}
+fn valid_generation(state: &PanelLifecycle, generation: u64) -> bool {
+    state.generation().get() == generation
+        && !matches!(state.state(), PanelLifecycleState::Closed | PanelLifecycleState::Destroying)
 }
 fn valid(app: &AppHandle, state: &PanelLifecycle, generation: u64, epoch: u64) -> bool {
     let authority = crate::geometry_authority(app);
@@ -213,7 +289,7 @@ fn effects(app: AppHandle, pending: Vec<PanelLifecycleEffect>) {
             }
             PanelLifecycleEffect::RequestMeasurement { ticket } => {
                 if let Ok(slot) = crate::geometry_authority(&app).snapshot() {
-                    let _ = app.emit("maltese-panel-measure", serde_json::json!({"generation": ticket.generation.get(), "ticket": ticket.serial, "epoch": slot.epoch}));
+                    let _ = app.emit_to("panel", "maltese-panel-measure", serde_json::json!({"generation": ticket.generation.get(), "ticket": ticket.serial, "epoch": slot.epoch}));
                 }
             }
             PanelLifecycleEffect::ArmTtl {
@@ -358,8 +434,14 @@ pub fn open(app: &AppHandle) -> Result<PanelReply, String> {
     effects(app.clone(), next);
     Ok(out)
 }
+pub fn geometry_changed(app: &AppHandle) {
+    let next = controller().lock().ok().and_then(|mut state| state.request_measurement())
+        .map(|ticket| vec![PanelLifecycleEffect::RequestMeasurement { ticket }]).unwrap_or_default();
+    effects(app.clone(), next);
+}
 #[tauri::command]
 pub fn panel_open(app: AppHandle, window: tauri::WebviewWindow) -> Result<PanelReply, String> {
+    require_window(&window, false)?;
     if !crate::state_store::current_native_renderer() {
         return Err("native renderer disabled".into());
     }
@@ -370,10 +452,11 @@ pub fn panel_open(app: AppHandle, window: tauri::WebviewWindow) -> Result<PanelR
     open(&app)
 }
 #[tauri::command]
-pub fn panel_hide(app: AppHandle, generation: u64, epoch: u64) -> Result<PanelReply, String> {
+pub fn panel_hide(app: AppHandle, window: tauri::WebviewWindow, generation: u64) -> Result<PanelReply, String> {
+    require_window(&window, true)?;
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
-        if !valid(&app, &s, generation, epoch) {
+        if !valid_generation(&s, generation) {
             return reply(&app, "stale", &s);
         }
         let next = s.close(now());
@@ -385,9 +468,11 @@ pub fn panel_hide(app: AppHandle, generation: u64, epoch: u64) -> Result<PanelRe
 #[tauri::command]
 pub fn panel_report_ready(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
     epoch: u64,
 ) -> Result<PanelReply, String> {
+    require_window(&window, true)?;
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
         if !valid(&app, &s, generation, epoch) {
@@ -403,6 +488,7 @@ pub fn panel_report_ready(
 #[tauri::command]
 pub fn panel_report_metrics(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
     ticket: u64,
     screen: PanelScreenStamp,
@@ -411,6 +497,7 @@ pub fn panel_report_metrics(
     insets_dip: [f64; 4],
     preferred: Option<String>,
 ) -> Result<PanelReply, String> {
+    require_window(&window, true)?;
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
         if !valid(&app, &s, generation, screen.epoch)
@@ -450,25 +537,18 @@ pub fn panel_report_metrics(
 #[tauri::command]
 pub fn panel_set_retention(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
-    epoch: u64,
     request_generating: bool,
     editing: bool,
     unsaved_changes: bool,
     persistence: String,
 ) -> Result<PanelReply, String> {
+    require_window(&window, true)?;
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
-        if !valid(&app, &s, generation, epoch)
-            || matches!(
-                s.state(),
-                PanelLifecycleState::Closed | PanelLifecycleState::Destroying
-            )
-        {
+        if !valid_generation(&s, generation) {
             return reply(&app, "stale", &s);
-        }
-        if draft().lock().map_err(|e| e.to_string())?.bytes().is_some() {
-            return Err("pending draft must be persisted before clearing retention".into());
         }
         let persistence = match persistence.as_str() {
             "idle" => PersistenceState::Idle,
@@ -477,6 +557,9 @@ pub fn panel_set_retention(
             "failed" => PersistenceState::Failed,
             _ => return Err("invalid persistence state".into()),
         };
+        if !retention_preserves_pending(draft().lock().map_err(|e| e.to_string())?.bytes().is_some(), unsaved_changes, persistence) {
+            return Err("pending draft must remain protected".into());
+        }
         let next = s.update_retention(super::RetentionState {
             request_generating,
             editing,
@@ -491,9 +574,11 @@ pub fn panel_set_retention(
 #[tauri::command]
 pub fn panel_destroy_ack(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
     epoch: u64,
 ) -> Result<PanelReply, String> {
+    require_window(&window, false)?;
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
         if !valid(&app, &s, generation, epoch)
@@ -514,59 +599,74 @@ pub fn panel_destroy_ack(
 #[tauri::command]
 pub fn panel_persist_draft(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
-    epoch: u64,
+    draft_revision: u64,
     data: String,
 ) -> Result<PanelReply, String> {
+    require_window(&window, true)?;
+    if !valid_draft_size(&data) { return Err("draft exceeds 256 KiB".into()); }
     let (out, next) = {
         let mut s = controller().lock().map_err(|e| e.to_string())?;
-        if !valid(&app, &s, generation, epoch)
-            || matches!(
-                s.state(),
-                PanelLifecycleState::Closed | PanelLifecycleState::Destroying
-            )
-        {
+        if !valid_generation(&s, generation) {
             return reply(&app, "stale", &s);
         }
         let mut pending = draft().lock().map_err(|e| e.to_string())?;
+        if pending.revision != draft_revision { return Err("stale draft revision".into()); }
         let root = crate::paths::data_root();
         let primary = root.join("panel-draft.json");
         let journal = root.join("panel-draft.json.journal");
         let next = pending.save_with(&mut s, data.into_bytes(), |is_journal, bytes| {
             crate::state_store::write_atomic(if is_journal { &journal } else { &primary }, bytes)
         })?;
+        drop(pending);
         (reply(&app, "ok", &s)?, next)
     };
     effects(app, next);
     Ok(out)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSnapshot {
+    data: Option<String>,
+    source: &'static str,
+    dirty: bool,
+    revision: u64,
+}
 #[tauri::command]
 pub fn panel_load_draft(
-    app: AppHandle,
+    window: tauri::WebviewWindow,
     generation: u64,
-    epoch: u64,
-) -> Result<Option<String>, String> {
+) -> Result<DraftSnapshot, String> {
+    require_window(&window, true)?;
     let s = controller().lock().map_err(|e| e.to_string())?;
-    if !valid(&app, &s, generation, epoch) {
+    if !valid_generation(&s, generation) {
         return Err("stale".into());
     }
     let pending = draft().lock().map_err(|e| e.to_string())?;
     if let Some(bytes) = pending.bytes() {
         return String::from_utf8(bytes.to_vec())
-            .map(Some)
+            .map(|data| DraftSnapshot { data: Some(data), source: "pending", dirty: true, revision: pending.revision })
             .map_err(|e| e.to_string());
     }
     let root = crate::paths::data_root();
-    for path in [
-        root.join("panel-draft.json.journal"),
-        root.join("panel-draft.json"),
+    load_draft_files(&root, pending.revision)
+}
+fn load_draft_files(root: &std::path::Path, revision: u64) -> Result<DraftSnapshot, String> {
+    for (path, source) in [
+        (root.join("panel-draft.json.journal"), "journal"),
+        (root.join("panel-draft.json"), "primary"),
     ] {
         match std::fs::read_to_string(&path) {
-            Ok(data) => return Ok(Some(data)),
+            Ok(data) => {
+                let dirty = source == "journal" && std::fs::read(root.join("panel-draft.json"))
+                    .map(|primary| primary != data.as_bytes()).unwrap_or(true);
+                return Ok(DraftSnapshot { data: Some(data), source, dirty, revision });
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("read draft {}: {e}", path.display())),
         }
     }
-    Ok(None)
+    Ok(DraftSnapshot { data: None, source: "none", dirty: false, revision })
 }

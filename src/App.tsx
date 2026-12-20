@@ -1564,7 +1564,7 @@ export function IslandShell({
     const report = () => {
       void (async () => {
         const geometry = await getGeometryStatus();
-        if (geometry?.nativePetRenderer) return;
+        if (!geometry?.ownership.allowDomReport) return;
         const element =
           document.querySelector<HTMLElement>(".island__collapsed--pet-only")
           ?? document.querySelector<HTMLElement>(".maltese-pet");
@@ -1597,7 +1597,14 @@ export function IslandShell({
       })();
     };
     const timers = [60, 400, 1200].map((delay) => window.setTimeout(report, delay));
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("maltese-geometry-owner-changed", report).then((cleanup) => {
+      if (disposed) cleanup(); else unlisten = cleanup;
+    });
     return () => {
+      disposed = true;
+      unlisten?.();
       for (const timer of timers) window.clearTimeout(timer);
     };
   }, [mode, overlayOpen, page]);

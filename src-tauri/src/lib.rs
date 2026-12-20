@@ -2107,6 +2107,7 @@ struct GeometryStatusView {
     commits: u64,
     rejected: u64,
     native_pet_renderer: bool,
+    ownership: native_pet_lifecycle::GeometryOwnership,
     authority_logging: bool,
     gap_dip: f64,
     monitor: Option<GeometryMonitorView>,
@@ -2140,6 +2141,7 @@ fn get_geometry_status(app: AppHandle) -> Result<GeometryStatusView, String> {
         commits: stats.commits,
         rejected: stats.rejected,
         native_pet_renderer: state_store::current_native_renderer(),
+        ownership: native_pet_lifecycle::geometry_ownership(),
         authority_logging: !matches!(
             std::env::var("MALTESE_GEOM_AUTHORITY").as_deref(),
             Ok("0")

@@ -40,6 +40,7 @@ export interface GeometryStatus {
   commits: number;
   rejected: number;
   nativePetRenderer: boolean;
+  ownership: { owner: 'legacy' | 'native' | 'transition'; handoff: boolean; allowDomReport: boolean };
   authorityLogging: boolean;
   gapDip: number;
   monitor: GeometryMonitorView | null;

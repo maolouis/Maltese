@@ -44,6 +44,10 @@ pub enum Gesture {
     Drag,
     GeometryChanged,
 }
+fn drag_threshold_exceeded(start: (i32, i32), point: (i32, i32)) -> bool {
+    (i64::from(point.0) - i64::from(start.0)).abs() > 3
+        || (i64::from(point.1) - i64::from(start.1)).abs() > 3
+}
 pub struct Drag {
     epoch: u64,
     start: (i32, i32),
@@ -52,8 +56,14 @@ pub struct Drag {
 impl Drag {
     pub fn begin(authority: &Authority, start: (i32, i32)) -> Result<Self, GeometryError> {
         let epoch = authority.begin(Intent::Drag)?;
-        let slot = authority.snapshot()?;
+        let slot = match authority.snapshot() {
+            Ok(slot) => slot,
+            Err(error) => { let _ = authority.cancel(epoch); return Err(error); }
+        };
         Ok(Self { epoch, start, slot })
+    }
+    pub fn cancel(self, authority: &Authority) {
+        let _ = authority.cancel(self.epoch);
     }
     /// Commit the target monitor, DPI and action box atomically.
     pub fn finish(
@@ -64,6 +74,8 @@ impl Drag {
         dpi: u32,
         boxes: &ActionBoxTable,
     ) -> Result<DogSlot, GeometryError> {
+        let epoch = self.epoch;
+        let result = (|| {
         let dx = point
             .0
             .checked_sub(self.start.0)
@@ -96,7 +108,10 @@ impl Drag {
         slot.visual_rect = rect;
         slot.monitor_key = monitor_key;
         slot.dpi = dpi;
-        authority.commit(self.epoch, slot)
+        authority.commit(epoch, slot)
+        })();
+        if result.is_err() { let _ = authority.cancel(epoch); }
+        result
     }
 }
 use crate::{
@@ -226,6 +241,7 @@ struct WindowState {
 }
 impl Drop for WindowState {
     fn drop(&mut self) {
+        if let Some(drag) = self.drag.take() { drag.cancel(&self.config.authority); }
         if let Some(closed) = &self.loader_closed {
             closed.store(true, Ordering::SeqCst);
         }
@@ -684,15 +700,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_LBUTTONDOWN => {
             if let Some(point) = cursor() {
-                if let Ok(drag) = Drag::begin(&state.config.authority, point) {
-                    state.drag = Some(drag);
-                    state.press = Some(point);
-                    let _ = SetCapture(hwnd);
-                }
+                state.press = Some(point);
+                let _ = SetCapture(hwnd);
             }
         }
         WM_MOUSEMOVE => {
             if let (Some(start), Some(point)) = (state.press, cursor()) {
+                if state.drag.is_none() && drag_threshold_exceeded(start, point) {
+                    state.drag = Drag::begin(&state.config.authority, start).ok();
+                }
+                if state.drag.is_none() { return LRESULT(0); }
                 state.preview = (
                     point.0.saturating_sub(start.0),
                     point.1.saturating_sub(start.1),
@@ -701,13 +718,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         WM_LBUTTONUP => {
+            let point = cursor();
+            let press = state.press.take();
+            let drag = state.drag.take().or_else(|| match (press, point) {
+                (Some(start), Some(end)) if drag_threshold_exceeded(start, end) =>
+                    Drag::begin(&state.config.authority, start).ok(),
+                _ => None,
+            });
             let _ = ReleaseCapture();
-            if let (Some(drag), Some(start), Some(point)) =
-                (state.drag.take(), state.press.take(), cursor())
-            {
-                let moved = (i64::from(point.0) - i64::from(start.0)).abs() > 3
-                    || (i64::from(point.1) - i64::from(start.1)).abs() > 3;
-                if moved {
+            if let Some(drag) = drag {
+                if let Some(point) = point {
+                    if let Some(start) = press {
+                        state.preview = (point.0.saturating_sub(start.0), point.1.saturating_sub(start.1));
+                    }
                     let centre = state.rect.center();
                     let dest = (
                         centre.0 + i64::from(state.preview.0),
@@ -727,11 +750,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                                 state.rect = slot.visual_rect;
                                 let _ = state.config.events.send(Gesture::Drag);
                             }
+                        } else {
+                            drag.cancel(&state.config.authority);
                         }
+                    } else {
+                        drag.cancel(&state.config.authority);
                     }
                 } else {
-                    let _ = state.config.events.send(Gesture::Click);
+                    drag.cancel(&state.config.authority);
                 }
+                let _ = state.config.events.send(Gesture::GeometryChanged);
+            } else if press.is_some() {
+                let _ = state.config.events.send(Gesture::Click);
             }
             state.preview = (0, 0);
             if let Err(e) = state.rebuild(hwnd) {
@@ -739,10 +769,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         WM_LBUTTONDBLCLK => {
-            state.drag = None;
+            if let Some(drag) = state.drag.take() {
+                drag.cancel(&state.config.authority);
+                let _ = state.config.events.send(Gesture::GeometryChanged);
+            }
             state.press = None;
             let _ = ReleaseCapture();
             let _ = state.config.events.send(Gesture::DoubleClick);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if let Some(drag) = state.drag.take() {
+                drag.cancel(&state.config.authority);
+                let _ = state.config.events.send(Gesture::GeometryChanged);
+            }
+            state.press = None;
+            state.preview = (0, 0);
+            let _ = state.rebuild(hwnd);
         }
         WM_RBUTTONUP => {
             let _ = state.config.events.send(Gesture::RightClick);
@@ -1235,6 +1277,19 @@ mod tests {
         a.begin(Intent::Tuck).unwrap();
         assert!(drag.finish(&a, (10, 10), "m".into(), 96, &boxes()).is_err());
         assert_eq!(a.snapshot().unwrap().visual_rect.x, 50);
+    }
+    #[test]
+    fn click_then_double_click_does_not_issue_epoch_and_cancel_settles_drag() {
+        let slot = DogSlot::new(Rect::new(50, 60, 100, 100), "m", 96, "idle").unwrap();
+        let authority = Authority::new(slot);
+        for point in [(0, 0), (2, -3), (0, 0)] {
+            assert!(!drag_threshold_exceeded((0, 0), point));
+        }
+        assert_eq!(authority.stats().unwrap().issued_epoch, authority.snapshot().unwrap().epoch);
+        assert!(drag_threshold_exceeded((0, 0), (4, 0)));
+        let drag = Drag::begin(&authority, (0, 0)).unwrap();
+        drag.cancel(&authority);
+        assert_eq!(authority.stats().unwrap().issued_epoch, authority.snapshot().unwrap().epoch);
     }
     #[test]
     fn drag_commits_monitor_dpi_and_box_together() {

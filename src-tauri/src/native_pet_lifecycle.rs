@@ -364,6 +364,21 @@ pub fn owns_geometry() -> bool {
         GATE.state(),
     )
 }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryOwnership {
+    pub owner: &'static str,
+    pub handoff: bool,
+    pub allow_dom_report: bool,
+}
+fn ownership(close_unconfirmed: bool, restoring: bool, state: u8) -> GeometryOwnership {
+    let handoff = close_unconfirmed || restoring || state == HANDOFF || state == EXITING;
+    let owner = if state == NATIVE { "native" } else if handoff { "transition" } else { "legacy" };
+    GeometryOwnership { owner, handoff, allow_dom_report: !geometry_locked(close_unconfirmed, restoring, state) && state != EXITING }
+}
+pub fn geometry_ownership() -> GeometryOwnership {
+    ownership(CLOSE_UNCONFIRMED.load(Ordering::SeqCst), restoring(), GATE.state())
+}
 /// Restore the legacy window at the last authoritative slot before opening UI.
 pub fn restore_legacy(app: &AppHandle) {
     let generation = GENERATION.load(Ordering::SeqCst);
@@ -388,6 +403,7 @@ pub fn restore_legacy(app: &AppHandle) {
             }
             if legacy.show().is_ok() {
                 RESTORING.store(false, Ordering::SeqCst);
+                let _ = app.emit_to("main", "maltese-geometry-owner-changed", ());
                 retry_start_if_wanted(app.app_handle());
             }
         }
@@ -660,7 +676,8 @@ fn run_worker(
     loop {
         match receiver.recv_timeout(Duration::from_millis(500)) {
             Ok(Gesture::Drag | Gesture::GeometryChanged) => {
-                crate::persist_geometry_slot_if_due(&authority, false)
+                crate::persist_geometry_slot_if_due(&authority, false);
+                crate::panel_placement::controller::geometry_changed(app);
             }
             Ok(Gesture::Click) => {
                 let _ = app.emit("maltese-native-pet-gesture", "click");
@@ -886,6 +903,15 @@ mod tests {
         assert!(geometry_locked(false, true, LEGACY));
         assert!(geometry_locked(true, false, LEGACY));
         assert!(geometry_locked(true, false, EXITING));
+    }
+
+    #[test]
+    fn ownership_tracks_actual_fallback_instead_of_requested_switch() {
+        assert!(ownership(false, false, LEGACY).allow_dom_report);
+        assert!(!ownership(false, false, HANDOFF).allow_dom_report);
+        assert_eq!(ownership(false, false, NATIVE).owner, "native");
+        assert!(!ownership(false, true, LEGACY).allow_dom_report);
+        assert_eq!(ownership(false, false, LEGACY).owner, "legacy");
     }
     #[test]
     fn stop_during_slow_show_prevents_registration_and_keeps_worker_ownership() {

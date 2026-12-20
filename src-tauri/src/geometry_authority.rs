@@ -412,6 +412,17 @@ impl Authority {
         Ok(committed)
     }
 
+    /// Settle a cancelled intent without replacing a newer committed geometry.
+    pub fn cancel(&self, epoch: u64) -> Result<(), GeometryError> {
+        let mut inner = self.lock()?;
+        if inner.issued == epoch && inner.slot.epoch < epoch {
+            inner.slot.epoch = epoch;
+            inner.dirty = true;
+            inner.commits += 1;
+        }
+        Ok(())
+    }
+
     /// 采信一段测量：只有代次与当前已提交狗槽一致才返回 accepted。
     pub fn observe(&self, reported: Option<u64>) -> Result<Observe, GeometryError> {
         let inner = self.lock()?;

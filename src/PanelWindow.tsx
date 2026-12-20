@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from './i18n';
 import { PanelLifecycleClient } from './panelLifecycleClient';
+import { retentionForLoadedDraft } from './panelLifecycleLogic';
 import type { Retention } from './panelLifecycleLogic';
 import './panelWindow.css';
 
@@ -29,9 +30,9 @@ export default function PanelWindow() {
         await c.start();
         const value = await c.load();
         if (active) {
-          setDraft(value ?? '');
-          if (value !== null) {
-            state.current = { ...clean, editing: true, unsavedChanges: true };
+          setDraft(value.data ?? '');
+          state.current = retentionForLoadedDraft(value.dirty);
+          if (value.dirty) {
             await c.retention(state.current);
           }
           if (active) setReady(true);
@@ -53,7 +54,6 @@ export default function PanelWindow() {
     state.current = { ...state.current, editing: true, unsavedChanges: true, persistence: 'inFlight' };
     enqueue(async () => {
       try {
-        await c.retention({ ...state.current });
         await c.persist(draft);
         state.current = { ...clean };
         await c.retention(state.current);

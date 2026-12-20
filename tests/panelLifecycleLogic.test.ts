@@ -1,6 +1,6 @@
 ﻿import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sameStamp, isNewerStamp, hasPlacement, blocksDestruction, isPanelView } from '../src/panelLifecycleLogic.ts';
+import { sameStamp, isNewerStamp, hasPlacement, blocksDestruction, isPanelView, retentionForLoadedDraft } from '../src/panelLifecycleLogic.ts';
 
 test('only current generation, ticket and epoch may apply a measurement', () => {
   const current = { generation: 2, ticket: 5, epoch: 3 };
@@ -27,4 +27,8 @@ test('detects panel by query or label without affecting main', () => {
   assert.equal(isPanelView('', 'panel'), true);
   assert.equal(isPanelView('', 'main'), false);
   assert.equal(isPanelView('?window=settings'), false);
+});
+test('only recovered dirty drafts block destruction on reopen', () => {
+  assert.equal(blocksDestruction(retentionForLoadedDraft(false)), false);
+  assert.equal(blocksDestruction(retentionForLoadedDraft(true)), true);
 });
