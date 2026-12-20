@@ -974,6 +974,8 @@ export type Translations = {
       recordToChat: string;
       recordToDiary: string;
       recordHint: string;
+      tryNow: string;
+      tryFailed: string;
     };
 
     colors: {

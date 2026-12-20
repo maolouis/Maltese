@@ -1,3 +1,4 @@
+import { ProactiveTryButton } from "./ProactiveTryButton";
 // T-48：主动聊天设置（主开关 + 记录开关 + 自测 / 方式 / 主动程度）。
 // 抽成独立组件，避免 App.tsx 继续膨胀；两个记录开关只控制写入位置，不影响气泡。
 import { SliderControl, ToggleControl } from "./uiControls";
@@ -43,18 +44,7 @@ export function ProactiveChatSettings({ settings, t, onChange }: Props) {
           <div className="appearance-mode-control">
             <span>主动聊天自测</span>
             <div className="appearance-mode-control__segments">
-              <button
-                type="button"
-                onClick={() => {
-                  // 手动触发一次：先收起面板，回到挂机态才能弹云朵气泡。
-                  window.dispatchEvent(new Event("maltese-collapse-panel"));
-                  window.setTimeout(() => {
-                    window.dispatchEvent(new Event("maltese-proactive-chat-now"));
-                  }, 600);
-                }}
-              >
-                立即试一句
-              </button>
+              <ProactiveTryButton t={t} />
             </div>
           </div>
           <div className="appearance-mode-control">

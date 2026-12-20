@@ -898,6 +898,8 @@ const en: Translations = {
       recordToChat: "Record to chat",
       recordToDiary: "Record to puppy diary",
       recordHint: "Only changes where it is saved; bubbles still show.",
+      tryNow: "Try now",
+      tryFailed: "Could not start the test. Please try again.",
     },
 
     colors: {
