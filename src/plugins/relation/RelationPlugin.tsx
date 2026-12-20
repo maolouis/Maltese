@@ -55,20 +55,11 @@ function writeFlag(key: string, value: boolean): void {
   }
 }
 
-function pendingRecoveryFromStorage(): string | null {
+function clearLegacyPendingRecovery(): void {
   try {
-    return window.sessionStorage.getItem(RECOVERY_PENDING_KEY);
+    window.sessionStorage.removeItem(RECOVERY_PENDING_KEY);
   } catch {
-    return null;
-  }
-}
-
-function rememberPendingRecovery(code: string | null): void {
-  try {
-    if (code) window.sessionStorage.setItem(RECOVERY_PENDING_KEY, code);
-    else window.sessionStorage.removeItem(RECOVERY_PENDING_KEY);
-  } catch {
-    // 忽略。
+    // Storage may be unavailable.
   }
 }
 
@@ -117,7 +108,7 @@ export function RelationPlugin() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [pendingRecovery, setPendingRecovery] = useState<string | null>(pendingRecoveryFromStorage);
+  const [pendingRecovery, setPendingRecovery] = useState<string | null>(() => { clearLegacyPendingRecovery(); return null; });
   const [acked, setAcked] = useState(recoveryAcked);
   const [accountOpen, setAccountOpen] = useState(false);
   const [busyAction, setBusyAction] = useState("");
@@ -156,7 +147,6 @@ export function RelationPlugin() {
     setError("");
     if (recoveryCode) {
       setPendingRecovery(recoveryCode);
-      rememberPendingRecovery(recoveryCode);
       setAcked(false);
       resetRecoveryAck();
       setNotice(t.recoveryTitle);
@@ -300,7 +290,6 @@ export function RelationPlugin() {
     setAcked(true);
     markRecoveryAcked();
     setPendingRecovery(null);
-    rememberPendingRecovery(null);
     setNotice(t.recoveryEnter);
   };
 
@@ -397,6 +386,8 @@ export function RelationPlugin() {
     rtcRef.current = null;
     if (session) clearReminderData(session.account_id);
     clearSession();
+    clearLegacyPendingRecovery();
+    setPendingRecovery(null);
     setSession(null);
     setRelations([]);
     setPeer(null);

@@ -350,6 +350,16 @@ export function describeError(error: unknown, text?: RelationErrorText): string 
   return "操作失败，请稍后重试（APP-01）";
 }
 
+function sessionDto(session: RelationSession): RelationSession {
+  return {
+    account_id: session.account_id,
+    display_name: session.display_name,
+    device_token: session.device_token,
+    refresh_token: session.refresh_token,
+    ...(typeof session.device_id === "string" && UUID_PATTERN.test(session.device_id) ? { device_id: session.device_id } : {}),
+  };
+}
+
 export function loadSession(): RelationSession | null {
   try {
     const raw = window.localStorage.getItem(SESSION_KEY);
@@ -363,9 +373,10 @@ export function loadSession(): RelationSession | null {
       typeof parsed.refresh_token !== "string" ||
       !TOKEN_PATTERN.test(parsed.refresh_token)
     ) {
+      window.localStorage.removeItem(SESSION_KEY);
       return null;
     }
-    return {
+    const clean = sessionDto({
       account_id: parsed.account_id,
       display_name: typeof parsed.display_name === "string" ? parsed.display_name : "我",
       device_token: parsed.device_token,
@@ -373,7 +384,9 @@ export function loadSession(): RelationSession | null {
       ...(typeof parsed.device_id === "string" && UUID_PATTERN.test(parsed.device_id)
         ? { device_id: parsed.device_id }
         : {}),
-    };
+    });
+    if (raw !== JSON.stringify(clean)) saveSession(clean);
+    return clean;
   } catch {
     return null;
   }
@@ -381,7 +394,7 @@ export function loadSession(): RelationSession | null {
 
 export function saveSession(session: RelationSession): void {
   try {
-    window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify(sessionDto(session)));
   } catch {
     // 存不下就只保留当前会话。
   }

@@ -85,7 +85,8 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
           device_name: deviceName.trim(),
           password,
         });
-        result = { session: created, recoveryCode: created.recovery_code };
+        const { recovery_code, ...session } = created;
+        result = { session, recoveryCode: recovery_code };
       } else if (mode === "login") {
         const session = await api.login({
           account_id: accountId.trim(),
@@ -100,7 +101,8 @@ export function AccountPanel({ api, hasSession, initialMode, onSession, onClose 
           password,
           recovery_code: normalizeRecoveryCode(recoveryCode),
         });
-        result = { session: recovered, recoveryCode: recovered.recovery_code };
+        const { recovery_code, ...session } = recovered;
+        result = { session, recoveryCode: recovery_code };
       } else {
         const attached = await api.attachLegacy({
           password,
