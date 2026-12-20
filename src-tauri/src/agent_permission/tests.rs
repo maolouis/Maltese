@@ -787,15 +787,15 @@ fn roots_require_current_settings_and_audit_before_expansion() {
     let b = SettingsIdentity { label: "settings".into(), generation: 21002, hwnd: 10 };
     settings_owners().lock().unwrap().insert(a.label.clone(), a.clone());
     let roots = vec![permitted.to_string_lossy().to_string()];
-    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&b)).is_err());
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&b), || Ok(())).is_err());
     fs::write(root.join(AUDIT_DIR_NAME), b"blocked").unwrap();
-    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a)).is_err());
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a), || crate::agent_audit::AuditWriter::new(root.join(AUDIT_DIR_NAME)).and_then(|mut writer| writer.write_audit_event("read_roots_changed", "expanded"))).is_err());
     assert!(resolve_policy_at("doubao", &root).read_roots.is_empty());
     fs::remove_file(root.join(AUDIT_DIR_NAME)).unwrap();
-    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a)).is_ok());
+    assert!(set_read_roots_inner("doubao", &roots, &root, Some(&a), || Ok(())).is_ok());
     settings_owners().lock().unwrap().insert(b.label.clone(), b.clone());
-    assert!(set_read_roots_inner("doubao", &[], &root, Some(&a)).is_err());
-    assert!(set_read_roots_inner("doubao", &[], &root, Some(&b)).is_ok());
+    assert!(set_read_roots_inner("doubao", &[], &root, Some(&a), || Ok(())).is_err());
+    assert!(set_read_roots_inner("doubao", &[], &root, Some(&b), || Ok(())).is_ok());
     invalidate_settings_window(&b, true);
 }
 
@@ -813,4 +813,65 @@ fn unconfirmed_all_to_read_write_requires_settings_and_successful_audit() {
     assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::All);
     assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Settings(owner.clone())), |_,_,_,_| Ok(())).is_ok());
     invalidate_settings_window(&owner, true);
+}
+
+#[test]
+fn effective_kind_requires_unambiguous_declaration() {
+    let cases = [
+        (json!({}), ToolKind::Unknown),
+        (json!({"name":"think"}), ToolKind::Unknown),
+        (json!({"locations":[{"path":"x"}]}), ToolKind::Unknown),
+        (json!({"kind":" ","name":"think"}), ToolKind::Unknown),
+        (json!({"kind":"other","name":"think"}), ToolKind::Other),
+        (json!({"kind":"read","tool":"edit"}), ToolKind::Other),
+        (json!({"kind":"read","toolName":"read_file"}), ToolKind::Read),
+        (json!({"tool":"think"}), ToolKind::Think),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(effective_kind("", Some(&raw)), expected, "{raw}");
+    }
+}
+
+#[test]
+fn root_expansion_interleaves_with_tier_and_tool_audits() {
+    use std::cell::RefCell;
+    let root = temp_dir("roots-chain");
+    workspace(&root);
+    let allowed = std::env::temp_dir().join(format!("maltese-allowed-{}", std::process::id()));
+    fs::create_dir_all(&allowed).unwrap();
+    let dir = root.join(AUDIT_DIR_NAME);
+    let writer = RefCell::new(crate::agent_audit::AuditWriter::new(dir.clone()).unwrap());
+    let tier = |next| apply_tier_inner("doubao", next, false, None, &root, None,
+        |cli, old, new, hash| writer.borrow_mut().write_tier_changed(cli, old, new, hash)).unwrap();
+    tier(AgentTier::ReadOnly);
+    let audit = crate::agent_audit::ToolAudit {
+        cli_id: "doubao", backend: "doubao", tier: AgentTier::ReadOnly,
+        effective_mode: "default", mode_source: "session_declared", session_id: None,
+        request_id: None, tool_call_id: "call-1", tool_name: "read", kind: "read",
+        locations: &[], args_summary: "", args_hash: "", decision: "allow",
+        reason_code: "readonly_whitelist", result: "observed", duration_ms: None,
+        risk_flags: &[], user_confirm: None,
+    };
+    writer.borrow_mut().write_tool_event("tool_requested", &audit).unwrap();
+    set_read_roots_inner("doubao", &[allowed.to_string_lossy().into_owned()], &root, None,
+        || writer.borrow_mut().write_audit_event("read_roots_changed", "expanded")).unwrap();
+    writer.borrow_mut().write_tool_event("tool_decision", &audit).unwrap();
+    tier(AgentTier::ReadWrite);
+    let report = crate::agent_audit::verify_dir(&dir);
+    assert!(report.ok && report.head_ok, "{report:?}");
+    assert_eq!(report.records, 5);
+}
+
+#[test]
+fn audit_failure_blocks_root_expansion_but_not_narrowing() {
+    let root = temp_dir("roots-audit-failure");
+    workspace(&root);
+    let allowed = std::env::temp_dir().join(format!("maltese-narrow-{}", std::process::id()));
+    fs::create_dir_all(&allowed).unwrap();
+    let value = allowed.to_string_lossy().into_owned();
+    assert!(set_read_roots_inner("doubao", &[value.clone()], &root, None, || Err("unwritable".into())).is_err());
+    assert!(resolve_policy_at("doubao", &root).read_roots.is_empty());
+    set_read_roots_inner("doubao", &[value], &root, None, || Ok(())).unwrap();
+    set_read_roots_inner("doubao", &[], &root, None, || Err("unwritable".into())).unwrap();
+    assert!(resolve_policy_at("doubao", &root).read_roots.is_empty());
 }

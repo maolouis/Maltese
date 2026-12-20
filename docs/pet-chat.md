@@ -515,3 +515,5 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 Both settings surfaces send one request to the main window. The main window collapses the island and waits for the collapsed state before starting the existing forced tick; a bounded timeout reports failure, and concurrent requests are suppressed. The normal hourly limit, zero-level restriction and independent recording switches still apply.
 
 全部权限的确认仅接受设置窗口发起的请求；电脑操控在生产环境固定关闭。
+
+Read-root expansion shares the audit writer with tier and tool events. Audit failure blocks expansion while narrowing remains available. When the top-level tool kind is absent, only unambiguous compatibility declarations are accepted; ordinary `name` arguments are not tool kinds.

@@ -162,3 +162,5 @@ The proactive chat self-test closes the island before running. The same action i
 原生草稿面板使用 `?window=panel` 入口，并兼容原有 `?view=panel` 入口。
 
 草稿恢复时，未完成持久化的内容保持可编辑和可重试，直到保存成功；关系账号旧会话会移除历史恢复码字段。
+
+Read-root expansion requires a successful audit record; narrowing remains available if auditing fails.

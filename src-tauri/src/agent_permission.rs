@@ -934,15 +934,21 @@ pub fn effective_kind(tool_kind: &str, raw_input: Option<&Value>) -> ToolKind {
     }
     if !tool_kind.trim().is_empty() { return direct; }
     if let Some(raw) = raw_input.and_then(Value::as_object) {
-        for key in ["kind", "tool", "toolName", "name"] {
-            if let Some(value) = raw.get(key).and_then(Value::as_str) {
-                let kind = normalize_kind(value);
-                if kind != ToolKind::Unknown && kind != ToolKind::Other {
+        // `name` is an ordinary argument, never a tool declaration.
+        let mut declared = None;
+        for key in ["kind", "tool", "toolName"] {
+            if let Some(value) = raw.get(key) {
+                let kind = value.as_str().map(normalize_kind).unwrap_or(ToolKind::Unknown);
+                if matches!(kind, ToolKind::Unknown | ToolKind::Other) {
                     return kind;
                 }
+                if declared.is_some_and(|prior| prior != kind) {
+                    return ToolKind::Other;
+                }
+                declared = Some(kind);
             }
         }
-
+        return declared.unwrap_or(direct);
     }
     direct
 }
@@ -1109,22 +1115,26 @@ pub fn agent_permission_request_all_confirm(window: tauri::WebviewWindow, sessio
 
 /// 保存用户授权的只读目录（仅豆包；读写/全部档不会因此扩大写范围）。
 pub fn set_read_roots(cli_id: &str, roots: &[String]) -> Result<ResolvedPolicy, String> {
-    set_read_roots_at(cli_id, roots, &data_root())
+    set_read_roots_inner(cli_id, roots, &data_root(), None, crate::agent_audit::record_read_roots_expanded)
 }
 
 pub fn set_read_roots_from_window(cli_id: &str, roots: &[String], owner: SettingsIdentity) -> Result<ResolvedPolicy, String> {
-    set_read_roots_inner(cli_id, roots, &data_root(), Some(&owner))
+    set_read_roots_inner(cli_id, roots, &data_root(), Some(&owner), crate::agent_audit::record_read_roots_expanded)
 }
 
+#[cfg(test)]
 pub fn set_read_roots_at(
     cli_id: &str,
     roots: &[String],
     root: &Path,
 ) -> Result<ResolvedPolicy, String> {
-    set_read_roots_inner(cli_id, roots, root, None)
+    set_read_roots_inner(cli_id, roots, root, None, || {
+        crate::agent_audit::AuditWriter::new(root.join(AUDIT_DIR_NAME))?
+            .write_audit_event("read_roots_changed", "expanded")
+    })
 }
 
-fn set_read_roots_inner(cli_id: &str, roots: &[String], root: &Path, owner: Option<&SettingsIdentity>) -> Result<ResolvedPolicy, String> {
+fn set_read_roots_inner(cli_id: &str, roots: &[String], root: &Path, owner: Option<&SettingsIdentity>, audit: impl FnOnce() -> Result<(), String>) -> Result<ResolvedPolicy, String> {
     let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable".to_string())?;
     if let Some(owner) = owner { ensure_owner_current(owner)?; }
     let cli_id = normalize_cli_id(cli_id);
@@ -1170,8 +1180,7 @@ fn set_read_roots_inner(cli_id: &str, roots: &[String], root: &Path, owner: Opti
     let changed = entry.read_roots != clean;
     let expanded = clean.iter().any(|new| !entry.read_roots.iter().any(|old| path_within(Path::new(old), Path::new(new))));
     if expanded {
-        crate::agent_audit::AuditWriter::new(root.join(AUDIT_DIR_NAME))?
-            .write_audit_event("read_roots_changed", "expanded")?;
+        audit()?;
     }
     entry.read_roots = clean;
     entry.updated_at = Some(now_rfc3339());

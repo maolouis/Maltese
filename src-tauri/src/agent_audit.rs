@@ -672,6 +672,10 @@ pub fn record_mode_changed(
     with_writer(|writer| writer.write_mode_changed(audit, mode, allowed, reason))
 }
 
+pub fn record_read_roots_expanded() -> Result<(), String> {
+    with_writer(|writer| writer.write_audit_event("read_roots_changed", "expanded"))
+}
+
 pub fn record_tier_changed(
     cli_id: &str, old: AgentTier, new: AgentTier, token_hash: Option<&str>,
 ) -> Result<(), String> {
