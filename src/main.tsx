@@ -22,6 +22,7 @@ import { migrateNativeState } from "./nativeState";
 
 const panelView = isPanelView(window.location.search, isTauri() ? getCurrentWindow().label : undefined);
 const windowKind = panelView ? "panel" : new URLSearchParams(window.location.search).get("window");
+// 主窗口启动时先让后端清理旧状态；迁移函数仅在原生模式启用时读取白名单。
 if (!windowKind) migrateNativeState();
 const RootComponent =
   windowKind === "panel"

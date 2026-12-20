@@ -537,7 +537,7 @@ impl PanelLifecycle {
         self.issue_measurement_ticket().map(|ticket| vec![PanelLifecycleEffect::RequestMeasurement { ticket }]).unwrap_or_default()
     }
 
-    /// ??? TTL ???????????????????? deadline ????
+    /// 暖窗口 TTL 到期回调：只处理当前代次、当前票据且已到期的请求。
     pub fn on_ttl_expired(&mut self, ticket: TtlTicket, now_ms: u64) -> Vec<PanelLifecycleEffect> {
         if self.state != PanelLifecycleState::HiddenWarm
             || ticket.generation != self.generation

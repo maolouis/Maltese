@@ -14,11 +14,6 @@ export interface AppStateSnapshot {
   revision: number;
   nativePetRenderer: boolean;
   legacyMigrated: boolean;
-  legacyRect: unknown | null;
-  legacyRectSource: string | null;
-  legacyFiles: Record<string, string>;
-  legacyLocalStorage: Record<string, string>;
-  legacyCapturedAt: number;
 }
 
 export interface NativeStateStatus {
@@ -34,23 +29,23 @@ export interface NativeStateStatus {
 let migrationScheduled = false;
 
 /**
- * 捕获首次运行前的旧 localStorage 快照并交给 Rust 留档。
- *
- * 必须在 React 挂载、开始写 localStorage 之前**同步**取快照；invoke 可以异步。
+ * 先触发后端清理旧存档，再仅为启用的原生渲染器采集位置和语言。
  * 重复调用会被本地标记挡住（Rust 侧也是幂等的）。
  */
 export function migrateNativeState(): void {
   if (!isTauri() || migrationScheduled) return;
   migrationScheduled = true;
   try {
-    const snapshot: Record<string, string> = {};
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i);
-      if (key === null) continue;
-      const value = localStorage.getItem(key);
-      if (value !== null) snapshot[key] = value;
-    }
-    void invoke<NativeStateStatus>("migrate_native_state", { localStorage: snapshot })
+    void invoke<NativeStateStatus>("get_native_state")
+      .then((status) => {
+        if (!status.effectiveNativePetRenderer || status.state.legacyMigrated) return status;
+        const snapshot: Record<string, string> = {};
+        for (const key of ["focusd-island-position", "focusd-island-locale"]) {
+          const value = localStorage.getItem(key);
+          if (value !== null && new TextEncoder().encode(value).length <= 1024) snapshot[key] = value;
+        }
+        return invoke<NativeStateStatus>("migrate_native_state", { localStorage: snapshot });
+      })
       .then((status) => {
         console.info(
           `[native-state] revision=${status.state.revision} migrated=${status.migrated} source=${status.source} nativePetRenderer=${status.effectiveNativePetRenderer}`,

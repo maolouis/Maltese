@@ -1,8 +1,6 @@
 //! 版本化状态存储（T-60 切片 A）。
 //!
-//! 目标是一次性把「设置 / 待办 / 草稿 / 角色配置」这类原本只活在 WebView
-//! `localStorage` 里的数据搬到一个可被原生层读写、版本化、原子写的文件，
-//! 为切片 B（原生渲染与输入）与切片 C（面板与生命周期）提供稳定底座。
+//! 仅迁移经过校验的几何和显示偏好；启动读取时清理旧版不受限快照。
 //!
 //! 落盘结构（同一个目录）：
 //!
@@ -15,7 +13,7 @@
 //! primary**，旧版本的回滚写入因此无法覆盖更新的 revision（日志 `STATE_ROLLBACK_BLOCKED`）。
 //!
 //! 迁移是**幂等**的：`legacy_migrated=true` 之后再调用只返回同一份状态，不涨 revision。
-//! 迁移快照对客户端只读：`save` 会原样保留 `legacy_*` 字段，前端无法借 IPC 改写或清除。
+//! 迁移快照不通过公开 IPC 返回。
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,9 +32,6 @@ pub const APP_STATE_FILE: &str = "app-state.json";
 pub const JOURNAL_SUFFIX: &str = ".journal";
 /// 原生渲染总开关：`0` 强制关闭、`1` 强制开启，其余取值忽略（沿用持久化值）。
 pub const NATIVE_PET_ENV: &str = "MALTESE_NATIVE_PET";
-/// 迁移时原样留档的旧文件（只是留档，不参与运行时读取）。
-pub const LEGACY_FILES: [&str; 2] = ["island-rect.json", "island-size.json"];
-
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 一个版本化状态文件的内容。新增字段一律 `#[serde(default)]`，
@@ -63,8 +58,7 @@ pub struct AppState {
     /// 迁移捕获时间（unix 毫秒），0 表示没捕获过。
     #[serde(default)]
     pub legacy_captured_at: u64,
-    /// 同一 schema 下由更新版本写入、本版本不认识的字段：原样保留，避免新字段被
-    /// 旧版本读一次就丢掉。新增已知字段时不需要清空它。
+    /// 用于读取旧文件中的未知字段，加载时一律清理。
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -218,12 +212,21 @@ fn global_store() -> &'static StateStore {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeStateStatus {
-    pub state: AppState,
+    pub state: PublicAppState,
     pub effective_native_pet_renderer: bool,
     /// 本次调用是否真的写了迁移数据。
     pub migrated: bool,
     pub source: StateSource,
     pub journal_revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicAppState {
+    schema_version: u32,
+    revision: u64,
+    native_pet_renderer: bool,
+    legacy_migrated: bool,
 }
 
 fn status(store: &StateStore, loaded: LoadedState, migrated: bool) -> NativeStateStatus {
@@ -234,7 +237,12 @@ fn status(store: &StateStore, loaded: LoadedState, migrated: bool) -> NativeStat
             env.as_deref(),
         ),
         journal_revision: store.revision().unwrap_or(loaded.state.revision),
-        state: loaded.state,
+        state: PublicAppState {
+            schema_version: loaded.state.schema_version,
+            revision: loaded.state.revision,
+            native_pet_renderer: loaded.state.native_pet_renderer,
+            legacy_migrated: loaded.state.legacy_migrated,
+        },
         migrated,
         source: loaded.source,
     }
@@ -281,8 +289,7 @@ pub fn set_native_pet_renderer(
     ))
 }
 
-/// 首次运行迁移桥：把旧 `island-rect.json` / `island-size.json` 与 WebView
-/// `localStorage` 全量快照留档到版本化状态里。重复调用无副作用。
+/// 首次运行迁移桥：只保存经过后端校验的白名单偏好。
 #[tauri::command]
 pub fn migrate_native_state(
     local_storage: Option<BTreeMap<String, String>>,
@@ -297,35 +304,40 @@ pub fn migrate_native_state(
     Ok(status(store, loaded, outcome.migrated))
 }
 
-/// 读取旧文件 + 旧快照。文件缺失不算失败（老配置可能本来就没有）。
+/// 不读取旧文件原文，避免将任意内容复制到状态文件。
 fn collect_legacy_capture(
     local_storage: BTreeMap<String, String>,
 ) -> Result<LegacyCapture, String> {
-    let (rect_path, rect) = crate::island_rect_store::load_startup_snapshot();
-    let rect = match rect {
-        Some(snapshot) => Some(
-            serde_json::to_value(&snapshot)
-                .map_err(|error| format!("legacy rect encode: {error}"))?,
-        ),
-        None => None,
-    };
-    let mut files = BTreeMap::new();
-    for name in LEGACY_FILES {
-        let path = crate::paths::data_root().join(name);
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                files.insert(name.to_string(), text);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("legacy read {}: {error}", path.display())),
-        }
-    }
     Ok(LegacyCapture {
-        rect_source: rect.as_ref().map(|_| rect_path.display().to_string()),
-        rect,
-        files,
-        local_storage,
+        local_storage: sanitize_storage(local_storage),
+        ..LegacyCapture::default()
     })
+}
+
+fn sanitize_storage(input: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    input.into_iter().filter_map(|(key, value)| {
+        if value.len() > 1024 { return None; }
+        match key.as_str() {
+            "focusd-island-locale" if value == "zh-CN" || value == "en" => Some((key, value)),
+            "focusd-island-position" => {
+                let parsed: serde_json::Value = serde_json::from_str(&value).ok()?;
+                let object = parsed.as_object()?;
+                let x = object.get("x")?.as_f64()?;
+                let y = object.get("y")?.as_f64()?;
+                if !x.is_finite() || !y.is_finite() || x.abs() > 100_000.0 || y.abs() > 100_000.0 { return None; }
+                Some((key, serde_json::json!({"x": x, "y": y}).to_string()))
+            }
+            _ => None,
+        }
+    }).collect()
+}
+
+fn sanitize_state(state: &mut AppState) {
+    state.legacy_local_storage = sanitize_storage(std::mem::take(&mut state.legacy_local_storage));
+    state.legacy_rect = None;
+    state.legacy_rect_source = None;
+    state.legacy_files.clear();
+    state.extra.clear();
 }
 
 pub struct StateStore {
@@ -427,7 +439,14 @@ impl StateStore {
             Err(error) => return Err(format!("read {}: {error}", path.display())),
         };
         match decode_state(&bytes) {
-            Ok(state) => Ok(Some(state)),
+            Ok(mut state) => {
+                let original = state.clone();
+                sanitize_state(&mut state);
+                if state != original {
+                    self.write_atomic(path, &encode_state(&state)?)?;
+                }
+                Ok(Some(state))
+            },
             // 更新版本写下的文件绝不覆盖也不猜测，直接让调用方失败。
             Err(DecodeError::Unsupported(version)) => Err(format!(
                 "unsupported state schema {version} at {}",
@@ -468,14 +487,11 @@ impl StateStore {
         next.legacy_files = current.legacy_files.clone();
         next.legacy_local_storage = current.legacy_local_storage.clone();
         next.legacy_captured_at = current.legacy_captured_at;
-        // 同 schema 的未知字段：客户端没带回来的，继续用落盘值（不丢新版本字段）。
-        for (key, value) in &current.extra {
-            next.extra.entry(key.clone()).or_insert_with(|| value.clone());
-        }
         next.revision = current
             .revision
             .checked_add(1)
             .ok_or_else(|| "revision exhausted".to_string())?;
+        sanitize_state(&mut next);
         self.write_locked(&next)?;
         Ok(next)
     }
@@ -490,10 +506,7 @@ impl StateStore {
                 migrated: false,
             });
         }
-        state.legacy_rect = capture.rect;
-        state.legacy_rect_source = capture.rect_source;
-        state.legacy_files = capture.files;
-        state.legacy_local_storage = capture.local_storage;
+        state.legacy_local_storage = sanitize_storage(capture.local_storage);
         state.legacy_captured_at = now_unix_millis();
         state.legacy_migrated = true;
         state.revision = state
@@ -630,7 +643,7 @@ mod tests {
             .unwrap();
         assert!(migrated.migrated);
         assert_eq!(migrated.state.revision, 1);
-        assert_eq!(migrated.state.legacy_rect_source.as_deref(), Some(r"E:\MalteseData\island-rect.json"));
+        assert_eq!(migrated.state.legacy_rect_source, None);
         assert!(migrated.state.legacy_captured_at > 0);
 
         // 幂等：第二次不再写盘、revision 不变、内容一致。
@@ -785,20 +798,68 @@ mod tests {
     }
 
     #[test]
-    fn same_schema_unknown_fields_survive_an_old_client_write() {
+    fn unknown_fields_are_not_retained() {
         let store = store("unknown-fields");
         let mut seeded = AppState::default();
         seeded
             .extra
             .insert("panelTtlSeconds".into(), serde_json::json!(30));
         let saved = store.save(0, seeded).unwrap();
-        assert_eq!(saved.extra.get("panelTtlSeconds"), Some(&serde_json::json!(30)));
+        assert!(saved.extra.is_empty());
         // 旧客户端只带了它认识的字段回来。
         let mut from_client = AppState::default();
         from_client.native_pet_renderer = true;
         let saved = store.save(saved.revision, from_client).unwrap();
-        assert_eq!(saved.extra.get("panelTtlSeconds"), Some(&serde_json::json!(30)));
+        assert!(saved.extra.is_empty());
         assert!(saved.native_pet_renderer);
+    }
+
+    #[test]
+    fn legacy_journal_and_primary_are_sanitized_before_recovery() {
+        let store = store("sensitive");
+        let mut old = AppState::default();
+        old.revision = 4;
+        old.legacy_migrated = true;
+        old.legacy_local_storage = BTreeMap::from([
+            ("focusd-island-position".into(), r#"{"x":1,"y":-2,"token":"secret"}"#.into()),
+            ("focusd-island-locale".into(), "zh-CN".into()),
+            ("chat-token".into(), "secret".into()),
+        ]);
+        old.legacy_files.insert("secret".into(), "secret".into());
+        old.extra.insert("chat".into(), serde_json::json!("secret"));
+        let bytes = encode_state(&old).unwrap();
+        write_atomic(store.path(), &bytes).unwrap();
+        write_atomic(&store.journal_path(), &bytes).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.legacy_local_storage.len(), 2);
+        for path in [store.path().to_path_buf(), store.journal_path()] {
+            let text = fs::read_to_string(path).unwrap();
+            assert!(!text.contains("secret"));
+            assert!(!text.contains("chat-token"));
+        }
+        let public = status(&store, store.load_with_source().unwrap(), false);
+        let json = serde_json::to_string(&public).unwrap();
+        assert!(!json.contains("legacyLocalStorage"));
+    }
+
+    #[test]
+    fn migration_filters_untrusted_values_and_bounds() {
+        let store = store("allowlist");
+        let captured = store.capture_legacy(LegacyCapture {
+            local_storage: BTreeMap::from([
+                ("focusd-island-position".into(), r#"{"x":30,"y":-40,"token":"secret"}"#.into()),
+                ("focusd-island-locale".into(), "zh-CN".into()),
+                ("token".into(), "secret".into()),
+                ("chat".into(), "x".repeat(4096)),
+            ]),
+            ..LegacyCapture::default()
+        }).unwrap();
+        assert_eq!(captured.state.legacy_local_storage.len(), 2);
+        assert!(!encode_state(&captured.state).unwrap().windows(6).any(|v| v == b"secret"));
+        assert!(sanitize_storage(BTreeMap::from([
+            ("focusd-island-position".into(), r#"{"x":100001,"y":0}"#.into()),
+            ("focusd-island-locale".into(), "x".repeat(1025)),
+        ])).is_empty());
     }
 
     #[test]
