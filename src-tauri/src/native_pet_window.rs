@@ -291,15 +291,15 @@ fn spawn_action_loader(
 /// 只有 `default` 回退（如旧版本持久化的 legacy `idle`），
 /// 则视为旧盒未知，把旧可见矩形左上角当作画布锚点；
 /// 用于首次显示，使预选非默认动作与运行期切换得到同一画布锚点。
-fn commit_action_box(
+fn prepare_action_box(
     authority: &Authority,
     boxes: &ActionBoxTable,
     monitors: &MonitorSnapshot,
     box_key: &str,
     legacy_unknown_at_origin: bool,
-) -> Result<DogSlot, String> {
+) -> Result<(u64, DogSlot), String> {
     let mut last_error = String::from("action commit retries exhausted");
-    for attempt in 0..3 {
+    for _attempt in 0..3 {
         let epoch = match authority.begin(Intent::Action) {
             Ok(epoch) => epoch,
             Err(error) => {
@@ -350,17 +350,25 @@ fn commit_action_box(
         next.monitor_key = monitor_key;
         next.dpi = dpi;
         next.action_box_key = box_key.to_string();
-        match authority.commit(epoch, next) {
-            Ok(committed) => return Ok(committed),
-            Err(error) => {
-                last_error = error.to_string();
-                if attempt == 2 {
-                    break;
-                }
-            }
-        }
+        return Ok((epoch, next));
     }
     Err(last_error)
+}
+fn commit_action_box(
+    authority: &Authority,
+    boxes: &ActionBoxTable,
+    monitors: &MonitorSnapshot,
+    box_key: &str,
+    legacy_unknown_at_origin: bool,
+) -> Result<DogSlot, String> {
+    let (epoch, next) = prepare_action_box(
+        authority,
+        boxes,
+        monitors,
+        box_key,
+        legacy_unknown_at_origin,
+    )?;
+    authority.commit(epoch, next).map_err(|error| error.to_string())
 }
 impl WindowState {
     fn refresh_monitor(&mut self) -> Result<(), String> {
@@ -797,48 +805,43 @@ impl NativeWindow {
                 return Err("invalid frame".into());
             }
         }
-        let slot = config.authority.snapshot().map_err(|e| e.to_string())?;
-        let slot = if slot.action_box_key == config.box_key {
-            slot
+        let old_slot = config.authority.snapshot().map_err(|e| e.to_string())?;
+        let prepared_action = if old_slot.action_box_key == config.box_key {
+            None
         } else {
-            match commit_action_box(
+            match prepare_action_box(
                 &config.authority,
                 &config.boxes,
                 &config.monitors,
                 &config.box_key,
                 true,
             ) {
-                Ok(committed) => {
-                    eprintln!(
-                        "NATIVE_PET_INITIAL_ACTION_APPLIED generation={} box={} rect=({},{},{}x{}) epoch={}",
-                        config.generation,
-                        config.box_key,
-                        committed.visual_rect.x,
-                        committed.visual_rect.y,
-                        committed.visual_rect.width,
-                        committed.visual_rect.height,
-                        committed.epoch
-                    );
-                    committed
-                }
+                Ok(prepared) => Some(prepared),
                 Err(error) => {
                     eprintln!(
                         "NATIVE_PET_INITIAL_ACTION status=error generation={} box={} error={error}",
                         config.generation, config.box_key
                     );
-                    slot
+                    None
                 }
             }
         };
+        let slot = prepared_action
+            .as_ref()
+            .map(|(_, slot)| slot.clone())
+            .unwrap_or(old_slot);
         let rect = slot.visual_rect;
         let frames = std::mem::take(&mut config.frames);
         let initial_generation = config.generation;
+        let commit_authority = config.authority.clone();
+        let initial_box_key = config.box_key.clone();
         let metrics = Arc::new(WindowMetrics::default());
         let thread_metrics = metrics.clone();
         let loader_closed = Arc::new(AtomicBool::new(false));
         let thread_closed = loader_closed.clone();
         let (commands, command_receiver) = mpsc::channel();
         let (sender, receiver) = mpsc::sync_channel(1);
+        let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = match GetModuleHandleW(None) {
@@ -949,12 +952,18 @@ impl NativeWindow {
                 let _ = sender.send(Err("SetTimer failed".into()));
                 return;
             }
-            if state.borrow().config.initially_visible {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
             if sender.send(Ok(hwnd.0 as isize)).is_err() {
                 let _ = DestroyWindow(hwnd);
                 return;
+            }
+            if startup_receiver.recv() != Ok(true) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = KillTimer(Some(hwnd), 1);
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+            if state.borrow().config.initially_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -967,14 +976,39 @@ impl NativeWindow {
             }
         });
         match receiver.recv() {
-            Ok(Ok(hwnd)) => Ok(Self {
-                hwnd,
-                thread: Some(thread),
-                commands,
-                loader_closed,
-                initial_generation,
-                metrics,
-            }),
+            Ok(Ok(hwnd)) => {
+                if let Some((epoch, next)) = prepared_action {
+                    match commit_authority.commit(epoch, next) {
+                        Ok(committed) => eprintln!(
+                            "NATIVE_PET_INITIAL_ACTION_APPLIED generation={} box={} rect=({},{},{}x{}) epoch={}",
+                            initial_generation,
+                            initial_box_key,
+                            committed.visual_rect.x,
+                            committed.visual_rect.y,
+                            committed.visual_rect.width,
+                            committed.visual_rect.height,
+                            committed.epoch
+                        ),
+                        Err(error) => {
+                            let _ = startup_sender.send(false);
+                            let _ = thread.join();
+                            return Err(error.to_string());
+                        }
+                    }
+                }
+                if startup_sender.send(true).is_err() {
+                    let _ = thread.join();
+                    return Err("native window startup handshake failed".into());
+                }
+                Ok(Self {
+                    hwnd,
+                    thread: Some(thread),
+                    commands,
+                    loader_closed,
+                    initial_generation,
+                    metrics,
+                })
+            }
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -1107,6 +1141,7 @@ mod tests {
     use super::*;
     use crate::geometry_authority::ActionBox;
     use crate::pet_characters::{test_support::fixture_library, TestGate};
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn boxes() -> ActionBoxTable {
         ActionBoxTable::new(ActionBox::new(10.0, 20.0, 100.0, 100.0).unwrap())
     }
@@ -1216,6 +1251,7 @@ mod tests {
     }
     #[test]
     fn hwnd_renders_hit_tests_recovers_and_exits() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
         };
@@ -1374,6 +1410,7 @@ mod tests {
 
     #[test]
     fn hwnd_action_switch_commits_geometry_and_matches_hit_generation() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         let (window, authority, events, root) = start_fixture_window("switch", None);
         let metrics = window.metrics.clone();
         let hwnd = HWND(window.hwnd() as *mut _);
@@ -1393,7 +1430,7 @@ mod tests {
         // Xiaobai happy: action box (6,6,10,10) around the same canvas anchor (100,100).
         window.select(2, PetCharacter::Xiaobai, "happy");
         assert!(wait_for(
-            || metrics.clips_applied.load(Ordering::SeqCst) == 1,
+            || metrics.displayed_generation.load(Ordering::SeqCst) == 2,
             Duration::from_secs(3)
         ));
         assert_eq!(metrics.displayed_generation.load(Ordering::SeqCst), 2);
@@ -1430,6 +1467,7 @@ mod tests {
 
     #[test]
     fn stale_async_load_cannot_overwrite_newer_selection() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         let gate = TestGate::closed();
         let (window, authority, _events, root) = start_fixture_window("stale", Some(gate.clone()));
         let metrics = window.metrics.clone();
@@ -1478,6 +1516,7 @@ mod tests {
 
     #[test]
     fn close_discards_inflight_action_and_never_revives_window_or_geometry() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         let gate = TestGate::closed();
         let (window, authority, _events, root) = start_fixture_window("exit", Some(gate.clone()));
         let metrics = window.metrics.clone();
@@ -1512,6 +1551,7 @@ mod tests {
 
     #[test]
     fn preselected_nondefault_multifile_union_first_display_matches_runtime_switch() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         // Regression for the T-60 B-8 DEFECT-1: a preselected non-default
         // character/action must take its action-wide union box on first display.
         // Fixture mirror: xiaojimao/sleep a.png opaque (2,2,4,12), b.png opaque
@@ -1593,6 +1633,7 @@ mod tests {
 
     #[test]
     fn matching_initial_action_key_skips_the_action_commit() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
         let root = fixture_dir("preselect-match");
         let mut library = fixture_library(&root).expect("fixture library");
         let frame = library
@@ -1627,6 +1668,129 @@ mod tests {
         })
         .expect("start matching window");
         assert_eq!(authority.snapshot().unwrap(), before);
+        window.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_initial_action_commit_mirrors_legacy_then_retries_with_correct_hit_box() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        let root = fixture_dir("initial-action-retry");
+        let mut library = fixture_library(&root).expect("retry fixture library");
+        let frame = library
+            .select_primary(PetCharacter::Xiaojimao, "sleeping")
+            .unwrap();
+        let clip = library.load_clip(&frame).unwrap();
+        let mut action_boxes = ActionBoxTable::new(clip.action_box);
+        assert!(action_boxes.insert(&clip.box_key, clip.action_box));
+        let authority = Arc::new(Authority::new(
+            DogSlot::new(Rect::new(100, 100, 10, 10), "m", 96, "idle").unwrap(),
+        ));
+        let monitors = Arc::new(RwLock::new(vec![MonitorSnapshotEntry {
+            key: "m".into(),
+            dpi: 96,
+            rect: Rect::new(0, 0, 1920, 1080),
+        }]));
+
+        // An initialization failure drops the prepared candidate without committing it.
+        let before = authority.snapshot().unwrap();
+        let (pending_epoch, pending) = prepare_action_box(
+            &authority,
+            &action_boxes,
+            &monitors,
+            &clip.box_key,
+            true,
+        )
+        .expect("prepare action geometry");
+        assert_eq!(pending.visual_rect, Rect::new(104, 104, 10, 10));
+        assert_eq!(authority.snapshot().unwrap(), before);
+        assert_eq!(authority.stats().unwrap().commits, 0);
+        drop((pending_epoch, pending));
+
+        assert!(authority.mirror(Rect::new(100, 100, 40, 40), "m".into(), 96));
+        let mirrored = authority.snapshot().unwrap();
+        assert_eq!(mirrored.action_box_key, "idle");
+        assert_eq!(mirrored.visual_rect, Rect::new(100, 100, 40, 40));
+
+        let (events, _receiver) = mpsc::channel();
+        let window = NativeWindow::start(WindowConfig {
+            authority: authority.clone(),
+            boxes: action_boxes,
+            source_bounds: clip.source_bounds,
+            frames: clip.frames,
+            box_key: clip.box_key.clone(),
+            generation: 2,
+            monitors,
+            events,
+            initially_visible: false,
+            library: Some(library),
+        })
+        .expect("retry starts with committed action geometry");
+        let slot = authority.snapshot().unwrap();
+        assert_eq!(slot.action_box_key, "xiaojimao:sleep");
+        assert_eq!(slot.visual_rect, Rect::new(104, 104, 10, 10));
+        assert_eq!(slot.epoch, mirrored.epoch + 1);
+        let hwnd = HWND(window.hwnd() as *mut _);
+        let hit = |x: i32, y: i32| unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(LPARAM(
+                    (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize,
+                )),
+            )
+            .0
+        };
+        assert_eq!(hit(108, 108), HTCLIENT as isize);
+        assert_eq!(hit(103, 108), HTTRANSPARENT as isize);
+        assert_eq!(hit(114, 108), HTTRANSPARENT as isize);
+        window.close().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn initial_action_epoch_exhaustion_keeps_legacy_geometry() {
+        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        let root = fixture_dir("initial-action-epoch-exhausted");
+        let mut library = fixture_library(&root).unwrap();
+        let frame = library
+            .select_primary(PetCharacter::Xiaojimao, "sleeping")
+            .unwrap();
+        let clip = library.load_clip(&frame).unwrap();
+        let mut action_boxes = ActionBoxTable::new(clip.action_box);
+        assert!(action_boxes.insert(&clip.box_key, clip.action_box));
+        let mut original = DogSlot::new(Rect::new(100, 100, 10, 10), "m", 96, "idle").unwrap();
+        original.epoch = u64::MAX;
+        let authority = Arc::new(Authority::new(original.clone()));
+        let (events, _receiver) = mpsc::channel();
+        let window = NativeWindow::start(WindowConfig {
+            authority: authority.clone(),
+            boxes: action_boxes,
+            source_bounds: clip.source_bounds,
+            frames: clip.frames,
+            box_key: clip.box_key,
+            generation: 2,
+            monitors: Arc::new(RwLock::new(vec![])),
+            events,
+            initially_visible: false,
+            library: Some(library),
+        })
+        .expect("exhausted epoch safely uses legacy geometry");
+        assert_eq!(authority.snapshot().unwrap(), original);
+        assert_eq!(authority.stats().unwrap().commits, 0);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                HWND(window.hwnd() as *mut _),
+                &mut wr,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top),
+            (100, 100, 10, 10)
+        );
         window.close().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
