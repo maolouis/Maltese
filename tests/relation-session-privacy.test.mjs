@@ -20,3 +20,43 @@ test("session storage strips recovery and unknown fields, including legacy data"
   clearSession();
   assert.equal(localStorage.getItem(key), null);
 });
+
+test("damaged sessions are removed and invalid optional fields are stripped", async () => {
+  const localStorage = storage(), sessionStorage = storage();
+  globalThis.window = { localStorage, sessionStorage };
+  const { loadSession } = await import("../src/plugins/relation/api.ts");
+  const key = "maltese-relation:session";
+  for (const raw of ['', '{"recovery_code":"secret",', 'null', '{"account_id":3,"recovery_code":"secret"}']) {
+    localStorage.setItem(key, raw);
+    assert.equal(loadSession(), null);
+    assert.equal(localStorage.getItem(key), null);
+  }
+  localStorage.setItem(key, JSON.stringify({account_id:"12345678-1234-1234-1234-123456789abc", device_token:"a".repeat(64), refresh_token:"b".repeat(64), device_id:"invalid", recovery_code:"secret"}));
+  assert.equal(loadSession().device_id, undefined);
+  assert(!localStorage.getItem(key).includes("secret"));
+});
+
+test("actual register, recover and refresh responses cross the storage boundary", async () => {
+  const localStorage = storage(), sessionStorage = storage();
+  globalThis.window = { localStorage, sessionStorage };
+  globalThis.isTauri = false;
+  const { RelationApi, saveSession } = await import("../src/plugins/relation/api.ts");
+  const account_id = "12345678-1234-1234-1234-123456789abc";
+  const paths = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    paths.push(new URL(url).pathname);
+    return new Response(JSON.stringify({account_id, device_id:account_id, device_token:"a".repeat(64), refresh_token:"b".repeat(64), recovery_code:"secret"}), {status:200});
+  };
+  try {
+    const api = new RelationApi("https://example.test", null, saveSession);
+    const registered = await api.register({display_name:"test", device_name:"test", password:"test"});
+    saveSession(registered);
+    const recovered = await api.recover({account_id, device_name:"test", password:"test", recovery_code:"secret"});
+    saveSession(recovered);
+    api.session = recovered;
+    await api.refresh();
+    assert.deepEqual(paths, ["/v2/auth/register", "/v2/auth/recover", "/v1/auth/refresh"]);
+    for (const value of [...localStorage.values(), ...sessionStorage.values()]) assert(!value.includes("secret") && !value.includes("recovery_code"));
+  } finally { globalThis.fetch = oldFetch; }
+});

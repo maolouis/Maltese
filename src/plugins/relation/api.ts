@@ -363,7 +363,7 @@ function sessionDto(session: RelationSession): RelationSession {
 export function loadSession(): RelationSession | null {
   try {
     const raw = window.localStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
+    if (raw === null) return null;
     const parsed = JSON.parse(raw) as Partial<RelationSession>;
     if (
       typeof parsed.account_id !== "string" ||
@@ -388,6 +388,7 @@ export function loadSession(): RelationSession | null {
     if (raw !== JSON.stringify(clean)) saveSession(clean);
     return clean;
   } catch {
+    try { window.localStorage.removeItem(SESSION_KEY); } catch { /* Storage unavailable. */ }
     return null;
   }
 }

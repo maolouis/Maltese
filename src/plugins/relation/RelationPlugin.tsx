@@ -109,6 +109,7 @@ export function RelationPlugin() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingRecovery, setPendingRecovery] = useState<string | null>(() => { clearLegacyPendingRecovery(); return null; });
+  useEffect(() => () => { setPendingRecovery(null); clearLegacyPendingRecovery(); }, []);
   const [acked, setAcked] = useState(recoveryAcked);
   const [accountOpen, setAccountOpen] = useState(false);
   const [busyAction, setBusyAction] = useState("");
