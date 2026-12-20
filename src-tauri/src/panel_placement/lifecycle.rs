@@ -349,6 +349,7 @@ impl PanelLifecycle {
         match self.state {
             PanelLifecycleState::Closed => Vec::new(),
             PanelLifecycleState::Creating => {
+                if self.retention.is_blocked() { return Vec::new(); }
                 if self.window_exists {
                     // 窗口已建好但还没首次显示：直接销毁，不需要 Hide/Show。
                     self.close_requested = false;
@@ -425,9 +426,14 @@ impl PanelLifecycle {
         match completion {
             CreateCompletion::Created => {
                 self.window_exists = true;
-                if self.close_requested {
+                if self.close_requested && !self.retention.is_blocked() {
                     self.close_requested = false;
                     self.start_destroy()
+                } else if self.close_requested {
+                    self.close_requested = false;
+                    self.issue_measurement_ticket()
+                        .map(|ticket| vec![PanelLifecycleEffect::RequestMeasurement { ticket }])
+                        .unwrap_or_default()
                 } else {
                     self.maybe_show_creating()
                 }
@@ -524,6 +530,14 @@ impl PanelLifecycle {
     }
 
     /// 暖窗口 TTL 到期回调。只接受当前代次、当前票据且已到 deadline 的回调。
+    pub fn placement_failed(&mut self, generation: PanelGeneration) -> Vec<PanelLifecycleEffect> {
+        if generation != self.generation || self.state != PanelLifecycleState::Visible { return Vec::new(); }
+        self.state = PanelLifecycleState::Creating;
+        self.placement = None;
+        self.issue_measurement_ticket().map(|ticket| vec![PanelLifecycleEffect::RequestMeasurement { ticket }]).unwrap_or_default()
+    }
+
+    /// ??? TTL ???????????????????? deadline ????
     pub fn on_ttl_expired(&mut self, ticket: TtlTicket, now_ms: u64) -> Vec<PanelLifecycleEffect> {
         if self.state != PanelLifecycleState::HiddenWarm
             || ticket.generation != self.generation

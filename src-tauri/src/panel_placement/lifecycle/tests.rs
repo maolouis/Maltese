@@ -1075,3 +1075,45 @@ fn failed_creation_returns_to_closed_and_next_open_uses_new_generation() {
     assert_eq!(create_generations(&next), vec![next_generation]);
     assert_eq!(lifecycle.state(), PanelLifecycleState::Creating);
 }
+
+#[test]
+fn failed_persistence_prevents_creating_window_destruction() {
+    let mut lifecycle = PanelLifecycle::new(TTL_MS);
+    let (generation, _) = begin_creating(&mut lifecycle);
+    lifecycle.update_retention(RetentionState { unsaved_changes: true, persistence: PersistenceState::Failed, ..RetentionState::default() });
+    assert!(lifecycle.close(0).is_empty());
+    assert!(lifecycle.complete_create(generation, CreateCompletion::Created).is_empty());
+    assert_eq!(lifecycle.state(), PanelLifecycleState::Creating);
+    assert!(lifecycle.window_exists());
+}
+
+#[test]
+fn partial_draft_write_defers_expired_ttl_until_retry() {
+    let monitor = monitor();
+    let authority = authority_for(&monitor);
+    let mut lifecycle = PanelLifecycle::new(TTL_MS);
+    drive_visible(&mut lifecycle, &authority, &monitor);
+    let effects = lifecycle.close(100);
+    let (ticket, deadline) = arm_ttls(&effects)[0];
+    let mut pending = crate::panel_placement::controller::PendingDraft::default();
+    assert!(pending.save_with(&mut lifecycle, b"latest".to_vec(), |journal, _| if journal { Ok(()) } else { Err("primary failed".into()) }).is_err());
+    assert_eq!(pending.bytes(), Some(&b"latest"[..]));
+    assert!(lifecycle.on_ttl_expired(ticket, deadline).is_empty());
+    assert_eq!(lifecycle.state(), PanelLifecycleState::HiddenWarm);
+    assert!(lifecycle.is_destroy_deferred());
+    let effects = pending.save_with(&mut lifecycle, b"latest".to_vec(), |_, _| Ok(())).unwrap();
+    assert_eq!(destroy_generations(&effects), vec![lifecycle.generation()]);
+    assert_eq!(lifecycle.state(), PanelLifecycleState::Destroying);
+}
+
+#[test]
+fn retention_arriving_during_close_before_create_restores_measurement() {
+    let mut lifecycle = PanelLifecycle::new(TTL_MS);
+    let (generation, old_ticket) = begin_creating(&mut lifecycle);
+    lifecycle.close(0);
+    lifecycle.update_retention(RetentionState { unsaved_changes: true, persistence: PersistenceState::Failed, ..RetentionState::default() });
+    let effects = lifecycle.complete_create(generation, CreateCompletion::Created);
+    let new_ticket = last_ticket(&effects);
+    assert_ne!(old_ticket, new_ticket);
+    assert_eq!(lifecycle.state(), PanelLifecycleState::Creating);
+}

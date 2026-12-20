@@ -666,9 +666,17 @@ fn run_worker(
                 let _ = app.emit("maltese-native-pet-gesture", "click");
             }
             Ok(Gesture::DoubleClick | Gesture::RightClick) => {
-                stop(app);
-                restore_legacy(app);
-                let _ = app.emit("maltese-open-shortcut-panel", ());
+                let result = if uses_native_panel(crate::state_store::current_native_renderer()) {
+                    crate::panel_placement::controller::open(app).map(|_| ())
+                } else {
+                    Err("native renderer disabled".into())
+                };
+                if let Err(error) = result {
+                    eprintln!("PANEL_OPEN_FAILED {error}");
+                    stop(app);
+                    restore_legacy(app);
+                    let _ = app.emit("maltese-open-shortcut-panel", ());
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 crate::persist_geometry_slot_if_due(&authority, false);
@@ -690,6 +698,15 @@ fn run_worker(
     }
     Ok(())
 }
+fn uses_native_panel(native_renderer: bool) -> bool { native_renderer }
+
+#[cfg(test)]
+#[test]
+fn renderer_disabled_preserves_legacy_gesture_route() {
+    assert!(!uses_native_panel(crate::state_store::AppState::default().native_pet_renderer));
+    assert!(uses_native_panel(true));
+}
+
 pub fn stop(app: &AppHandle) {
     START_WANTED.store(false, Ordering::SeqCst);
     if !crate::ISLAND_SHOWN.load(Ordering::SeqCst) {

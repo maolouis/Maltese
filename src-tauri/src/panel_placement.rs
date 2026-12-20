@@ -16,6 +16,7 @@
 // 等切片 A 不调用，只由单测覆盖，故整体允许 dead_code。
 #![allow(dead_code)]
 
+pub(crate) mod controller;
 mod lifecycle;
 mod measurement;
 

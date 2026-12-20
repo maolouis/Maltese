@@ -8716,6 +8716,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            panel_placement::controller::panel_open,
+            panel_placement::controller::panel_hide,
+            panel_placement::controller::panel_report_ready,
+            panel_placement::controller::panel_report_metrics,
+            panel_placement::controller::panel_set_retention,
+            panel_placement::controller::panel_destroy_ack,
+            panel_placement::controller::panel_persist_draft,
+            panel_placement::controller::panel_load_draft,
             state_store::get_native_state,
             state_store::set_native_pet_renderer,
             state_store::migrate_native_state,
