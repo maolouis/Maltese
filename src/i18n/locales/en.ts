@@ -3,6 +3,7 @@ import type { Translations } from "../types";
 const en: Translations = {
   localeLabel: "English",
   localeTag: "en",
+  computerUseLocked: "Computer use is unavailable: OS-level outbound bypass prevention has not been verified. Online automation remains disabled.",
 
   common: {
     close: "Close",
@@ -424,7 +425,7 @@ const en: Translations = {
     tierReadOnlyHint: "Reads the workspace and approved folders; writes, deletes, commands, and network are denied.",
     tierReadWriteHint: "Reads and writes inside the workspace only; delete, move, execute, and fetch remain denied.",
     tierAllHint: "Follows the CLI's non-bypass mode; every enable needs a high-risk confirmation and a new confirmation after restart.",
-    allLocked: "The All tier has not passed an independent security review and is hard-locked in production.",
+    allLocked: "The All tier is currently unavailable.",
     allLockedShort: "Locked",
     unsupported: "This CLI has no tool protocol and only supports Strict.",
     unsupportedHint: "DSH / local models have no tool protocol, so the code layer only accepts Strict; frontend parameters cannot widen it.",
@@ -483,9 +484,9 @@ const en: Translations = {
     allConfirmTitle: "Enable the All tier",
     allRiskTitle: "Confirm that you accept these risks:",
     allRisk1: "The agent can read/write files outside the workspace, run commands, and access the network.",
-    allRisk2: "Audit and self-protection still apply, but the path whitelist no longer backs you up.",
+    allRisk2: "Tool write paths and supplied path arguments are checked against protected directories, but commands may access them indirectly.",
     allRisk3: "After an app restart you must confirm again, otherwise All will not run.",
-    allRisk4: "bypass_permissions / -y stay permanently forbidden; the CLI's own sandbox still applies.",
+    allRisk4: "Command execution is not an OS sandbox; check command risks yourself and downgrade after use. bypass_permissions / -y remain forbidden.",
     allConfirmCheck: "I have read and accept these risks, and this is a trusted local task.",
     allConfirmPhrase: (phrase) => `Type the confirmation phrase “${phrase}”`,
     allConfirmPhrasePlaceholder: "全部权限",
@@ -500,6 +501,9 @@ const en: Translations = {
     bannerAll: "All: read/write any file, run commands, access the network",
     bannerRestart: "Confirm again after restart",
     bannerChange: "Settings",
+    downgradeStrict: "Downgrade to Strict",
+    needsReconfirmation: "All is saved but not confirmed for this run; complete confirmation again.",
+    reconfirmAll: "Confirm All again",
   },
 
   notebook: {

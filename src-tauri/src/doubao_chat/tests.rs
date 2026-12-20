@@ -175,3 +175,25 @@ fn video_comment_forces_strict_even_when_doubao_is_read_write() {
     assert_eq!(crate::agent_permission::effective_chat_tier(&policy, false).unwrap(), AgentTier::ReadWrite);
     assert_eq!(crate::agent_permission::effective_chat_tier(&policy, true).unwrap(), AgentTier::Strict);
 }
+
+#[test]
+fn background_and_unknown_sources_cannot_gain_interactive_privileges() {
+    use crate::agent_permission::{decide_tool, effective_chat_tier, AgentTier, PolicyContext};
+    use crate::agent_tools::ToolKind;
+    let mut policy = crate::agent_permission::policy_for_chat("doubao");
+    policy.tier = AgentTier::All;
+    let previous_confirmation = crate::agent_permission::all_confirmed_this_run();
+    crate::agent_permission::set_all_confirmation_for_test(true);
+    assert_eq!(crate::agent_permission::runtime_tier(&policy).unwrap(), AgentTier::All);
+    for source in [Some("proactive"), Some("retry"), Some("skill"), Some("other"), None] {
+        let strict = !interactive_source(source, "main", Some("request"));
+        let tier = effective_chat_tier(&policy, strict).unwrap();
+        assert_eq!(tier, AgentTier::Strict);
+        let ctx = PolicyContext { tier, workspace: &policy.workspace, read_roots: &policy.read_roots, data_root: &policy.workspace };
+        assert!(!decide_tool(&ctx, ToolKind::Execute, &[]).allowed);
+    }
+    assert!(interactive_source(Some("chat"), "main", Some("request")));
+    assert!(!interactive_source(Some("chat"), "settings", Some("request")));
+    assert!(!interactive_source(Some("chat"), "main", None));
+    crate::agent_permission::set_all_confirmation_for_test(previous_confirmation);
+}

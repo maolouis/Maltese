@@ -50,7 +50,7 @@ fn code_supported_tiers_fail_closed_for_dsh_and_local() {
     assert!(doubao.contains(&AgentTier::Strict));
     assert!(doubao.contains(&AgentTier::ReadOnly));
     assert!(doubao.contains(&AgentTier::ReadWrite));
-    assert!(!doubao.contains(&AgentTier::All), "生产默认硬锁全部档");
+    assert!(doubao.contains(&AgentTier::All));
     for cli in ["dsh", "local"] {
         assert_eq!(code_supported_tiers(cli), vec![AgentTier::Strict]);
     }
@@ -129,7 +129,8 @@ fn resolve_policy_falls_back_to_strict_on_every_bad_input() {
 }
 
 #[test]
-fn apply_tier_persists_and_all_is_hard_locked() {
+fn apply_tier_persists_and_gate_is_enforced() {
+    let _guard = CONFIRM_LOCK.lock().unwrap();
     let root = temp_dir("apply");
     let policy = apply_tier_at("doubao", AgentTier::ReadWrite, false, None, &root).unwrap();
     assert_eq!(policy.tier, AgentTier::ReadWrite);
@@ -137,20 +138,21 @@ fn apply_tier_persists_and_all_is_hard_locked() {
     assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::ReadWrite);
 
     let error = apply_tier_at("doubao", AgentTier::All, false, None, &root).unwrap_err();
-    assert!(error.contains("硬锁"));
+    assert!(error.contains("不可用"));
     let error = apply_tier_at("dsh", AgentTier::ReadOnly, false, None, &root).unwrap_err();
     assert!(error.contains("暂无工具协议"), "{error}");
     let error = apply_tier_at("future_cli", AgentTier::Strict, false, None, &root).unwrap_err();
     assert!(error.contains("暂无工具协议"), "{error}");
 
-    let _guard = CONFIRM_LOCK.lock().unwrap();
     let error = apply_tier_at("doubao", AgentTier::All, true, None, &root).unwrap_err();
     assert!(error.contains("一次性确认令牌"));
     let (token, _) = issue_all_confirm_with_ttl(Duration::from_secs(30));
     let policy = apply_tier_at("doubao", AgentTier::All, true, Some(&token), &root).unwrap();
     assert_eq!(policy.tier, AgentTier::All);
-    // 文件里记了 all，但生产 code_supported 不含 all → 解析必然回落 strict。
-    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::All);
+    assert!(all_confirmed_this_run());
+    apply_tier_at("doubao", AgentTier::Strict, true, None, &root).unwrap();
+    assert!(!all_confirmed_this_run());
 }
 
 #[test]
@@ -167,7 +169,9 @@ fn confirm_token_is_single_use_and_expires() {
 }
 
 #[test]
-fn runtime_all_tier_without_safety_review_is_strict() {
+fn runtime_all_tier_requires_confirmation_each_run() {
+    let _guard = CONFIRM_LOCK.lock().unwrap();
+    ALL_CONFIRMED_THIS_RUN.store(false, Ordering::SeqCst);
     let policy = ResolvedPolicy {
         cli_id: "doubao".to_string(),
         tier: AgentTier::All,
@@ -177,7 +181,46 @@ fn runtime_all_tier_without_safety_review_is_strict() {
         reason: None,
         updated_at: None,
     };
-    assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::Strict);
+    assert!(runtime_tier(&policy).is_err());
+    let status = status_from_policy(policy.clone(), None, true);
+    assert_eq!(status.configured_tier, AgentTier::All);
+    assert_eq!(status.effective_tier, AgentTier::Strict);
+    assert!(status.needs_reconfirmation);
+    mark_all_confirmed_this_run();
+    assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::All);
+    ALL_CONFIRMED_THIS_RUN.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn failed_all_save_revokes_confirmation() {
+    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let root = temp_dir("failed-save");
+    let blocked = root.join("not-a-directory");
+    fs::write(&blocked, "x").unwrap();
+    mark_all_confirmed_this_run();
+    let epoch = tier_epoch();
+    let (token, _) = issue_all_confirm();
+    assert!(apply_tier_at("doubao", AgentTier::All, true, Some(&token), &blocked).is_err());
+    assert!(!all_confirmed_this_run());
+    assert!(tier_epoch() > epoch);
+    assert!(!consume_all_confirm(&token));
+}
+
+#[test]
+fn confirmation_requires_session_consent_phrase_and_elapsed_time() {
+    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let id = start_confirm_for(None).unwrap();
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
+    {
+        let mut session = session_store().lock().unwrap();
+        session.as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
+    }
+    assert!(finish_confirm_for(&id, false, CONFIRM_PHRASE, None).is_err());
+    assert!(finish_confirm_for(&id, true, "wrong", None).is_err());
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, None).unwrap();
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
+    assert!(consume_all_confirm(&token));
+    assert!(!consume_all_confirm(&token));
 }
 
 #[test]
@@ -313,6 +356,10 @@ fn four_tier_tool_matrix_is_fail_closed() {
 
     assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Execute, &[]).allowed);
     assert!(decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &[inside.clone()]).allowed);
+    assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone()]).reason, "path_unknown");
+    assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone(), inside.clone()]).reason, "path_unknown");
+    assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Move, &[inside.clone(), audit_target.clone()]).reason, "self_protected");
+    assert_eq!(decide_tool(&ctx(AgentTier::All), ToolKind::Execute, &[audit_target.clone()]).reason, "self_protected");
     assert_eq!(
         decide_tool(&ctx(AgentTier::All), ToolKind::Edit, &[audit_target]).reason,
         "self_protected"
@@ -370,6 +417,10 @@ fn protected_paths_cover_audit_and_policy_files() {
         &root
     ));
     assert!(!is_protected_path(&root.join("doubao-chat").join("a.txt"), &root));
+    assert!(is_protected_path(&root.join("settings").join("config.json"), &root));
+    assert!(is_protected_path(&root.join("credentials.json"), &root));
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    assert!(is_protected_path(&PathBuf::from(system_root).join("System32"), &root));
 }
 
 #[test]
@@ -609,4 +660,105 @@ fn forced_strict_overrides_read_write_for_video_comments() {
     };
     assert_eq!(runtime_tier(&policy).unwrap(), AgentTier::ReadWrite);
     assert_eq!(effective_chat_tier(&policy, true).unwrap(), AgentTier::Strict);
+}
+
+#[test]
+fn downgrade_invalidates_original_epoch_before_action() {
+    let root = temp_dir("snapshot-revoke");
+    let epoch = { let _guard = POLICY_LOCK.lock().unwrap(); tier_epoch() };
+    let thread = std::thread::spawn(move || apply_tier_at("doubao", AgentTier::Strict, true, None, &root).unwrap());
+    thread.join().unwrap();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    assert!(with_current_epoch(epoch, || ran.store(true, Ordering::SeqCst)).is_err());
+    assert!(!ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn settings_confirmation_is_bound_to_window_instance_and_all_target() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    for label in ["main", "plugin", "panel", "translation", "settings-evil"] {
+        assert!(!is_authorized_settings_label(label));
+    }
+    for label in ["settings", "settings-retry-1", "settings-retry-2"] {
+        assert!(is_authorized_settings_label(label));
+    }
+    let a = SettingsIdentity { label: "settings".into(), generation: 10001, hwnd: 10 };
+    let b = SettingsIdentity { label: "settings".into(), generation: 10002, hwnd: 10 };
+    settings_owners().lock().unwrap().insert(a.label.clone(), a.clone());
+    let id = start_confirm_for(Some(&a)).unwrap();
+    session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&b)).is_err());
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    assert!(!consume_confirm_for(&token, Some(&b)));
+    invalidate_settings_window(&a, false);
+    assert!(!consume_confirm_for(&token, Some(&a)));
+    let id = start_confirm_for(Some(&a)).unwrap();
+    session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    invalidate_settings_window(&a, true);
+    settings_owners().lock().unwrap().insert(b.label.clone(), b.clone());
+    assert!(ensure_owner_current(&a).is_err());
+    assert!(!consume_confirm_for(&token, Some(&b)));
+    let root = temp_dir("unauthorized-main");
+    assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| Ok(())).is_err());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert!(apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| Ok(())).is_ok());
+    invalidate_settings_window(&b, true);
+}
+
+#[test]
+fn audit_failure_does_not_publish_elevation_or_block_downgrade() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let root = temp_dir("tier-audit-failure");
+    let (token, _) = issue_all_confirm();
+    let result = apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_, old, new, hash| {
+        assert_eq!(old, AgentTier::Strict);
+        assert_eq!(new, AgentTier::All);
+        assert!(hash.is_some());
+        assert!(!all_confirmed_this_run());
+        Err("injected audit failure".into())
+    });
+    assert!(result.is_err());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert!(!all_confirmed_this_run());
+    let (token, _) = issue_all_confirm();
+    let enabled = apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_, _, _, hash| {
+        assert!(hash.is_some());
+        assert!(!all_confirmed_this_run());
+        Ok(())
+    }).unwrap();
+    assert_eq!(enabled.tier, AgentTier::All);
+    assert!(all_confirmed_this_run());
+    let downgraded = apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_, _, _, _| {
+        assert!(!all_confirmed_this_run());
+        assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+        Err("injected audit failure".into())
+    }).unwrap();
+    assert_eq!(downgraded.tier, AgentTier::Strict);
+    assert!(!all_confirmed_this_run());
+}
+
+#[test]
+fn slow_downgrade_audit_does_not_hold_policy_lock() {
+    let root = temp_dir("slow-downgrade-audit");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let downgrade = std::thread::spawn(move || {
+        apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Err("audit unavailable".into())
+        }).unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+    let checker = std::thread::spawn(move || {
+        let result = with_current_epoch(tier_epoch(), || ());
+        checked_tx.send(result).unwrap();
+    });
+    let checked = checked_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    downgrade.join().unwrap();
+    checker.join().unwrap();
+    assert!(checked.unwrap().is_ok());
 }

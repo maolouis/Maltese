@@ -198,6 +198,22 @@ fn read_write_gate_blocks_audit_and_policy_targets() {
 }
 
 #[test]
+fn protected_raw_paths_are_checked_in_all_entry_points() {
+    let root = temp_dir("raw-protected");
+    let ws = root.join("doubao-chat");
+    fs::create_dir_all(&ws).unwrap();
+    let target = root.join("private.json").to_string_lossy().to_string();
+    let mut gate = new_gate(AgentTier::All, &ws, &root);
+    let mut request = tool("edit", "Write", None);
+    request.raw_input = Some(json!({"path": target}));
+    assert!(!gate.on_tool_call(&request).allow);
+    assert!(!gate.on_tool_update(&request, true).decision.allow);
+    let params = json!({"options": [{"optionId": "once", "kind": "allow_once"}]});
+    let value = json!({"toolCallId": "x", "kind": "edit", "rawInput": {"path": target}});
+    assert!(!gate.on_permission_request(&params, &value).allow);
+}
+
+#[test]
 fn all_tier_allows_execute_but_flags_it() {
     let root = temp_dir("all");
     let ws = root.join("doubao-chat");
@@ -485,4 +501,33 @@ fn stdio_permission_request_returns_allow_once() {
     );
     assert!(!fs::read_to_string(&log).unwrap_or_default().contains("session/cancel"));
     drop(client);
+}
+
+#[test]
+fn all_gate_denies_unknown_and_normalizes_both_move_endpoints() {
+    let root = temp_dir("move-normalized");
+    let ws = root.join("doubao-chat");
+    fs::create_dir_all(&ws).unwrap();
+    let protected = root.join("agent-audit");
+    fs::create_dir_all(&protected).unwrap();
+    let alias = ws.join("audit-link");
+    let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+        .arg(&alias).arg(&protected).status().unwrap();
+    assert!(status.success());
+    let source = ws.join("source.txt").to_string_lossy().to_string();
+    let target = alias.join("audit.jsonl").to_string_lossy().to_string();
+    let params = json!({"options": [{"optionId": "once", "kind": "allow_once"}]});
+    let mut gate = new_gate(AgentTier::All, &ws, &root);
+    for (from, to) in [(&source, &target), (&target, &source)] {
+        let mut request = tool("move", "Move", None);
+        request.raw_input = Some(json!({"source": from, "destination": to}));
+        assert_eq!(gate.on_tool_call(&request).reason, "self_protected");
+        assert_eq!(gate.on_tool_update(&request, true).decision.reason, "self_protected");
+        let value = json!({"toolCallId": "x", "kind": "move", "rawInput": {"source": from, "destination": to}});
+        assert_eq!(gate.on_permission_request(&params, &value).reason, "self_protected");
+    }
+    let unknown = tool("", "Mystery", None);
+    assert!(!gate.on_tool_call(&unknown).allow);
+    assert!(!gate.on_tool_update(&unknown, true).decision.allow);
+    assert!(!gate.on_permission_request(&params, &json!({"toolCallId":"u", "kind":""})).allow);
 }

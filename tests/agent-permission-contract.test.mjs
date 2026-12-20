@@ -21,9 +21,9 @@ const types = read("src/i18n/types.ts");
 const zh = read("src/i18n/locales/zh-CN.ts");
 const en = read("src/i18n/locales/en.ts");
 
-test("T-46 策略内核：四档、按 CLI 分键、生产硬锁全部档", () => {
+test("T-54 策略内核：四档、按 CLI 分键、豆包支持全部档", () => {
   assert.match(perm, /pub enum AgentTier \{[\s\S]*?Strict,[\s\S]*?ReadOnly,[\s\S]*?ReadWrite,[\s\S]*?All,/);
-  assert.match(perm, /pub const ALL_TIER_ENABLED: bool = false;/);
+  assert.match(perm, /pub const ALL_TIER_ENABLED: bool = true;/);
   assert.match(perm, /pub struct PermissionFile[\s\S]*?by_cli/);
   assert.match(perm, /rename_all = "camelCase"/);
   assert.match(perm, /pub fn code_supported_tiers/);

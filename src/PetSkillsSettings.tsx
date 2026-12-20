@@ -13,6 +13,7 @@ import {
   type SkillAction,
 } from "./petSkills";
 import "./PetSkillsSettings.css";
+import { useTranslation } from "./i18n";
 
 function createId() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -22,6 +23,7 @@ function createId() {
 
 /** 技能设置：内置技能开关、自定义技能、MCP 服务器清单。 */
 export function PetSkillsSettings() {
+  const t = useTranslation();
   const [enabled, setEnabled] = useState<SkillAction[]>(loadEnabledSkills);
   const [custom, setCustom] = useState<CustomSkill[]>(loadCustomSkills);
   const [servers, setServers] = useState<McpServer[]>(loadMcpServers);
@@ -82,6 +84,8 @@ export function PetSkillsSettings() {
         <strong>小狗能干什么</strong>
         <small>打开的技能会在聊天里被小狗自动调用，说「帮我记个待办」就会真的记下来。</small>
       </header>
+
+      <p role="status">{t.computerUseLocked}</p>
 
       <div className="pet-skills__grid">
         {SKILLS.map((skill) => (

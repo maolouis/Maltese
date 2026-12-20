@@ -6,7 +6,7 @@ use super::{
     CHAT_POST_CONTENT_IDLE_OPEN, CHAT_TOTAL_TIMEOUT, CHAT_TOOL_IDLE_TIMEOUT, FIRST_EVENT_TIMEOUT,
 };
 use crate::{
-    agent_permission::{tier_epoch, AgentTier, ResolvedPolicy},
+    agent_permission::{AgentTier, ChatPolicySnapshot},
     doubao_acp::{AcpClient, AcpErrorInfo, AcpTimeouts, AcpTurn, PermissionMode, PromptWatch},
     doubao_permission::DoubaoGate,
 };
@@ -47,9 +47,10 @@ impl<'a> AcpRun<'a> {
         app: &'a AppHandle,
         request_id: Option<&'a str>,
         cancel_key: Option<&'a str>,
-        policy: &ResolvedPolicy,
+        snapshot: &ChatPolicySnapshot,
         workspace: PathBuf,
     ) -> Self {
+        let policy = &snapshot.policy;
         let all_tier = policy.tier == AgentTier::All;
         let timeouts = AcpTimeouts {
             startup: ACP_STARTUP_TIMEOUT,
@@ -82,7 +83,7 @@ impl<'a> AcpRun<'a> {
             watch: PromptWatch::new(timeouts),
             turn: AcpTurn::default(),
             gate,
-            tier_epoch: tier_epoch(),
+            tier_epoch: snapshot.epoch,
             user_cancelled: false,
             session_id: None,
             permission_mode: PermissionMode::Default,
@@ -203,14 +204,14 @@ impl<'a> AcpRun<'a> {
     pub(super) fn handle_server_message(&mut self, message: &Value) -> Result<(), String> {
         let app = self.app;
         let request_id = self.request_id;
-        let outcome = handle_notification(
+        let outcome = crate::agent_permission::with_current_epoch(self.tier_epoch, || handle_notification(
             &mut self.turn,
             &mut self.client,
             self.session_id.as_deref(),
             message,
             &mut self.gate,
             &mut |kind, text| emit(Some(app), request_id, kind, text),
-        )?;
+        ))??;
         if let Some(tool_id) = outcome.tool_started.as_deref() {
             self.watch.note_tool_started(tool_id);
         }

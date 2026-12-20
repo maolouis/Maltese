@@ -23,6 +23,8 @@
 
 Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一条线条小狗常驻桌面，把待办、剪贴板、音乐、消息提醒、快捷入口和 AI 聊天收进一个轻量面板。
 
+电脑操控功能尚未上线：系统级网络防旁路尚未实证，联网自动操控保持关闭。开发状态和剩余安全门槛见 [docs/t58-computer-use.md](docs/t58-computer-use.md)。
+
 所有感知与消息预览都在本机完成：不内嵌第三方登录页，不上传聊天、剪贴板或通知内容；消息提醒只保留「有新消息」这个信号。
 
 ## 快速开始
@@ -74,7 +76,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 主动聊天可分别开关「记录到聊天框」「记录到小狗日记」；默认只写聊天框，气泡始终照常显示。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
 
-- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按接入 CLI 分别保存；设置页可在豆包 / DSH / 本地 CLI 间切换，后两者固定严格档。默认严格，文件缺失或损坏一律 fail-closed，老用户升级不放开权限；账号仅 `auto` 或审计目录不可写时有效状态自动收敛到严格并标注原因。全部档生产硬锁并需二次确认 + 重启后再确认，所有门禁决策写脱敏审计日志。边界、确认流程与审计字段见 [docs/agent-permissions.md](docs/agent-permissions.md)。
+- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按 CLI 分别保存；仅豆包支持全部档，DSH 和本地 CLI 固定严格。全部档须显式确认，重启后重新确认，聊天页可一键降级；审计不可写时有效状态收敛到严格。工具写路径与路径参数拦截自保护目录，但命令执行不等价于 OS 沙箱，命令可能间接访问受保护目录，请自行核对命令风险并在用完后降级。详见 [docs/agent-permissions.md](docs/agent-permissions.md)。
 - 收尾只回收自己拉起的那个 `acp serve`（单进程 `taskkill /F /PID`，**不带 `/T`**），绝不会连带打死豆包 CLI 全机共享的 `doubao.exe --type=service`；旧会话句柄失效（工作目录变了/被清理）会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 
 **消息提醒**
@@ -144,3 +146,5 @@ The proactive chat self-test closes the island before running. The same action i
 关系账号恢复码仅在当前界面临时展示，不保存在浏览器存储中；请在关闭前妥善保存。
 
 窗口隐藏或失焦后，迟到的账号响应不会重新展示恢复码。
+
+??????????????????????????????????????

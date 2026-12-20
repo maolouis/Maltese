@@ -16,6 +16,7 @@ import {
   probeAgentPermission,
   probeIsAutoOnly,
   requestAllTierConfirm,
+  startAllTierConfirm,
   setAgentReadRoots,
   setAgentTier,
   tierSupported,
@@ -23,7 +24,7 @@ import {
   type AgentAuditStatus,
   type AgentPermissionStatus,
   type AgentTier,
-  type AllConfirmView,
+  type AllConfirmSessionView,
 } from "./agentPermission";
 import { AgentAuditLog } from "./AgentAuditLog";
 import "./AgentPermissionSettings.css";
@@ -61,7 +62,7 @@ export function AgentPermissionSettings() {
   const [audit, setAudit] = useState<AgentAuditStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<AllConfirmView | null>(null);
+  const [confirm, setConfirm] = useState<AllConfirmSessionView | null>(null);
   const [checked, setChecked] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [phrase, setPhrase] = useState("");
@@ -120,7 +121,6 @@ export function AgentPermissionSettings() {
         return;
       }
       const next = await setAgentTier(cliId, tier, {
-        allowAll: tier === "all",
         confirmToken: token ?? null,
       });
       setStatus(next);
@@ -129,6 +129,9 @@ export function AgentPermissionSettings() {
       setPhrase("");
     } catch (reason) {
       setError(String(reason));
+      setConfirm(null);
+      setChecked(false);
+      setPhrase("");
       // 失败时不能用旧状态继续高亮未生效档位；回读后端权威状态。
       refresh();
     } finally {
@@ -175,7 +178,7 @@ export function AgentPermissionSettings() {
       }
       setBusy(true);
       setError(null);
-      void requestAllTierConfirm()
+      void startAllTierConfirm()
         .then((view) => {
           setConfirm(view);
           setCountdown(5);
@@ -189,9 +192,18 @@ export function AgentPermissionSettings() {
     void applyTier(tier);
   };
 
-  const submitAll = () => {
+  const submitAll = async () => {
     if (!confirm || !checked || phrase.trim() !== confirm.phrase || countdown > 0 || busy) return;
-    void applyTier("all", confirm.token);
+    setBusy(true);
+    try {
+      const result = await requestAllTierConfirm(confirm.sessionId, checked, phrase);
+      await applyTier("all", result.token);
+    } catch (reason) {
+      setError(String(reason));
+      setConfirm(null);
+      setChecked(false);
+      setPhrase("");
+    } finally { setBusy(false); }
   };
 
   const probeView = status?.probe && Array.isArray(status.probe.availableModes) ? status.probe : null;
@@ -236,13 +248,14 @@ export function AgentPermissionSettings() {
           </span>
         )}
       </div>
+      {status?.needsReconfirmation && <p className="agent-permission__error">{copy.needsReconfirmation}</p>}
 
       <div className="agent-permission__tiers" role="radiogroup" aria-label={copy.title}>
         {AGENT_TIERS.map((tier) => {
           const supported = status ? tierSupported(status, tier) : tier === "strict";
           const locked = tier === "all" && !(status?.allTierEnabled ?? false);
           const active = status?.tier === tier;
-          const autoDisabled = autoOnly && tier !== "strict";
+          const autoDisabled = autoOnly && (tier === "read_only" || tier === "read_write");
           return (
             <button
               key={tier}
@@ -251,7 +264,7 @@ export function AgentPermissionSettings() {
               aria-checked={active}
               aria-disabled={locked || !supported || autoDisabled || fixedCli}
               className={`agent-permission__tier${active ? " is-active" : ""}${locked ? " is-locked" : ""}${autoDisabled ? " is-auto-disabled" : ""}`}
-              disabled={busy || fixedCli || !supported || locked}
+              disabled={busy || fixedCli || !supported || locked || autoDisabled}
               onClick={() => chooseTier(tier)}
             >
               <span className="agent-permission__tier-label">

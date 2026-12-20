@@ -29,6 +29,9 @@ export type AgentProbeView = {
 export type AgentPermissionStatus = {
   cliId: string;
   tier: AgentTier;
+  configuredTier: AgentTier;
+  effectiveTier: AgentTier;
+  needsReconfirmation: boolean;
   supportedTiers: AgentTier[];
   allTierEnabled: boolean;
   workspace: string;
@@ -38,11 +41,9 @@ export type AgentPermissionStatus = {
   probe: AgentProbeView | null;
 };
 
-export type AllConfirmView = {
-  token: string;
-  expiresAt: number;
+export type AllConfirmSessionView = {
+  sessionId: string;
   phrase: string;
-  ttlSeconds: number;
 };
 
 export type AgentAuditStatus = {
@@ -118,12 +119,11 @@ export async function probeAgentPermission(
 export async function setAgentTier(
   cliId: string,
   tier: AgentTier,
-  options: { allowAll?: boolean; confirmToken?: string | null } = {},
+  options: { confirmToken?: string | null } = {},
 ): Promise<AgentPermissionStatus> {
   return invoke<AgentPermissionStatus>("agent_permission_set_tier", {
     cliId,
     tier,
-    allowAll: options.allowAll ?? false,
     confirmToken: options.confirmToken ?? null,
   });
 }
@@ -135,8 +135,12 @@ export async function setAgentReadRoots(
   return invoke<AgentPermissionStatus>("agent_permission_set_read_roots", { cliId, paths });
 }
 
-export async function requestAllTierConfirm(): Promise<AllConfirmView> {
-  return invoke<AllConfirmView>("agent_permission_request_all_confirm");
+export async function startAllTierConfirm(): Promise<AllConfirmSessionView> {
+  return invoke<AllConfirmSessionView>("agent_permission_start_all_confirm");
+}
+
+export async function requestAllTierConfirm(sessionId: string, agreed: boolean, phrase: string): Promise<{ token: string }> {
+  return invoke("agent_permission_request_all_confirm", { sessionId, agreed, phrase });
 }
 
 export async function loadAgentAuditStatus(): Promise<AgentAuditStatus> {

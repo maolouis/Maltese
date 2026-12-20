@@ -489,12 +489,28 @@ pub fn extract_location_paths(tool: &Value) -> Vec<String> {
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.get("path").and_then(Value::as_str))
-                .take(5)
+            .filter_map(|item| item.get("path").and_then(Value::as_str))
                 .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Raw paths supplement ACP locations for policy decisions; never use these as audit text.
+pub fn raw_input_paths(raw: Option<&Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(object) = raw.and_then(Value::as_object) {
+        for key in ["path", "paths", "file_path", "filePath", "target", "destination", "source", "src", "dst", "old_path", "new_path"] {
+            if let Some(value) = object.get(key) {
+                match value {
+                    Value::String(path) => paths.push(path.clone()),
+                    Value::Array(items) => paths.extend(items.iter().map(|item| item.as_str().unwrap_or("").to_string())),
+                    _ => paths.push(String::new()),
+                }
+            }
+        }
+    }
+    paths
 }
 
 /// 把工具标题 + kind 拼成给用户看的一句话（不含路径）。

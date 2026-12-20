@@ -15,6 +15,27 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn computer_event_never_records_action_payload() {
+    let dir = temp_dir("computer-canary");
+    let canary = "SENSITIVE_CANARY_9XQ_page_input_cookie_url";
+    let raw = format!(r#"{{"action":"insert_text","text":"{canary}"}}"#);
+    let _: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let mut writer = AuditWriter::new(dir.clone()).unwrap();
+    writer.write_computer_event(ComputerAuditAction::InsertText, ComputerAuditResult::Denied).unwrap();
+    let report = verify_dir(&dir);
+    assert!(report.ok);
+    for file in fs::read_dir(dir).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            let data = fs::read_to_string(file).unwrap();
+            assert!(!data.contains(canary));
+            assert!(!data.contains("args_hash"));
+            assert!(!data.contains("path_hash"));
+        }
+    }
+}
+
 fn audit_for<'a>(
     tool_name: &'a str,
     args_summary: &'a str,

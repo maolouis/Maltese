@@ -42,6 +42,7 @@ export async function requestDoubaoChat(input: DoubaoChatRequest): Promise<Douba
 
 export type DoubaoStreamRun = {
   requestId: string;
+  source?: string;
   message: string;
   sessionId: string | null;
   character: string;
