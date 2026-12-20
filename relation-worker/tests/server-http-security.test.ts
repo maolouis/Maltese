@@ -52,7 +52,7 @@ test("/health /readyz /robots.txt 与通用响应头", async (t) => {
   const readyBody = await readJson<{ ok: boolean; db: string; user_version: number }>(ready);
   assert.equal(readyBody.ok, true);
   assert.equal(readyBody.db, "ok");
-  assert.equal(readyBody.user_version, 1);
+  assert.equal(readyBody.user_version, 4);
 
   const robots = await server.fetch("/robots.txt");
   assert.equal(robots.status, 200);

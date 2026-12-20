@@ -17,11 +17,9 @@ import path from "node:path";
 import { SqliteD1 } from "../server/sqlite-d1.ts";
 import type { D1PreparedStatementLike } from "../src/db.ts";
 import {
-  BOOTSTRAP_INVITE_CODE,
   MIGRATIONS_DIR,
-  createInvite,
+  TEST_PASSWORD,
   jsonHeaders,
-  registerAccount,
   startTestServer,
 } from "./support/server-harness.ts";
 
@@ -117,19 +115,17 @@ test("真实并发：5 路注册 + 5 路 /readyz 不撕裂、不出现 500", asy
   const server = await startTestServer({ envOverrides: { DISABLE_RATE_LIMIT: "1" } });
   t.after(() => server.close());
 
-  const owner = await registerAccount(server, BOOTSTRAP_INVITE_CODE, "甲设备");
-  const invites: string[] = [];
-  for (let index = 0; index < 5; index += 1) {
-    invites.push((await createInvite(server, owner)).code);
-  }
-
   const requests: Promise<Response>[] = [];
-  for (let index = 0; index < invites.length; index += 1) {
+  for (let index = 0; index < 5; index += 1) {
     requests.push(
-      server.fetch("/v1/auth/register", {
+      server.fetch("/v2/auth/register", {
         method: "POST",
         headers: jsonHeaders(),
-        body: JSON.stringify({ invite_code: invites[index], device_name: `并发设备 ${index}` }),
+        body: JSON.stringify({
+          display_name: `并发设备 ${index}`,
+          device_name: `并发设备 ${index}`,
+          password: TEST_PASSWORD,
+        }),
       }),
     );
     requests.push(server.fetch("/readyz"));
@@ -150,13 +146,9 @@ test("真实并发：5 路注册 + 5 路 /readyz 不撕裂、不出现 500", asy
   );
   assert.equal(logs.includes('"status":500'), false, "并发注册不应出现 500");
 
-  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM accounts"), 6);
-  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM devices"), 6);
-  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM relations"), 5);
-  assert.equal(
-    server.db.scalar<number>("SELECT COUNT(*) FROM relation_invites WHERE used_at IS NULL"),
-    0,
-    "邀请码必须全部原子置为已用",
-  );
-  assert.equal(server.db.countTables(), 8);
+  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM accounts"), 5);
+  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM devices"), 5);
+  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM account_credentials"), 5);
+  assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM relations"), 0);
+  assert.equal(server.db.countTables(), 23);
 });

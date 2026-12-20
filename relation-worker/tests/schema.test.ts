@@ -122,12 +122,15 @@ for (const statement of statements) {
   tables.set(match[1].toLowerCase(), { definitions, columns });
 }
 
-test("迁移文件唯一为 0001_init.sql", () => {
+test("迁移文件包含足球邀请且 v2 只增不改", () => {
   const files = readdirSync(path.join(root, "migrations")).filter((file) => file.endsWith(".sql"));
-  assert.deepEqual(files, ["0001_init.sql"]);
+  assert.deepEqual(files.sort(), ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql", "0004_soccer_invitations.sql"]);
+  const v2 = readFileSync(path.join(root, "migrations", "0002_pairing.sql"), "utf8");
+  assert.equal(/\b(DROP\s+TABLE|DROP\s+COLUMN|ALTER\s+TABLE\s+\w+\s+RENAME)\b/i.test(v2), false, "v2 迁移不允许删表/删列/改名");
+  assert.equal(/\bDELETE\s+FROM\s+(relations|accounts|devices)\b/i.test(v2), false, "v2 迁移不允许清业务数据");
 });
 
-test("只建 8 张表，且不含任何群聊表", () => {
+test("0001 只建 8 张表，且不含任何群聊表", () => {
   const actual = [...tables.keys()].sort();
   assert.deepEqual(actual, [...REQUIRED_TABLES].sort());
   for (const forbidden of FORBIDDEN_TABLES) {
@@ -291,5 +294,172 @@ test("每张业务表都带 created_at 或 updated_at 时间戳", () => {
       (column) => column === "created_at" || column === "updated_at" || column === "expires_at",
     );
     assert.equal(hasStamp, true, `${table} 缺时间戳列`);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 0002_pairing.sql（T-56 schema v2）                                  */
+/* ------------------------------------------------------------------ */
+
+const v2Raw = readFileSync(path.join(root, "migrations", "0002_pairing.sql"), "utf8");
+const v2Sql = v2Raw.replace(/--.*$/gm, "");
+
+function parseTables(sqlText: string): Map<string, ParsedTable> {
+  const parsed = new Map<string, ParsedTable>();
+  const statements = sqlText
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+  for (const statement of statements) {
+    const match = /CREATE TABLE(?: IF NOT EXISTS)?\s+([A-Za-z0-9_]+)\s*\(/i.exec(statement);
+    if (!match || match[1] === undefined) continue;
+    const start = statement.indexOf("(");
+    const end = statement.lastIndexOf(")");
+    const body = statement.slice(start + 1, end);
+    const definitions = splitTopLevel(body);
+    const constraintPrefix = /^(CHECK|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CONSTRAINT)\b/i;
+    const columns = definitions
+      .filter((definition) => !constraintPrefix.test(definition))
+      .map((definition) => definition.split(/\s+/)[0]?.replace(/[`"]/g, "").toLowerCase() ?? "");
+    parsed.set(match[1].toLowerCase(), { definitions, columns });
+  }
+  return parsed;
+}
+
+const tablesV2 = parseTables(v2Sql);
+
+const REQUIRED_TABLES_V2 = [
+  "account_credentials",
+  "active_partners",
+  "blocks",
+  "pair_candidates",
+  "pair_codes",
+  "pair_idempotency",
+  "pair_requests",
+  "rate_limits",
+  "report_audit",
+  "reports",
+];
+
+test("0002 建 10 张 v2 表，且不引入群聊/聊天表", () => {
+  assert.deepEqual([...tablesV2.keys()].sort(), [...REQUIRED_TABLES_V2].sort());
+  for (const forbidden of FORBIDDEN_TABLES) {
+    assert.equal(tablesV2.has(forbidden), false, `v2 不允许建 ${forbidden} 表`);
+  }
+});
+
+test("0002 所有表都不含聊天/剪贴板/通知/待办/窗口/路径正文列", () => {
+  const violations: string[] = [];
+  for (const [table, parsed] of tablesV2) {
+    for (const column of parsed.columns) {
+      if (FORBIDDEN_COLUMNS.includes(column)) violations.push(`${table}.${column}`);
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("pair_codes：只存 HMAC + 一次性/过期标记，每账号只能有一个 live 码", () => {
+  const table = tablesV2.get("pair_codes");
+  assert.ok(table, "缺 pair_codes");
+  assert.deepEqual(table.columns.sort(), [
+    "account_id",
+    "code_hmac",
+    "code_id",
+    "created_at",
+    "expires_at",
+    "revoked_at",
+    "used_at",
+  ]);
+  const joined = table.definitions.join(" ");
+  assert.match(joined, /code_hmac\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i, "码只能存 HMAC");
+  assert.match(joined, /CHECK\s*\(\s*expires_at\s*>\s*created_at\s*\)/i);
+  assert.equal(table.columns.includes("code"), false, "不允许存明文码");
+  assert.match(
+    v2Sql,
+    /CREATE UNIQUE INDEX IF NOT EXISTS idx_pair_codes_live_account ON pair_codes\(account_id\) WHERE used_at IS NULL AND revoked_at IS NULL/i,
+  );
+});
+
+test("pair_candidates：7 态状态机 + 双向 requested/confirmed 标记 + 单活跃候选唯一", () => {
+  const table = tablesV2.get("pair_candidates");
+  assert.ok(table, "缺 pair_candidates");
+  const joined = table.definitions.join(" ");
+  for (const state of [
+    "waiting_reciprocal",
+    "awaiting_confirmations",
+    "active",
+    "cancelled",
+    "rejected",
+    "expired",
+    "blocked",
+  ]) {
+    assert.ok(joined.includes(`'${state}'`), `缺状态 ${state}`);
+  }
+  for (const column of ["requested_lo", "requested_hi", "confirmed_lo", "confirmed_hi", "created_by", "resolved_by"]) {
+    assert.ok(table.columns.includes(column), `缺 ${column}`);
+  }
+  assert.match(joined, /CHECK\s*\(\s*account_lo\s*<\s*account_hi\s*\)/i);
+  assert.match(
+    v2Sql,
+    /CREATE UNIQUE INDEX IF NOT EXISTS idx_pair_candidates_pending ON pair_candidates\(account_lo,account_hi\) WHERE state IN \('waiting_reciprocal','awaiting_confirmations'\)/i,
+    "同一对人不能同时有两个待确认候选",
+  );
+});
+
+test("pair_requests：每个码只能产生一条 claim，且不能自领", () => {
+  const table = tablesV2.get("pair_requests");
+  assert.ok(table, "缺 pair_requests");
+  const joined = table.definitions.join(" ");
+  assert.match(joined, /code_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i);
+  assert.match(joined, /CHECK\s*\(\s*from_account\s*<>\s*to_account\s*\)/i);
+});
+
+test("pair_idempotency：按账号 + key 唯一，存请求哈希与首次响应", () => {
+  const table = tablesV2.get("pair_idempotency");
+  assert.ok(table, "缺 pair_idempotency");
+  assert.deepEqual(table.columns.sort(), ["account_id", "created_at", "key", "request_hash", "response_json"]);
+  assert.match(table.definitions.join(" "), /PRIMARY\s+KEY\s*\(\s*account_id\s*,\s*key\s*\)/i);
+});
+
+test("active_partners：单账号占用主键，并配占用/释放触发器", () => {
+  const table = tablesV2.get("active_partners");
+  assert.ok(table, "缺 active_partners");
+  assert.equal(
+    /^account_id\s+TEXT\s+PRIMARY\s+KEY/i.test(table.definitions[0] ?? ""),
+    true,
+    "active_partners 必须是 account_id 单列主键",
+  );
+  for (const trigger of [
+    "active_partner_before_insert",
+    "active_partner_before_update",
+    "active_partner_after_insert",
+    "active_partner_after_update",
+    "active_partner_after_delete",
+    "blocked_partner_before_insert",
+    "blocked_partner_before_update",
+  ]) {
+    assert.match(v2Sql, new RegExp(`CREATE TRIGGER IF NOT EXISTS ${trigger}`, "i"), `缺触发器 ${trigger}`);
+  }
+  assert.match(v2Sql, /RAISE\(ABORT, 'active_partner_conflict'\)/i);
+  assert.match(v2Sql, /RAISE\(ABORT, 'blocked_partner'\)/i);
+});
+
+test("0002 每张表都带时间戳列（active_partners 是派生占用表，按设计只有 account_id）", () => {
+  for (const [table, parsed] of tablesV2) {
+    if (table === "active_partners") continue;
+    const hasStamp = parsed.columns.some(
+      (column) =>
+        column === "created_at" || column === "updated_at" || column === "expires_at" || column === "reset_at",
+    );
+    assert.equal(hasStamp, true, `${table} 缺时间戳列`);
+  }
+});
+
+test("0002 索引：待确认候选唯一 + 过期扫描 + 限流过期", () => {
+  const indexes = [...v2Sql.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_]+)/gi)].map(
+    (match) => match[1],
+  );
+  for (const expected of ["idx_pair_candidates_pending", "idx_pair_candidates_expiry", "idx_rate_limits_expiry"]) {
+    assert.ok(indexes.includes(expected), `缺索引 ${expected}`);
   }
 });

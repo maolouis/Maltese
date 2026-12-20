@@ -17,6 +17,8 @@
   </p>
 </div>
 
+关系页提供双犬踢球：配对双方需打开关系页才能发现限时邀请，可接受或拒绝邀请并在球场中进行六回合进攻与守门。比分、超时与断线恢复由服务端结算；离开关系页会停止对局同步。接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)，客户端设计见 [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
+
 ## 这是什么
 
 Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一条线条小狗常驻桌面，把待办、剪贴板、音乐、消息提醒、快捷入口和 AI 聊天收进一个轻量面板。
@@ -139,3 +141,6 @@ The proactive chat self-test closes the island before running. The same action i
 # 小狗日记
 
 展开小狗后可使用顶栏的 📖 按钮，或从系统托盘菜单直接打开小狗日记，查看最近 500 条互动和待办记录。主动聊天是否写入日记可在设置中控制。
+关系账号恢复码仅在当前界面临时展示，不保存在浏览器存储中；请在关闭前妥善保存。
+
+窗口隐藏或失焦后，迟到的账号响应不会重新展示恢复码。

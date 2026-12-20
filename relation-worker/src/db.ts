@@ -34,6 +34,12 @@ export interface Env {
   ENVIRONMENT?: string;
   /** 仅用于首个账号的引导码（8 位）；库中已有账号后自动失效。 */
   BOOTSTRAP_INVITE_CODE?: string;
+  /** Optional rollout cap; zero or unset means no application-level cap. */
+  MAX_ACCOUNTS?: string;
+  PAIRING_ENABLED?: string;
+  PAIRING_HMAC_SECRET?: string;
+  REPORT_ADMIN_TOKEN?: string;
+  ACCOUNT_V2_ENABLED?: string;
   /** 测试专用：设为 "1" 时关闭进程内注册限流（不影响邀请码的 D1 限流）。 */
   DISABLE_RATE_LIMIT?: string;
 }

@@ -12,10 +12,14 @@
  *   - 日志只记 method / 脱敏路径 / status / request_id / 耗时，不记 query、header、body。
  *
  * IP 口径：默认只信 `socket.remoteAddress`，客户端传来的 `x-forwarded-for` /
- * `cf-connecting-ip` 一律丢弃；只有显式 TRUST_PROXY=1 才读 XFF（用于可信反代）。
+ * `cf-connecting-ip` / `x-real-ip` 一律丢弃；只有显式 TRUST_PROXY=1 才读 XFF（用于可信反代）。
+ * 转发给 Worker 时用真实来源**同时**覆盖 `x-real-ip` 与 `cf-connecting-ip`，
+ * 因此 `requestIp()` 在自托管与 Cloudflare 两种部署下都拿到同一个真实客户端 IP。
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 import { CONTRACT_VERSION, LIMITS } from "../src/contracts.ts";
@@ -281,6 +285,11 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     DB: db,
     ENVIRONMENT: config.environment,
     ...(config.bootstrapInviteCode ? { BOOTSTRAP_INVITE_CODE: config.bootstrapInviteCode } : {}),
+    MAX_ACCOUNTS: String(config.maxAccounts ?? 0),
+    PAIRING_ENABLED: config.pairingEnabled ? "1" : "0",
+    ...(config.pairingHmacSecret ? { PAIRING_HMAC_SECRET: config.pairingHmacSecret } : {}),
+    ...(config.reportAdminToken ? { REPORT_ADMIN_TOKEN: config.reportAdminToken } : {}),
+    ACCOUNT_V2_ENABLED: config.accountV2Enabled ? "1" : "0",
     ...options.envOverrides,
   });
 
@@ -438,8 +447,11 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       const value = singleHeader(req.headers[name]);
       if (value !== undefined) headers.set(name, value);
     }
-    // 关键：只信 socket IP；两个常见伪造头根本不进 Request。
+    // 关键：只信 socket IP（或 TRUST_PROXY=1 时可信反代给的 XFF 首段）。
+    // 两个 IP 头都用真实来源覆盖，客户端伪造的同名头在 FORWARDED_REQUEST_HEADERS 白名单外，
+    // 根本进不了 Web Request；Worker 侧 `requestIp()` 读到的永远是真实来源。
     headers.set("x-real-ip", clientIp);
+    headers.set("cf-connecting-ip", clientIp);
     if (body !== undefined && body.byteLength > 0) {
       headers.set("content-length", String(body.byteLength));
     }
@@ -543,7 +555,9 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     });
   };
 
-  const server = createServer(handler);
+  const server = config.tlsCertPath && config.tlsKeyPath
+    ? createHttpsServer({ cert: readFileSync(config.tlsCertPath), key: readFileSync(config.tlsKeyPath), minVersion: "TLSv1.2" }, handler)
+    : createServer(handler);
   server.keepAliveTimeout = 5000;
   server.headersTimeout = 10_000;
   server.requestTimeout = 15_000;

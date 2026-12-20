@@ -1,15 +1,19 @@
-//! T-31 关系插件 Rust 转发与客户端隐身（S6/S7）。
+//! T-31 / T-56 关系插件 Rust 转发与客户端隐身（S6/S7）。
 //!
 //! 设计边界：
 //! - 公网端点只存在 Rust 侧，前端 JS 只拿到 `invoke` 的结果；
-//! - 只允许 15 条 `/v1/*` 契约端点与 `/health`，方法、查询串、请求体大小都受
-//!   白名单约束，JS 不能借转发命令发起任意 URL（防 SSRF）；
+//! - 只允许 T-56 白名单里的 `/v1/*`、`/v2/*` 契约端点与 `/health`，方法、查询串、
+//!   请求体大小都受白名单约束，JS 不能借转发命令发起任意 URL（防 SSRF）；
+//! - 端点默认只接受 `https://`：生产构建没有内置公网地址，必须由管理员在
+//!   高级设置里显式填写 `https://` 端点；明文 `http://` 仅在本机回环地址 +
+//!   显式开发开关 `MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK=1` 时放行，
+//!   供 `relation-worker` 本地联调；
 //! - 网络/超时/连接错误统一脱敏成 `NET-01/02/03/04` + 本机 `request_id`，
 //!   不把 reqwest 的原始 URL、IP、端口回传前端；
 //! - 管理员口令只保存加盐迭代哈希，配置文件可删除重建；不硬编码任何固定口令。
 //!
 //! 配置文件：`%APPDATA%\com.maolouis.maltese\relation-config.json`
-//! 忘记口令时删除该文件并重启 Maltese，即回到「首次设置口令 + 默认端点」状态。
+//! 忘记口令时删除该文件并重启 Maltese，即回到「首次设置口令 + 未配置端点」状态。
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -25,9 +29,12 @@ use std::{
 
 use crate::paths;
 
-/// 内测默认公网端点。只允许在 Rust 侧出现，前端 bundle 不包含该字符串。
-const DEFAULT_ENDPOINT: &str = "http://119.91.31.134:8787";
+/// 生产构建不内置公网端点：必须由管理员显式填写 `https://`。
+/// 开发联调时，只有显式打开 `MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK=1`
+/// 才会回落到本机 `relation-worker` 默认监听地址。
+const DEV_LOOPBACK_ENDPOINT: &str = "http://127.0.0.1:8787";
 const ENDPOINT_ENV: &str = "MALTESE_RELATION_ENDPOINT";
+const INSECURE_LOOPBACK_ENV: &str = "MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK";
 const CONFIG_FILE_NAME: &str = "relation-config.json";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,6 +110,11 @@ impl RelationProxyError {
 
     fn config(message: &str) -> Self {
         Self::new("CONFIG-01", message, None)
+    }
+
+    /// 未配置可用端点（生产必须显式填写 https://）。
+    fn unconfigured() -> Self {
+        Self::new("CONFIG-02", "尚未配置服务端端点，请在高级设置里填写 https:// 地址", None)
     }
 
     fn auth(message: &str) -> Self {
@@ -312,7 +324,27 @@ fn config_guard() -> std::sync::MutexGuard<'static, ()> {
 // 端点
 // ---------------------------------------------------------------------------
 
-fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
+/// 显式开发开关：只影响本机回环明文端点，生产构建默认关闭。
+fn insecure_loopback_allowed() -> bool {
+    std::env::var(INSECURE_LOOPBACK_ENV)
+        .map(|raw| raw.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_matches(|ch| ch == '[' || ch == ']').to_ascii_lowercase();
+    if normalized == "localhost" || normalized == "::1" {
+        return true;
+    }
+    match normalized.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// 端点校验：默认 HTTPS-only；明文只允许「回环主机 + 显式开发开关」。
+fn normalize_endpoint_with(raw: &str, allow_insecure_loopback: bool) -> Result<String, RelationProxyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 200 {
         return Err(RelationProxyError::config("服务端端点长度不合法"));
@@ -325,11 +357,19 @@ fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
     }
     let url = reqwest::Url::parse(trimmed)
         .map_err(|_| RelationProxyError::config("服务端端点格式不合法"))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(RelationProxyError::config("服务端端点必须以 http:// 或 https:// 开头"));
-    }
-    if url.host_str().map(str::is_empty).unwrap_or(true) {
+    let host = url.host_str().unwrap_or("");
+    if host.is_empty() {
         return Err(RelationProxyError::config("服务端端点缺少主机名"));
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_insecure_loopback && is_loopback_host(host) => {}
+        "http" => {
+            return Err(RelationProxyError::config(
+                "服务端端点必须使用 https://；明文 http:// 仅限本机回环的开发开关",
+            ));
+        }
+        _ => return Err(RelationProxyError::config("服务端端点必须以 https:// 开头")),
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(RelationProxyError::config("服务端端点不能包含账号信息"));
@@ -340,23 +380,41 @@ fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-fn endpoint_from_env() -> Option<String> {
+fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
+    normalize_endpoint_with(raw, insecure_loopback_allowed())
+}
+
+fn endpoint_from_env_with(allow_insecure_loopback: bool) -> Option<String> {
     std::env::var(ENDPOINT_ENV)
         .ok()
-        .and_then(|raw| normalize_endpoint(&raw).ok())
+        .and_then(|raw| normalize_endpoint_with(&raw, allow_insecure_loopback).ok())
 }
 
-fn effective_endpoint_from(config: &RelationConfigFile) -> String {
-    config
-        .endpoint
-        .as_deref()
-        .and_then(|raw| normalize_endpoint(raw).ok())
-        .or_else(endpoint_from_env)
-        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
+/// 生效端点：配置文件的 https 端点 > 环境变量 > 开发回环默认；否则视为未配置。
+fn effective_endpoint_with(
+    config: &RelationConfigFile,
+    allow_insecure_loopback: bool,
+) -> Result<String, RelationProxyError> {
+    if let Some(raw) = config.endpoint.as_deref() {
+        if let Ok(normalized) = normalize_endpoint_with(raw, allow_insecure_loopback) {
+            return Ok(normalized);
+        }
+    }
+    if let Some(from_env) = endpoint_from_env_with(allow_insecure_loopback) {
+        return Ok(from_env);
+    }
+    if allow_insecure_loopback {
+        return Ok(DEV_LOOPBACK_ENDPOINT.to_string());
+    }
+    Err(RelationProxyError::unconfigured())
 }
 
-fn config_endpoint() -> String {
-    effective_endpoint_from(&load_config_lenient(&config_path()))
+fn effective_endpoint_from(config: &RelationConfigFile) -> Result<String, RelationProxyError> {
+    effective_endpoint_with(config, insecure_loopback_allowed())
+}
+
+fn config_endpoint() -> Result<String, RelationProxyError> {
+    effective_endpoint_with(&load_config_lenient(&config_path()), insecure_loopback_allowed())
 }
 
 // ---------------------------------------------------------------------------
@@ -433,12 +491,38 @@ fn validate_route(
 
     let route_label = match (method.as_str(), segments.as_slice()) {
         ("GET", ["health"]) => "GET /health",
-        ("POST", ["v1", "auth", "register"]) => "POST /v1/auth/register",
+        // T-56：旧 invite/accept 已由服务端 426 关闭，客户端只走 v2 账号 + 双向配对。
+        ("POST", ["v2", "auth", "register"]) => "POST /v2/auth/register",
+        ("POST", ["v2", "auth", "login"]) => "POST /v2/auth/login",
+        ("POST", ["v2", "auth", "recover"]) => "POST /v2/auth/recover",
+        ("POST", ["v2", "auth", "attach"]) => "POST /v2/auth/attach",
         ("POST", ["v1", "auth", "refresh"]) => "POST /v1/auth/refresh",
-        ("POST", ["v1", "relations", "invite"]) => "POST /v1/relations/invite",
-        ("POST", ["v1", "relations", "accept"]) => "POST /v1/relations/accept",
+        ("POST", ["v1", "pairing", "code"]) => "POST /v1/pairing/code",
+        ("DELETE", ["v1", "pairing", "code"]) => "DELETE /v1/pairing/code",
+        ("POST", ["v1", "pairing", "claims"]) => "POST /v1/pairing/claims",
+        ("GET", ["v1", "pairing", "candidates"]) => "GET /v1/pairing/candidates",
+        ("POST", ["v1", "pairing", "candidates", id, "confirm"]) if is_uuid(id) => {
+            "POST /v1/pairing/candidates/:id/confirm"
+        }
+        ("POST", ["v1", "pairing", "candidates", id, "cancel"]) if is_uuid(id) => {
+            "POST /v1/pairing/candidates/:id/cancel"
+        }
+        ("POST", ["v1", "pairing", "candidates", id, "reject"]) if is_uuid(id) => {
+            "POST /v1/pairing/candidates/:id/reject"
+        }
         ("GET", ["v1", "relations"]) => "GET /v1/relations",
         ("DELETE", ["v1", "relations", id]) if is_uuid(id) => "DELETE /v1/relations/:id",
+        ("POST", ["v1", "blocks", id]) if is_uuid(id) => "POST /v1/blocks/:id",
+        ("POST", ["v1", "reports"]) => "POST /v1/reports",
+        ("POST", ["v1", "soccer", "matches"]) => "POST /v1/soccer/matches",
+        ("GET", ["v1", "soccer", "matches", "active"]) => "GET /v1/soccer/matches/active",
+        ("GET", ["v1", "soccer", "matches", id]) if is_uuid(id) => "GET /v1/soccer/matches/:id",
+        ("POST", ["v1", "soccer", "matches", id, "act"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/act",
+        ("POST", ["v1", "soccer", "matches", id, "resign"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/resign",
+        ("POST", ["v1", "soccer", "matches", id, "accept"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/accept",
+        ("POST", ["v1", "soccer", "matches", id, "reject"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/reject",
+        ("POST", ["v1", "soccer", "matches", id, "cancel"]) if is_uuid(id) => "POST /v1/soccer/matches/:id/cancel",
+        ("DELETE", ["v1", "devices", id]) if is_uuid(id) => "DELETE /v1/devices/:id",
         ("PUT", ["v1", "presence"]) => "PUT /v1/presence",
         ("GET", ["v1", "presence", id]) if is_uuid(id) => "GET /v1/presence/:id",
         ("POST", ["v1", "rtc", "sessions"]) => "POST /v1/rtc/sessions",
@@ -457,14 +541,12 @@ fn validate_route(
         _ => return Err(RelationProxyError::bad_request(request_id)),
     };
 
-    if let Some(raw_query) = query {
-        let allowed_query = matches!(
-            route_label,
-            "GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals"
-        );
-        if !allowed_query || !valid_since_seq(raw_query) {
-            return Err(RelationProxyError::bad_request(request_id));
-        }
+    match (route_label, query) {
+        ("GET /v1/soccer/matches/active", Some(raw)) if raw.strip_prefix("relation_id=").is_some_and(is_uuid) => {}
+        ("GET /v1/soccer/matches/active", _) => return Err(RelationProxyError::bad_request(request_id)),
+        ("GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals", Some(raw)) if valid_since_seq(raw) => {}
+        (_, Some(_)) => return Err(RelationProxyError::bad_request(request_id)),
+        (_, None) => {}
     }
 
     if body.is_some() && method != reqwest::Method::POST && method != reqwest::Method::PUT {
@@ -560,7 +642,7 @@ pub async fn relation_request(
         }
     }
 
-    let endpoint = config_endpoint();
+    let endpoint = config_endpoint()?;
     let client = http_client()?;
     let url = format!("{endpoint}{}", route.path);
     let started = Instant::now();
@@ -834,7 +916,7 @@ pub fn relation_admin_unlock(password: String) -> Result<AdminUnlockView, Relati
     let ticket = gate.issue_ticket();
     Ok(AdminUnlockView {
         ticket,
-        endpoint: effective_endpoint_from(&config),
+        endpoint: effective_endpoint_from(&config).unwrap_or_default(),
         expires_in_seconds: ADMIN_TICKET_TTL.as_secs(),
     })
 }

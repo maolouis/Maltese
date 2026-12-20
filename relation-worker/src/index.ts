@@ -1,21 +1,26 @@
 /**
- * Maltese relation-worker —— 入口（M2）。
+ * Maltese relation-worker —— 入口（T-56 / 契约 2.1.0）。
  *
  * 已实现：
- *   GET  /health                        —— 契约/预算/传输策略/DataChannel 协议探针
- *   POST /v1/auth/register              —— 邀请制注册，签发 device_token + refresh_token
- *   POST /v1/auth/refresh               —— 轮换 device_token
- *   POST /v1/relations/invite           —— 8 位一次性邀请码（10 分钟）
- *   POST /v1/relations/accept           —— 接受邀请，建立 1:1 active 关系
- *   GET  /v1/relations                  —— 列出本人关系（peer 只含展示名/形象）
- *   DELETE /v1/relations/:id            —— 解绑（revoke，保留审计行）
- *   PUT  /v1/presence                   —— 关系内 PetPresence 快照 upsert
- *   GET  /v1/presence/:relation_id      —— 读取 peer 状态，90s 无心跳派生 offline
- *   POST /v1/rtc/sessions               —— 创建 1:1 RTC 信令会话（每关系 1 active）
- *   POST /v1/rtc/sessions/:id/signals   —— offer/answer/ice/bye 信令入库（120s TTL）
- *   GET  /v1/rtc/sessions/:id/signals   —— 拉取 peer 未消费信令
- *   POST /v1/rtc/sessions/:id/close     —— 幂等关闭会话并写 bye
- * 其余冻结端点（reminders）返回 501 + stage。
+ *   GET  /health                                —— 契约/预算/传输策略/端点清单
+ *   POST /v2/auth/register|login|recover|attach  —— 独立账号（密码 + 一次性恢复码）
+ *   POST /v1/auth/register                       —— 仅引导首账号（BOOTSTRAP_INVITE_CODE）
+ *   POST /v1/auth/refresh                        —— 轮换 device_token
+ *   POST /v1/pairing/code、DELETE 同路径          —— 10 位一次性配对码（HMAC 入库）
+ *   POST /v1/pairing/claims                      —— 用对方码登记配对意向
+ *   GET  /v1/pairing/candidates                  —— 双向候选列表
+ *   POST /v1/pairing/candidates/:id/{confirm,cancel,reject}
+ *                                                —— 两端各自确认后同事务建关系
+ *   GET  /v1/relations                           —— 列出本人关系（peer 只含展示名/形象）
+ *   DELETE /v1/relations/:id                     —— 解绑（revoke，保留审计行）
+ *   POST /v1/blocks/:id                          —— 拉黑（同事务撤销关系/待配对/RTC 投递）
+ *   POST /v1/reports                             —— 举报（预设类别 + 服务端证据）
+ *   GET/POST /v1/admin/reports[/:id]             —— 运维审核（REPORT_ADMIN_TOKEN）
+ *   DELETE /v1/devices/:id                       —— 撤销自己账号的设备
+ *   PUT  /v1/presence、GET /v1/presence/:relation_id
+ *   POST /v1/rtc/sessions、:id/signals、:id/close —— 1:1 RTC 信令
+ *   GET/PUT/DELETE /v1/reminders                 —— 只存配置
+ * 旧单方入口 /v1/relations/invite|accept 返回 426 upgrade_required。
  */
 
 import {
@@ -44,10 +49,16 @@ import {
 import { errorResponse, json, preflightResponse, type RouteContext } from "./http.ts";
 import type { Env } from "./db.ts";
 import { handleRefresh, handleRegister } from "./auth.ts";
+import { pairCodeRoute } from "./pair-code.ts";
+import { pairingRoute, PAIRING_LIMITS } from "./pairing.ts";
+import { revokeDevice } from "./device-revoke.ts";
+import { blockAccount } from "./blocks.ts";
+import { submitReport } from "./reports.ts";
+import { reviewReports } from "./report-admin.ts";
+import { accountRoute } from "./account-v2.ts";
+import { soccerRoute } from "./soccer.ts";
 import {
-  handleRelationAccept,
   handleRelationDelete,
-  handleRelationInvite,
   handleRelationList,
 } from "./relations.ts";
 import { handlePresenceGet, handlePresencePut } from "./presence-api.ts";
@@ -70,7 +81,9 @@ export type { D1DatabaseLike, D1PreparedStatementLike, Env } from "./db.ts";
 /* ------------------------------------------------------------------ */
 
 export function healthPayload(env: Env, now: Date = new Date()) {
-  const budget = estimateDailyBudget(MAX_ACCOUNTS);
+  const configuredCap = /^\d+$/.test(env.MAX_ACCOUNTS ?? "0") ? Number(env.MAX_ACCOUNTS ?? "0") : 0;
+  const maxAccounts = configuredCap > 0 ? configuredCap : null;
+  const budget = estimateDailyBudget(maxAccounts ?? MAX_ACCOUNTS);
   return {
     ok: true,
     service: SERVICE_NAME,
@@ -84,12 +97,22 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       paid_turn: false,
       presence_relay: true,
       webrtc_p2p: true,
+      soccer: true,
     },
     auth: {
-      registration: "invite-only",
-      max_accounts: MAX_ACCOUNTS,
+      registration: "bootstrap-only",
+      account_v2: env.ACCOUNT_V2_ENABLED === "1",
+      pairing_enabled: env.PAIRING_ENABLED === "1",
+      max_accounts: maxAccounts,
       bootstrap_invite_code: Boolean(env.BOOTSTRAP_INVITE_CODE),
     },
+    pairing: {
+      enabled: env.PAIRING_ENABLED === "1",
+      code_length: 10,
+      code_ttl_seconds: 600,
+      ...PAIRING_LIMITS,
+    },
+    soccer: { poll_seconds: 2, reconnect_seconds: 30, rounds: 6 },
     limits: {
       sdp_bytes: LIMITS.sdpBytes,
       ice_bytes: LIMITS.iceBytes,
@@ -100,7 +123,7 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       presence_offline_seconds: PRESENCE_OFFLINE_SECONDS,
     },
     quota: {
-      max_accounts: MAX_ACCOUNTS,
+      max_accounts: maxAccounts,
       presence_poll_seconds: PRESENCE_POLL_SECONDS,
       polls_per_day: budget.pollsPerDay,
       requests_per_day: budget.requestsPerDay,
@@ -137,10 +160,24 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       "GET /health",
       "POST /v1/auth/register",
       "POST /v1/auth/refresh",
-      "POST /v1/relations/invite",
-      "POST /v1/relations/accept",
+      "POST /v2/auth/register",
+      "POST /v2/auth/login",
+      "POST /v2/auth/recover",
+      "POST /v2/auth/attach",
+      "POST /v1/pairing/code",
+      "DELETE /v1/pairing/code",
+      "POST /v1/pairing/claims",
+      "GET /v1/pairing/candidates",
+      "POST /v1/pairing/candidates/:id/confirm",
+      "POST /v1/pairing/candidates/:id/cancel",
+      "POST /v1/pairing/candidates/:id/reject",
       "GET /v1/relations",
       "DELETE /v1/relations/:id",
+      "POST /v1/blocks/:id",
+      "POST /v1/reports",
+      "GET /v1/admin/reports",
+      "POST /v1/admin/reports/:id",
+      "DELETE /v1/devices/:id",
       "PUT /v1/presence",
       "GET /v1/presence/:relation_id",
       "POST /v1/rtc/sessions",
@@ -199,10 +236,10 @@ async function dispatch(endpoint: FrozenEndpoint, ctx: RouteContext): Promise<Re
     return handleRefresh(ctx);
   }
   if (endpoint.method === "POST" && endpoint.path === "/v1/relations/invite") {
-    return handleRelationInvite(ctx);
+    return errorResponse(426, "upgrade_required", "Please upgrade to use the new pairing protocol.");
   }
   if (endpoint.method === "POST" && endpoint.path === "/v1/relations/accept") {
-    return handleRelationAccept(ctx);
+    return errorResponse(426, "upgrade_required", "Please upgrade to use the new pairing protocol.");
   }
   if (endpoint.method === "GET" && endpoint.path === "/v1/relations") {
     return handleRelationList(ctx);
@@ -261,8 +298,60 @@ export default {
     }
 
     // 桌面端 WebView 与 Workers 不同源：所有 /v1 接口支持 CORS 预检。
-    if (rawMethod === "OPTIONS" && url.pathname.startsWith("/v1/")) {
+    if (rawMethod === "OPTIONS" && (url.pathname.startsWith("/v1/") || url.pathname.startsWith("/v2/"))) {
       return preflightResponse();
+    }
+
+    if (url.pathname === "/v1/soccer/matches") {
+      if (method !== "POST") return errorResponse(405, "method_not_allowed", "POST only");
+      return soccerRoute({ request, env, url, params: {} }, "", "create");
+    }
+    if (url.pathname === "/v1/soccer/matches/active") {
+      if (method !== "GET") return errorResponse(405, "method_not_allowed", "GET only");
+      return soccerRoute({ request, env, url, params: {} }, "", "active");
+    }
+    const soccerMatch = /^\/v1\/soccer\/matches\/([0-9a-f-]+)(\/act|\/resign|\/accept|\/reject|\/cancel)?$/i.exec(url.pathname);
+    if (soccerMatch) {
+      const action = !!soccerMatch[2];
+      if (method !== (action ? "POST" : "GET")) return errorResponse(405, "method_not_allowed", action ? "POST only" : "GET only");
+      const operation = soccerMatch[2]?.slice(1) as "act" | "resign" | "accept" | "reject" | "cancel" | undefined;
+      return soccerRoute({ request, env, url, params: {} }, soccerMatch[1] ?? "", operation ?? "get");
+    }
+
+    if (url.pathname === "/v1/pairing/code") {
+      if (method !== "POST" && method !== "DELETE") return json({ error: { code: "method_not_allowed", message: "POST or DELETE only" } }, 405, { allow: "POST, DELETE" });
+      return pairCodeRoute({ request, env, url, params: {} });
+    }
+    if (url.pathname === "/v1/pairing/claims" || url.pathname === "/v1/pairing/candidates" || /^\/v1\/pairing\/candidates\/[^/]+\/(confirm|cancel|reject)$/.test(url.pathname)) {
+      return pairingRoute({ request, env, url, params: {} });
+    }
+    const accountV2Route = /^\/v2\/auth\/(register|login|recover|attach)$/.exec(url.pathname);
+    if (accountV2Route) {
+      if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });
+      return accountRoute({ request, env, url, params: { action: accountV2Route[1] ?? "" } });
+    }
+    if (url.pathname === "/v1/reports") {
+      if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });
+      return submitReport({ request, env, url, params: {} });
+    }
+    if (url.pathname === "/v1/admin/reports") {
+      if (method !== "GET") return json({ error: { code: "method_not_allowed", message: "GET only" } }, 405, { allow: "GET" });
+      return reviewReports({ request, env, url, params: {} });
+    }
+    const reviewRoute = /^\/v1\/admin\/reports\/([^/]+)$/.exec(url.pathname);
+    if (reviewRoute) {
+      if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });
+      return reviewReports({ request, env, url, params: { id: reviewRoute[1] ?? "" } });
+    }
+    const deviceRoute = /^\/v1\/devices\/([^/]+)$/.exec(url.pathname);
+    if (deviceRoute) {
+      if (method !== "DELETE") return json({ error: { code: "method_not_allowed", message: "DELETE only" } }, 405, { allow: "DELETE" });
+      return revokeDevice({ request, env, url, params: { id: deviceRoute[1] ?? "" } });
+    }
+    const blockRoute = /^\/v1\/blocks\/([^/]+)$/.exec(url.pathname);
+    if (blockRoute) {
+      if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });
+      return blockAccount({ request, env, url, params: { id: blockRoute[1] ?? "" } });
     }
 
     const exactMatches = EXACT_ROUTES.filter((endpoint) => endpoint.path === url.pathname);

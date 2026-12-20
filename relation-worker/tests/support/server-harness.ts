@@ -18,6 +18,8 @@ import type { Env } from "../../src/db.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const MIGRATIONS_DIR = path.join(root, "migrations");
 export const BOOTSTRAP_INVITE_CODE = "31415926";
+export const PAIRING_SECRET = "t56-server-test-pairing-secret-0123456789";
+export const TEST_PASSWORD = "correct horse battery";
 
 export interface TestServerOptions {
   gateOptions?: IpGateOptions;
@@ -59,6 +61,10 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
     MIGRATIONS_DIR: MIGRATIONS_DIR,
     ENVIRONMENT: "test",
     ...(options.bootstrapCode === undefined ? { BOOTSTRAP_INVITE_CODE: BOOTSTRAP_INVITE_CODE } : { BOOTSTRAP_INVITE_CODE: options.bootstrapCode }),
+    ACCOUNT_V2_ENABLED: "1",
+    PAIRING_ENABLED: "1",
+    PAIRING_HMAC_SECRET: PAIRING_SECRET,
+    MAX_ACCOUNTS: "20",
     LOG_LEVEL: options.logLevel ?? "info",
     ...options.env,
   });
@@ -132,15 +138,16 @@ export interface RegisteredAccount {
   refresh_token: string;
 }
 
+/** 独立账号注册（/v2/auth/register）：不再靠邀请码自动建立关系。 */
 export async function registerAccount(
   server: TestServer,
-  inviteCode: string,
   deviceName: string,
+  displayName: string = deviceName,
 ): Promise<RegisteredAccount> {
-  const response = await server.fetch("/v1/auth/register", {
+  const response = await server.fetch("/v2/auth/register", {
     method: "POST",
     headers: jsonHeaders(),
-    body: JSON.stringify({ invite_code: inviteCode, device_name: deviceName }),
+    body: JSON.stringify({ display_name: displayName, device_name: deviceName, password: TEST_PASSWORD }),
   });
   if (response.status !== 200) {
     throw new Error(`register failed: ${response.status} ${await response.text()}`);
@@ -148,35 +155,80 @@ export async function registerAccount(
   return (await response.json()) as RegisteredAccount;
 }
 
-export async function createInvite(
+export interface PairCandidate {
+  candidate_id: string;
+  state: string;
+  peer: { account_id: string; display_name: string; character_id: string };
+  self_requested: boolean;
+  peer_requested: boolean;
+  self_confirmed: boolean;
+  peer_confirmed: boolean;
+  relation_id: string | null;
+}
+
+export async function createPairCode(
   server: TestServer,
   account: RegisteredAccount,
 ): Promise<{ code: string; expires_at: number }> {
-  const response = await server.fetch("/v1/relations/invite", {
+  const response = await server.fetch("/v1/pairing/code", {
     method: "POST",
     headers: jsonHeaders(account.device_token),
     body: "{}",
   });
   if (response.status !== 200) {
-    throw new Error(`invite failed: ${response.status} ${await response.text()}`);
+    throw new Error(`pairing/code failed: ${response.status} ${await response.text()}`);
   }
   return (await response.json()) as { code: string; expires_at: number };
 }
 
-export async function acceptInvite(
+export async function claimPairCode(
   server: TestServer,
   account: RegisteredAccount,
   code: string,
-): Promise<{ relation_id: string; peer: { account_id: string } }> {
-  const response = await server.fetch("/v1/relations/accept", {
+): Promise<PairCandidate> {
+  const response = await server.fetch("/v1/pairing/claims", {
     method: "POST",
     headers: jsonHeaders(account.device_token),
     body: JSON.stringify({ code }),
   });
   if (response.status !== 200) {
-    throw new Error(`accept failed: ${response.status} ${await response.text()}`);
+    throw new Error(`pairing/claims failed: ${response.status} ${await response.text()}`);
   }
-  return (await response.json()) as { relation_id: string; peer: { account_id: string } };
+  return (await response.json()) as PairCandidate;
+}
+
+export async function confirmCandidate(
+  server: TestServer,
+  account: RegisteredAccount,
+  candidateId: string,
+): Promise<PairCandidate> {
+  const response = await server.fetch(`/v1/pairing/candidates/${candidateId}/confirm`, {
+    method: "POST",
+    headers: jsonHeaders(account.device_token),
+    body: "{}",
+  });
+  if (response.status !== 200) {
+    throw new Error(`pairing confirm failed: ${response.status} ${await response.text()}`);
+  }
+  return (await response.json()) as PairCandidate;
+}
+
+/** 双向配对：两端各出码互相 claim，再各自 confirm，落成 active 关系。 */
+export async function pairAccounts(
+  server: TestServer,
+  a: RegisteredAccount,
+  b: RegisteredAccount,
+): Promise<{ relation_id: string; candidate_id: string }> {
+  const codeA = await createPairCode(server, a);
+  await claimPairCode(server, b, codeA.code);
+  const codeB = await createPairCode(server, b);
+  const candidate = await claimPairCode(server, a, codeB.code);
+  await confirmCandidate(server, a, candidate.candidate_id);
+  const active = await confirmCandidate(server, b, candidate.candidate_id);
+  if (active.state !== "active" || !active.relation_id) {
+    throw new Error(`pairing did not activate: ${JSON.stringify(active)}`);
+  }
+  return { relation_id: active.relation_id, candidate_id: candidate.candidate_id };
 }
 
 export async function readJson<T>(response: Response): Promise<T> {

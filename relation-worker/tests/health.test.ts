@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker from "../src/index.ts";
 import { CONTRACT_VERSION, estimateDailyBudget } from "../src/contracts.ts";
 import type { Env } from "../src/db.ts";
-import { BOOTSTRAP_CODE, jsonHeaders, register, setupEnv } from "./support/m1-harness.ts";
+import { jsonHeaders, register, setupEnv } from "./support/m1-harness.ts";
 
 const BASE = "http://relation.local";
 const RELATION = "33333333-3333-4333-8333-333333333333";
@@ -20,7 +20,7 @@ function callEnv(env: Env, path: string, init?: RequestInit): Promise<Response> 
 
 async function authedEnv(): Promise<{ env: Env; token: string }> {
   const harness = setupEnv();
-  const account = await register(harness.env, BOOTSTRAP_CODE, "测试设备");
+  const account = await register(harness.env, "测试设备");
   return { env: harness.env, token: account.device_token };
 }
 
@@ -50,7 +50,8 @@ test("GET /health 返回 200 与冻结常量", async () => {
   assert.equal(body["stage"], "M3");
 
   const quota = body["quota"] as Record<string, unknown>;
-  assert.equal(quota["max_accounts"], 20);
+  // 未配置 MAX_ACCOUNTS 时不承诺硬上限；预算仍按 20 账号的参考值展示。
+  assert.equal(quota["max_accounts"], null);
   assert.equal(quota["presence_poll_seconds"], 60);
   assert.equal(quota["polls_per_day"], 28_800);
   assert.equal(quota["requests_per_day"], 57_600);
@@ -118,8 +119,18 @@ test("GET /health 的预算与 estimateDailyBudget 一致", async () => {
   const response = await call("/health");
   const body = (await response.json()) as { quota: Record<string, number> };
   const budget = estimateDailyBudget(20);
+  assert.equal(body.quota["max_accounts"], null);
   assert.equal(body.quota["requests_per_day"], budget.requestsPerDay);
   assert.equal(body.quota["d1_writes_per_day"], budget.d1WritesPerDay);
+
+  // 配置上限后按配置值出预算。
+  const capped = await worker.fetch(new Request(`${BASE}/health`), { MAX_ACCOUNTS: "5" });
+  const cappedBody = (await capped.json()) as { quota: Record<string, number>; auth: Record<string, unknown> };
+  const cappedBudget = estimateDailyBudget(5);
+  assert.equal(cappedBody.quota["max_accounts"], 5);
+  assert.equal(cappedBody.quota["polls_per_day"], cappedBudget.pollsPerDay);
+  assert.equal(cappedBody.quota["fits_free_tier"], true);
+  assert.equal(cappedBody.auth["max_accounts"], 5);
 });
 
 test("405：/health 只接受 GET", async () => {

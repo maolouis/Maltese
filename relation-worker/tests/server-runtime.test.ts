@@ -5,12 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
-  createInvite,
   jsonHeaders,
+  pairAccounts,
   readJson,
   registerAccount,
   startTestServer,
-  BOOTSTRAP_INVITE_CODE,
 } from "./support/server-harness.ts";
 
 test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在", async () => {
@@ -26,9 +25,9 @@ test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在",
     envOverrides: { DISABLE_RATE_LIMIT: "1" },
   });
   try {
-    accountA = await registerAccount(first, BOOTSTRAP_INVITE_CODE, "甲设备");
-    const invite = await createInvite(first, accountA);
-    await registerAccount(first, invite.code, "乙设备");
+    accountA = await registerAccount(first, "甲设备");
+    const b = await registerAccount(first, "乙设备");
+    const paired = await pairAccounts(first, accountA, b);
     const list = await first.fetch("/v1/relations", {
       headers: jsonHeaders(accountA.device_token),
     });
@@ -37,8 +36,9 @@ test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在",
     assert.equal(relations.length, 1);
     relationId = relations[0]?.relation_id ?? "";
     assert.match(relationId, /^[0-9a-f-]{36}$/);
-    assert.equal(first.db.countTables(), 8);
-    assert.equal(first.db.userVersion(), 1);
+    assert.equal(relationId, paired.relation_id);
+    assert.equal(first.db.countTables(), 23);
+    assert.equal(first.db.userVersion(), 4);
   } finally {
     await first.close();
   }
@@ -52,8 +52,8 @@ test("重建/重启持久化：同一 SQLite 文件再次启动后数据仍在",
     const ready = await second.fetch("/readyz");
     assert.equal(ready.status, 200);
     assert.equal((await readJson<{ db: string }>(ready)).db, "ok");
-    assert.equal(second.db.countTables(), 8);
-    assert.equal(second.db.userVersion(), 1);
+    assert.equal(second.db.countTables(), 23);
+    assert.equal(second.db.userVersion(), 4);
 
     assert.ok(accountA);
     const list = await second.fetch("/v1/relations", {
