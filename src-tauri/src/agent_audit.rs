@@ -673,15 +673,9 @@ pub fn record_mode_changed(
 }
 
 pub fn record_tier_changed(
-    cli_id: &str,
-    old: AgentTier,
-    new: AgentTier,
-    token_hash: Option<&str>,
-) {
-    if let Err(error) = with_writer(|writer| writer.write_tier_changed(cli_id, old, new, token_hash))
-    {
-        eprintln!("AGENT_AUDIT_WRITE_WARN event=tier_changed error={error}");
-    }
+    cli_id: &str, old: AgentTier, new: AgentTier, token_hash: Option<&str>,
+) -> Result<(), String> {
+    with_writer(|writer| writer.write_tier_changed(cli_id, old, new, token_hash))
 }
 
 fn sorted_audit_files(dir: &Path) -> Vec<PathBuf> {

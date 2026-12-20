@@ -198,16 +198,19 @@ pub async fn agent_permission_probe(
 #[tauri::command]
 pub async fn agent_permission_set_tier(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     cli_id: String,
     tier: String,
     confirm_token: Option<String>,
 ) -> Result<crate::agent_permission::AgentPermissionStatus, String> {
     use tauri::Emitter;
+    let caller = crate::agent_permission::tier_caller(&window)?;
     let cli_id = crate::agent_permission::normalize_cli_id(&cli_id);
     let parsed = crate::agent_permission::AgentTier::parse(&tier)
         .ok_or_else(|| format!("未知档位：{tier}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        if cli_id == "doubao"
+        let current_tier = crate::agent_permission::resolve_policy(&cli_id).tier;
+        if parsed > current_tier && cli_id == "doubao"
             && matches!(
                 parsed,
                 crate::agent_permission::AgentTier::ReadOnly
@@ -234,22 +237,9 @@ pub async fn agent_permission_set_tier(
                 }
             }
         }
-        let previous = crate::agent_permission::resolve_policy(&cli_id);
-        let policy = crate::agent_permission::apply_tier(
-            &cli_id,
-            parsed,
-            crate::agent_permission::ALL_TIER_ENABLED,
-            confirm_token.as_deref(),
+        let _policy = crate::agent_permission::apply_tier_from_window(
+            &cli_id, parsed, confirm_token.as_deref(), caller,
         )?;
-        let token_hash = confirm_token
-            .as_deref()
-            .map(|token| crate::agent_tools::short_hash(token, 8));
-        crate::agent_audit::record_tier_changed(
-            &cli_id,
-            previous.tier,
-            policy.tier,
-            token_hash.as_deref(),
-        );
         let status = crate::agent_permission::status_for(&cli_id);
         let _ = app.emit(crate::agent_permission::PERMISSIONS_EVENT, &status);
         Ok(status)

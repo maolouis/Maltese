@@ -343,27 +343,27 @@ pub fn save_policy_file_at(file: &PermissionFile, root: &Path) -> Result<(), Str
 }
 
 /// 应用一个档位（内部 API）。`allow_all` 只允许测试显式注入。
-pub fn apply_tier(
-    cli_id: &str,
-    tier: AgentTier,
-    allow_all: bool,
-    confirm_token: Option<&str>,
+pub fn apply_tier_from_window(
+    cli_id: &str, tier: AgentTier, confirm_token: Option<&str>, caller: TierCaller,
 ) -> Result<ResolvedPolicy, String> {
-    apply_tier_at(
-        cli_id,
-        tier,
-        allow_all,
-        confirm_token,
-        &data_root(),
-    )
+    apply_tier_inner(cli_id, tier, ALL_TIER_ENABLED, confirm_token, &data_root(), Some(&caller),
+        |cli, old, new, token_hash| crate::agent_audit::record_tier_changed(cli, old, new, token_hash))
 }
 
+#[cfg(test)]
 pub fn apply_tier_at(
-    cli_id: &str,
-    tier: AgentTier,
-    allow_all: bool,
-    confirm_token: Option<&str>,
-    root: &Path,
+    cli_id: &str, tier: AgentTier, allow_all: bool, confirm_token: Option<&str>, root: &Path,
+) -> Result<ResolvedPolicy, String> {
+    apply_tier_inner(cli_id, tier, allow_all, confirm_token, root, None, |cli, old, new, hash| {
+        crate::agent_audit::AuditWriter::new(root.join(AUDIT_DIR_NAME))?
+            .write_tier_changed(cli, old, new, hash)
+    })
+}
+
+fn apply_tier_inner(
+    cli_id: &str, tier: AgentTier, allow_all: bool, confirm_token: Option<&str>, root: &Path,
+    caller: Option<&TierCaller>,
+    audit: impl FnOnce(&str, AgentTier, AgentTier, Option<&str>) -> Result<(), String>,
 ) -> Result<ResolvedPolicy, String> {
     let cli_id = normalize_cli_id(cli_id);
     if cli_id != "doubao" {
@@ -372,6 +372,14 @@ pub fn apply_tier_at(
         ));
     }
     let _apply_guard = POLICY_LOCK.lock().map_err(|_| "权限状态不可用".to_string())?;
+    let previous_tier = resolve_policy_at(&cli_id, root).tier;
+    if let Some(caller) = caller {
+        match caller {
+            TierCaller::Settings(owner) => ensure_owner_current(owner)?,
+            TierCaller::Main if tier <= previous_tier && tier != AgentTier::All => {},
+            _ => return Err("Only the settings window may elevate permissions".into()),
+        }
+    }
     let mut supported = code_supported_tiers(&cli_id);
     if !allow_all { supported.retain(|tier| *tier != AgentTier::All); }
     if !supported.contains(&tier) {
@@ -401,7 +409,8 @@ pub fn apply_tier_at(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "启用「全部」需要一次性确认令牌。".to_string())?;
-        if !consume_all_confirm(token) {
+        let owner = match caller { Some(TierCaller::Settings(owner)) => Some(owner), _ => None };
+        if !consume_confirm_for(token, owner) {
             return Err("「全部」确认令牌无效或已过期，请重新确认。".to_string());
         }
     }
@@ -444,12 +453,26 @@ pub fn apply_tier_at(
             updated_at: Some(now_rfc3339()),
         });
     }
+    // Elevation must be recorded before its policy can become effective.
+    // Downgrades publish first and treat audit as best effort.
+    let token_hash = confirm_token.map(|token| crate::agent_tools::short_hash(token, 8));
+    let mut audit = Some(audit);
+    if tier > previous_tier || tier == AgentTier::All {
+        audit.take().expect("audit callback")(&cli_id, previous_tier, tier, token_hash.as_deref())
+            .map_err(|error| format!("Audit failed; permission was not elevated: {error}"))?;
+    }
     save_policy_file_at(&file, root)?;
     bump_epoch();
-    if tier == AgentTier::All {
-        mark_all_confirmed_this_run();
+    if tier == AgentTier::All { mark_all_confirmed_this_run(); }
+    let policy = resolve_policy_at(&cli_id, root);
+    // A slow or failed audit must never hold the policy lock after a downgrade.
+    drop(_apply_guard);
+    if let Some(audit) = audit {
+        if let Err(error) = audit(&cli_id, previous_tier, tier, token_hash.as_deref()) {
+            eprintln!("AGENT_AUDIT_WRITE_WARN event=tier_changed error={error}");
+        }
     }
-    Ok(resolve_policy_at(&cli_id, root))
+    Ok(policy)
 }
 
 static POLICY_LOCK: Mutex<()> = Mutex::new(());
@@ -531,9 +554,94 @@ pub fn runtime_tier(policy: &ResolvedPolicy) -> Result<AgentTier, String> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsIdentity { label: String, generation: u64, hwnd: isize }
+
+#[derive(Clone, Debug)]
+pub enum TierCaller { Settings(SettingsIdentity), Main }
+
+fn settings_owners() -> &'static Mutex<BTreeMap<String, SettingsIdentity>> {
+    static OWNERS: OnceLock<Mutex<BTreeMap<String, SettingsIdentity>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn window_handle(window: &tauri::WebviewWindow) -> Result<isize, String> {
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    if hwnd == 0 { return Err("Invalid settings window".into()); }
+    Ok(hwnd)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_handle(_window: &tauri::WebviewWindow) -> Result<isize, String> {
+    Err("Settings window identity is unavailable".into())
+}
+
+fn is_authorized_settings_label(label: &str) -> bool {
+    crate::window_factory::SETTINGS_LABELS.contains(&label)
+}
+
+pub fn register_settings_window(window: &tauri::WebviewWindow) -> Result<SettingsIdentity, String> {
+    if !is_authorized_settings_label(window.label()) {
+        return Err("Unauthorized settings window".into());
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let owner = SettingsIdentity { label: window.label().into(),
+        generation: NEXT.fetch_add(1, Ordering::SeqCst), hwnd: window_handle(window)? };
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable")?;
+    settings_owners().lock().map_err(|_| "Window state unavailable")?
+        .insert(owner.label.clone(), owner.clone());
+    Ok(owner)
+}
+
+fn ensure_owner_current(owner: &SettingsIdentity) -> Result<(), String> {
+    let owners = settings_owners().lock().map_err(|_| "Window state unavailable")?;
+    if owners.get(&owner.label) != Some(owner) { return Err("Settings window has changed".into()); }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+        if !unsafe { IsWindow(Some(HWND(owner.hwnd as *mut std::ffi::c_void))) }.as_bool() {
+            return Err("Settings window is no longer alive".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn settings_caller(window: &tauri::WebviewWindow) -> Result<SettingsIdentity, String> {
+    if !is_authorized_settings_label(window.label()) {
+        return Err("Unauthorized settings window".into());
+    }
+    let handle = window_handle(window)?;
+    let owners = settings_owners().lock().map_err(|_| "Window state unavailable")?;
+    owners.get(window.label()).filter(|owner| owner.hwnd == handle).cloned()
+        .ok_or_else(|| "Settings window identity is unavailable".into())
+}
+
+pub fn tier_caller(window: &tauri::WebviewWindow) -> Result<TierCaller, String> {
+    if window.label() == "main" { return Ok(TierCaller::Main); }
+    settings_caller(window).map(TierCaller::Settings)
+}
+
+/// Hide invalidates outstanding confirmation; destruction also invalidates the generation.
+pub fn invalidate_settings_window(owner: &SettingsIdentity, destroyed: bool) {
+    let Ok(_guard) = POLICY_LOCK.lock() else { return };
+    if ensure_owner_current(owner).is_err() { return; }
+    if let Ok(mut session) = session_store().lock() {
+        if session.as_ref().is_some_and(|entry| entry.owner.as_ref() == Some(owner)) { *session = None; }
+    }
+    if let Ok(mut token) = confirm_store().lock() {
+        if token.as_ref().is_some_and(|entry| entry.owner.as_ref() == Some(owner)) { *token = None; }
+    }
+    if destroyed {
+        if let Ok(mut owners) = settings_owners().lock() { owners.remove(&owner.label); }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ConfirmEntry {
     token: String,
+    owner: Option<SettingsIdentity>,
+    target: AgentTier,
     expires_at: Instant,
     used: bool,
 }
@@ -543,31 +651,31 @@ fn confirm_store() -> &'static Mutex<Option<ConfirmEntry>> {
     STORE.get_or_init(|| Mutex::new(None))
 }
 
-struct ConfirmSession { id: String, started: Instant }
+struct ConfirmSession { id: String, started: Instant, owner: Option<SettingsIdentity>, target: AgentTier }
 fn session_store() -> &'static Mutex<Option<ConfirmSession>> {
     static STORE: OnceLock<Mutex<Option<ConfirmSession>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(None))
 }
 
-fn start_confirm_session() -> Result<String, String> {
+fn start_confirm_for(owner: Option<&SettingsIdentity>) -> Result<String, String> {
     let id = new_token();
     let mut session = session_store().lock().map_err(|_| "确认会话不可用")?;
-    *session = Some(ConfirmSession { id: id.clone(), started: Instant::now() });
+    *session = Some(ConfirmSession { id: id.clone(), started: Instant::now(), owner: owner.cloned(), target: AgentTier::All });
     if let Ok(mut token) = confirm_store().lock() { *token = None; }
     Ok(id)
 }
 
-fn finish_confirm_session(id: &str, agreed: bool, phrase: &str) -> Result<(String, u64), String> {
+fn finish_confirm_for(id: &str, agreed: bool, phrase: &str, owner: Option<&SettingsIdentity>) -> Result<(String, u64), String> {
     let mut session = session_store().lock().map_err(|_| "确认会话不可用")?;
     let entry = session.as_ref().ok_or("确认会话不存在，请重新开始")?;
-    if entry.id != id || !agreed || phrase.trim() != CONFIRM_PHRASE {
+    if entry.id != id || entry.owner.as_ref() != owner || entry.target != AgentTier::All || !agreed || phrase.trim() != CONFIRM_PHRASE {
         return Err("请确认风险并输入确认短语".into());
     }
     let elapsed = entry.started.elapsed();
     if elapsed < Duration::from_secs(5) { return Err("请等待倒计时结束".into()); }
     if elapsed >= Duration::from_secs(300) { *session = None; return Err("确认会话已过期，请重新开始".into()); }
     *session = None;
-    Ok(issue_all_confirm())
+    Ok(issue_confirm_for(CONFIRM_TTL, owner))
 }
 
 fn new_token() -> String {
@@ -586,16 +694,24 @@ fn new_token() -> String {
         .collect()
 }
 
+#[cfg(test)]
 pub fn issue_all_confirm() -> (String, u64) {
     issue_all_confirm_with_ttl(CONFIRM_TTL)
 }
 
+#[cfg(test)]
 pub fn issue_all_confirm_with_ttl(ttl: Duration) -> (String, u64) {
+    issue_confirm_for(ttl, None)
+}
+
+fn issue_confirm_for(ttl: Duration, owner: Option<&SettingsIdentity>) -> (String, u64) {
     let token = new_token();
     let expires_at = Instant::now() + ttl;
     if let Ok(mut guard) = confirm_store().lock() {
         *guard = Some(ConfirmEntry {
             token: token.clone(),
+            owner: owner.cloned(),
+            target: AgentTier::All,
             expires_at,
             used: false,
         });
@@ -607,14 +723,17 @@ pub fn issue_all_confirm_with_ttl(ttl: Duration) -> (String, u64) {
     (token, epoch_ms)
 }
 
-pub fn consume_all_confirm(token: &str) -> bool {
+#[cfg(test)]
+pub fn consume_all_confirm(token: &str) -> bool { consume_confirm_for(token, None) }
+
+fn consume_confirm_for(token: &str, owner: Option<&SettingsIdentity>) -> bool {
     let Ok(mut guard) = confirm_store().lock() else {
         return false;
     };
     let Some(entry) = guard.as_mut() else {
         return false;
     };
-    if entry.used || Instant::now() >= entry.expires_at || entry.token != token.trim() {
+    if entry.used || entry.owner.as_ref() != owner || entry.target != AgentTier::All || Instant::now() >= entry.expires_at || entry.token != token.trim() {
         return false;
     }
     entry.used = true;
@@ -684,19 +803,29 @@ fn read_decision(ctx: &PolicyContext<'_>, locations: &[String]) -> Decision {
     }
 }
 
+/// One normalization and self-protection check shared by every gate.
+fn normalized_tool_paths(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]) -> Result<Vec<PathBuf>, &'static str> {
+    let mut paths = Vec::with_capacity(locations.len());
+    for raw in locations {
+        let path = normalize_path(raw, ctx.workspace).map_err(|issue| issue.as_str())?;
+        if (kind.is_write_like() || kind == ToolKind::Execute) && is_protected_path(&path, ctx.data_root) {
+            return Err("self_protected");
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 fn write_decision(ctx: &PolicyContext<'_>, locations: &[String]) -> Decision {
     if locations.is_empty() {
         return Decision::deny("path_unknown");
     }
+    let paths = match normalized_tool_paths(ctx, ToolKind::Edit, locations) {
+        Ok(paths) => paths,
+        Err(reason) => return Decision::deny(reason),
+    };
     let mut labels = Vec::new();
-    for raw in locations {
-        let path = match normalize_path(raw, ctx.workspace) {
-            Ok(path) => path,
-            Err(issue) => return Decision::deny(issue.as_str()),
-        };
-        if is_protected_path(&path, ctx.data_root) {
-            return Decision::deny("self_protected");
-        }
+    for (raw, path) in locations.iter().zip(paths) {
         if !path_within(ctx.workspace, &path) {
             return Decision::deny(if is_sensitive_path(&path, ctx.workspace, ctx.data_root) {
                 "sensitive_path"
@@ -741,8 +870,15 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
             ToolKind::Other | ToolKind::Unknown => Decision::deny("unknown_kind"),
         },
         AgentTier::All => {
-            if kind == ToolKind::Move && !locations.iter().enumerate().any(|(index, path)|
-                locations.iter().skip(index + 1).any(|other| !path.eq_ignore_ascii_case(other))) {
+            if kind == ToolKind::Unknown { return Decision::deny("unknown_kind"); }
+            if kind == ToolKind::Move && locations.len() < 2 { return Decision::deny("path_unknown"); }
+            let paths = match normalized_tool_paths(ctx, kind, locations) {
+                Ok(paths) => paths,
+                Err(reason) => return Decision::deny(reason),
+            };
+            if kind == ToolKind::Move && !paths.iter().enumerate().any(|(index, path)|
+                paths.iter().skip(index + 1).any(|other|
+                    !path.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy()))) {
                 return Decision::deny("path_unknown");
             }
             let mut flags: Vec<&'static str> = Vec::new();
@@ -753,15 +889,7 @@ pub fn decide_tool(ctx: &PolicyContext<'_>, kind: ToolKind, locations: &[String]
                 flags.push("mcp");
             }
             let mut labels = Vec::new();
-            for raw in locations {
-                let path = match normalize_path(raw, ctx.workspace) {
-                    Ok(path) => path,
-                    // 无法解析就无法确认是否命中受保护目录：全部档也 fail-closed。
-                    Err(issue) => return Decision::deny(issue.as_str()),
-                };
-                if (kind.is_write_like() || kind == ToolKind::Execute) && is_protected_path(&path, ctx.data_root) {
-                    return Decision::deny("self_protected");
-                }
+            for (raw, path) in locations.iter().zip(paths) {
                 if !path_within(ctx.workspace, &path) {
                     flags.push("outside_workspace");
                 }
@@ -959,9 +1087,12 @@ pub struct AllConfirmView {
 pub struct AllConfirmSessionView { pub session_id: String, pub phrase: String }
 
 #[tauri::command]
-pub fn agent_permission_start_all_confirm() -> Result<AllConfirmSessionView, String> {
+pub fn agent_permission_start_all_confirm(window: tauri::WebviewWindow) -> Result<AllConfirmSessionView, String> {
     if !all_tier_enabled() { return Err("「全部」档位当前不可用。".into()); }
-    Ok(AllConfirmSessionView { session_id: start_confirm_session()?, phrase: CONFIRM_PHRASE.into() })
+    let owner = settings_caller(&window)?;
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable")?;
+    ensure_owner_current(&owner)?;
+    Ok(AllConfirmSessionView { session_id: start_confirm_for(Some(&owner))?, phrase: CONFIRM_PHRASE.into() })
 }
 
 #[tauri::command]
@@ -970,11 +1101,14 @@ pub fn agent_permission_status(cli_id: Option<String>) -> AgentPermissionStatus 
 }
 
 #[tauri::command]
-pub fn agent_permission_request_all_confirm(session_id: String, agreed: bool, phrase: String) -> Result<AllConfirmView, String> {
+pub fn agent_permission_request_all_confirm(window: tauri::WebviewWindow, session_id: String, agreed: bool, phrase: String) -> Result<AllConfirmView, String> {
     if !all_tier_enabled() {
         return Err("「全部」档位当前不可用。".to_string());
     }
-    let (token, expires_at) = finish_confirm_session(&session_id, agreed, &phrase)?;
+    let owner = settings_caller(&window)?;
+    let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable")?;
+    ensure_owner_current(&owner)?;
+    let (token, expires_at) = finish_confirm_for(&session_id, agreed, &phrase, Some(&owner))?;
     Ok(AllConfirmView {
         token,
         expires_at,

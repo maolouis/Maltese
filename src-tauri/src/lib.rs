@@ -3411,10 +3411,14 @@ fn plan_island_overlay(app: AppHandle, overlay: String) -> Result<serde_json::Va
 // 设置窗口点 X 时只隐藏，避免窗口被销毁后再也打不开。
 fn attach_settings_close(window: &WebviewWindow) {
     let target = window.clone();
+    let owner = agent_permission::register_settings_window(window).ok();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
+            if let Some(owner) = &owner { agent_permission::invalidate_settings_window(owner, false); }
             api.prevent_close();
             let _ = target.hide();
+        } else if matches!(event, WindowEvent::Destroyed) {
+            if let Some(owner) = &owner { agent_permission::invalidate_settings_window(owner, true); }
         }
     });
 }

@@ -209,16 +209,16 @@ fn failed_all_save_revokes_confirmation() {
 #[test]
 fn confirmation_requires_session_consent_phrase_and_elapsed_time() {
     let _guard = CONFIRM_LOCK.lock().unwrap();
-    let id = start_confirm_session().unwrap();
-    assert!(finish_confirm_session(&id, true, CONFIRM_PHRASE).is_err());
+    let id = start_confirm_for(None).unwrap();
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
     {
         let mut session = session_store().lock().unwrap();
         session.as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
     }
-    assert!(finish_confirm_session(&id, false, CONFIRM_PHRASE).is_err());
-    assert!(finish_confirm_session(&id, true, "wrong").is_err());
-    let (token, _) = finish_confirm_session(&id, true, CONFIRM_PHRASE).unwrap();
-    assert!(finish_confirm_session(&id, true, CONFIRM_PHRASE).is_err());
+    assert!(finish_confirm_for(&id, false, CONFIRM_PHRASE, None).is_err());
+    assert!(finish_confirm_for(&id, true, "wrong", None).is_err());
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, None).unwrap();
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
     assert!(consume_all_confirm(&token));
     assert!(!consume_all_confirm(&token));
 }
@@ -671,4 +671,94 @@ fn downgrade_invalidates_original_epoch_before_action() {
     let ran = std::sync::atomic::AtomicBool::new(false);
     assert!(with_current_epoch(epoch, || ran.store(true, Ordering::SeqCst)).is_err());
     assert!(!ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn settings_confirmation_is_bound_to_window_instance_and_all_target() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    for label in ["main", "plugin", "panel", "translation", "settings-evil"] {
+        assert!(!is_authorized_settings_label(label));
+    }
+    for label in ["settings", "settings-retry-1", "settings-retry-2"] {
+        assert!(is_authorized_settings_label(label));
+    }
+    let a = SettingsIdentity { label: "settings".into(), generation: 10001, hwnd: 10 };
+    let b = SettingsIdentity { label: "settings".into(), generation: 10002, hwnd: 10 };
+    settings_owners().lock().unwrap().insert(a.label.clone(), a.clone());
+    let id = start_confirm_for(Some(&a)).unwrap();
+    session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
+    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&b)).is_err());
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    assert!(!consume_confirm_for(&token, Some(&b)));
+    invalidate_settings_window(&a, false);
+    assert!(!consume_confirm_for(&token, Some(&a)));
+    let id = start_confirm_for(Some(&a)).unwrap();
+    session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
+    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    invalidate_settings_window(&a, true);
+    settings_owners().lock().unwrap().insert(b.label.clone(), b.clone());
+    assert!(ensure_owner_current(&a).is_err());
+    assert!(!consume_confirm_for(&token, Some(&b)));
+    let root = temp_dir("unauthorized-main");
+    assert!(apply_tier_inner("doubao", AgentTier::ReadWrite, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| Ok(())).is_err());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert!(apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| Ok(())).is_ok());
+    invalidate_settings_window(&b, true);
+}
+
+#[test]
+fn audit_failure_does_not_publish_elevation_or_block_downgrade() {
+    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let root = temp_dir("tier-audit-failure");
+    let (token, _) = issue_all_confirm();
+    let result = apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_, old, new, hash| {
+        assert_eq!(old, AgentTier::Strict);
+        assert_eq!(new, AgentTier::All);
+        assert!(hash.is_some());
+        assert!(!all_confirmed_this_run());
+        Err("injected audit failure".into())
+    });
+    assert!(result.is_err());
+    assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+    assert!(!all_confirmed_this_run());
+    let (token, _) = issue_all_confirm();
+    let enabled = apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_, _, _, hash| {
+        assert!(hash.is_some());
+        assert!(!all_confirmed_this_run());
+        Ok(())
+    }).unwrap();
+    assert_eq!(enabled.tier, AgentTier::All);
+    assert!(all_confirmed_this_run());
+    let downgraded = apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_, _, _, _| {
+        assert!(!all_confirmed_this_run());
+        assert_eq!(resolve_policy_at("doubao", &root).tier, AgentTier::Strict);
+        Err("injected audit failure".into())
+    }).unwrap();
+    assert_eq!(downgraded.tier, AgentTier::Strict);
+    assert!(!all_confirmed_this_run());
+}
+
+#[test]
+fn slow_downgrade_audit_does_not_hold_policy_lock() {
+    let root = temp_dir("slow-downgrade-audit");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let downgrade = std::thread::spawn(move || {
+        apply_tier_inner("doubao", AgentTier::Strict, true, None, &root, Some(&TierCaller::Main), |_,_,_,_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Err("audit unavailable".into())
+        }).unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+    let checker = std::thread::spawn(move || {
+        let result = with_current_epoch(tier_epoch(), || ());
+        checked_tx.send(result).unwrap();
+    });
+    let checked = checked_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    downgrade.join().unwrap();
+    checker.join().unwrap();
+    assert!(checked.unwrap().is_ok());
 }
