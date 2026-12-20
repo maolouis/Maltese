@@ -6,6 +6,7 @@ export type DuoScene = {
 };
 
 export type Translations = {
+  panelDraft: { title: string; placeholder: string; save: string; saving: string; failed: string; loading: string; error: string };
   /** Native language name shown in the locale picker. */
   localeLabel: string;
   /** BCP-47 tag handed to Intl for dates and numbers. */

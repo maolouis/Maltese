@@ -1,6 +1,10 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import PanelWindow from "./PanelWindow";
+import { isPanelView } from "./panelLifecycleLogic";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import TranslationWindow from "./TranslationWindow";
 import PetBubble from "./PetBubble";
 import SettingsWindow from "./SettingsWindow";
@@ -16,10 +20,13 @@ import { startWebviewHealthBridge } from "./webviewHeartbeat";
 import { startReminderRuntime } from "./plugins/relation/reminderRuntime";
 import { migrateNativeState } from "./nativeState";
 
-const windowKind = new URLSearchParams(window.location.search).get("window");
+const panelView = isPanelView(window.location.search, isTauri() ? getCurrentWindow().label : undefined);
+const windowKind = panelView ? "panel" : new URLSearchParams(window.location.search).get("window");
 if (!windowKind) migrateNativeState();
 const RootComponent =
-  windowKind === "translation"
+  windowKind === "panel"
+    ? PanelWindow
+    : windowKind === "translation"
     ? TranslationWindow
     : windowKind === "bubble"
       ? PetBubble
@@ -68,12 +75,12 @@ const preventFileDropNavigation = (event: DragEvent) => {
 window.addEventListener("dragover", preventFileDropNavigation, false);
 window.addEventListener("drop", preventFileDropNavigation, false);
 
-startWebviewHealthBridge();
+if (!panelView) startWebviewHealthBridge();
 // 调度器只在主窗口跑一份；插件窗口也会加载 main.tsx，不能重复调度。
 if (!windowKind) startReminderRuntime();
 
 // 素材已外置到安装目录：渲染前先拿到资源目录，避免首帧图片 404。
-void initPetAssetBase().finally(() => {
+void (panelView ? Promise.resolve() : initPetAssetBase()).finally(() => {
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
       <I18nProvider>
