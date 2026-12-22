@@ -15,7 +15,7 @@
 | 文件 | 变更 |
 | --- | --- |
 | `src/petTypes.ts` | 抽出运行时 `PET_STATES` 常量（24 个现有 state，类型 `PetState` 由它派生，值不变） |
-| `src/petEmotion.ts` | 新增：`PetMood` 词表、双向情绪映射、`EMOTION_STATE_WEIGHTS`、`pickStateForMood`、`inferPetMood`、`resolveSceneMood`、`stickerIdToMood`、T-60 hint 构造器；纯函数，无 React / Tauri / 网络依赖 |
+| `src/petEmotion.ts` | 新增：`PetMood` 词表、双向情绪映射、`EMOTION_STATE_WEIGHTS`、`pickStateForMood`、`inferPetMood`、`resolveSceneMood`、`stickerIdToMood`、T-60 hint 构造器；纯函数，无 React / Tauri / 网络依赖。2.1.1 集成按 900 行模块预算拆为 `src/petEmotionCore.ts`（词表 / 映射 / 状态权重与 hint）与 `src/petEmotionInference.ts`（关键词匹配 / 活动与场景决策），本文件保留统一 re-export，导出与纯函数约束不变 |
 | `src/petInteractions.ts` | `PetEmotion` 类型移到 `petEmotion.ts` 并原样 re-export；`inferPetEmotion` 改为 `resolveSceneMood({scene:"chat"})` 的薄封装；新增 `interactionForMood` |
 | `src/App.tsx` | 聊天回复、待办开始/提醒/完成、QQ/微信/邮箱提醒、前台活动统一走 `resolveSceneMood` + `interactionForMood`；活动状态不再直接查 `ACTIVITY_MOODS` |
 | `src/assistantSupport.ts` | 未改，`ACTIVITY_MOODS` 作为兼容兜底保留导出（App 不再用它决定状态） |
