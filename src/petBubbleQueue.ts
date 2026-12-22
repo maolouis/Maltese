@@ -469,9 +469,12 @@ export class PetBubbleQueue {
 
   private createItem(request: BubbleRequest, source: string, trigger: string): BubbleItem {
     const now = this.nowFn();
-    const baseTtl = Math.max(400, request.ttlMs ?? this.defaultTtlFn());
-    const ttl = request.expiresAt !== undefined
-      ? Math.max(1, Math.min(baseTtl, request.expiresAt - now))
+    const remaining = request.expiresAt !== undefined ? Math.max(1, request.expiresAt - now) : undefined;
+    // T-62 F1：带 expiresAt 且未显式传 ttlMs 时以剩余有效期为准，不能被默认 6s 气泡时长截断。
+    const requestedTtl = request.ttlMs ?? (remaining ?? this.defaultTtlFn());
+    const baseTtl = Math.max(400, requestedTtl);
+    const ttl = remaining !== undefined
+      ? Math.max(1, Math.min(baseTtl, remaining))
       : baseTtl;
     return {
       id: this.nextId++,

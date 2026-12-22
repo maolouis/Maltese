@@ -11,6 +11,7 @@ import {
   commentProposalBubbleTitle,
   commentProposalCancelledBubble,
   isWithinQuietHours,
+  shouldShowCommentCancelledBubble,
 } from "../src/plugins/video/commentPolicy.ts";
 import {
   VIDEO_MOOD_OVERLAY_DEFAULT_MS,
@@ -166,6 +167,52 @@ test("S3 门控：拒绝原因按固定顺序短路，默认配置允许", () =>
   assert.equal(COMMENT_PROPOSAL_INTERVAL_MS, 10 * 60_000);
   assert.equal(COMMENT_PROPOSAL_DAILY_LIMIT, 10);
   assert.equal(COMMENT_PROPOSAL_TTL_MS, 60_000);
+});
+
+test("S3 F2 门控：取消回执只在用户主动取消且允许显示气泡时反馈，绝不旁路免打扰/总开关", () => {
+  const daytime = new Date(2026, 11, 22, 15, 0);
+  const nighttime = new Date(2026, 11, 22, 23, 30);
+  const base = {
+    reason: "declined",
+    userCancelled: true,
+    bubbleOn: true,
+    pluginEnabled: true,
+    quietHours: [22, 7],
+    now: daytime,
+  };
+  assert.equal(shouldShowCommentCancelledBubble(base), true, "用户主动取消且白天允许显示气泡");
+  assert.equal(
+    shouldShowCommentCancelledBubble({ ...base, userCancelled: false }),
+    false,
+    "门控拒绝/过期/自动取消不得反馈",
+  );
+  for (const reason of ["expired", "page-changed", "session-stopped", "revoked", "risk-control", "bubble-off", ""]) {
+    assert.equal(
+      shouldShowCommentCancelledBubble({ ...base, reason }),
+      false,
+      `非用户主动取消失败原因 ${reason || "(empty)"} 不得弹气泡`,
+    );
+  }
+  assert.equal(
+    shouldShowCommentCancelledBubble({ ...base, bubbleOn: false }),
+    false,
+    "bubbleOn=false 时用户取消也不得弹气泡",
+  );
+  assert.equal(
+    shouldShowCommentCancelledBubble({ ...base, quietHours: [14, 16] }),
+    false,
+    "免打扰时段用户取消也不得弹气泡",
+  );
+  assert.equal(
+    shouldShowCommentCancelledBubble({ ...base, now: nighttime, quietHours: [22, 7] }),
+    false,
+    "跨午夜免打扰时段内不得弹气泡",
+  );
+  assert.equal(
+    shouldShowCommentCancelledBubble({ ...base, pluginEnabled: false }),
+    false,
+    "插件停用时不得弹气泡",
+  );
 });
 
 test("S3 提案文案：标题与取消原因均给出中文不发送说明", () => {
@@ -536,6 +583,38 @@ test("S3 气泡队列：actions 原样透传，expiresAt 截断 TTL，到期只�
   assert.equal(dismissed, 0);
 });
 
+test("S3 F1 气泡队列：仅传 expiresAt（无 ttlMs）按提案 60s 有效期，不被默认 6s 截断", () => {
+  const { clock, shown, queue } = createQueueHarness();
+  let expired = 0;
+  let dismissed = 0;
+  const expiresAt = clock.now() + COMMENT_PROPOSAL_TTL_MS;
+  queue.enqueue({
+    title: "评论《猫》？",
+    body: "好可爱的猫猫",
+    bubbleKind: "pet",
+    priority: "high",
+    source: "video-comment-proposal",
+    sticky: true,
+    expiresAt,
+    actions: buildVideoCommentBubbleActions("proposal-1"),
+    onExpire: () => {
+      expired += 1;
+    },
+    onDismiss: () => {
+      dismissed += 1;
+    },
+  });
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].ttlMs, 60_000, "默认 TTL=6s 不得截断 60s 提案有效期");
+  clock.advance(59_999);
+  assert.equal(expired, 0);
+  assert.equal(dismissed, 0);
+  assert.equal(queue.snapshot().currentId, shown[0].id, "59.999s 时提案仍可点击");
+  clock.advance(1);
+  assert.equal(expired, 1, "60s 到点只触发一次 onExpire");
+  assert.equal(dismissed, 0);
+});
+
 test("S3 气泡队列：sticky 不被高优抢占、不被暂停消费，剩余时间按 expiresAt 计算", () => {
   const { clock, shown, queue } = createQueueHarness();
   let dismissed = 0;
@@ -693,6 +772,19 @@ test("S3 接入：PetBubble 按钮直接调 decide_video_comment；App 优先级
   assert.match(hook, /"video-comment-bubble"/);
   assert.match(hook, /dismissSilently\("decision"\)/);
   assert.match(hook, /decide_video_comment",\s*\{\s*proposalId/);
+  // F1：提案入队必须显式传入 ttlMs，防止被默认气泡时长提前截断。
+  assert.match(hook, /ttlMs:\s*Math\.max\(1,\s*expiresAt - now\)/);
+  // F2：取消结果回执静默，用户主动取消用非 force 气泡且先过门控。
+  assert.match(hook, /shouldShowCommentCancelledBubble\(/);
+  assert.match(
+    hook,
+    /if \(eventKind === "cancelled"\) return;/,
+    "门控拒绝/过期的 cancelled 回执不得进入 showCloudBubble",
+  );
+  const userCancelBlock = hook.match(/if \(!approve && accepted\) \{[\s\S]*?\n        \}/);
+  assert.ok(userCancelBlock, "用户主动取消反馈分支缺失");
+  assert.match(userCancelBlock[0], /showCloudBubble\([\s\S]*?"pet",\s*false,\s*"video-comment"/);
+  assert.doesNotMatch(userCancelBlock[0], /"pet",\s*true,\s*"video-comment"/);
   assert.match(app, /useVideoCommentIntegration\(\{/);
   assert.match(app, /videoEmotionOverlay/);
 

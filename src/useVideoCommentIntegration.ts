@@ -19,6 +19,8 @@ import {
   COMMENT_PROPOSAL_TTL_MS,
   canShowCommentProposal,
   commentProposalBubbleTitle,
+  commentProposalCancelledBubble,
+  shouldShowCommentCancelledBubble,
 } from "./plugins/video/commentPolicy";
 
 export type VideoCommentIntegrationOptions = {
@@ -249,6 +251,9 @@ export function useVideoCommentIntegration(
         }
         clearVideoEmotionOverlay(`result:${resultReason || eventKind}`, false);
       }
+      // F2：门控拒绝/过期/关闭/停止等取消回执一律静默；用户主动取消的气泡由
+      // maltese-video-comment-decision 处理器在允许显示时给出，避免 force 旁路免打扰/总开关。
+      if (eventKind === "cancelled") return;
       if (!text) return;
       const title = eventKind === "dry-run" || eventKind === "selftest"
         ? "小狗评论（预演）"
@@ -428,6 +433,7 @@ export function useVideoCommentIntegration(
         trigger: "video-comment-proposal",
         sticky: true,
         expiresAt,
+        ttlMs: Math.max(1, expiresAt - now),
         actions,
         onExpire: () => {
           const outcome = videoProposalMachineRef.current?.expire(proposalId);
@@ -475,6 +481,27 @@ export function useVideoCommentIntegration(
         const accepted = payload?.accepted === true;
         const reason = typeof payload?.reason === "string" && payload.reason ? payload.reason : undefined;
         const outcome = videoProposalMachineRef.current?.noteExternalDecision(proposalId, approve, accepted, reason);
+        // F2：用户主动点「不发了」且 Rust 接受后，仅在允许显示气泡（bubbleOn、非免打扰、
+        // 插件启用）时用非 force 气泡反馈；门控拒绝/过期不会走到这里。
+        if (!approve && accepted) {
+          const ctx = videoCommentGateCtxRef.current;
+          if (shouldShowCommentCancelledBubble({
+            reason: "declined",
+            userCancelled: true,
+            bubbleOn: ctx.bubbleOn,
+            pluginEnabled: ctx.pluginEnabled,
+            quietHours: ctx.quietHours,
+          })) {
+            showCloudBubble(
+              "小狗评论",
+              commentProposalCancelledBubble("declined"),
+              undefined,
+              "pet",
+              false,
+              "video-comment",
+            );
+          }
+        }
         writeVideoEmotionEvidence({
           event: approve ? "COMMENT_CONFIRMED" : "COMMENT_DECLINED",
           phase: "decision",
@@ -495,7 +522,7 @@ export function useVideoCommentIntegration(
       cancelled = true;
       for (const cleanup of cleanups) cleanup();
     };
-  }, [proactiveCharacter, bubbleQueue, clearVideoEmotionOverlay, showVideoEmotionOverlay, writeVideoEmotionEvidence]);
+  }, [proactiveCharacter, bubbleQueue, clearVideoEmotionOverlay, showCloudBubble, showVideoEmotionOverlay, writeVideoEmotionEvidence]);
   useEffect(() => {
     if (!bubbleOn) {
       videoProposalMachineRef.current?.cancelActive("bubble-off");

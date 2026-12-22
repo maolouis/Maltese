@@ -45,7 +45,7 @@
 | `COMMENT_PROPOSAL_TTL_MS` | `60_000` | 与 Rust pending TTL 对齐 |
 | `COMMENT_SESSION_LIMIT` | `10` | 单会话提案上限（复用评论上限） |
 
-`canShowCommentProposal(state, now)` 固定短路顺序：`disabled → plugin-disabled → bubble-off → queued-behind-pending → expired → quiet-hours → duplicate-url → session-limit → daily-limit → interval`，命中即拒绝并在证据里记 `COMMENT_DECLINED`，同时调用 `decide_video_comment({ approve: false })` 释放 Rust pending 槽位（未确认绝不提交）。
+`canShowCommentProposal(state, now)` 固定短路顺序：`disabled → plugin-disabled → bubble-off → queued-behind-pending → expired → quiet-hours → duplicate-url → session-limit → daily-limit → interval`，命中即拒绝并在证据里记 `COMMENT_DECLINED`，同时调用 `decide_video_comment({ approve: false })` 释放 Rust pending 槽位（未确认绝不提交）。门控拒绝与自动过期均为静默取消：Rust 回发的 `cancelled` 回执不会触发任何可见气泡（不旁路免打扰或 `bubbleOn=false`）。
 
 - 免打扰复用主动聊天 `proactivePlan(settings.proactiveLevel).quietHours`，`isWithinQuietHours` 支持跨午夜 `[start, end)`。
 - 气泡文案：`commentProposalBubbleTitle(title)` → `评论《…》？` / `这条视频要评论吗？`；`commentProposalCancelledBubble(reason)` 对 declined/expired/page-changed/session-stopped/revoked/risk-control/bubble-off 等给出统一中文不发送说明。
@@ -67,6 +67,7 @@
 ## 5. 气泡与事件闭环
 
 - `src/petBubbleQueue.ts`：`BubbleAction` 增加可选 `id/label/style`；`BubbleRequest/BubbleItem` 增加 `actions / sticky / expiresAt / onExpire / onDismiss`。
+  - 提案入队显式传 `ttlMs: Math.max(1, expiresAt - now)`（60s 提案槽位不会被默认 6s 气泡时长截断）；队列在仅传 `expiresAt` 而未传 `ttlMs` 时也以剩余有效期为准，只有显式 `ttlMs` 与 `expiresAt` 同时存在时才取更早者；
   - `expiresAt` 截断 TTL（含 suspend 后按绝对过期时间计算剩余时长）；`pump` 发现 show 前已过期按 `ttl-expire` 记日志并回调 `onExpire`；
   - `sticky` 项不因暂停/打开面板被消费，也不会被后续高优先级抢占；
   - 原生关闭 / `bubbleOn=false` / 队列丢弃会回调 `onDismiss(trigger)`，App 映射 `native-close`（未到期→dismissed，已到期→expired）、`disabled|bubble-on-off → bubble-off`、`preempted` 等并释放 pending；
@@ -74,7 +75,7 @@
 - `src/PetBubble.tsx`：只渲染 `kind === "decide-video-comment"` 的按钮（最多 2 个），点击时防重入 `invoke("decide_video_comment", { proposalId, approve })`，随后 `emit("maltese-video-comment-decision", { proposalId, approve, accepted, reason })`；**不在气泡窗口自行 hide**（由主窗口同步状态机后静默收起）。`BubblePayload` 新增 `actions / expiresAt`，`show_pet_bubble` 透传并在 `ttlMs`/`expiresAt` 中取更早到期者。
 - `src/useVideoCommentIntegration.ts`（独立 hook，避免继续膨胀 `App.tsx`）：`src/App.tsx` 只调用该 hook 并把 `videoEmotionOverlay` 接入 `petState` 优先级（`petAction > videoEmotionOverlay > activityMood`）。hook 内：
   - `video-comment-proposal` → 门控 → `machine.offer` → 气泡入队（`sticky:true`、`expiresAt`、`actions`、`onExpire`、`onDismiss`），通过时同步 `showVideoEmotionOverlay(..., "proposal")`；
-  - `maltese-video-comment-decision` → `machine.noteExternalDecision` → 证据 → 非 `(approve && accepted)` 清提案 overlay → `bubbleQueue.dismissSilently("decision")`；
+  - `maltese-video-comment-decision` → `machine.noteExternalDecision` → 证据 → 非 `(approve && accepted)` 清提案 overlay → 仅当用户主动点「不发了」且 Rust 接受时，用 `shouldShowCommentCancelledBubble` 检查 `bubbleOn`、插件启用与免打扰时段，允许才以 `force=false` 弹「好，这条不发了。」→ `bubbleQueue.dismissSilently("decision")`；`video-comment-bubble` 的 `cancelled` 回执只做状态收尾，不再弹任何气泡（门控拒绝/过期/关闭/切走/停止全部静默）；
   - `video-comment-bubble`（posted/failed/cancelled，带 `proposalId`）→ `machine.settle`；仅 `posted` 触发 `startPetInteraction("celebrate","happy")`；随后清视频/提案 overlay；
   - `settings.bubbleOn` 变 `false` → `machine.cancelActive("bubble-off")` 并清提案 overlay；
   - `video-content-mood-clear` → 清视频/提案 overlay 回待机。
@@ -93,12 +94,12 @@
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
 | 类型检查 | `npx tsc --noEmit` | 通过（exit 0） |
-| 新增 S3 单测 | `node --test tests/video-comment-proposal.test.mjs` | 22/22 通过 |
+| 新增 S3 单测 | `node --test tests/video-comment-proposal.test.mjs` | 24/24 通过（含 F1 60s TTL、F2 取消反馈门控） |
 | 情绪内核回归 | `node --test tests/pet-emotion.test.mjs` | 15/15 通过 |
 | 气泡队列回归 | `node --test tests/pet-bubble-queue.test.mjs` | 通过 |
 | 评论策略回归 | `node --test tests/video-comment-policy.test.mjs` | 通过 |
 | 视频类型回归 | `node --test tests/video-types.test.mjs` | 通过 |
-| 全量 Node 回归 | 全部 `tests/*.test.mjs` | 742/742 通过（exit 0） |
+| 全量 Node 回归 | 全部 `tests/*.test.mjs` | 744/744 通过（exit 0） |
 | Rust 编译检查 | `cargo check --locked --offline --lib` | 通过（exit 0，0 error） |
 
 定向单测覆盖（`tests/video-comment-proposal.test.mjs`）：
@@ -106,5 +107,6 @@
 1. 门控：免打扰含跨午夜与边界；拒绝原因固定短路顺序；10 分钟/每日 10/会话 10/60s 常量。
 2. overlay：显式 mood、neutral、非法 mood、无信号、关键词推断、不看评论正文、无帧回落 idle、4–8s clamp、`isVideoMoodOverlayActive` 窗口。
 3. 状态机：offer 不提交；approve 恰好一次；取消/过期/`cancelActive`/外部决定只 release 不 submit；重复幂等；单 pending/重复 offer/过期后接新提案；`settle` 与 `dispose`。
-4. 气泡队列：actions 透传、`expiresAt` 截断 TTL、到期只回调 `onExpire`、sticky 不被抢占/暂停消费、`dismissSilently` 不触发 `onDismiss`、原生关闭/`bubbleOn=false` 触发 `onDismiss`。
-5. 静态红线：`doubao_chat.rs` 仍 `video-comment` + `force_strict=true`；`decide_video_comment` 只接收 `proposal_id/approve`；`show_pet_bubble` 透传 `actions/expiresAt`；Rust 提案闸门与事件存在；`PetBubble` 不调用 `video_post_comment` 且点击后不自行 hide；`App` 优先级 `petAction > videoEmotionOverlay > activityMood`。
+4. 气泡队列：actions 透传、`expiresAt` 截断 TTL、仅传 `expiresAt=now+60s` 时不被默认 6s 截断且 60s 只触发一次 `onExpire`、sticky 不被抢占/暂停消费、`dismissSilently` 不触发 `onDismiss`、原生关闭/`bubbleOn=false` 触发 `onDismiss`。
+5. F2 取消反馈：`shouldShowCommentCancelledBubble` 仅在用户主动取消 + 非免打扰 + `bubbleOn` + 插件启用时为真；门控拒绝、过期、切走、停止、撤销、`bubbleOn=false`、免打扰（含跨午夜）一律静默；hook 对 `cancelled` 回执不弹气泡，用户主动取消反馈使用 `force=false`。
+6. 静态红线：`doubao_chat.rs` 仍 `video-comment` + `force_strict=true`；`decide_video_comment` 只接收 `proposal_id/approve`；`show_pet_bubble` 透传 `actions/expiresAt`；Rust 提案闸门与事件存在；`PetBubble` 不调用 `video_post_comment` 且点击后不自行 hide；`App` 优先级 `petAction > videoEmotionOverlay > activityMood`。

@@ -273,3 +273,24 @@ export function commentProposalCancelledBubble(reason: string): string {
       return "那条评论没有发送。";
   }
 }
+
+/**
+ * T-62 S3 F2：评论取消回执是否允许显示气泡。
+ * 只有用户主动点「不发了」且当前允许显示气泡（bubbleOn、非免打扰、插件启用）才反馈；
+ * 门控拒绝、自动过期、关闭气泡、切走、会话停止等一律静默，绝不 force 绕过免打扰/总开关。
+ */
+export function shouldShowCommentCancelledBubble(input: {
+  reason?: string;
+  userCancelled?: boolean;
+  bubbleOn: boolean;
+  pluginEnabled?: boolean;
+  quietHours: readonly [number, number] | null | undefined;
+  now?: Date;
+}): boolean {
+  if (!input.userCancelled) return false;
+  if ((input.reason ?? "") !== "declined") return false;
+  if (!input.bubbleOn) return false;
+  if (input.pluginEnabled === false) return false;
+  if (isWithinQuietHours(input.quietHours, input.now ?? new Date())) return false;
+  return true;
+}
