@@ -83,6 +83,40 @@ test("Rust：T-61 新命令全部注册，协议常量与关键错误码存在",
   assert.match(opsCommandsRs, /matches!\(label, "main" \| "plugin" \| "pinned"\)/);
 });
 
+test("QA 回归：F1 不确定写结果进入 submit_unknown；F2/F3 审计与原始错误码；F4 确认文案", () => {
+  // F1：结构化超时/取消/网络/未知码归为 uncertain（→ submit_unknown），只有明确业务拒绝才 definite。
+  assert.match(openCliRs, /fn is_uncertain_write_error_code\(raw_code: &str\) -> bool/);
+  assert.match(openCliRs, /fn interpret_comment_reply_value/);
+  assert.match(openCliRs, /if is_uncertain_write_error_code\(&raw_code\)/);
+  assert.match(openCliRs, /WRITE_OUTCOME_UNKNOWN/);
+  assert.match(openCliRs, /提交结果未知（超时或响应异常）；请先到抖音确认，不要重复发送。/);
+  assert.match(openCliRs, /AUTH_REQUIRED/);
+  assert.match(openCliRs, /RATE_LIMITED/);
+  assert.match(openCliRs, /RISK_CONTROL/);
+  assert.match(openCliRs, /with_raw_code/);
+  assert.match(openCliRs, /with_log_id/);
+  assert.match(openCliRs, /interpret_comment_reply_value\(&value\)/);
+  // F3：failed 终态保留原始错误码与 LogID。
+  assert.match(opsCommandsRs, /\.raw_code\s*\n?\s*\.clone\(\)/);
+  assert.match(opsCommandsRs, /log_id: failure\.error\.log_id\.clone\(\)/);
+  // F2：审计字段 sendAttempted 与拒绝事件。
+  assert.match(opsCommandsRs, /pub send_attempted: bool/);
+  assert.match(opsCommandsRs, /send_attempted: submission\.map\(\|item\| item\.send_attempted\)/);
+  assert.match(opsCommandsRs, /fn rejection_entry_for_proposal/);
+  assert.match(opsCommandsRs, /fn write_rejection_audit/);
+  assert.match(opsCommandsRs, /if !window_can_ai\(&label\) \{[\s\S]*?write_rejection_audit/);
+  for (const action of ["reply.confirm", "reply.cancel", "reply.submit", "reply.readback"]) {
+    const matches = opsCommandsRs.split(`"${action}"`).length - 1;
+    assert.ok(matches >= 2, `${action} 应同时出现在成功与拒绝审计路径`);
+  }
+  // 拒绝审计填充真实前态与脱敏元数据，且不把状态写死为 proposed。
+  assert.match(opsCommandsRs, /entry\.state_from = state_from\.map\(str::to_string\)/);
+  assert.equal(opsCommandsRs.includes('"reply.confirm", Some("proposed")'), false);
+  // F4：CONFIRMATION_REQUIRED 只拒绝、未取消，文案不能写「已取消」。
+  assert.match(douyinApiTs, /case "CONFIRMATION_REQUIRED":\s*\n\s*return "这次提交还没有经过确认，已拒绝、未发送。";/);
+  assert.equal(douyinApiTs.includes("这次写操作还没有确认，已取消。"), false);
+});
+
 test("AI 技能只注册只读/提案动作，绝不暴露 confirm/submit/publish", () => {
   const block = petSkillsTs.slice(petSkillsTs.indexOf("export const SKILLS"), petSkillsTs.indexOf("];", petSkillsTs.indexOf("export const SKILLS")));
   const douyinActions = [...block.matchAll(/action:\s*"([^"]+)"/g)]

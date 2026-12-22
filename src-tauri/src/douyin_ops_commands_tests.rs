@@ -1,7 +1,7 @@
 // T-61 AI 只读指令 + 提案提交编排单测：用 FakeCli 记录每次调用，不启动真实 CLI。
 
 use super::*;
-use crate::douyin_open_cli::{DouyinReplyComment, DouyinVideo};
+use crate::douyin_open_cli::{interpret_comment_reply_value, DouyinReplyComment, DouyinVideo};
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -1010,6 +1010,229 @@ fn submit_timeout_is_unknown_and_business_error_is_failed() {
 }
 
 #[test]
+fn structured_uncertain_write_errors_become_submit_unknown() {
+    let cases: [(&str, Option<&str>); 5] = [
+        ("REQUEST_TIMEOUT", Some("log-timeout-1")),
+        ("REQUEST_CANCELED", None),
+        ("NETWORK_ERROR", Some("log-net-1")),
+        ("WRITE_OUTCOME_UNKNOWN", None),
+        ("SOME_FUTURE_ERROR_CODE", None),
+    ];
+    for (raw_code, log_id) in cases {
+        let cli = FakeCli::new();
+        let store = ProposalStore::new();
+        let view = propose(&cli, &store, NOW);
+        confirm(&store, &view, NOW + 1);
+        cli.set_comments(default_comments());
+        let mut error = json!({ "code": raw_code, "message": "network blip" });
+        if let Some(id) = log_id {
+            error["log_id"] = json!(id);
+        }
+        let failure = interpret_comment_reply_value(&json!({ "ok": false, "error": error }))
+            .expect_err("uncertain failure");
+        assert_eq!(failure.kind, CommentReplyFailureKind::Uncertain, "{raw_code}");
+        cli.queue_write(Err(failure));
+
+        let unknown = submit(Some(&cli), &store, &view.id, NOW + 2).expect("submit");
+        assert_eq!(
+            unknown.state,
+            crate::douyin_ops_proposals::ProposalState::SubmitUnknown,
+            "{raw_code} 必须进入 submit_unknown"
+        );
+        assert_eq!(
+            unknown.error_code.as_deref(),
+            Some("WRITE_OUTCOME_UNKNOWN"),
+            "{raw_code}"
+        );
+        assert!(
+            unknown.error_message.as_deref().unwrap_or("").contains("不要重复发送"),
+            "{raw_code} 文案应提示不要重复发送：{:?}",
+            unknown.error_message
+        );
+        assert!(
+            !unknown.error_message.as_deref().unwrap_or("").contains("未发送成功"),
+            "{raw_code} 不能提示未发送成功"
+        );
+        let submission = unknown.submission.as_ref().expect("submission");
+        assert!(submission.send_attempted, "{raw_code}");
+        assert_eq!(
+            submission.error_code.as_deref(),
+            Some("WRITE_OUTCOME_UNKNOWN"),
+            "{raw_code}"
+        );
+        assert_eq!(submission.log_id.as_deref(), log_id, "{raw_code}");
+        assert_eq!(cli.writes(), 1, "{raw_code} 写调用次数仍为 1");
+
+        // 终态不可重提，不会因为结果未知而自动/手动重发。
+        let again = submit(Some(&cli), &store, &view.id, NOW + 3).expect_err("terminal");
+        assert_eq!(again.code, "ALREADY_SUBMITTED", "{raw_code}");
+        assert_eq!(cli.writes(), 1, "{raw_code}");
+    }
+}
+
+#[test]
+fn failed_submission_keeps_raw_cli_error_code_and_log_id() {
+    let cli = FakeCli::new();
+    let store = ProposalStore::new();
+    let view = propose(&cli, &store, NOW);
+    confirm(&store, &view, NOW + 1);
+    cli.set_comments(default_comments());
+    let failure = interpret_comment_reply_value(&json!({
+        "ok": false,
+        "error": { "code": "AUTH_REQUIRED", "message": "login required", "log_id": "log-auth-77" }
+    }))
+    .expect_err("definite failure");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    cli.queue_write(Err(failure));
+
+    let failed = submit(Some(&cli), &store, &view.id, NOW + 2).expect("submit");
+    assert_eq!(failed.state, crate::douyin_ops_proposals::ProposalState::Failed);
+    assert_eq!(failed.error_code.as_deref(), Some("AUTH_REQUIRED"));
+    assert_eq!(
+        failed.error_message.as_deref(),
+        Some("未发送成功：还没有登录抖音账号，请先扫码登录。")
+    );
+    let submission = failed.submission.as_ref().expect("submission");
+    assert!(submission.send_attempted);
+    assert_eq!(submission.error_code.as_deref(), Some("AUTH_REQUIRED"));
+    assert_eq!(submission.log_id.as_deref(), Some("log-auth-77"));
+    assert_eq!(cli.writes(), 1);
+
+    let audit = audit_entry(
+        NOW + 2,
+        &failed,
+        "reply.submit",
+        Some("confirmed"),
+        "main",
+        "open-user-1",
+    );
+    assert_eq!(audit.state_from.as_deref(), Some("confirmed"));
+    assert_eq!(audit.state_to, "failed");
+    assert!(audit.send_attempted);
+    assert_eq!(audit.error_code.as_deref(), Some("AUTH_REQUIRED"));
+    assert_eq!(audit.log_id.as_deref(), Some("log-auth-77"));
+}
+
+#[test]
+fn audit_tracks_send_attempted_state_from_and_rejection_events() {
+    let cli = FakeCli::new();
+    let store = ProposalStore::new();
+    let view = propose(&cli, &store, NOW);
+    let proposed_audit = audit_entry(NOW + 1, &view, "reply.propose", None, "main", "open-user-1");
+    assert!(!proposed_audit.send_attempted);
+
+    confirm(&store, &view, NOW + 1);
+    // 幂等重复确认：真实前态是 confirmed，而不是写死 proposed。
+    let repeated = store
+        .confirm(&view.id, &view.snapshot_digest, "main", NOW + 2)
+        .expect("idempotent confirm");
+    assert_eq!(
+        repeated.state,
+        crate::douyin_ops_proposals::ProposalState::Confirmed
+    );
+    let before = store
+        .get(&view.id, NOW + 2)
+        .ok()
+        .map(|item| item.state.as_str().to_string());
+    assert_eq!(before.as_deref(), Some("confirmed"));
+    let mismatch = store
+        .confirm(&view.id, "bad-digest", "main", NOW + 2)
+        .expect_err("mismatch");
+    assert_eq!(mismatch.code, "CONFIRMATION_MISMATCH");
+    let rejection = rejection_entry_for_proposal(
+        &store,
+        NOW + 2,
+        &view.id,
+        "reply.confirm",
+        before.as_deref(),
+        "main",
+        &DouyinError::from(mismatch),
+    );
+    assert_eq!(rejection.action, "reply.confirm");
+    assert_eq!(rejection.state_from.as_deref(), Some("confirmed"));
+    assert_eq!(rejection.state_to, "rejected");
+    assert!(!rejection.send_attempted);
+    assert_eq!(rejection.error_code.as_deref(), Some("CONFIRMATION_MISMATCH"));
+    assert_eq!(rejection.account_hash.len(), 16);
+    assert_eq!(rejection.video_id, "v-new");
+    assert_eq!(rejection.comment_id, "c-1");
+    assert_eq!(rejection.reply_text_sha256, view.reply_digest);
+    assert_eq!(rejection.reply_length, 4);
+    let line = serde_json::to_string(&rejection).expect("json");
+    assert!(!line.contains("open-user-1"));
+    assert!(!line.contains("谢谢喜欢"));
+
+    // blocked：没有尝试发送，sendAttempted=false。
+    cli.set_caps(true, false);
+    let blocked = submit(Some(&cli), &store, &view.id, NOW + 3).expect("blocked");
+    assert_eq!(
+        blocked.state,
+        crate::douyin_ops_proposals::ProposalState::Blocked
+    );
+    let blocked_audit = audit_entry(
+        NOW + 3,
+        &blocked,
+        "reply.submit",
+        Some("confirmed"),
+        "main",
+        "open-user-1",
+    );
+    assert!(!blocked_audit.send_attempted);
+    assert_eq!(
+        blocked_audit.error_code.as_deref(),
+        Some("CLI_COMMENT_UNSUPPORTED")
+    );
+    assert_eq!(cli.writes(), 0);
+
+    // 取消：审计记录真实前态 proposed。
+    let store2 = ProposalStore::new();
+    let cli2 = FakeCli::new();
+    let view2 = propose(&cli2, &store2, NOW);
+    let before_cancel = store2
+        .get(&view2.id, NOW + 1)
+        .ok()
+        .map(|item| item.state.as_str().to_string());
+    let cancelled = store2.cancel(&view2.id, NOW + 1).expect("cancel");
+    let cancel_audit = audit_entry(
+        NOW + 1,
+        &cancelled,
+        "reply.cancel",
+        before_cancel.as_deref(),
+        "main",
+        "open-user-1",
+    );
+    assert_eq!(cancel_audit.state_from.as_deref(), Some("proposed"));
+    assert_eq!(cancel_audit.state_to, "cancelled");
+    assert!(!cancel_audit.send_attempted);
+
+    // 通用拒绝事件：非白名单窗口/AI 注入等也保留 rejected 与 sendAttempted=false。
+    let generic = rejection_audit(
+        NOW,
+        "-",
+        "ai.reply.confirm",
+        "bubble",
+        &DouyinError::new("ACTION_NOT_ALLOWED", "no"),
+    );
+    assert_eq!(generic.state_to, "rejected");
+    assert!(!generic.send_attempted);
+    assert_eq!(generic.error_code.as_deref(), Some("ACTION_NOT_ALLOWED"));
+
+    // 不存在的提案也能写拒绝审计，只是脱敏元数据为空。
+    let missing = rejection_entry_for_proposal(
+        &store,
+        NOW + 4,
+        "missing-id",
+        "reply.submit",
+        None,
+        "main",
+        &DouyinError::new("PROPOSAL_NOT_FOUND", "gone"),
+    );
+    assert_eq!(missing.state_to, "rejected");
+    assert!(!missing.send_attempted);
+    assert_eq!(missing.account_hash, "");
+}
+
+#[test]
 fn submit_precheck_failures_block_without_any_write() {
     struct Case {
         name: &'static str,
@@ -1305,6 +1528,7 @@ fn audit_entry_is_redacted_and_appends_jsonl() {
     let view = propose(&cli, &store, NOW);
     let entry = audit_entry(NOW + 1, &view, "reply.propose", None, "main", "open-user-1");
     assert_eq!(entry.state_to, "proposed");
+    assert!(!entry.send_attempted);
     assert_eq!(entry.account_hash.len(), 16);
     assert_eq!(entry.reply_text_sha256, view.reply_digest);
     assert_eq!(entry.reply_length, 4);

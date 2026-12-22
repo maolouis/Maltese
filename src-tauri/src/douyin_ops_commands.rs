@@ -1160,12 +1160,18 @@ pub fn submit_proposal_with<C: DouyinOpsCli + ?Sized, F: Fn(u64)>(
         Err(failure) => {
             let outcome = match failure.kind {
                 CommentReplyFailureKind::Definite => SubmitOutcome::Failed {
-                    code: failure.error.code.clone(),
+                    // 保留 CLI 原始业务错误码与 LogID（映射后的展示码只在 message 里），
+                    // 审计与终态 submission.errorCode/logId 都能回溯到原始响应。
+                    code: failure
+                        .error
+                        .raw_code
+                        .clone()
+                        .unwrap_or_else(|| failure.error.code.clone()),
                     message: failure.error.message.clone(),
-                    log_id: None,
+                    log_id: failure.error.log_id.clone(),
                 },
                 CommentReplyFailureKind::Uncertain => SubmitOutcome::Unknown {
-                    log_id: None,
+                    log_id: failure.error.log_id.clone(),
                     message: failure.error.message.clone(),
                 },
             };
@@ -1236,6 +1242,9 @@ pub struct AuditEntry {
     pub action: String,
     pub state_from: Option<String>,
     pub state_to: String,
+    /// 本次事件是否已经尝试执行写命令：blocked/取消/拒绝为 false，
+    /// 进入过唯一写出口的终止事件（verified/unverified/unknown/failed）为 true。
+    pub send_attempted: bool,
     pub window: String,
     pub source_channel: String,
     pub account_hash: String,
@@ -1264,6 +1273,7 @@ pub fn audit_entry(
         action: action.to_string(),
         state_from: state_from.map(str::to_string),
         state_to: view.state.as_str().to_string(),
+        send_attempted: submission.map(|item| item.send_attempted).unwrap_or(false),
         window: window.to_string(),
         source_channel: view.source_channel.clone(),
         account_hash: hash_account_id(account_open_id),
@@ -1294,6 +1304,7 @@ pub fn rejection_audit(
         action: action.to_string(),
         state_from: None,
         state_to: "rejected".to_string(),
+        send_attempted: false,
         window: window.to_string(),
         source_channel: String::new(),
         account_hash: String::new(),
@@ -1301,11 +1312,65 @@ pub fn rejection_audit(
         comment_id: String::new(),
         reply_text_sha256: String::new(),
         reply_length: 0,
-        log_id: None,
+        log_id: error.log_id.clone(),
         receipt_comment_id: None,
-        error_code: Some(error.code.clone()),
+        error_code: Some(
+            error
+                .raw_code
+                .clone()
+                .unwrap_or_else(|| error.code.clone()),
+        ),
         readback_verdict: None,
     }
+}
+
+/// 针对具体提案的拒绝事件：在通用拒绝字段上补齐真实前态与提案脱敏元数据；
+/// 提案已不存在（如重启后旧 ID）时保持其余字段为空，仍写一条 rejected 审计。
+fn rejection_entry_for_proposal(
+    store: &ProposalStore,
+    now: i64,
+    proposal_id: &str,
+    action: &str,
+    state_from: Option<&str>,
+    window: &str,
+    error: &DouyinError,
+) -> AuditEntry {
+    let mut entry = rejection_audit(now, proposal_id, action, window, error);
+    entry.state_from = state_from.map(str::to_string);
+    if proposal_id != "-" {
+        if let Ok(view) = store.get(proposal_id, now) {
+            let account_open_id = store
+                .audit_account_open_id(proposal_id)
+                .unwrap_or_default();
+            entry.source_channel = view.source_channel;
+            entry.account_hash = hash_account_id(&account_open_id);
+            entry.video_id = view.video_id;
+            entry.comment_id = view.comment_id;
+            entry.reply_text_sha256 = view.reply_digest;
+            entry.reply_length = view.reply_text.chars().count();
+        }
+    }
+    entry
+}
+
+fn write_rejection_audit(
+    store: &ProposalStore,
+    now: i64,
+    proposal_id: &str,
+    action: &str,
+    state_from: Option<&str>,
+    window: &str,
+    error: &DouyinError,
+) {
+    write_audit(&rejection_entry_for_proposal(
+        store,
+        now,
+        proposal_id,
+        action,
+        state_from,
+        window,
+        error,
+    ));
 }
 
 pub fn append_audit_to(path: &Path, entry: &AuditEntry) -> std::io::Result<()> {
@@ -1445,19 +1510,29 @@ pub async fn douyin_ops_ai_command(
     payload: serde_json::Value,
 ) -> Result<AiCommandResult, DouyinError> {
     let label = window.label().to_string();
-    if !window_can_ai(&label) {
-        return Err(non_interactive_strict());
-    }
-    let gate = window_gate(&app);
-    let located = locate_ops_cli();
-    let store = ops_store();
-    let now = crate::douyin_open_cli::now_seconds();
     let action_for_audit = payload
         .get("command")
         .and_then(|command| command.get("action"))
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
+    if !window_can_ai(&label) {
+        let error = non_interactive_strict();
+        write_rejection_audit(
+            ops_store(),
+            crate::douyin_open_cli::now_seconds(),
+            "-",
+            &format!("ai.{action_for_audit}"),
+            None,
+            &label,
+            &error,
+        );
+        return Err(error);
+    }
+    let gate = window_gate(&app);
+    let located = locate_ops_cli();
+    let store = ops_store();
+    let now = crate::douyin_open_cli::now_seconds();
     let label_for_job = label.clone();
     let result = in_background(move || {
         let cli = located.as_ref().map(|(cli, _)| cli);
@@ -1481,13 +1556,15 @@ pub async fn douyin_ops_ai_command(
             Ok(result)
         }
         Err(error) => {
-            write_audit(&rejection_audit(
+            write_rejection_audit(
+                store,
                 crate::douyin_open_cli::now_seconds(),
                 "-",
                 &format!("ai.{action_for_audit}"),
+                None,
                 &label,
                 &error,
-            ));
+            );
             Err(error)
         }
     }
@@ -1502,33 +1579,51 @@ pub async fn douyin_ops_propose_reply(
     text: String,
 ) -> Result<ProposalView, DouyinError> {
     let label = window.label().to_string();
+    let store = ops_store();
+    let now = crate::douyin_open_cli::now_seconds();
     if !window_can_confirm(&label) {
-        return Err(non_interactive_strict());
+        let error = non_interactive_strict();
+        write_rejection_audit(store, now, "-", "reply.propose", None, &label, &error);
+        return Err(error);
     }
     let gate = window_gate(&app);
     let located = locate_ops_cli();
-    let store = ops_store();
-    let now = crate::douyin_open_cli::now_seconds();
     let label_for_job = label.clone();
-    let view = in_background(move || {
+    let result = in_background(move || {
         let cli = located
             .as_ref()
             .map(|(cli, _)| cli)
             .ok_or_else(cli_not_installed)?;
         create_panel_proposal(cli, &gate, &label_for_job, &video_id, &comment_id, &text, store, now)
     })
-    .await?;
-    let account_open_id = store.audit_account_open_id(&view.id).unwrap_or_default();
-    write_audit(&audit_entry(
-        crate::douyin_open_cli::now_seconds(),
-        &view,
-        "reply.propose",
-        None,
-        &label,
-        &account_open_id,
-    ));
-    emit_created(&app, &view);
-    Ok(view)
+    .await;
+    match result {
+        Ok(view) => {
+            let account_open_id = store.audit_account_open_id(&view.id).unwrap_or_default();
+            write_audit(&audit_entry(
+                crate::douyin_open_cli::now_seconds(),
+                &view,
+                "reply.propose",
+                None,
+                &label,
+                &account_open_id,
+            ));
+            emit_created(&app, &view);
+            Ok(view)
+        }
+        Err(error) => {
+            write_rejection_audit(
+                store,
+                crate::douyin_open_cli::now_seconds(),
+                "-",
+                "reply.propose",
+                None,
+                &label,
+                &error,
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1569,16 +1664,43 @@ pub async fn douyin_ops_confirm_proposal(
     snapshot_digest: String,
 ) -> Result<ProposalView, DouyinError> {
     let label = window.label().to_string();
-    if !window_can_confirm(&label) {
-        return Err(non_interactive_strict());
-    }
     let store = ops_store();
     let now = crate::douyin_open_cli::now_seconds();
-    let view = store
-        .confirm(&proposal_id, &snapshot_digest, &label, now)
-        .map_err(DouyinError::from)?;
-    audit_and_emit(&app, store, &view, "reply.confirm", Some("proposed"), &label);
-    Ok(view)
+    if !window_can_confirm(&label) {
+        let error = non_interactive_strict();
+        write_rejection_audit(store, now, &proposal_id, "reply.confirm", None, &label, &error);
+        return Err(error);
+    }
+    let before = store
+        .get(&proposal_id, now)
+        .ok()
+        .map(|view| view.state.as_str().to_string());
+    match store.confirm(&proposal_id, &snapshot_digest, &label, now) {
+        Ok(view) => {
+            audit_and_emit(
+                &app,
+                store,
+                &view,
+                "reply.confirm",
+                before.as_deref(),
+                &label,
+            );
+            Ok(view)
+        }
+        Err(error) => {
+            let error = DouyinError::from(error);
+            write_rejection_audit(
+                store,
+                crate::douyin_open_cli::now_seconds(),
+                &proposal_id,
+                "reply.confirm",
+                before.as_deref(),
+                &label,
+                &error,
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1588,14 +1710,36 @@ pub async fn douyin_ops_cancel_proposal(
     proposal_id: String,
 ) -> Result<ProposalView, DouyinError> {
     let label = window.label().to_string();
-    if !window_can_confirm(&label) {
-        return Err(non_interactive_strict());
-    }
     let store = ops_store();
     let now = crate::douyin_open_cli::now_seconds();
-    let view = store.cancel(&proposal_id, now).map_err(DouyinError::from)?;
-    audit_and_emit(&app, store, &view, "reply.cancel", None, &label);
-    Ok(view)
+    if !window_can_confirm(&label) {
+        let error = non_interactive_strict();
+        write_rejection_audit(store, now, &proposal_id, "reply.cancel", None, &label, &error);
+        return Err(error);
+    }
+    let before = store
+        .get(&proposal_id, now)
+        .ok()
+        .map(|view| view.state.as_str().to_string());
+    match store.cancel(&proposal_id, now) {
+        Ok(view) => {
+            audit_and_emit(&app, store, &view, "reply.cancel", before.as_deref(), &label);
+            Ok(view)
+        }
+        Err(error) => {
+            let error = DouyinError::from(error);
+            write_rejection_audit(
+                store,
+                crate::douyin_open_cli::now_seconds(),
+                &proposal_id,
+                "reply.cancel",
+                before.as_deref(),
+                &label,
+                &error,
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1605,30 +1749,53 @@ pub async fn douyin_ops_submit_proposal(
     proposal_id: String,
 ) -> Result<ProposalView, DouyinError> {
     let label = window.label().to_string();
+    let store = ops_store();
+    let now = crate::douyin_open_cli::now_seconds();
     if !window_can_confirm(&label) {
-        return Err(non_interactive_strict());
+        let error = non_interactive_strict();
+        write_rejection_audit(store, now, &proposal_id, "reply.submit", None, &label, &error);
+        return Err(error);
     }
     let gate = window_gate(&app);
     let located = locate_ops_cli();
-    let store = ops_store();
-    let now = crate::douyin_open_cli::now_seconds();
+    let before = store
+        .get(&proposal_id, now)
+        .ok()
+        .map(|view| view.state.as_str().to_string());
     let label_for_job = label.clone();
-    let view = in_background(move || {
+    let proposal_id_for_job = proposal_id.clone();
+    let result = in_background(move || {
         let cli = located.as_ref().map(|(cli, _)| cli);
         submit_proposal_with(
             cli,
             &gate,
             &label_for_job,
-            &proposal_id,
+            &proposal_id_for_job,
             store,
             now,
             &ReadbackPolicy::default(),
             &|ms| std::thread::sleep(Duration::from_millis(ms)),
         )
     })
-    .await?;
-    audit_and_emit(&app, store, &view, "reply.submit", Some("confirmed"), &label);
-    Ok(view)
+    .await;
+    match result {
+        Ok(view) => {
+            audit_and_emit(&app, store, &view, "reply.submit", before.as_deref(), &label);
+            Ok(view)
+        }
+        Err(error) => {
+            write_rejection_audit(
+                store,
+                crate::douyin_open_cli::now_seconds(),
+                &proposal_id,
+                "reply.submit",
+                before.as_deref(),
+                &label,
+                &error,
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1638,21 +1805,44 @@ pub async fn douyin_ops_readback_proposal(
     proposal_id: String,
 ) -> Result<ProposalView, DouyinError> {
     let label = window.label().to_string();
+    let store = ops_store();
+    let now = crate::douyin_open_cli::now_seconds();
     if !window_can_confirm(&label) {
-        return Err(non_interactive_strict());
+        let error = non_interactive_strict();
+        write_rejection_audit(store, now, &proposal_id, "reply.readback", None, &label, &error);
+        return Err(error);
     }
     let gate = window_gate(&app);
     let located = locate_ops_cli();
-    let store = ops_store();
-    let now = crate::douyin_open_cli::now_seconds();
+    let before = store
+        .get(&proposal_id, now)
+        .ok()
+        .map(|view| view.state.as_str().to_string());
     let label_for_job = label.clone();
-    let view = in_background(move || {
+    let proposal_id_for_job = proposal_id.clone();
+    let result = in_background(move || {
         let cli = located.as_ref().map(|(cli, _)| cli);
-        readback_proposal_with(cli, &gate, &label_for_job, &proposal_id, store, now)
+        readback_proposal_with(cli, &gate, &label_for_job, &proposal_id_for_job, store, now)
     })
-    .await?;
-    audit_and_emit(&app, store, &view, "reply.readback", None, &label);
-    Ok(view)
+    .await;
+    match result {
+        Ok(view) => {
+            audit_and_emit(&app, store, &view, "reply.readback", before.as_deref(), &label);
+            Ok(view)
+        }
+        Err(error) => {
+            write_rejection_audit(
+                store,
+                crate::douyin_open_cli::now_seconds(),
+                &proposal_id,
+                "reply.readback",
+                before.as_deref(),
+                &label,
+                &error,
+            );
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

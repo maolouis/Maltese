@@ -78,7 +78,17 @@
   7. 原子消费 `confirmed → submitting`，写提交基线；
   8. 在全局写锁内调用唯一写命令，随后只读回读（立即 1 次 + 3s/8s 重试）。
 - 任一步失败在写前：`confirmed → blocked`（`sendAttempted=false`，不调用 CLI 写命令）。
-- CLI 明确业务拒绝 → `failed`；超时、启动/解析异常 → `submit_unknown`，不自动重试。
+- CLI 写路径错误分类（QA F1 修复）：`{"ok":false,"error":{"code":...}}` 只有明确业务拒绝
+  （`AUTH_REQUIRED` / `AUTH_PENDING` / `AUTH_REFRESH_FAILED` / `INVALID_ARGUMENT` /
+  `PERMISSION_DENIED` / `FORBIDDEN` / `SCOPE_MISSING` / `RATE_LIMITED` / `TOO_MANY_REQUESTS` /
+  `RISK_CONTROL` / `CONTENT_REJECTED` / `CONTENT_BLOCKED` / `PARAM_INVALID` / `NOT_FOUND` /
+  `COMMENT_NOT_FOUND` / `VIDEO_NOT_FOUND` / `ACCOUNT_MISMATCH`）以及带 `data.err_no` 的抖音业务
+  拒绝 → `failed`；`REQUEST_TIMEOUT` / `REQUEST_CANCELED` / `NETWORK_ERROR` / `CLI_TIMEOUT` /
+  `WRITE_OUTCOME_UNKNOWN` 及任何未列举的新错误码一律 `uncertain` → `submit_unknown`
+  （文案「提交结果未知…不要重复发送」），不自动重试、写调用次数仍为 1。
+- `failed` 终态保留 CLI 原始错误码（`submission.errorCode` / 审计 `errorCode`，如
+  `AUTH_REQUIRED`、`ERR_NO_<n>`）、映射后的友好文案与 CLI 错误体里的 `logId`；`submit_unknown`
+  同样保留 `logId`（如有）。
 
 ## 5. 回读判定（只有唯一证据才报 `submitted_verified`）
 
@@ -98,6 +108,11 @@
 - 文件：`<data_root>/douyin-open-cli/douyin-ops-audit.jsonl`，超过 1 MiB 轮转为 `.jsonl.1`。
 - 记录 `reply.propose` / `reply.confirm` / `reply.cancel` / `reply.submit` / `reply.readback` /
   被拒 AI 请求 `ai.<action>`；拒绝事件 `stateTo="rejected"`。
+- 每条审计带 `sendAttempted`：`blocked`、取消、未进入写路径的拒绝为 `false`，进入过唯一写出口
+  的终态（verified / unverified / unknown / failed）为 `true`。
+- 拒绝事件覆盖：非白名单窗口调用 AI 入口、面板提案失败，以及 confirm / cancel / submit /
+  readback 的状态拒绝、摘要不匹配、过期与窗口拒绝都会写 rejected 审计，并带真实 `stateFrom`
+  （重复确认记 `confirmed`，取消/回读记提案实际前态）与提案脱敏元数据（提案存在时）。
 - 只存账号哈希与回复文本 sha256，不存 open_id 与回复原文。
 
 ## 7. 前端交互
@@ -115,7 +130,8 @@
   `@media (hover: none), (pointer: coarse)` 触屏加高按钮并去掉位移、
   `prefers-reduced-motion` 去掉过渡动画。
 - 旧 `douyinApi.replyComment` 已移除；`describeDouyinError` 覆盖 `LEGACY_WRITE_DISABLED`、
-  `CLI_COMMENT_UNSUPPORTED`、`NON_INTERACTIVE_STRICT`、`ACTION_NOT_ALLOWED`、`PROPOSAL_*` 等。
+  `CLI_COMMENT_UNSUPPORTED`、`NON_INTERACTIVE_STRICT`、`ACTION_NOT_ALLOWED`、`PROPOSAL_*` 等；
+  `CONFIRMATION_REQUIRED` 文案为「这次提交还没有经过确认，已拒绝、未发送。」（提案不会被取消）。
 
 ## 8. 已知未覆盖 / 后续
 
@@ -131,10 +147,10 @@
 | 检查 | 结果 |
 | --- | --- |
 | `npx tsc --noEmit` | 通过 |
-| `node --test tests/t61-douyin-ops-proposals.test.mjs` | 9/9 通过 |
-| 全量 Node 单测（Node v26.13.1，96 个文件） | 714/714 通过 |
+| `node --test tests/t61-douyin-ops-proposals.test.mjs` | 10/10 通过 |
+| 全量 Node 单测（Node v26.13.1，96 个文件） | 715/715 通过 |
 | `node scripts/verify-architecture.mjs` | 通过（158 模块，`petSkills.ts` 868 行 ≤ 900） |
 | `cargo check --locked --offline --lib` | 通过 |
-| Rust `douyin_ops` 单测 | 46/46 通过 |
-| Rust `douyin_open_cli` 单测 | 38/38 通过 |
-| Rust `douyin` 过滤全量单测 | 113/113 通过 |
+| Rust `douyin_ops` 单测 | 49/49 通过 |
+| Rust `douyin_open_cli` 单测 | 42/42 通过 |
+| Rust `douyin` 过滤全量单测 | 120/120 通过 |

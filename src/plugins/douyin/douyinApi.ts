@@ -101,7 +101,7 @@ export function describeDouyinError(error: unknown): string {
     case "AUTH_REFRESH_FAILED":
       return "登录凭据续期失败，稍后重试；仍然失败时可以重新扫码。";
     case "CONFIRMATION_REQUIRED":
-      return "这次写操作还没有确认，已取消。";
+      return "这次提交还没有经过确认，已拒绝、未发送。";
     case "LEGACY_WRITE_DISABLED":
       return "旧的评论回复入口已禁用，未发送任何内容；请在回复提案里核对并确认。";
     case "CLI_COMMENT_UNSUPPORTED":

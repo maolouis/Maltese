@@ -9,7 +9,8 @@
 // `confirmed` 参数；旧命令 `douyin_cli_comment_reply` 已锁定为明确报错。
 
 use crate::douyin_open_cli_process::{
-    cli_value_error, parse_cli_json, parse_json_payload, run_cli_json, run_cli_raw, tail,
+    cli_value_error, find_log_id, parse_cli_json, parse_json_payload, run_cli_json, run_cli_raw,
+    tail,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
@@ -43,6 +44,12 @@ pub struct DouyinError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// CLI 原始错误码（映射前，例如 `AUTH_REQUIRED` / `REQUEST_TIMEOUT`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_code: Option<String>,
+    /// CLI 返回的错误 LogID（如有），用于排障与审计，不参与重试判断。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
 }
 
 impl DouyinError {
@@ -51,6 +58,8 @@ impl DouyinError {
             code: code.to_string(),
             message: message.into(),
             detail: None,
+            raw_code: None,
+            log_id: None,
         }
     }
 
@@ -59,7 +68,22 @@ impl DouyinError {
             code: code.to_string(),
             message: message.into(),
             detail: Some(detail.into()),
+            raw_code: None,
+            log_id: None,
         }
+    }
+
+    pub fn with_raw_code(mut self, raw_code: impl Into<String>) -> Self {
+        let raw_code = raw_code.into();
+        if !raw_code.trim().is_empty() {
+            self.raw_code = Some(raw_code);
+        }
+        self
+    }
+
+    pub fn with_log_id(mut self, log_id: Option<String>) -> Self {
+        self.log_id = log_id.filter(|value| !value.trim().is_empty());
+        self
     }
 }
 
@@ -247,11 +271,14 @@ fn business_error_from(data: &Value) -> Option<DouyinError> {
     }
     let message = as_string(get_ci(data, "err_msg"))
         .unwrap_or_else(|| format!("抖音接口返回错误码 {err_no}"));
-    Some(DouyinError::new("CLI_FAILED", message))
+    Some(DouyinError::new("CLI_FAILED", message).with_raw_code(format!("ERR_NO_{err_no}")))
 }
 
 fn business_error(value: &Value) -> Option<DouyinError> {
-    get_ci(value, "data").and_then(business_error_from)
+    get_ci(value, "data").and_then(business_error_from).map(|error| {
+        let log_id = find_log_id(value);
+        error.with_log_id(log_id)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -920,6 +947,79 @@ fn extract_receipt_comment_id(value: &Value) -> Option<String> {
     from_object(data).or_else(|| get_ci(data, "data").and_then(from_object))
 }
 
+/// 写路径错误分类：只有明确的业务拒绝（未登录/无权限/限频/参数非法/风控等）
+/// 才算 `Definite`（可确定未发送）；超时、取消、网络错误、CLI 超时、
+/// `WRITE_OUTCOME_UNKNOWN` 以及任何未列举的新错误码都按 `Uncertain` 处理，
+/// 进入 `submit_unknown`，避免「未发送成功请重试」诱发重复发送。
+pub(crate) fn is_uncertain_write_error_code(raw_code: &str) -> bool {
+    !matches!(
+        raw_code.trim().to_ascii_uppercase().as_str(),
+        "AUTH_REQUIRED"
+            | "AUTH_PENDING"
+            | "LOGIN_PENDING"
+            | "AUTH_REFRESH_FAILED"
+            | "INVALID_ARGUMENT"
+            | "NOT_LOGGED_IN"
+            | "PERMISSION_DENIED"
+            | "FORBIDDEN"
+            | "SCOPE_MISSING"
+            | "RATE_LIMITED"
+            | "TOO_MANY_REQUESTS"
+            | "RISK_CONTROL"
+            | "CONTENT_REJECTED"
+            | "CONTENT_BLOCKED"
+            | "PARAM_INVALID"
+            | "NOT_FOUND"
+            | "COMMENT_NOT_FOUND"
+            | "VIDEO_NOT_FOUND"
+            | "ACCOUNT_MISMATCH"
+    )
+}
+
+/// 解释唯一写命令 `comment reply` 的结构化响应；单测直接喂 JSON 覆盖错误分类。
+pub(crate) fn interpret_comment_reply_value(
+    value: &Value,
+) -> Result<DouyinWriteResult, CommentReplyFailure> {
+    if let Some(error) = cli_value_error(value) {
+        let raw_code = error.raw_code.clone().unwrap_or_else(|| error.code.clone());
+        if is_uncertain_write_error_code(&raw_code) {
+            let uncertain = DouyinError::new(
+                "WRITE_OUTCOME_UNKNOWN",
+                "提交结果未知（超时或响应异常）；请先到抖音确认，不要重复发送。",
+            )
+            .with_raw_code(raw_code)
+            .with_log_id(error.log_id.clone());
+            return Err(CommentReplyFailure::uncertain(uncertain));
+        }
+        return Err(CommentReplyFailure::definite(error));
+    }
+    if let Some(error) = business_error(value) {
+        return Err(CommentReplyFailure::definite(error));
+    }
+    if !value.is_object() {
+        return Err(CommentReplyFailure::uncertain(DouyinError::new(
+            "CLI_FAILED",
+            "抖音 CLI 返回了无法识别的回复结果。",
+        )));
+    }
+    let ok_flag = value.get("ok").and_then(Value::as_bool);
+    if ok_flag != Some(true) && get_ci(value, "data").is_none() {
+        return Err(CommentReplyFailure::uncertain(DouyinError::new(
+            "CLI_FAILED",
+            "抖音 CLI 返回的回复结果缺少成功标记，无法确认是否已发送。",
+        )));
+    }
+    let log_id = as_string(dig(value, &["data", "log_id"]))
+        .or_else(|| as_string(dig(value, &["data", "data", "log_id"])))
+        .or_else(|| find_log_id(value));
+    Ok(DouyinWriteResult {
+        submitted: true,
+        message: "回复已提交。".to_string(),
+        log_id,
+        receipt_comment_id: extract_receipt_comment_id(value),
+    })
+}
+
 /// 唯一的评论回复实发函数：参数合法性由调用方在状态机里再次校验；这里不发
 /// `--yes` 之外的任何交互，也不接受调用方传入的 confirmed 标志。
 pub fn execute_comment_reply(
@@ -954,33 +1054,7 @@ pub fn execute_comment_reply(
         });
         return Err(CommentReplyFailure::uncertain(error));
     };
-    if let Some(error) = cli_value_error(&value) {
-        return Err(CommentReplyFailure::definite(error));
-    }
-    if let Some(error) = business_error(&value) {
-        return Err(CommentReplyFailure::definite(error));
-    }
-    if !value.is_object() {
-        return Err(CommentReplyFailure::uncertain(DouyinError::new(
-            "CLI_FAILED",
-            "抖音 CLI 返回了无法识别的回复结果。",
-        )));
-    }
-    let ok_flag = value.get("ok").and_then(Value::as_bool);
-    if ok_flag != Some(true) && get_ci(&value, "data").is_none() {
-        return Err(CommentReplyFailure::uncertain(DouyinError::new(
-            "CLI_FAILED",
-            "抖音 CLI 返回的回复结果缺少成功标记，无法确认是否已发送。",
-        )));
-    }
-    let log_id = as_string(dig(&value, &["data", "log_id"]))
-        .or_else(|| as_string(dig(&value, &["data", "data", "log_id"])));
-    Ok(DouyinWriteResult {
-        submitted: true,
-        message: "回复已提交。".to_string(),
-        log_id,
-        receipt_comment_id: extract_receipt_comment_id(&value),
-    })
+    interpret_comment_reply_value(&value)
 }
 
 // ---------------------------------------------------------------------------

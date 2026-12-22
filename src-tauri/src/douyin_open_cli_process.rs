@@ -126,8 +126,38 @@ fn extract_json_slice(text: &str) -> Option<&str> {
     Some(&text[start..=end])
 }
 
-fn map_cli_error(raw_code: &str, raw_message: &str) -> DouyinError {
-    match raw_code {
+/// 从任意 CLI JSON 里尽最大努力找 `log_id`（字段名大小写/下划线不敏感），
+/// 只在 `error` / `data` 分支里向下找；找不到返回 None。
+pub(crate) fn find_log_id(value: &Value) -> Option<String> {
+    fn scan(value: &Value) -> Option<String> {
+        let object = value.as_object()?;
+        for (key, item) in object {
+            let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+            if normalized == "logid" {
+                if let Some(found) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    return Some(found.to_string());
+                }
+                if let Some(found) = item.as_i64() {
+                    return Some(found.to_string());
+                }
+            }
+        }
+        for key in ["error", "data"] {
+            if let Some(found) = object.get(key).and_then(scan) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    scan(value)
+}
+
+fn map_cli_error(raw_code: &str, raw_message: &str, log_id: Option<String>) -> DouyinError {
+    let error = match raw_code {
         "AUTH_REQUIRED" => DouyinError::with_detail(
             "NOT_LOGGED_IN",
             "还没有登录抖音账号，请先扫码登录。",
@@ -166,7 +196,8 @@ fn map_cli_error(raw_code: &str, raw_message: &str) -> DouyinError {
             },
             raw_code,
         ),
-    }
+    };
+    error.with_raw_code(raw_code).with_log_id(log_id)
 }
 
 fn interpret_cli_value(value: Value) -> Result<Value, DouyinError> {
@@ -180,7 +211,8 @@ fn interpret_cli_value(value: Value) -> Result<Value, DouyinError> {
             .and_then(|item| item.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        return Err(map_cli_error(raw_code, raw_message));
+        let log_id = find_log_id(&value);
+        return Err(map_cli_error(raw_code, raw_message, log_id));
     }
     Ok(value)
 }

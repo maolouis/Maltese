@@ -347,6 +347,118 @@ fn execute_comment_reply_rejects_missing_target_before_spawn() {
 }
 
 #[test]
+fn comment_reply_timeout_network_and_unknown_codes_are_uncertain() {
+    let cases: [(&str, Option<&str>); 6] = [
+        ("REQUEST_TIMEOUT", Some("log-timeout-1")),
+        ("REQUEST_CANCELED", None),
+        ("NETWORK_ERROR", Some("log-net-1")),
+        ("CLI_TIMEOUT", None),
+        ("WRITE_OUTCOME_UNKNOWN", Some("log-unknown-1")),
+        ("SOME_FUTURE_ERROR_CODE", None),
+    ];
+    for (raw_code, log_id) in cases {
+        let mut error = json!({ "code": raw_code, "message": "network blip" });
+        if let Some(id) = log_id {
+            error["log_id"] = json!(id);
+        }
+        let value = json!({ "ok": false, "error": error });
+        let failure = interpret_comment_reply_value(&value).expect_err("uncertain");
+        assert_eq!(
+            failure.kind,
+            CommentReplyFailureKind::Uncertain,
+            "{raw_code} 必须按结果未知处理"
+        );
+        assert_eq!(failure.error.code, "WRITE_OUTCOME_UNKNOWN", "{raw_code}");
+        assert_eq!(failure.error.raw_code.as_deref(), Some(raw_code), "{raw_code}");
+        assert_eq!(failure.error.log_id.as_deref(), log_id, "{raw_code}");
+        assert!(
+            failure.error.message.contains("不要重复发送"),
+            "{raw_code} 文案不能诱导重试：{}",
+            failure.error.message
+        );
+        assert!(
+            !failure.error.message.contains("请稍后重试"),
+            "{raw_code} 文案不能写请稍后重试"
+        );
+    }
+}
+
+#[test]
+fn comment_reply_explicit_business_errors_are_definite_with_raw_code_and_log_id() {
+    let auth = json!({
+        "ok": false,
+        "error": { "code": "AUTH_REQUIRED", "message": "login required", "log_id": "log-auth-9" }
+    });
+    let failure = interpret_comment_reply_value(&auth).expect_err("auth definite");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "NOT_LOGGED_IN");
+    assert_eq!(failure.error.raw_code.as_deref(), Some("AUTH_REQUIRED"));
+    assert_eq!(failure.error.log_id.as_deref(), Some("log-auth-9"));
+
+    for raw_code in [
+        "AUTH_PENDING",
+        "AUTH_REFRESH_FAILED",
+        "INVALID_ARGUMENT",
+        "PERMISSION_DENIED",
+        "RATE_LIMITED",
+        "RISK_CONTROL",
+    ] {
+        let value = json!({
+            "ok": false,
+            "error": { "code": raw_code, "message": "explicit rejection" }
+        });
+        let failure = interpret_comment_reply_value(&value).expect_err("definite");
+        assert_eq!(failure.kind, CommentReplyFailureKind::Definite, "{raw_code}");
+        assert_eq!(failure.error.raw_code.as_deref(), Some(raw_code), "{raw_code}");
+    }
+}
+
+#[test]
+fn comment_reply_business_err_no_is_definite_and_success_extracts_receipt() {
+    let err_no = json!({
+        "ok": true,
+        "data": { "err_no": 28001003, "err_msg": "没有权限", "log_id": "log-err-2" }
+    });
+    let failure = interpret_comment_reply_value(&err_no).expect_err("business err");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "CLI_FAILED");
+    assert_eq!(failure.error.raw_code.as_deref(), Some("ERR_NO_28001003"));
+    assert_eq!(failure.error.log_id.as_deref(), Some("log-err-2"));
+
+    let ok = json!({
+        "ok": true,
+        "data": { "log_id": "log-ok-1", "reply_comment_id": "r-1" }
+    });
+    let result = interpret_comment_reply_value(&ok).expect("ok");
+    assert!(result.submitted);
+    assert_eq!(result.log_id.as_deref(), Some("log-ok-1"));
+    assert_eq!(result.receipt_comment_id.as_deref(), Some("r-1"));
+}
+
+#[test]
+fn write_error_classification_matches_research_allowlist() {
+    for code in [
+        "REQUEST_TIMEOUT",
+        "REQUEST_CANCELED",
+        "NETWORK_ERROR",
+        "CLI_TIMEOUT",
+        "WRITE_OUTCOME_UNKNOWN",
+        "SOMETHING_NEW",
+    ] {
+        assert!(is_uncertain_write_error_code(code), "{code}");
+    }
+    for code in [
+        "AUTH_REQUIRED",
+        "INVALID_ARGUMENT",
+        "RATE_LIMITED",
+        "RISK_CONTROL",
+        "PERMISSION_DENIED",
+    ] {
+        assert!(!is_uncertain_write_error_code(code), "{code}");
+    }
+}
+
+#[test]
 fn parse_comment_page_keeps_reply_comment_details() {
     let container = json!({
         "comments": [{
