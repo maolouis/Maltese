@@ -1679,8 +1679,7 @@ export function IslandShell({
   const petCharacter = usePetCharacter();
   const gifRotationConfig = usePetGifRotationConfig(petCharacter);
   const gifRotationStates = usePetGifRotationStates();
-  // T-67：只读表情包覆盖层；无插件 / 全部停用时与内置帧列表一致。
-  const stickerPackOverlay = usePetStickerPackOverlay();
+  const stickerPackOverlay = usePetStickerPackOverlay(); // T-67：只读表情包覆盖层；无插件 / 全部停用时与内置帧列表一致。
   /** T-18：联动剧本场景的临时情绪覆盖；只在 duo 形象下影响同框轮播。 */
   const duoSceneEmotion = useDuoSceneEmotion();
   useEffect(() => {
@@ -2151,16 +2150,10 @@ export function IslandShell({
                 alt=""
                 draggable={false}
                 className={showingSleepPose ? "maltese-pet__rest" : ""}
-                onLoad={(event) => {
-                  // 换到正常图之后清掉回退标记，下次换到失效图仍能回退。
-                  clearFrameFallback(event.currentTarget);
-                }}
+                onLoad={(event) => clearFrameFallback(event.currentTarget)}
                 onError={(event) => {
                   // 自定义/插件 GIF 被手动删除时不要让小狗变成破图，退回内置素材（只回退一次，避免死循环）。
-                  applyBuiltinFrameFallback(
-                    event.currentTarget,
-                    characterFramesForState(petCharacter, petState)[0] ?? resolvePetGif(petState),
-                  );
+                  applyBuiltinFrameFallback(event.currentTarget, characterFramesForState(petCharacter, petState)[0] ?? resolvePetGif(petState));
                 }}
               />
               {/* 只有这块（GIF 的可见像素范围）接鼠标事件，四周留白不再误触。 */}

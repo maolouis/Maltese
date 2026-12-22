@@ -51,12 +51,13 @@ test("every UI plugin can become a tab; old relationship stays out", () => {
   const allVisible = {};
   for (const plugin of examplePlugins) allVisible[`plugin:${plugin.id}`] = true;
   const ids = tabs(allVisible).map((tab) => tab.id);
-  assert.deepEqual(ids.slice(-6), [
+  assert.deepEqual(ids.slice(-7), [
     "plugin:billiards",
     "plugin:douyin-open-cli",
     "plugin:hello-world",
     "plugin:orca-monitor",
     "plugin:relation",
+    "plugin:sticker-pack",
     "plugin:video-automation",
   ]);
   assert.equal(ids.includes("plugin:relationship"), false);
