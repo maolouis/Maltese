@@ -733,7 +733,7 @@ export function PetChat() {
       // 之前每条消息都先跑一轮完整模型判断，DSH 又是「进程结束才出字」，
       // 相当于每次聊天都要白等一轮，看起来就是卡死。
       const SKILL_HINT =
-        /开始|暂停|计时|待办|记一下|日记|播放|音乐|下一首|上一首|打开|启动|换成|换形象|查一下|查资料|搜索|搜一下|联网|几点|剪贴板/;
+        /开始|暂停|计时|待办|记一下|日记|播放|音乐|下一首|上一首|打开|启动|换成|换形象|查一下|查资料|搜索|搜一下|联网|几点|剪贴板|抖音|作品|评论|回复/;
       const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T | null> =>
         Promise.race([
           promise.catch(() => null),
@@ -806,7 +806,13 @@ export function PetChat() {
         }
         if (call) {
           skillHandled = true;
-          const result = await runSkill(call.action, call.args);
+          // T-61：每次用户发送生成一个交互式 requestId，抖音只读指令按它校验来源；
+          // 非聊天来源（决策模型等）不会走到这里，后端对空/非法 requestId 一律拒绝。
+          const skillIngress = {
+            source: "pet-chat" as const,
+            requestId: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+          };
+          const result = await runSkill(call.action, call.args, skillIngress);
           const toolNote = result.ok ? result.message : `没做成：${result.message}`;
           // 技能返回的 reply 直接作为确认反馈，避免模型“说做了但没生效”。
           replyText = result.message.trim();

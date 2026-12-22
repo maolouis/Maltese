@@ -1,24 +1,23 @@
-// 作品评论区弹层。回复走两步：先在这里核对目标评论与文本，再勾选确认，
-// 后端才会带 confirmed=true 调 CLI；不做任何静默发送。
+// 作品评论区弹层。T-61 起这里只读评论、起草回复提案：
+// 点「生成回复提案」只把草稿交给后端生成待确认提案，不会发评论。
+// 真正的发送必须由主人在「AI 回复提案」确认卡里逐项核对并勾选确认，
+// 由后端唯一写路径执行并尝试回读。
 
 import { useEffect, useState } from "react";
 import { describeDouyinError, douyinApi } from "./douyinApi";
 import { formatCount, formatDateTimeFromSeconds } from "./douyinFormat";
-import type { Comment, CommentPage, Video } from "./types";
-
-type PendingReply = {
-  comment: Comment;
-  text: string;
-};
+import type { Comment, CommentPage, ReplyProposal, Video } from "./types";
 
 export function DouyinCommentsDialog({
   video,
   onClose,
+  onProposed,
   onNotice,
   onError,
 }: {
   video: Video;
   onClose: () => void;
+  onProposed?: (proposal: ReplyProposal) => void;
   onNotice: (text: string) => void;
   onError: (error: string) => void;
 }) {
@@ -29,9 +28,7 @@ export function DouyinCommentsDialog({
   const [error, setError] = useState("");
   const [replyTarget, setReplyTarget] = useState<Comment | null>(null);
   const [replyText, setReplyText] = useState("");
-  const [pending, setPending] = useState<PendingReply | null>(null);
-  const [checked, setChecked] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [proposing, setProposing] = useState(false);
 
   const loadFirst = async () => {
     setLoading(true);
@@ -71,34 +68,26 @@ export function DouyinCommentsDialog({
   const beginReply = (comment: Comment) => {
     setReplyTarget(comment);
     setReplyText("");
-    setPending(null);
-    setChecked(false);
   };
 
-  const prepareConfirm = () => {
+  const propose = async () => {
     const text = replyText.trim();
-    if (!replyTarget || !text) return;
-    setPending({ comment: replyTarget, text });
-    setChecked(false);
-  };
-
-  const submit = async () => {
-    if (!pending || !checked || submitting) return;
-    setSubmitting(true);
+    if (!replyTarget || !text || proposing) return;
+    setProposing(true);
+    setError("");
     try {
-      await douyinApi.replyComment(video.id, pending.comment.cid, pending.text, true);
-      onNotice("回复已提交。");
-      setPending(null);
+      const proposal = await douyinApi.proposeReply(video.id, replyTarget.cid, text);
       setReplyTarget(null);
       setReplyText("");
-      setChecked(false);
-      await loadFirst();
+      onNotice("已生成回复提案。请在「AI 回复提案」确认卡里核对并确认；确认前不会发送。");
+      if (onProposed) onProposed(proposal);
+      else onClose();
     } catch (unknown) {
       const message = describeDouyinError(unknown);
       setError(message);
       onError(message);
     } finally {
-      setSubmitting(false);
+      setProposing(false);
     }
   };
 
@@ -141,6 +130,16 @@ export function DouyinCommentsDialog({
                     <span className="douyin-muted">{formatDateTimeFromSeconds(comment.createTime)}</span>
                   </div>
                   <p className="douyin-comment__text">{comment.text}</p>
+                  {comment.replyComments && comment.replyComments.length > 0 && (
+                    <ul className="douyin-comment__replies">
+                      {comment.replyComments.slice(0, 3).map((reply) => (
+                        <li key={reply.cid}>
+                          <strong>{reply.nickname}</strong>
+                          <span>：{reply.text}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <div className="douyin-comment__foot">
                     <span className="douyin-muted">赞 {formatCount(comment.diggCount)}</span>
                     {comment.replyCount > 0 && (
@@ -170,75 +169,49 @@ export function DouyinCommentsDialog({
           )}
         </div>
 
-        {pending ? (
-          <div className="douyin-compose douyin-compose--confirm">
-            <p className="douyin-compose__title">确认发表这条回复？</p>
-            <p className="douyin-muted">
-              目标作品：{video.title} · 回复 @{pending.comment.nickname}
-            </p>
-            <blockquote className="douyin-compose__quote">{pending.text}</blockquote>
-            <p className="douyin-warning">写操作会立即提交，发布后本插件无法撤回。</p>
-            <label className="douyin-check">
-              <input
-                type="checkbox"
-                checked={checked}
-                onChange={(event) => setChecked(event.target.checked)}
+        <div className="douyin-compose">
+          {replyTarget ? (
+            <>
+              <p className="douyin-compose__title">
+                回复 @{replyTarget.nickname}
+                <button
+                  type="button"
+                  className="douyin-link"
+                  onClick={() => setReplyTarget(null)}
+                  disabled={proposing}
+                >
+                  取消
+                </button>
+              </p>
+              <textarea
+                className="douyin-textarea"
+                value={replyText}
+                maxLength={500}
+                placeholder="写点什么…（先生成提案，不会直接发送）"
+                onChange={(event) => setReplyText(event.target.value)}
+                disabled={proposing}
               />
-              我已核对目标评论和回复内容
-            </label>
-            <div className="douyin-modal__actions">
-              <button
-                type="button"
-                className="douyin-button"
-                onClick={() => setPending(null)}
-                disabled={submitting}
-              >
-                返回修改
-              </button>
-              <button
-                type="button"
-                className="douyin-button douyin-button--primary"
-                onClick={() => void submit()}
-                disabled={!checked || submitting}
-              >
-                {submitting ? "正在提交…" : "确认发表回复"}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="douyin-compose">
-            {replyTarget ? (
-              <>
-                <p className="douyin-compose__title">
-                  回复 @{replyTarget.nickname}
-                  <button type="button" className="douyin-link" onClick={() => setReplyTarget(null)}>
-                    取消
-                  </button>
-                </p>
-                <textarea
-                  className="douyin-textarea"
-                  value={replyText}
-                  maxLength={500}
-                  placeholder="写点什么…"
-                  onChange={(event) => setReplyText(event.target.value)}
-                />
-                <div className="douyin-compose__foot">
-                  <span className="douyin-muted">{replyText.length}/500</span>
-                  <button
-                    type="button"
-                    className="douyin-button douyin-button--primary"
-                    onClick={prepareConfirm}
-                    disabled={!replyText.trim()}
-                  >
-                    发送回复
-                  </button>
-                </div>
-              </>
-            ) : (
-              <p className="douyin-muted">点评论右侧的「回复」开始写回复；发送前会再确认一次。</p>
-            )}
-          </div>
-        )}
+              <p className="douyin-muted douyin-compose__hint">
+                下一步只会生成待确认提案；需要到「AI 回复提案」确认卡里核对发送账号、目标评论和全文后手动确认。
+              </p>
+              <div className="douyin-compose__foot">
+                <span className="douyin-muted">{replyText.length}/500</span>
+                <button
+                  type="button"
+                  className="douyin-button douyin-button--primary"
+                  onClick={() => void propose()}
+                  disabled={!replyText.trim() || proposing}
+                >
+                  {proposing ? "正在生成提案…" : "生成回复提案"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="douyin-muted">
+              点评论右侧的「回复」起草；发送前会先生成提案，必须到确认卡里核对确认才会发送并回读。
+            </p>
+          )}
+        </div>
       </div>
     </div>
   );

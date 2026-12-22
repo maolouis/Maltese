@@ -2,7 +2,8 @@
 //
 // 数据来自官方 douyin-open-cli：账号资料、作品列表与互动计数、评论列表。
 // 面板本身不保存 token；登录态由 CLI 保存在 Windows 注册表 + DPAPI。
-// 回复评论必须先在评论区弹层里核对目标与文本、勾选确认，才会调用写命令。
+// T-61：评论回复先落成「AI 回复提案」，只在确认卡里核对并确认后才由后端
+// 唯一写路径发送并回读；评论区与桌宠聊天都不能直接发评论。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -10,6 +11,7 @@ import { describeDouyinError, douyinApi } from "./douyinApi";
 import { formatCount, formatDateFromSeconds, formatExpiry } from "./douyinFormat";
 import { DouyinAccountStrip } from "./DouyinAccountStrip";
 import { DouyinCommentsDialog } from "./DouyinCommentsDialog";
+import { DouyinReplyProposals } from "./DouyinReplyProposals";
 import { ConfirmDialog, type ConfirmRequest } from "./DouyinConfirmDialog";
 import {
   DOUYIN_OPEN_CLI_PLUGIN_ID,
@@ -56,6 +58,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
   const [loginHint, setLoginHint] = useState("");
   const [loginChecking, setLoginChecking] = useState(false);
   const [commentsVideo, setCommentsVideo] = useState<Video | null>(null);
+  const [focusProposalId, setFocusProposalId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsFocusNonce, setSettingsFocusNonce] = useState(0);
@@ -616,9 +619,23 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
         </section>
       )}
 
+      {env?.installed && (
+        <DouyinReplyProposals
+          focusProposalId={focusProposalId}
+          onFocusHandled={() => setFocusProposalId(null)}
+          refreshKey={`${env.version ?? ""}:${loggedIn ? (profile?.openId ?? auth?.openId ?? "logged-in") : "out"}`}
+          onNotice={(text) => {
+            setNotice(text);
+            onNotice(text);
+          }}
+          onError={(message) => setError(message)}
+        />
+      )}
+
       <p className="douyin-footnote">
-        本插件通过官方 douyin-open-cli 读取数据；写操作（回复评论）只在确认框里点「确认发表回复」后执行。
-        登录凭据不在本插件中保存。
+        本插件通过官方 douyin-open-cli 读取数据；写操作只走「AI 回复提案」确认卡：必须由你在
+        确认卡里核对账号、目标评论与回复全文并手动确认，后端才会发送并尝试回读；AI 只能读取或
+        生成提案，不能确认或发送。登录凭据不在本插件中保存。
       </p>
 
       {login && (
@@ -682,7 +699,14 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
         <DouyinCommentsDialog
           video={commentsVideo}
           onClose={() => setCommentsVideo(null)}
-          onNotice={(text) => onNotice(text)}
+          onProposed={(proposal) => {
+            setCommentsVideo(null);
+            setFocusProposalId(proposal.id);
+          }}
+          onNotice={(text) => {
+            setNotice(text);
+            onNotice(text);
+          }}
           onError={(message) => setError(message)}
         />
       )}

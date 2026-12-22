@@ -79,6 +79,14 @@ export type VideoList = {
   warning: string | null;
 };
 
+export type ReplyComment = {
+  cid: string;
+  text: string;
+  createTime: number;
+  nickname: string;
+  userId: string | null;
+};
+
 export type Comment = {
   cid: string;
   text: string;
@@ -88,6 +96,7 @@ export type Comment = {
   avatarUrl: string | null;
   replyId: string | null;
   replyCount: number;
+  replyComments?: ReplyComment[];
 };
 
 export type CommentPage = {
@@ -134,4 +143,76 @@ export type WriteResult = {
   submitted: boolean;
   message: string;
   logId: string | null;
+  receiptCommentId?: string | null;
+};
+
+// T-61：AI 只读指令 + 回复提案状态机（字段与 Rust 的 camelCase 序列化一一对应）。
+export type ProposalState =
+  | "proposed"
+  | "confirmed"
+  | "submitting"
+  | "submitted_verified"
+  | "submitted_unverified"
+  | "submit_unknown"
+  | "failed"
+  | "blocked"
+  | "cancelled"
+  | "expired";
+
+export type ProposalSubmission = {
+  startedAt: number | null;
+  finishedAt: number | null;
+  sendAttempted: boolean;
+  logId: string | null;
+  receiptCommentId: string | null;
+  readbackVerdict: string | null;
+  readbackAttempts: number;
+  checkedAt: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
+export type ReplyProposal = {
+  id: string;
+  protocolVersion: number;
+  operation: string;
+  accountNickname: string;
+  videoId: string;
+  videoTitle: string;
+  videoShareUrl: string | null;
+  commentId: string;
+  commentAuthor: string;
+  commentText: string;
+  commentDigest: string;
+  replyText: string;
+  replyDigest: string;
+  snapshotDigest: string;
+  sourceChannel: string;
+  sourceWindow: string;
+  sourceRequestId: string;
+  createdAt: number;
+  expiresAt: number;
+  confirmedAt: number | null;
+  confirmedByWindow: string | null;
+  confirmExpiresAt: number | null;
+  state: ProposalState;
+  submission: ProposalSubmission | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+};
+
+export type DouyinOpsCapabilities = {
+  pluginInstalled: boolean;
+  pluginEnabled: boolean;
+  cliInstalled: boolean;
+  cliVersion: string | null;
+  commentList: boolean;
+  commentReply: boolean;
+  loggedIn: boolean;
+  nickname: string | null;
+  canRead: boolean;
+  canPropose: boolean;
+  canSubmit: boolean;
+  blockCode: string | null;
+  blockMessage: string | null;
 };

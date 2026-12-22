@@ -140,10 +140,12 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   `ui: "host"`，面板展示已安装数据包、来源/校验状态与懒加载预览，支持单包开关、设置区与插件停用/卸载，
   所有变更立即回退内置表情；数据型表情包插件（`capabilities: ["stickerPack"]`）只允许 `sticker-pack.json` + GIF，
   不得声明 `actions` 或 `process`，素材只读、绝不写回 `assets/pets`。契约见 `docs/sticker-pack-plugin.md`。
-- **抖音运营**（`douyin-open-cli`，T-32）：宿主面板接入官方 `douyin-open-cli`，支持 Windows
+- **抖音运营**（`douyin-open-cli`，T-32 / T-61）：宿主面板接入官方 `douyin-open-cli`，支持 Windows
   检测/安装、扫码登录、账号公开资料与作品/评论数据；登录凭据由 CLI 存放在 Windows 注册表 +
-  DPAPI，插件只保存昵称/头像等公开资料，回复评论前必须二次确认。命令面与限制见
-  `docs/t32-douyin-open-cli.md`。
+  DPAPI，插件只保存昵称/头像等公开资料。2.1.1（T-61）起 AI 与评论区只能读数据或生成回复提案，
+  必须由主人在「AI 回复提案」确认卡勾选确认后才由后端唯一写路径发送并回读；旧的自证
+  `douyin_cli_comment_reply` 已禁用，真实回复待兼容 comment CLI。命令面与限制见
+  `docs/t32-douyin-open-cli.md`、`docs/t61-douyin-ops-mvp.md`。
 - **桌面图标台球也是独立插件**：`examples/plugins/billiards`（`ui: "host"`），装好后插件页出现
   「桌面图标台球」，它的「打开」走覆盖桌面的独立窗口（`open_billiards_window`），
   玩法与安全设计见 `docs/billiards.md`。

@@ -8,6 +8,9 @@
 //   不需要额外的权限面。
 import { invoke } from "@tauri-apps/api/core";
 import { savePetCharacter, type PetCharacterId } from "./petCharacters";
+import { runDouyinSkill, type SkillIngress } from "./douyinAiSkill";
+
+export type { DouyinAiCommandResult, SkillIngress } from "./douyinAiSkill";
 
 export type SkillAction =
   | "todo_start"
@@ -29,12 +32,14 @@ export type SkillAction =
   | "agent_status"
   | "desktop_agents_status"
   | "video_taste"
-  | "current_time";
+  | "current_time"
+  | "douyin_ops_read"
+  | "douyin_reply_propose";
 
 export type SkillDefinition = {
   action: SkillAction;
-  /** 内置分类：待办 / 电脑 / 媒体 / 剪贴板 / 时间 / agent */
-  group: "todo" | "system" | "media" | "clipboard" | "time" | "diary" | "settings" | "web" | "agent";
+  /** 内置分类：待办 / 电脑 / 媒体 / 剪贴板 / 时间 / agent / douyin */
+  group: "todo" | "system" | "media" | "clipboard" | "time" | "diary" | "settings" | "web" | "agent" | "douyin";
   title: string;
   description: string;
   /** 给模型看的调用说明与示例 */
@@ -177,6 +182,23 @@ export const SKILLS: SkillDefinition[] = [
     example: '{"tool":"agent_status","args":{}}',
   },
   {
+    action: "douyin_ops_read",
+    group: "douyin",
+    title: "看抖音作品或评论（只读）",
+    description:
+      "只读查看当前登录抖音账号的作品列表或某条作品下的评论；不发送、不回复、不修改任何内容。target 取 videos（作品列表）或 comments（评论）；看评论时 video 默认 latest（最新作品），也可以传作品 ID",
+    example: '{"tool":"douyin_ops_read","args":{"target":"comments","video":"latest"}}',
+  },
+  {
+    action: "douyin_reply_propose",
+    group: "douyin",
+    title: "起草抖音评论回复提案",
+    description:
+      "为某条评论生成一条待人工确认的回复提案，不会直接发送；必须由主人到「抖音运营」里核对并点确认。text 是回复全文；用 commentAuthor 或 commentId 指定目标评论（不确定时先用 douyin_ops_read 看评论）；video 默认 latest",
+    example:
+      '{"tool":"douyin_reply_propose","args":{"video":"latest","commentAuthor":"观众A","text":"谢谢喜欢"}}',
+  },
+  {
     action: "current_time",
     group: "time",
     title: "看时间",
@@ -242,6 +264,10 @@ const AGENT_SKILL_ACTIONS: SkillAction[] = ["agent_registry", "agent_status", "d
 const VIDEO_TASTE_MIGRATION_KEY = "maltese-skills-migrated-20261119-video-taste";
 const VIDEO_TASTE_ACTIONS: SkillAction[] = ["video_taste"];
 
+/** 抖音运营只读/提案技能（T-61）：单独迁移键，默认开启，可手动关闭。 */
+const DOUYIN_SKILLS_MIGRATION_KEY = "maltese-skills-migrated-20261222-douyin-ops";
+const DOUYIN_SKILL_ACTIONS: SkillAction[] = ["douyin_ops_read", "douyin_reply_propose"];
+
 const VIDEO_TASTE_KEYWORD =
   /多刷|少刷|多看|少看|不想看|别看|口味|刷点|来点|推荐.{0,4}区|(音乐|经济|财经|科技|数码|游戏|纪录|美食|生活|知识|动画|鬼畜|影视|体育|舞蹈|时尚|汽车|健身|旅行|学习|人文|科学)区/;
 
@@ -291,6 +317,15 @@ export function loadEnabledSkills(): SkillAction[] {
       // 忽略
     }
   }
+  if (!window.localStorage.getItem(DOUYIN_SKILLS_MIGRATION_KEY)) {
+    enabled = Array.from(new Set([...enabled, ...DOUYIN_SKILL_ACTIONS]));
+    writeJson(SKILLS_STORAGE_KEY, enabled);
+    try {
+      window.localStorage.setItem(DOUYIN_SKILLS_MIGRATION_KEY, "1");
+    } catch {
+      // 忽略
+    }
+  }
   return enabled;
 }
 
@@ -323,7 +358,7 @@ export function skillsPrompt(enabled: SkillAction[], custom: CustomSkill[]): str
     "可用的动作：",
     ...active.map((skill) => `- ${skill.action}：${skill.description}；示例 ${skill.example}`),
     "如果不需要动手（只是聊天），就直接用中文回答，不要输出 JSON。",
-    "判断口诀：「我要开始学/做…」→ todo_start；「休息一下 / 暂停」→ todo_pause；「记一下今天… / 写日记」→ diary_add；「今天都记了什么」→ diary_read；「放点音乐 / 播放音乐」→ music_play；「换个形象 / 换成小鸡毛」→ pet_settings；「帮我查 / 搜一下 / 网上看看…」→ web_search；「有哪些 agent / 装了哪些模型」→ agent_registry；「谁在干活 / 有几个在跑」→ agent_status；「少刷游戏区 / 多看纪录片 / 别看直播」→ video_taste。",
+    "判断口诀：「我要开始学/做…」→ todo_start；「休息一下 / 暂停」→ todo_pause；「记一下今天… / 写日记」→ diary_add；「今天都记了什么」→ diary_read；「放点音乐 / 播放音乐」→ music_play；「换个形象 / 换成小鸡毛」→ pet_settings；「帮我查 / 搜一下 / 网上看看…」→ web_search；「有哪些 agent / 装了哪些模型」→ agent_registry；「谁在干活 / 有几个在跑」→ agent_status；「少刷游戏区 / 多看纪录片 / 别看直播」→ video_taste；「看看抖音作品 / 看看这条作品的评论」→ douyin_ops_read；「回复这条评论 / 回一下评论 / 起草回复」→ douyin_reply_propose。抖音回复只能生成待确认提案，绝不能对主人说已经发送，要提醒主人去「抖音运营」核对并确认。",
     "一次只调用一个动作。动作执行完会告诉你结果，再据此用中文回答主人。",
   ];
   if (custom.length > 0) {
@@ -385,9 +420,13 @@ function createId(): string {
 async function runSkillCore(
   action: string,
   args: Record<string, unknown>,
+  ingress?: SkillIngress,
 ): Promise<SkillResult> {
   try {
     switch (action) {
+      case "douyin_ops_read":
+      case "douyin_reply_propose":
+        return (await runDouyinSkill(action, args, ingress)) ?? { ok: false, message: "抖音技能不可用。" };
       case "todo_add": {
         const text = String(args.text ?? "").trim();
         if (!text) return { ok: false, message: "没有给出待办内容。" };
@@ -768,6 +807,7 @@ const SKILL_TASK_KINDS: Record<string, string> = {
 export async function runSkill(
   action: string,
   args: Record<string, unknown>,
+  ingress?: SkillIngress,
 ): Promise<SkillResult> {
   const kind = SKILL_TASK_KINDS[action];
   const taskId = kind ? `skill-${action}-${Date.now()}` : null;
@@ -785,7 +825,7 @@ export async function runSkill(
       // 任务状态机不可用时不影响技能
     }
   }
-  const result = await runSkillCore(action, args);
+  const result = await runSkillCore(action, args, ingress);
   if (taskId) {
     try {
       await invoke("task_end", {

@@ -4,10 +4,14 @@
 // 需要的结构。这里不读写任何 token：登录凭据由 CLI 自己在 Windows 注册表 +
 // DPAPI 中保管；账号昵称/头像等公开资料由 `douyin_open_cli_accounts` 单独落盘。
 //
-// 所有写操作都要求调用方显式传入 confirmed=true，命令本身还会带 --yes；
-// 未确认时直接返回 CONFIRMATION_REQUIRED，绝不静默执行。
+// 2.1.1（T-61）起，写路径只允许 `douyin_ops_commands` 的回复提案状态机调用：
+// `execute_comment_reply` 是唯一的实发出口（带 --yes），不接受调用方自证的
+// `confirmed` 参数；旧命令 `douyin_cli_comment_reply` 已锁定为明确报错。
 
-use crate::douyin_open_cli_process::{parse_cli_json, run_cli_json, run_cli_raw, tail};
+use crate::douyin_open_cli_process::{
+    cli_value_error, find_log_id, parse_cli_json, parse_json_payload, run_cli_json, run_cli_raw,
+    tail,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
 use serde_json::Value;
@@ -40,6 +44,12 @@ pub struct DouyinError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// CLI 原始错误码（映射前，例如 `AUTH_REQUIRED` / `REQUEST_TIMEOUT`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_code: Option<String>,
+    /// CLI 返回的错误 LogID（如有），用于排障与审计，不参与重试判断。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
 }
 
 impl DouyinError {
@@ -48,6 +58,8 @@ impl DouyinError {
             code: code.to_string(),
             message: message.into(),
             detail: None,
+            raw_code: None,
+            log_id: None,
         }
     }
 
@@ -56,7 +68,22 @@ impl DouyinError {
             code: code.to_string(),
             message: message.into(),
             detail: Some(detail.into()),
+            raw_code: None,
+            log_id: None,
         }
+    }
+
+    pub fn with_raw_code(mut self, raw_code: impl Into<String>) -> Self {
+        let raw_code = raw_code.into();
+        if !raw_code.trim().is_empty() {
+            self.raw_code = Some(raw_code);
+        }
+        self
+    }
+
+    pub fn with_log_id(mut self, log_id: Option<String>) -> Self {
+        self.log_id = log_id.filter(|value| !value.trim().is_empty());
+        self
     }
 }
 
@@ -244,11 +271,14 @@ fn business_error_from(data: &Value) -> Option<DouyinError> {
     }
     let message = as_string(get_ci(data, "err_msg"))
         .unwrap_or_else(|| format!("抖音接口返回错误码 {err_no}"));
-    Some(DouyinError::new("CLI_FAILED", message))
+    Some(DouyinError::new("CLI_FAILED", message).with_raw_code(format!("ERR_NO_{err_no}")))
 }
 
 fn business_error(value: &Value) -> Option<DouyinError> {
-    get_ci(value, "data").and_then(business_error_from)
+    get_ci(value, "data").and_then(business_error_from).map(|error| {
+        let log_id = find_log_id(value);
+        error.with_log_id(log_id)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +667,16 @@ pub fn videos(exe: &Path, count: u32) -> Result<DouyinVideoList, DouyinError> {
 // 评论
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DouyinReplyComment {
+    pub cid: String,
+    pub text: String,
+    pub create_time: i64,
+    pub nickname: String,
+    pub user_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DouyinComment {
@@ -648,6 +688,7 @@ pub struct DouyinComment {
     pub avatar_url: Option<String>,
     pub reply_id: Option<String>,
     pub reply_count: i64,
+    pub reply_comments: Vec<DouyinReplyComment>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -704,6 +745,23 @@ pub fn comments(
     Ok(parse_comment_page(container))
 }
 
+fn parse_reply_comment(item: &Value) -> DouyinReplyComment {
+    let user = get_ci(item, "user");
+    DouyinReplyComment {
+        cid: as_string(get_ci(item, "cid").or_else(|| get_ci(item, "comment_id")))
+            .unwrap_or_default(),
+        text: as_string(get_ci(item, "text")).unwrap_or_default(),
+        create_time: as_i64(get_ci(item, "create_time")),
+        nickname: user
+            .and_then(|value| as_string(get_ci(value, "nickname")))
+            .or_else(|| as_string(get_ci(item, "nickname")))
+            .unwrap_or_else(|| "抖音用户".into()),
+        user_id: user.and_then(|value| {
+            as_string(get_ci(value, "uid").or_else(|| get_ci(value, "sec_uid")))
+        }),
+    }
+}
+
 pub fn parse_comment_page(container: &Value) -> DouyinCommentPage {
     let items = get_ci(container, "comments")
         .and_then(Value::as_array)
@@ -712,6 +770,15 @@ pub fn parse_comment_page(container: &Value) -> DouyinCommentPage {
     let mut comments = Vec::new();
     for item in &items {
         let user = get_ci(item, "user");
+        let reply_comments: Vec<DouyinReplyComment> = get_ci(item, "reply_comment")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(parse_reply_comment).collect())
+            .unwrap_or_default();
+        let reply_count = if reply_comments.is_empty() {
+            as_i64(get_ci(item, "reply_count")).max(0)
+        } else {
+            reply_comments.len() as i64
+        };
         comments.push(DouyinComment {
             cid: as_string(get_ci(item, "cid").or_else(|| get_ci(item, "comment_id")))
                 .unwrap_or_default(),
@@ -727,10 +794,8 @@ pub fn parse_comment_page(container: &Value) -> DouyinCommentPage {
                 )
             }),
             reply_id: as_string(get_ci(item, "reply_id")).filter(|id| id != "0"),
-            reply_count: get_ci(item, "reply_comment")
-                .and_then(Value::as_array)
-                .map(|items| items.len() as i64)
-                .unwrap_or(0),
+            reply_count,
+            reply_comments,
         });
     }
     DouyinCommentPage {
@@ -741,27 +806,105 @@ pub fn parse_comment_page(container: &Value) -> DouyinCommentPage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+// ---------------------------------------------------------------------------
+// 评论命令能力探测（本地 help，不访问网络）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DouyinCommentCapability {
+    pub comment_list: bool,
+    pub comment_reply: bool,
+}
+
+fn help_probe_supported(stdout: &str, stderr: &str, code: Option<i32>) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if combined.contains("unknown command") || combined.contains("unknown subcommand") {
+        return false;
+    }
+    if let Some(value) = parse_json_payload(stdout) {
+        match value.get("ok").and_then(Value::as_bool) {
+            Some(false) => return false,
+            Some(true) => return true,
+            None => {}
+        }
+        if get_ci(&value, "error").is_some() {
+            return false;
+        }
+        if get_ci(&value, "data").is_some() {
+            return true;
+        }
+    }
+    if code == Some(0) {
+        return true;
+    }
+    combined.contains("usage")
+        || combined.contains("--video-id")
+        || combined.contains("--comment-id")
+        || combined.contains("--page-size")
+}
+
+fn probe_comment_subcommand(exe: &Path, args: &[&str]) -> bool {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    match run_cli_raw(exe, &args, Duration::from_secs(15)) {
+        Ok(output) => help_probe_supported(&output.stdout, &output.stderr, output.code),
+        Err(_) => false,
+    }
+}
+
+/// 探测当前 CLI 是否提供 `comment list` / `comment reply`。
+/// 1.0.12 会返回 `INVALID_ARGUMENT: unknown command "comment"`，兼容版本会返回 help。
+pub fn probe_comment_capability(exe: &Path) -> DouyinCommentCapability {
+    DouyinCommentCapability {
+        comment_list: probe_comment_subcommand(exe, &["comment", "list", "--help"]),
+        comment_reply: probe_comment_subcommand(exe, &["comment", "reply", "--help"]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 评论回复（唯一实发出口）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DouyinWriteResult {
     pub submitted: bool,
     pub message: String,
     pub log_id: Option<String>,
+    pub receipt_comment_id: Option<String>,
 }
 
-pub fn comment_reply(
-    exe: &Path,
-    video_id: &str,
-    comment_id: &str,
-    text: &str,
-    confirmed: bool,
-) -> Result<DouyinWriteResult, DouyinError> {
-    if !confirmed {
-        return Err(DouyinError::new(
-            "CONFIRMATION_REQUIRED",
-            "这条回复还没有确认，未发送。请先核对目标评论和内容。",
-        ));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentReplyFailureKind {
+    /// CLI 明确返回了业务错误（ok:false / 抖音 err_no），可以确定没有发送成功。
+    Definite,
+    /// 超时、启动失败或响应不可解析：无法确认请求是否已经发出，从严按未知处理。
+    Uncertain,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommentReplyFailure {
+    pub kind: CommentReplyFailureKind,
+    pub error: DouyinError,
+}
+
+impl CommentReplyFailure {
+    fn definite(error: DouyinError) -> Self {
+        Self {
+            kind: CommentReplyFailureKind::Definite,
+            error,
+        }
     }
+
+    fn uncertain(error: DouyinError) -> Self {
+        Self {
+            kind: CommentReplyFailureKind::Uncertain,
+            error,
+        }
+    }
+}
+
+pub fn validate_reply_text(text: &str) -> Result<String, DouyinError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(DouyinError::new("INVALID_ARGUMENT", "回复内容不能为空。"));
@@ -772,38 +915,146 @@ pub fn comment_reply(
             "回复内容超过 500 字，请精简后再发送。",
         ));
     }
-    if video_id.trim().is_empty() || comment_id.trim().is_empty() {
-        return Err(DouyinError::new(
-            "INVALID_ARGUMENT",
-            "缺少要回复的作品或评论 ID。",
-        ));
+    Ok(text.to_string())
+}
+
+/// 只从兼容 CLI 的回复响应里找明确表示「新回复 ID」的字段；不猜 `reply_id`
+/// （它可能是父评论），也不臆造不存在于 CLI 输出里的字段。
+fn extract_receipt_comment_id(value: &Value) -> Option<String> {
+    const RECEIPT_KEYS: [&str; 5] = [
+        "reply_comment_id",
+        "reply_cid",
+        "new_comment_id",
+        "cid",
+        "comment_id",
+    ];
+    fn from_object(object: &Value) -> Option<String> {
+        for key in RECEIPT_KEYS {
+            if let Some(found) = as_string(get_ci(object, key)).filter(|id| id != "0") {
+                return Some(found);
+            }
+        }
+        if let Some(reply) = get_ci(object, "reply_comment") {
+            for key in RECEIPT_KEYS {
+                if let Some(found) = as_string(get_ci(reply, key)).filter(|id| id != "0") {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
-    let value = run_cli_raw(
-        exe,
-        &[
-            "comment".into(),
-            "reply".into(),
-            "--video-id".into(),
-            video_id.trim().to_string(),
-            "--comment-id".into(),
-            comment_id.trim().to_string(),
-            "--text".into(),
-            text.to_string(),
-            "--yes".into(),
-        ],
-        Duration::from_secs(90),
+    let data = get_ci(value, "data")?;
+    from_object(data).or_else(|| get_ci(data, "data").and_then(from_object))
+}
+
+/// 写路径错误分类：只有明确的业务拒绝（未登录/无权限/限频/参数非法/风控等）
+/// 才算 `Definite`（可确定未发送）；超时、取消、网络错误、CLI 超时、
+/// `WRITE_OUTCOME_UNKNOWN` 以及任何未列举的新错误码都按 `Uncertain` 处理，
+/// 进入 `submit_unknown`，避免「未发送成功请重试」诱发重复发送。
+pub(crate) fn is_uncertain_write_error_code(raw_code: &str) -> bool {
+    !matches!(
+        raw_code.trim().to_ascii_uppercase().as_str(),
+        "AUTH_REQUIRED"
+            | "AUTH_PENDING"
+            | "LOGIN_PENDING"
+            | "AUTH_REFRESH_FAILED"
+            | "INVALID_ARGUMENT"
+            | "NOT_LOGGED_IN"
+            | "PERMISSION_DENIED"
+            | "FORBIDDEN"
+            | "SCOPE_MISSING"
+            | "RATE_LIMITED"
+            | "TOO_MANY_REQUESTS"
+            | "RISK_CONTROL"
+            | "CONTENT_REJECTED"
+            | "CONTENT_BLOCKED"
+            | "PARAM_INVALID"
+            | "NOT_FOUND"
+            | "COMMENT_NOT_FOUND"
+            | "VIDEO_NOT_FOUND"
+            | "ACCOUNT_MISMATCH"
     )
-    .and_then(|output| parse_cli_json(&output))?;
-    if let Some(error) = business_error(&value) {
-        return Err(error);
+}
+
+/// 解释唯一写命令 `comment reply` 的结构化响应；单测直接喂 JSON 覆盖错误分类。
+pub(crate) fn interpret_comment_reply_value(
+    value: &Value,
+) -> Result<DouyinWriteResult, CommentReplyFailure> {
+    if let Some(error) = cli_value_error(value) {
+        let raw_code = error.raw_code.clone().unwrap_or_else(|| error.code.clone());
+        if is_uncertain_write_error_code(&raw_code) {
+            let uncertain = DouyinError::new(
+                "WRITE_OUTCOME_UNKNOWN",
+                "提交结果未知（超时或响应异常）；请先到抖音确认，不要重复发送。",
+            )
+            .with_raw_code(raw_code)
+            .with_log_id(error.log_id.clone());
+            return Err(CommentReplyFailure::uncertain(uncertain));
+        }
+        return Err(CommentReplyFailure::definite(error));
     }
-    let log_id = as_string(dig(&value, &["data", "log_id"]))
-        .or_else(|| as_string(dig(&value, &["data", "data", "log_id"])));
+    if let Some(error) = business_error(value) {
+        return Err(CommentReplyFailure::definite(error));
+    }
+    if !value.is_object() {
+        return Err(CommentReplyFailure::uncertain(DouyinError::new(
+            "CLI_FAILED",
+            "抖音 CLI 返回了无法识别的回复结果。",
+        )));
+    }
+    let ok_flag = value.get("ok").and_then(Value::as_bool);
+    if ok_flag != Some(true) && get_ci(value, "data").is_none() {
+        return Err(CommentReplyFailure::uncertain(DouyinError::new(
+            "CLI_FAILED",
+            "抖音 CLI 返回的回复结果缺少成功标记，无法确认是否已发送。",
+        )));
+    }
+    let log_id = as_string(dig(value, &["data", "log_id"]))
+        .or_else(|| as_string(dig(value, &["data", "data", "log_id"])))
+        .or_else(|| find_log_id(value));
     Ok(DouyinWriteResult {
         submitted: true,
         message: "回复已提交。".to_string(),
         log_id,
+        receipt_comment_id: extract_receipt_comment_id(value),
     })
+}
+
+/// 唯一的评论回复实发函数：参数合法性由调用方在状态机里再次校验；这里不发
+/// `--yes` 之外的任何交互，也不接受调用方传入的 confirmed 标志。
+pub fn execute_comment_reply(
+    exe: &Path,
+    video_id: &str,
+    comment_id: &str,
+    text: &str,
+) -> Result<DouyinWriteResult, CommentReplyFailure> {
+    let text = validate_reply_text(text).map_err(CommentReplyFailure::definite)?;
+    if video_id.trim().is_empty() || comment_id.trim().is_empty() {
+        return Err(CommentReplyFailure::definite(DouyinError::new(
+            "INVALID_ARGUMENT",
+            "缺少要回复的作品或评论 ID。",
+        )));
+    }
+    let args: Vec<String> = vec![
+        "comment".into(),
+        "reply".into(),
+        "--video-id".into(),
+        video_id.trim().to_string(),
+        "--comment-id".into(),
+        comment_id.trim().to_string(),
+        "--text".into(),
+        text,
+        "--yes".into(),
+    ];
+    let output = run_cli_raw(exe, &args, Duration::from_secs(90))
+        .map_err(CommentReplyFailure::uncertain)?;
+    let Some(value) = parse_json_payload(&output.stdout) else {
+        let error = parse_cli_json(&output).err().unwrap_or_else(|| {
+            DouyinError::new("CLI_FAILED", "抖音 CLI 没有返回可解析的回复结果。")
+        });
+        return Err(CommentReplyFailure::uncertain(error));
+    };
+    interpret_comment_reply_value(&value)
 }
 
 // ---------------------------------------------------------------------------

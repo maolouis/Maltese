@@ -322,25 +322,228 @@ fn cli_json_reports_unparseable_output() {
 }
 
 #[test]
-fn comment_reply_requires_confirmation() {
-    let error = comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", "回复", false)
+fn execute_comment_reply_rejects_empty_text_before_spawn() {
+    let failure = execute_comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", "   ")
         .expect_err("error");
-    assert_eq!(error.code, "CONFIRMATION_REQUIRED");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "INVALID_ARGUMENT");
 }
 
 #[test]
-fn comment_reply_rejects_empty_text_after_confirmation() {
-    let error =
-        comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", "   ", true).expect_err("error");
-    assert_eq!(error.code, "INVALID_ARGUMENT");
-}
-
-#[test]
-fn comment_reply_rejects_overlong_text() {
+fn execute_comment_reply_rejects_overlong_text_before_spawn() {
     let text = "长".repeat(501);
-    let error =
-        comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", &text, true).expect_err("error");
-    assert_eq!(error.code, "INVALID_ARGUMENT");
+    let failure = execute_comment_reply(Path::new("douyin-open-cli.exe"), "1", "2", &text)
+        .expect_err("error");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn execute_comment_reply_rejects_missing_target_before_spawn() {
+    let failure = execute_comment_reply(Path::new("douyin-open-cli.exe"), " ", "2", "回复")
+        .expect_err("error");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn comment_reply_timeout_network_and_unknown_codes_are_uncertain() {
+    let cases: [(&str, Option<&str>); 6] = [
+        ("REQUEST_TIMEOUT", Some("log-timeout-1")),
+        ("REQUEST_CANCELED", None),
+        ("NETWORK_ERROR", Some("log-net-1")),
+        ("CLI_TIMEOUT", None),
+        ("WRITE_OUTCOME_UNKNOWN", Some("log-unknown-1")),
+        ("SOME_FUTURE_ERROR_CODE", None),
+    ];
+    for (raw_code, log_id) in cases {
+        let mut error = json!({ "code": raw_code, "message": "network blip" });
+        if let Some(id) = log_id {
+            error["log_id"] = json!(id);
+        }
+        let value = json!({ "ok": false, "error": error });
+        let failure = interpret_comment_reply_value(&value).expect_err("uncertain");
+        assert_eq!(
+            failure.kind,
+            CommentReplyFailureKind::Uncertain,
+            "{raw_code} 必须按结果未知处理"
+        );
+        assert_eq!(failure.error.code, "WRITE_OUTCOME_UNKNOWN", "{raw_code}");
+        assert_eq!(failure.error.raw_code.as_deref(), Some(raw_code), "{raw_code}");
+        assert_eq!(failure.error.log_id.as_deref(), log_id, "{raw_code}");
+        assert!(
+            failure.error.message.contains("不要重复发送"),
+            "{raw_code} 文案不能诱导重试：{}",
+            failure.error.message
+        );
+        assert!(
+            !failure.error.message.contains("请稍后重试"),
+            "{raw_code} 文案不能写请稍后重试"
+        );
+    }
+}
+
+#[test]
+fn comment_reply_explicit_business_errors_are_definite_with_raw_code_and_log_id() {
+    let auth = json!({
+        "ok": false,
+        "error": { "code": "AUTH_REQUIRED", "message": "login required", "log_id": "log-auth-9" }
+    });
+    let failure = interpret_comment_reply_value(&auth).expect_err("auth definite");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "NOT_LOGGED_IN");
+    assert_eq!(failure.error.raw_code.as_deref(), Some("AUTH_REQUIRED"));
+    assert_eq!(failure.error.log_id.as_deref(), Some("log-auth-9"));
+
+    for raw_code in [
+        "AUTH_PENDING",
+        "AUTH_REFRESH_FAILED",
+        "INVALID_ARGUMENT",
+        "PERMISSION_DENIED",
+        "RATE_LIMITED",
+        "RISK_CONTROL",
+    ] {
+        let value = json!({
+            "ok": false,
+            "error": { "code": raw_code, "message": "explicit rejection" }
+        });
+        let failure = interpret_comment_reply_value(&value).expect_err("definite");
+        assert_eq!(failure.kind, CommentReplyFailureKind::Definite, "{raw_code}");
+        assert_eq!(failure.error.raw_code.as_deref(), Some(raw_code), "{raw_code}");
+    }
+}
+
+#[test]
+fn comment_reply_business_err_no_is_definite_and_success_extracts_receipt() {
+    let err_no = json!({
+        "ok": true,
+        "data": { "err_no": 28001003, "err_msg": "没有权限", "log_id": "log-err-2" }
+    });
+    let failure = interpret_comment_reply_value(&err_no).expect_err("business err");
+    assert_eq!(failure.kind, CommentReplyFailureKind::Definite);
+    assert_eq!(failure.error.code, "CLI_FAILED");
+    assert_eq!(failure.error.raw_code.as_deref(), Some("ERR_NO_28001003"));
+    assert_eq!(failure.error.log_id.as_deref(), Some("log-err-2"));
+
+    let ok = json!({
+        "ok": true,
+        "data": { "log_id": "log-ok-1", "reply_comment_id": "r-1" }
+    });
+    let result = interpret_comment_reply_value(&ok).expect("ok");
+    assert!(result.submitted);
+    assert_eq!(result.log_id.as_deref(), Some("log-ok-1"));
+    assert_eq!(result.receipt_comment_id.as_deref(), Some("r-1"));
+}
+
+#[test]
+fn write_error_classification_matches_research_allowlist() {
+    for code in [
+        "REQUEST_TIMEOUT",
+        "REQUEST_CANCELED",
+        "NETWORK_ERROR",
+        "CLI_TIMEOUT",
+        "WRITE_OUTCOME_UNKNOWN",
+        "SOMETHING_NEW",
+    ] {
+        assert!(is_uncertain_write_error_code(code), "{code}");
+    }
+    for code in [
+        "AUTH_REQUIRED",
+        "INVALID_ARGUMENT",
+        "RATE_LIMITED",
+        "RISK_CONTROL",
+        "PERMISSION_DENIED",
+    ] {
+        assert!(!is_uncertain_write_error_code(code), "{code}");
+    }
+}
+
+#[test]
+fn parse_comment_page_keeps_reply_comment_details() {
+    let container = json!({
+        "comments": [{
+            "cid": "1001",
+            "text": "主评论",
+            "reply_count": 9,
+            "reply_comment": [
+                { "cid": "2001", "text": "作者回复", "create_time": 123, "user": { "nickname": "作者", "uid": "u1" } },
+                { "cid": "2002", "text": "路人回复", "create_time": 124, "user": { "nickname": "路人" } }
+            ],
+            "user": { "nickname": "观众" }
+        }]
+    });
+    let page = parse_comment_page(&container);
+    let comment = &page.comments[0];
+    assert_eq!(comment.reply_comments.len(), 2);
+    assert_eq!(comment.reply_count, 2);
+    assert_eq!(comment.reply_comments[0].cid, "2001");
+    assert_eq!(comment.reply_comments[0].nickname, "作者");
+    assert_eq!(comment.reply_comments[0].user_id.as_deref(), Some("u1"));
+    assert_eq!(comment.reply_comments[1].text, "路人回复");
+}
+
+#[test]
+fn parse_comment_page_falls_back_to_numeric_reply_count() {
+    let container = json!({
+        "comments": [{ "cid": "1001", "text": "主评论", "reply_count": 4 }]
+    });
+    let page = parse_comment_page(&container);
+    assert_eq!(page.comments[0].reply_count, 4);
+    assert!(page.comments[0].reply_comments.is_empty());
+}
+
+#[test]
+fn receipt_comment_id_reads_explicit_reply_fields_only() {
+    assert_eq!(
+        extract_receipt_comment_id(&json!({ "ok": true, "data": { "reply_comment_id": "9001" } })),
+        Some("9001".to_string())
+    );
+    assert_eq!(
+        extract_receipt_comment_id(&json!({
+            "ok": true,
+            "data": { "data": { "reply_comment": { "cid": "9002" } } }
+        })),
+        Some("9002".to_string())
+    );
+    assert_eq!(
+        extract_receipt_comment_id(&json!({ "ok": true, "data": { "reply_id": "0", "log_id": "log-1" } })),
+        None
+    );
+    assert_eq!(
+        extract_receipt_comment_id(&json!({ "ok": true, "data": { "comment_id": "0" } })),
+        None
+    );
+}
+
+#[test]
+fn help_probe_detects_legacy_unknown_comment_command() {
+    let legacy = r#"{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"unknown command \"comment\""}}"#;
+    assert!(!help_probe_supported(legacy, "", Some(1)));
+    assert!(!help_probe_supported(
+        r#"{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"unknown command"}}"#,
+        "",
+        Some(0)
+    ));
+}
+
+#[test]
+fn help_probe_accepts_usage_text_and_structured_success() {
+    assert!(help_probe_supported(
+        "Usage: douyin-open-cli comment list --video-id <ID> [--page-size N]",
+        "",
+        Some(0)
+    ));
+    assert!(help_probe_supported(
+        r#"{"ok":true,"data":{"usage":"comment reply --video-id <ID> --comment-id <ID> --text <TEXT>"}}"#,
+        "",
+        Some(0)
+    ));
+    assert!(help_probe_supported(
+        r#"{"ok":true,"data":{"commands":["comment list","comment reply"]}}"#,
+        "",
+        None
+    ));
+    assert!(!help_probe_supported("", "unexpected error", Some(2)));
 }
 
 #[test]

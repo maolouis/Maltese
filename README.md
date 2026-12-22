@@ -75,6 +75,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
 - 主动聊天可分别开关「记录到聊天框」「记录到小狗日记」；默认只写聊天框，气泡始终照常显示。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
+- 桌宠聊天可用抖音只读/提案技能看作品与评论、起草回复提案；AI 不能确认或发送，回复必须由主人在「抖音运营」确认卡核对勾选后由后端唯一写路径发送并尝试回读。详见 [docs/t61-douyin-ops-mvp.md](docs/t61-douyin-ops-mvp.md)。
 
 - Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按 CLI 分别保存；仅豆包支持全部档，DSH 和本地 CLI 固定严格。全部档须显式确认，重启后重新确认，聊天页可一键降级；审计不可写时有效状态收敛到严格。工具写路径与路径参数拦截自保护目录，但命令执行不等价于 OS 沙箱，命令可能间接访问受保护目录，请自行核对命令风险并在用完后降级。详见 [docs/agent-permissions.md](docs/agent-permissions.md)。
 - 收尾只回收自己拉起的那个 `acp serve`（单进程 `taskkill /F /PID`，**不带 `/T`**），绝不会连带打死豆包 CLI 全机共享的 `doubao.exe --type=service`；旧会话句柄失效（工作目录变了/被清理）会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。

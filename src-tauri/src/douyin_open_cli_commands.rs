@@ -2,13 +2,14 @@
 //
 // 这一层只做参数校验、后台线程调度和账号簿路径拼接；真正的 CLI 调用与
 // JSON 解析都在 `douyin_open_cli` / `douyin_open_cli_accounts` 里，便于单测。
-// 所有写操作都必须显式 confirmed=true。
+// T-61 起旧的 `douyin_cli_comment_reply`（调用方自证 confirmed）已锁定为报错；
+// 唯一写路径是 `douyin_ops_commands` 的回复提案确认状态机。
 
 use crate::douyin_open_cli::{
     auth_login_begin, auth_login_complete, auth_logout, auth_status, check_update, cli_env,
-    comment_reply, comments, locate_cli, profile, run_installer, videos, DouyinAuthStatus,
-    DouyinCliEnv, DouyinCommentPage, DouyinError, DouyinInstallResult, DouyinLoginBegin,
-    DouyinLoginComplete, DouyinProfile, DouyinUpdateCheck, DouyinVideoList, DouyinWriteResult,
+    comments, locate_cli, profile, run_installer, videos, DouyinAuthStatus, DouyinCliEnv,
+    DouyinCommentPage, DouyinError, DouyinInstallResult, DouyinLoginBegin, DouyinLoginComplete,
+    DouyinProfile, DouyinUpdateCheck, DouyinVideoList, DouyinWriteResult,
 };
 use crate::douyin_open_cli_accounts::{
     forget_account, load_account_book, remember_current, DouyinAccountBook, DouyinAccountView,
@@ -287,15 +288,23 @@ pub async fn douyin_cli_comments(
     in_background(move || comments(&exe, video_id.trim(), page_size, page_token.as_deref())).await
 }
 
+/// 旧入口（T-32/T-37）只靠调用方传入 `confirmed=true` 就实发评论回复，没有
+/// 目标快照、账号绑定、单次消费与真实确认回读。T-61 起锁定为明确报错：
+/// 无论 confirmed 传什么都不会访问 CLI，更不会发送任何内容。
 #[tauri::command]
 pub async fn douyin_cli_comment_reply(
+    window: tauri::WebviewWindow,
     video_id: String,
     comment_id: String,
     text: String,
     confirmed: bool,
 ) -> Result<DouyinWriteResult, DouyinError> {
-    let exe = cli_exe()?;
-    in_background(move || comment_reply(&exe, &video_id, &comment_id, &text, confirmed)).await
+    let _ = (window.label(), video_id, comment_id, text, confirmed);
+    Err(DouyinError::with_detail(
+        "LEGACY_WRITE_DISABLED",
+        "旧的评论回复入口已禁用：不再接受调用方自证的 confirmed 参数，未发送任何内容。请在「抖音运营」的回复提案里核对并确认，由后端状态机提交（需要支持 comment 命令并能回读的兼容 CLI）。",
+        "T-61：唯一写路径为 douyin_ops_confirm_proposal → douyin_ops_submit_proposal。",
+    ))
 }
 
 #[tauri::command]
