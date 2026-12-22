@@ -562,7 +562,7 @@ fn validate_entry(
 }
 
 fn validate_pack_dir(
-    manifest: &crate::plugins::PluginManifest,
+    manifest: &crate::plugin_package::PluginManifest,
     directory: &Path,
     disabled: bool,
 ) -> Result<PetStickerPack, Vec<PackIssue>> {
@@ -752,6 +752,14 @@ fn scan_root_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(root).map_err(|error| error.to_string())?.flatten() {
         let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // .staging / .backup 等事务目录不是插件。
+        if name.starts_with('.') {
+            continue;
+        }
         if path.is_dir() {
             dirs.push(path);
         }
@@ -767,6 +775,29 @@ pub fn scan_packs(
     preset_root: Option<&Path>,
     disabled: &[String],
 ) -> PetStickerPackCatalog {
+    scan_packs_with_roots(plugins_root, preset_root, disabled, None)
+}
+
+/// 生产路径：用户插件目录必须通过 T-49 权威安装登记与完整性校验，
+/// 未登记/被篡改的目录整包跳过且保持 fail-closed（同 id 预置插件不回退复活）。
+pub fn scan_packs_in_roots(
+    roots: &crate::plugin_store::PluginRoots,
+    disabled: &[String],
+) -> PetStickerPackCatalog {
+    scan_packs_with_roots(
+        &roots.plugins_root,
+        roots.preset_root.as_deref(),
+        disabled,
+        Some(roots),
+    )
+}
+
+fn scan_packs_with_roots(
+    plugins_root: &Path,
+    preset_root: Option<&Path>,
+    disabled: &[String],
+    registry_roots: Option<&crate::plugin_store::PluginRoots>,
+) -> PetStickerPackCatalog {
     let manager_disabled = disabled.iter().any(|id| id == MANAGER_PLUGIN_ID);
     let mut issues: Vec<PackIssue> = Vec::new();
     let mut packs: Vec<PetStickerPack> = Vec::new();
@@ -775,6 +806,21 @@ pub fn scan_packs(
     if let Some(preset) = preset_root {
         roots.push(preset);
     }
+    let installed = match registry_roots {
+        Some(roots) => match crate::plugin_store::read_installed_state(roots) {
+            Ok(state) => Some(state.plugins),
+            Err(error) => {
+                issues.push(PackIssue::new(
+                    "",
+                    "plugin-state-unavailable",
+                    "error",
+                    format!("无法读取插件安装登记：{}", error.message),
+                ));
+                None
+            }
+        },
+        None => None,
+    };
 
     for root in roots {
         let root_is_user = root == plugins_root;
@@ -802,8 +848,17 @@ pub fn scan_packs(
             if !manifest_path.is_file() {
                 continue;
             }
-            let manifest = match crate::plugins::read_manifest(&manifest_path) {
-                Ok(manifest) => manifest,
+            // 先按目录名占位：用户目录里的坏插件/未登记/被篡改插件也必须遮蔽同名预置插件。
+            if !seen_ids.insert(dir_name.clone()) {
+                continue;
+            }
+            let trust = if root_is_user {
+                crate::plugin_package::PluginTrust::Local
+            } else {
+                crate::plugin_package::PluginTrust::Preset
+            };
+            let validated = match crate::plugin_package::validate_manifest_in_dir(&dir, trust) {
+                Ok(validated) => validated,
                 Err(error) => {
                     // 只在目录里带 sticker-pack.json 时报出来，避免对普通坏插件重复刷屏。
                     if dir.join(PACK_FILE).is_file() {
@@ -811,19 +866,70 @@ pub fn scan_packs(
                             &dir_name,
                             "invalid-plugin-manifest",
                             "error",
-                            error,
+                            error.user_message(),
                         ));
                     }
                     continue;
                 }
             };
-            if !seen_ids.insert(manifest.id.clone()) {
+            let manifest = validated.manifest;
+            if manifest.id != dir_name {
+                if manifest.capabilities.iter().any(|capability| capability == CAPABILITY)
+                    || dir.join(PACK_FILE).is_file()
+                {
+                    issues.push(PackIssue::new(
+                        &dir_name,
+                        "manifest-id-mismatch",
+                        "error",
+                        format!("插件目录名「{dir_name}」与 plugin.json id「{}」不一致，已跳过", manifest.id),
+                    ));
+                }
                 continue;
+            }
+            let has_pack = manifest.capabilities.iter().any(|capability| capability == CAPABILITY);
+            let has_manager = manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == MANAGER_CAPABILITY);
+            if root_is_user && registry_roots.is_some() {
+                let Some(installed) = installed.as_ref() else {
+                    continue;
+                };
+                let Some(record) = installed.get(&dir_name) else {
+                    if has_pack || has_manager || dir.join(PACK_FILE).is_file() {
+                        issues.push(PackIssue::new(
+                            &dir_name,
+                            "plugin-not-installed",
+                            "error",
+                            "插件目录未在安装登记中，已跳过；请通过插件中心重新安装",
+                        ));
+                    }
+                    continue;
+                };
+                let integrity = crate::plugin_store::verify_installed_integrity(
+                    registry_roots.expect("registry_roots checked above"),
+                    &dir_name,
+                    record,
+                );
+                if integrity != crate::plugin_package::PluginIntegrity::Ok {
+                    if has_pack || has_manager || dir.join(PACK_FILE).is_file() {
+                        issues.push(PackIssue::new(
+                            &dir_name,
+                            "plugin-modified",
+                            "error",
+                            format!(
+                                "插件文件与安装登记不一致（integrity: {}），已跳过；请重新安装或升级",
+                                integrity.as_str()
+                            ),
+                        ));
+                    }
+                    continue;
+                }
             }
             // 插件目录本身不能是指向根目录外的链接/junction。
             if let (Some(root_canonical), Ok(dir_canonical)) = (&root_canonical, dir.canonicalize()) {
                 if !dir_canonical.starts_with(root_canonical) {
-                    if manifest.capabilities.iter().any(|capability| capability == CAPABILITY) {
+                    if has_pack {
                         issues.push(PackIssue::new(
                             &manifest.id,
                             "path-escape",
@@ -835,11 +941,6 @@ pub fn scan_packs(
                 }
             }
 
-            let has_pack = manifest.capabilities.iter().any(|capability| capability == CAPABILITY);
-            let has_manager = manifest
-                .capabilities
-                .iter()
-                .any(|capability| capability == MANAGER_CAPABILITY);
             if has_manager
                 && (manifest.id != MANAGER_PLUGIN_ID || !manifest.ui.trim().eq_ignore_ascii_case("host"))
             {
@@ -917,22 +1018,20 @@ pub fn scan_packs(
 pub fn list_pet_sticker_packs(app: AppHandle) -> PetStickerPackCatalog {
     let disabled = crate::pinned_window::disabled_plugins();
     let manager_disabled = disabled.iter().any(|id| id == MANAGER_PLUGIN_ID);
-    let root = match crate::plugins::plugins_root(&app) {
-        Ok(root) => root,
-        Err(error) => {
-            let mut catalog = PetStickerPackCatalog::empty(manager_disabled);
-            catalog.issues.push(PackIssue::new(
-                "",
-                "plugins-dir-unavailable",
-                "error",
-                error,
-            ));
-            catalog.revision = catalog_revision(&catalog);
-            return catalog;
-        }
-    };
+    if let Err(error) = crate::plugins::plugins_root(&app) {
+        let mut catalog = PetStickerPackCatalog::empty(manager_disabled);
+        catalog.issues.push(PackIssue::new(
+            "",
+            "plugins-dir-unavailable",
+            "error",
+            error,
+        ));
+        catalog.revision = catalog_revision(&catalog);
+        return catalog;
+    }
     let preset = crate::plugins::preset_plugins_root(&app);
-    scan_packs(&root, preset.as_deref(), &disabled)
+    let roots = crate::plugin_store::PluginRoots::from_data_root(&crate::paths::data_root(), preset);
+    scan_packs_in_roots(&roots, &disabled)
 }
 
 #[cfg(test)]

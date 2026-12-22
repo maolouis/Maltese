@@ -271,6 +271,32 @@ test("unsupported and runtime-error cover billiards, ui-less plugins and bad pat
   assert.match(noDirectory.message, /缺少目录信息/);
 });
 
+test("integrity non-ok third-party plugins are blocked before render and fall back safely", () => {
+  for (const integrity of ["modified", "missing", "unknown"]) {
+    const plugins = [{ ...HELLO_PLUGIN, integrity }];
+    const resolution = resolvePinnedPage({ pageId: "plugin:hello-world", plugins });
+    assert.equal(resolution.status, "runtime-error", integrity);
+    assert.match(resolution.message, /校验异常/);
+    assert.match(resolution.message, /阻止加载/);
+    assert.equal(shouldUnmountPinnedView(resolution.status), true);
+
+    const outcome = resolvePinnedPageForWindow({ pageId: "plugin:hello-world", plugins });
+    assert.equal(outcome.activePageId, PINNED_FALLBACK_PAGE_ID);
+    assert.equal(outcome.fallback.status, "runtime-error");
+    assert.equal(outcome.fallback.unmountView, true);
+  }
+  // 完整插件与旧快照（没有 integrity 字段）保持可用；内置插件不受此拦截。
+  assert.equal(resolvePinnedPage({ pageId: "plugin:hello-world", plugins: [{ ...HELLO_PLUGIN, integrity: "ok" }] }).status, "ready");
+  assert.equal(resolvePinnedPage({ pageId: "plugin:hello-world", plugins: [HELLO_PLUGIN] }).status, "ready");
+  assert.equal(
+    resolvePinnedPage({
+      pageId: "plugin:orca-monitor",
+      plugins: [{ id: "orca-monitor", name: "Orca 监控", ui: "host", path: "C:\\plugins\\orca-monitor", builtin: true, integrity: "modified" }],
+    }).status,
+    "ready",
+  );
+});
+
 test("billiards policy: special, not embeddable, fullscreen exit only", () => {
   assert.equal(BILLIARDS_PINNED_PAGE.kind, "special");
   assert.equal(BILLIARDS_PINNED_PAGE.embeddable, false);

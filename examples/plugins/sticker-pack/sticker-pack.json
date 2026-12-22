@@ -7,7 +7,7 @@
   "entries": [
     {
       "file": "demo/wave.gif",
-      "states": ["idle", "happy"],
+      "state": "happy",
       "label": "挥手示例",
       "weight": 1
     }

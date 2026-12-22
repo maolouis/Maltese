@@ -14,6 +14,8 @@
 // - 台球是 special 且 embeddable=false：固定窗只提示原因并提供打开全屏窗口
 //   的动作，不把全屏桌面图标游戏塞进 420×560。
 
+import { isPluginIntegrityBlocked } from "./pluginIntegrity.ts";
+
 export const BUILTIN_PINNED_PAGE_KEYS = ["chat", "todo", "music", "assistant"] as const;
 export type BuiltinPinnedPageKey = (typeof BUILTIN_PINNED_PAGE_KEYS)[number];
 export type BuiltinPinnedPageId = `builtin:${BuiltinPinnedPageKey}`;
@@ -288,6 +290,7 @@ export type PinnedPluginSnapshot = {
   name: string;
   builtin?: boolean;
   ui?: string | null;
+  integrity?: string | null;
   /** 插件目录（PluginInfo.path）；第三方插件用于校验 ui 文件不越界。 */
   path?: string | null;
 };
@@ -460,6 +463,15 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       pageId,
       pluginId,
       `插件「${pluginId}」未安装`,
+      buildHostPinnedPageDescriptor(pluginId),
+    );
+  }
+  if (isPluginIntegrityBlocked(plugin)) {
+    return failure(
+      "runtime-error",
+      pageId,
+      pluginId,
+      `插件「${safeText(plugin.name, pluginId)}」文件校验异常，已阻止加载；请在插件中心重新安装或升级。`,
       buildHostPinnedPageDescriptor(pluginId),
     );
   }

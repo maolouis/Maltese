@@ -480,6 +480,23 @@ struct PreparedPackage {
     tree_sha256: String,
 }
 
+/// 校验来源参数是本地路径（文件夹或 .zip），必须在任何文件系统探测/压缩包预检之前调用。
+/// 空串、URL 与 UNC（`\\` / `//`）一律拒绝，避免触发 SMB 外联或绕过拒绝审计。
+pub fn validate_plugin_source_text(source: &str) -> Result<&str, PluginError> {
+    let trimmed = source.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+    {
+        return Err(plugin_error(
+            "source_invalid",
+            "请选择本机插件文件夹或 .zip 文件（不支持 URL/网络来源）。",
+        ));
+    }
+    Ok(trimmed)
+}
+
 impl PreparedPackage {
     fn cleanup(&self) {
         cleanup_dir_best_effort(&self.txn_dir);
@@ -488,13 +505,7 @@ impl PreparedPackage {
 
 fn prepare_package(roots: &PluginRoots, source: &str) -> Result<PreparedPackage, PluginError> {
     roots.ensure_layout()?;
-    let trimmed = source.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with("\\\\") {
-        return Err(plugin_error(
-            "source_invalid",
-            "请选择本机插件文件夹或 .zip 文件（不支持 URL/网络来源）。",
-        ));
-    }
+    let trimmed = validate_plugin_source_text(source)?;
     let source_path = PathBuf::from(trimmed);
     if !source_path.exists() {
         return Err(plugin_error("source_invalid", format!("插件来源不存在：{trimmed}")));

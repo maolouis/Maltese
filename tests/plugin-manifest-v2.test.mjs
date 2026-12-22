@@ -19,6 +19,8 @@ const pluginWindow = read("src/plugins/PluginWindow.tsx");
 const tabPage = read("src/PluginTabPage.tsx");
 const pinnedHost = read("src/PinnedPluginHost.tsx");
 const pinnedRegistry = read("src/pinnedPageRegistry.ts");
+const pluginIntegrity = read("src/pluginIntegrity.ts");
+const tabPreferences = read("src/tabPreferences.ts");
 
 function extractRustErrorCodes(source) {
   const block = /pub const ERROR_CODES: &\[&str\] = &\[([\s\S]*?)\];/.exec(source)?.[1] ?? "";
@@ -74,12 +76,12 @@ test("manifest v2 contract is documented with strict validation boundaries", () 
   assert.match(docs, /python\.exe/);
   assert.match(docs, /node\.exe/);
   assert.match(docs, /\.exe` \/ `\.com` \/ `\.bat` \/ `\.cmd`/);
-  assert.match(rustPackage, /pub const ALLOWED_CAPABILITIES: &\[&str\] = &\["process", "ui\.html"\];/);
+  assert.match(rustPackage, /pub const ALLOWED_CAPABILITIES: &\[&str\] = &\["process", "ui\.html", "stickerPack"\];/);
   assert.match(rustPackage, /"storage\.local"/);
   assert.match(rustPackage, /"maltese\."/);
   assert.match(rustPackage, /pub fn validate_action_command/);
   assert.match(rustPackage, /v2 插件动作命令不能使用 \$\{pluginDir\} 占位符/);
-  assert.match(docs, /保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`/);
+  assert.match(docs, /保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`、`sticker-pack`/);
 });
 
 test("package safety limits and lifecycle transaction design are documented and wired", () => {
@@ -189,7 +191,7 @@ test("audit event model is metadata-only, rotated and documented", () => {
 
 test("official v1 plugins keep compatibility while S8–S10 stay explicitly out of scope", () => {
   assert.match(docs, /兼容矩阵/);
-  for (const id of ["video-automation", "relation", "relationship", "orca-monitor", "douyin-open-cli", "billiards"]) {
+  for (const id of ["video-automation", "relation", "relationship", "orca-monitor", "douyin-open-cli", "billiards", "sticker-pack"]) {
     assert.ok(docs.includes(id), `compat matrix missing ${id}`);
     assert.ok(rustPackage.includes(`"${id}"`), `reserved ids missing ${id}`);
   }
@@ -206,4 +208,62 @@ test("official v1 plugins keep compatibility while S8–S10 stay explicitly out 
   assert.match(read("package.json"), /"version": "2\.1\.0"/);
   assert.match(read("src-tauri/tauri.conf.json"), /"version": "2\.1\.0"/);
   assert.match(read("src-tauri/Cargo.toml"), /^version = "2\.1\.0"/m);
+});
+
+test("2.1.1 P1 fixes keep source guard first, frozen preflight codes, and integrity blockers", () => {
+  const previewStart = rustPlugins.indexOf("pub fn preview_plugin_package");
+  const installStart = rustPlugins.indexOf("pub fn install_plugin");
+  const upgradeStart = rustPlugins.indexOf("pub fn upgrade_plugin");
+  const removeStart = rustPlugins.indexOf("pub fn remove_plugin");
+  assert.ok(previewStart > 0 && installStart > previewStart && upgradeStart > installStart && removeStart > upgradeStart);
+  const previewBlock = rustPlugins.slice(previewStart, installStart);
+  const installBlock = rustPlugins.slice(installStart, upgradeStart);
+  const upgradeBlock = rustPlugins.slice(upgradeStart, removeStart);
+  const app = read("src/App.tsx");
+
+  assert.ok(previewBlock.includes("guard_plugin_source(&source)?"));
+  assert.ok(previewBlock.indexOf("guard_plugin_source") < previewBlock.indexOf("PathBuf::from"));
+  assert.ok(previewBlock.indexOf("guard_plugin_source") < previewBlock.indexOf("zip_preflight"));
+  for (const [label, block] of [["install", installBlock], ["upgrade", upgradeBlock]]) {
+    assert.ok(block.includes("prepare_plugin_source_for_command"), `${label} must guard source first`);
+    assert.ok(block.indexOf("prepare_plugin_source_for_command") < block.indexOf("PathBuf::from"), label);
+    assert.ok(block.indexOf("prepare_plugin_source_for_command") < block.indexOf("zip_preflight"), label);
+    assert.ok(block.includes("zip_preflight(&source)?;"), `${label} keeps zip_preflight(&source)?;`);
+    assert.ok(block.includes("audit_command_denied"), `${label} must audit preflight denial`);
+  }
+  assert.ok(installBlock.includes('audit_command_denied(&roots, "install", &error)'));
+  assert.ok(upgradeBlock.includes('audit_command_denied(&roots, "upgrade", &error)'));
+  assert.match(rustStore, /pub fn validate_plugin_source_text/);
+  assert.match(rustStore, /trimmed\.starts_with\("\/\/"\)/);
+  for (const code of [
+    "package_too_large",
+    "package_too_many_files",
+    "package_unsafe_path",
+    "package_layout_invalid",
+    "package_unsupported_entry",
+    "source_invalid",
+  ]) {
+    assert.ok(rustPlugins.includes(`[${code}]`), `zip_preflight must prefix ${code}`);
+  }
+
+  // P1-3：标签页/固定窗解析跳过非 ok 完整性，渲染组件自身也拦截并显示安全提示。
+  assert.match(pluginIntegrity, /!plugin\.builtin/);
+  assert.match(pluginIntegrity, /plugin\.integrity !== "ok"/);
+  assert.ok(tabPreferences.includes("isPluginIntegrityBlocked"));
+  assert.ok(pinnedRegistry.includes("isPluginIntegrityBlocked"));
+  assert.match(tabPage, /const integrityBlocked =/);
+  assert.match(tabPage, /PLUGIN_INTEGRITY_BLOCKED_MESSAGE/);
+  assert.ok(tabPage.indexOf("if (integrityBlocked)") < tabPage.indexOf("renderHostPlugin(pluginId"));
+  assert.ok(tabPage.indexOf("if (integrityBlocked)") < tabPage.indexOf("convertFileSrc(pluginUi)"));
+  assert.match(pinnedHost, /isPluginIntegrityBlocked\(resolution\.plugin\)/);
+  assert.match(pinnedHost, /PLUGIN_INTEGRITY_BLOCKED_MESSAGE/);
+  assert.ok(
+    pinnedHost.indexOf("isPluginIntegrityBlocked(resolution.plugin)") < pinnedHost.indexOf('descriptor.kind === "iframe"'),
+    "PinnedPluginHost must block before rendering host or iframe",
+  );
+  assert.match(app, /pluginIntegrity=\{pluginCatalog\.plugins\.find/);
+
+  // P1-5：stickerPack 是 v2 允许能力但必须保持数据型互斥。
+  assert.match(rustPackage, /"stickerPack"/);
+  assert.match(rustPackage, /表情包插件只允许数据（stickerPack），不能声明 actions 或 process 能力/);
 });

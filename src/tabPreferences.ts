@@ -4,6 +4,7 @@
 // 固定可见。偏好统一放在 `maltese-island-tabs-v1`，同一个窗口用自定义
 // 事件、跨窗口用 localStorage 的 storage 事件同步。
 import { useSyncExternalStore } from "react";
+import { isPluginIntegrityBlocked } from "./pluginIntegrity.ts";
 
 export const TAB_PREFERENCES_KEY = "maltese-island-tabs-v1";
 export const TAB_PREFERENCES_EVENT = "maltese-tab-preferences-updated";
@@ -53,6 +54,7 @@ export type PluginCatalogEntry = {
   name: string;
   ui?: string | null;
   builtin?: boolean;
+  integrity?: string | null;
 };
 
 export type TabPluginEntry = {
@@ -226,6 +228,7 @@ export function selectUiTabPlugins(
   for (const plugin of plugins) {
     const id = plugin.id.trim();
     if (!id || seen.has(id) || disabled.has(id) || LEGACY_PLUGIN_TAB_IDS.has(id)) continue;
+    if (isPluginIntegrityBlocked(plugin)) continue;
     const ui = typeof plugin.ui === "string" ? plugin.ui.trim() : "";
     if (!ui) continue;
     seen.add(id);

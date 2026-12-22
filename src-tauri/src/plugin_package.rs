@@ -19,9 +19,9 @@ pub const MANIFEST_FILE: &str = "plugin.json";
 /// 宿主当前版本：`minHostVersion` 与它比较。
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// v2 允许声明的第三方能力（2.1.1 只开放 process；ui.html 由 ui 字段隐式携带，
-/// 写进数组也接受但不产生额外权限）。
-pub const ALLOWED_CAPABILITIES: &[&str] = &["process", "ui.html"];
+/// v2 允许声明的第三方能力（process / ui.html 之外，T-67 的 stickerPack 只允许
+/// 数据型插件，不能与 process 或 actions 同时声明）。
+pub const ALLOWED_CAPABILITIES: &[&str] = &["process", "ui.html", "stickerPack"];
 
 /// 已冻结但 2.1.1 未实现强制点的保留能力：v2 声明直接拒绝。
 pub const RESERVED_CAPABILITIES: &[&str] = &[
@@ -43,6 +43,7 @@ pub const RESERVED_PLUGIN_IDS: &[&str] = &[
     "orca-monitor",
     "douyin-open-cli",
     "billiards",
+    "sticker-pack",
 ];
 
 /// v2 actions[].command 允许的系统解释器 basename（大小写不敏感，必须不带路径）。
@@ -748,6 +749,15 @@ pub fn validate_manifest_bytes(
         ));
     }
     manifest.capabilities = capabilities;
+    if manifest.capabilities.iter().any(|capability| capability == "stickerPack")
+        && (manifest.capabilities.iter().any(|capability| capability == "process")
+            || !manifest.actions.is_empty())
+    {
+        return Err(plugin_error(
+            "manifest_invalid",
+            "表情包插件只允许数据（stickerPack），不能声明 actions 或 process 能力。",
+        ));
+    }
     if !manifest.actions.is_empty()
         && !manifest.capabilities.iter().any(|capability| capability == "process")
     {
@@ -1376,6 +1386,8 @@ mod tests {
             "douyin-open-cli",
             "billiards",
             "relationship",
+            "sticker-pack",
+            "STICKER-PACK",
             "maltese.core",
             "Maltese-tools",
         ] {
@@ -1440,6 +1452,43 @@ mod tests {
         // 有 actions 但没有 process
         let mut manifest = base_v2();
         manifest["capabilities"] = serde_json::json!([]);
+        write_manifest(&dir, manifest);
+        assert_eq!(
+            validate_manifest_in_dir(&dir, PluginTrust::Local).unwrap_err().code,
+            "manifest_invalid"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_sticker_pack_capability_is_allowed_only_for_data_packs() {
+        let dir = temp_dir("v2-sticker-pack");
+        let mut manifest = base_v2();
+        manifest["id"] = serde_json::json!("demo-pack");
+        manifest["ui"] = serde_json::json!("");
+        manifest["capabilities"] = serde_json::json!(["stickerPack"]);
+        manifest["actions"] = serde_json::json!([]);
+        write_manifest(&dir, manifest.clone());
+        let validated = validate_manifest_in_dir(&dir, PluginTrust::Local).unwrap();
+        assert_eq!(validated.manifest.capabilities, vec!["stickerPack"]);
+        assert_eq!(validated.ui, None);
+
+        // stickerPack 与 process 能力互斥。
+        manifest["capabilities"] = serde_json::json!(["stickerPack", "process"]);
+        write_manifest(&dir, manifest.clone());
+        assert_eq!(
+            validate_manifest_in_dir(&dir, PluginTrust::Local).unwrap_err().code,
+            "manifest_invalid"
+        );
+
+        // stickerPack 与 actions 互斥（即使没有 process 也按数据型契约拒绝）。
+        manifest["capabilities"] = serde_json::json!(["stickerPack"]);
+        manifest["actions"] = serde_json::json!([{
+            "id": "run",
+            "label": "运行",
+            "command": "powershell.exe",
+            "args": []
+        }]);
         write_manifest(&dir, manifest);
         assert_eq!(
             validate_manifest_in_dir(&dir, PluginTrust::Local).unwrap_err().code,

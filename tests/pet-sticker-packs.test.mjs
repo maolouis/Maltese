@@ -566,3 +566,23 @@ test("S0+S1 red lines: read-only overlay, no builtin write-back, no F: drive cou
   const rotation = readRoot("src/petGifRotation.ts");
   assert.ok(!rotation.includes("applyBuiltinFrameFallback"));
 });
+
+test("P1-2/P1-4 sticker pack scan uses T-49 registry integrity and official pack contract", () => {
+  const rust = readRoot("src-tauri/src/pet_sticker_packs.rs");
+  assert.ok(rust.includes("scan_packs_in_roots"));
+  assert.ok(rust.includes("plugin_package::validate_manifest_in_dir"));
+  assert.ok(!rust.includes("crate::plugins::read_manifest"));
+  for (const code of ["plugin-not-installed", "plugin-modified", "manifest-id-mismatch"]) {
+    assert.ok(rust.includes(code), `pet_sticker_packs.rs must report ${code}`);
+  }
+  assert.ok(rust.includes("name.starts_with('.')"));
+  const rustTests = readRoot("src-tauri/src/pet_sticker_packs_tests.rs");
+  assert.ok(rustTests.includes("production_scan_enforces_registry_integrity_and_blocks_preset_fallback"));
+  assert.ok(rustTests.includes("official_sticker_pack_example_scans_cleanly"));
+  const pack = JSON.parse(readRoot("examples/plugins/sticker-pack/sticker-pack.json"));
+  assert.ok(pack.entries.length > 0);
+  for (const entry of pack.entries) {
+    assert.equal("states" in entry, false, "official example must not use plural states");
+  }
+  assert.ok(pack.entries.some((entry) => typeof entry.state === "string" && entry.state.length > 0));
+});

@@ -8340,6 +8340,7 @@ function IslandApp({
             pluginId={page.slice(PLUGIN_TAB_PREFIX.length)}
             pluginName={tabs.find((tab) => tab.id === page)?.label}
             pluginUi={tabs.find((tab) => tab.id === page)?.pluginUi}
+            pluginIntegrity={pluginCatalog.plugins.find((plugin) => plugin.id === page.slice(PLUGIN_TAB_PREFIX.length))?.integrity}
             loading={!pluginCatalog.loaded}
           />
         )}

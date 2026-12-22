@@ -377,6 +377,11 @@ test("example plugin is a host-rendered sticker pack manager with a valid CC0 de
     const height = bytes[8] | (bytes[9] << 8);
     assert.ok(width >= 16 && width <= 512 && height >= 16 && height <= 512);
     assert.equal(bytes[bytes.length - 1], 0x3b, "GIF must end with trailer 0x3B");
+    assert.equal("states" in entry, false, "entry mapping must use singular state, not states");
+    assert.ok(
+      ["state", "action", "emotion", "sticker"].some((key) => entry[key] !== undefined),
+      `entry must map to at least one state/action/emotion/sticker: ${JSON.stringify(entry)}`,
+    );
   }
   // 示例包不能引用内置素材目录。
   const rawPack = readFileSync(path.join(pluginDir, "sticker-pack.json"), "utf8");

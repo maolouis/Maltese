@@ -128,7 +128,9 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   `connect-src 'none'`、`frame-src 'none'`、`object-src 'none'`、`base-uri 'none'`、
   `form-action 'none'`、`worker-src 'none'`。页面因此不能发 fetch/XHR/WebSocket，也不能再嵌套
   iframe；插件升级时独立插件窗口收到 `upgraded` 事件会重新校验并重挂 iframe。
-- 独立插件窗口的 `PluginInfo.integrity` 非 `ok` 时也会显示校验异常提示，不再挂载插件界面。
+- 独立插件窗口的 `PluginInfo.integrity` 非 `ok` 时也会显示校验异常提示，不再挂载插件界面；
+  主面板插件页（`PluginTabPage`）与桌面固定窗（`PinnedPluginHost`）同样在 `integrity` 非 `ok`
+  时拦截渲染并显示安全提示，主面板与固定窗解析也会跳过校验异常的第三方插件（旧的缺省快照向上兼容）。
 - 清单里的 `ui` 路径必须是插件目录内的相对文件名：`..`、盘符路径（`C:...`）、
   UNC（`\\server\...`）、以 `/` 或 `\` 开头的写法一律拒绝，解析后的真实路径还必须
   落在插件目录内（符号链接也逃不出去）。
@@ -177,10 +179,14 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   （`upgrade_plugin`），权限/动作变化需勾选同意，降级需额外确认。zip 仍由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」，但未登记目录
   会标为「未登记」（`integrity: unknown`）并在打开/运行动作时被后端拒绝。
-- **zip 安装预检（T-67）**：调用 `preview_plugin_package` / `install_plugin` / `upgrade_plugin`
-  前先只读解析 zip 的 EOCD 与中央目录——条目数 ≤ 5000、声明的解压后总大小 ≤ 200 MB、
+- **zip 安装预检（T-67）**：`preview_plugin_package` / `install_plugin` / `upgrade_plugin`
+  在探测文件系统与预检前先校验来源参数，空串、URL 与 UNC（`\\server\...`、`//server/...`）
+  直接返回 `source_invalid`（安装/升级写入 `denied` 审计），不会触发 `.zip` 元数据/SMB 探测。
+  随后只读解析 zip 的 EOCD 与中央目录——条目数 ≤ 5000、声明的解压后总大小 ≤ 200 MB、
   压缩包 ≤ 200 MB；拒绝 zip64 / 多卷 / 损坏包，以及含 `..`、`.`、前导分隔符、盘符/冒号、NUL
-  的条目名。预检失败直接报错，不进入解压；T-49 的 `zip` 结构解包校验（条目数、大小、压缩比、
+  的条目名。预检错误统一带冻结错误码前缀（`package_too_large`、`package_too_many_files`、
+  `package_unsafe_path`、`package_layout_invalid`、`package_unsupported_entry`、`source_invalid`），
+  失败直接报错并记 `denied` 审计，不进入解压；T-49 的 `zip` 结构解包校验（条目数、大小、压缩比、
   路径、符号链接）仍在其后作为第二道防线。
 - **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
   置灰：后端 `open_plugin_window` / `run_plugin_action` 都会强制检查停用名单并写
@@ -265,6 +271,9 @@ powershell -File scripts/pack-plugins.ps1 -OutputDir dist-plugins -IncludeExclud
 
 预置插件仍从 `<安装目录>/resources/plugins` 扫描（`trust: preset`、locked、只读，不写登记）。
 宿主的 `list_plugins` 跳过 `.` 开头目录；用户目录名必须等于 `plugin.json` 的 `id`。
+`list_pet_sticker_packs` 走同一权威路径：跳过 `.staging`/`.backup` 等点目录、校验目录名等于 id，
+用户目录还必须先通过 `installed.json` 登记与整树完整性校验；未登记记 `plugin-not-installed`、
+被篡改记 `plugin-modified` 并整包跳过，且保留目录名占位（fail-closed），绝不让同名预置插件回退复活。
 
 ### manifest v2 契约
 
@@ -300,14 +309,14 @@ v2 字段与限制（宿版本取 `Cargo.toml` 的 `CARGO_PKG_VERSION`，本版�
 
 | 字段 | 规则 |
 | --- | --- |
-| `id` | ASCII 字母/数字/`.`/`_`/`-`，1–64 字符，不以 `.` 开头、不含 `..`；保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards` 以及 `maltese.*` / `maltese-*` 命名空间（大小写不敏感）拒绝：`reserved_plugin_id` |
+| `id` | ASCII 字母/数字/`.`/`_`/`-`，1–64 字符，不以 `.` 开头、不含 `..`；保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`、`sticker-pack` 以及 `maltese.*` / `maltese-*` 命名空间（大小写不敏感）拒绝：`reserved_plugin_id` |
 | `name` | 1–80 字符，必填 |
 | `version` | 必填合法 semver（`version_invalid`）；未写按无效处理 |
 | `minHostVersion` | 可选合法 semver；若高于当前宿主版本返回 `host_too_old`；非法返回 `version_invalid` |
 | `description` / `author` / `license` | 分别 ≤ 2000 / 120 / 120 字符（`manifest_invalid`） |
 | `homepage` | 可空；非空必须是 `http://` 或 `https://` 地址且 ≤ 500 字符（`manifest_invalid`） |
 | `ui` | 可空；`"host"` 仅允许 `preset` / `official` 信任级别，本地安装返回 `host_ui_reserved`；否则必须是插件目录内真实存在的 `.html`/`.htm` 相对路径，越界/不存在返回 `ui_path_invalid` |
-| `capabilities` | 允许 `process`、`ui.html`（去重）；保留能力 `storage.local`、`clipboard.read`、`clipboard.write`、`notifications`、`pet.bubble`、`pet.interactions`、`network`、`hostUi` 返回 `unsupported_capability`；其它字符串/空串返回 `unknown_capability`。声明 `actions` 时必须同时声明 `process`，否则 `manifest_invalid` |
+| `capabilities` | 允许 `process`、`ui.html`、`stickerPack`（去重）；`stickerPack` 只允许数据型表情包，与 `process` 或非空 `actions` 同时声明返回 `manifest_invalid`；保留能力 `storage.local`、`clipboard.read`、`clipboard.write`、`notifications`、`pet.bubble`、`pet.interactions`、`network`、`hostUi` 返回 `unsupported_capability`；其它字符串/空串返回 `unknown_capability`。声明 `actions` 时必须同时声明 `process`，否则 `manifest_invalid` |
 | `actions` | 最多 32 个；`id` 唯一、匹配 `[A-Za-z0-9._-]{1,40}`；`label` 1–40 字符；`description` ≤ 200 字符；`args` ≤ 32 项且每项无 NUL、≤ 2048 字符（超限统一 `action_invalid`） |
 
 v2 `actions[].command` 启动策略（`command_not_allowed`）：
@@ -355,7 +364,7 @@ homepage/license/ui/actions/capabilities）、`sourceKind`（`zip` / `folder`）
 - 条目数 ≤ 1000（`package_too_many_files`），单文件 ≤ 50 MiB、解压总量 ≤ 100 MiB（`package_too_large`），压缩比 > 100 且解压后 > 10 MiB 视为 zip bomb（`package_too_large`）；
 - 条目路径统一为 `/`，拒绝 `..`、绝对路径、盘符、UNC、ADS（`:`）、Windows 保留名、非法控制字符、尾点/尾空格、超过 240 字符或深度超过 16 层（`package_unsafe_path`）；
 - zip 布局：根目录直接含 `plugin.json`，或唯一一层顶层目录内直接含 `plugin.json`；根目录散落其它文件或有多个候选顶层目录返回 `package_layout_invalid`；文件夹来源必须根目录直接含 `plugin.json`；
-- 非目录/文件或其它不支持的条目类型返回 `package_unsupported_entry`；来源不存在/类型不支持返回 `source_invalid`。
+- 非目录/文件或其它不支持的条目类型返回 `package_unsupported_entry`；来源不存在/类型不支持返回 `source_invalid`；空串、URL、UNC 来源在任何文件系统探测与 zip 预检之前即返回 `source_invalid` 并记 `denied` 审计。
 
 整树哈希 `treeSha256`：按相对路径字节序排序，跳过任何以 `.maltese-` 开头的元数据路径，逐文件写入
 `路径 \0 内容长度 \0 sha256(内容)` 再整体 SHA-256；目录树中若出现符号链接/重解析点直接拒绝。
@@ -428,7 +437,7 @@ Rust `plugin_package::ERROR_CODES`、`src/plugins/pluginErrors.ts` 与下表三�
 
 | 错误码 | 触发场景 |
 | --- | --- |
-| `manifest_invalid` | `plugin.json` 非 UTF-8/非 JSON 对象/字段缺失或超长/id 非法/v1 声明动作却无 `process` 等 |
+| `manifest_invalid` | `plugin.json` 非 UTF-8/非 JSON 对象/字段缺失或超长/id 非法/`stickerPack` 与 `process` 或 `actions` 混用/v1 声明动作却无 `process` 等 |
 | `manifest_unsupported_schema` | `schemaVersion` 非 1/2 或非整数 |
 | `unknown_capability` | v2 声明未知能力或空字符串 |
 | `unsupported_capability` | v2 声明已冻结但 2.1.1 未开放的保留能力 |
@@ -444,7 +453,7 @@ Rust `plugin_package::ERROR_CODES`、`src/plugins/pluginErrors.ts` 与下表三�
 | `package_unsafe_path` | 路径穿越、绝对路径、盘符、UNC、ADS、保留名、尾点空格、过深/过长 |
 | `package_unsupported_entry` | 不支持的条目类型（符号链接、非普通文件等） |
 | `package_layout_invalid` | zip/文件夹布局不符合根或唯一顶层目录含 `plugin.json` |
-| `source_invalid` | 安装来源不存在、不是 zip 也不是文件夹 |
+| `source_invalid` | 安装来源为空/URL/UNC、不存在、不是 zip 也不是文件夹，或 zip 预检读取失败 |
 | `io_failed` | 文件读写/清理等 IO 失败（含卸载目录已删但登记清理失败） |
 | `already_installed` | 安装时目标目录已存在 |
 | `not_installed` / `plugin_not_installed` | 预览/升级/卸载目标无登记 / 打开或运行动作时用户目录无登记 |
@@ -462,14 +471,14 @@ Rust `plugin_package::ERROR_CODES`、`src/plugins/pluginErrors.ts` 与下表三�
 
 | 插件 | schemaVersion | trust | ui | 2.1.1 行为 |
 | --- | --- | --- | --- | --- |
-| `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`（正式 5+1 件套） | v1（省略） | preset 或 local 安装后登记 | `host` | 保留 id 与 `host` 允许；自定义能力按 v1 忽略；v1 动作命令走白名单/插件内可执行策略（允许 `${pluginDir}`）；经新安装器安装后登记哈希，可正常打开与启停 |
+| `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`、`sticker-pack`（正式 6+1 件套） | v1（省略） | preset 或 local 安装后登记 | `host` | 保留 id 与 `host` 允许；自定义能力按 v1 忽略；v1 动作命令走白名单/插件内可执行策略（允许 `${pluginDir}`）；经新安装器安装后登记哈希，可正常打开与启停；`sticker-pack` 的 `stickerPack` 数据包经 `installed.json` 登记与完整性校验 |
 | `hello-world` 示例 | v1 | local | `index.html` | `powershell.exe` 动作通过命令策略；iframe 走共享 sandbox + CSP |
-| 新建第三方 v2 插件 | 2 | local | 相对 html 或空 | 严格按本节契约；`ui: "host"`、保留 id、保留能力均拒绝 |
+| 新建第三方 v2 插件 | 2 | local | 相对 html 或空 | 严格按本节契约；`ui: "host"`、保留 id、保留能力均拒绝；`stickerPack` 仅允许纯数据插件（不得带 `actions`/`process`） |
 
 v1 官方清单兼容由 Rust 单测 `origin_compat_v1_official_manifests_install_without_actions`、
 `v1_*` 系列与 `list_plugins_reports_v2_violations_and_v1_official_compatibility` 覆盖。
 注意：v1 插件若含白名单之外的动作命令，同样会被 `command_not_allowed` 拒绝（这是 2.1.1 对旧动作的
-硬化边界）；现有正式 5 件套不含 v1 `actions`，不受影响。
+硬化边界）；现有正式 6 件套不含 v1 `actions`，不受影响。
 
 ### 未实现边界（S8–S10，延至 2.1.2+）
 

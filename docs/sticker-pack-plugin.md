@@ -45,9 +45,11 @@
 ```
 
 - `id` 遵循现有插件规则（字母数字 `.` `_` `-`，不以 `.` 开头，不含 `..`，≤64 字符）。
+- v2 清单同样允许纯数据插件声明 `stickerPack`（T-49 集成补齐）；`stickerPack` 与 `process` 或非空 `actions` 同时声明会被清单校验以 `manifest_invalid` 拒绝。
 - 数据包声明 `actions` 非空或声明 `process` 能力 → 整包拒绝，记 `unsupported-capability`（防越权执行命令）。
 - `ui` 为空或 `host` 正常；其它值记 warning `non-host-ui`，宿主只读数据、不加载其页面。
 - 声明了 `stickerPack` 但缺少 `sticker-pack.json` → `missing-pack-file`。
+- 用户目录下的数据包还必须通过 T-49 安装登记与整树完整性校验：未登记记 `plugin-not-installed`、被篡改/缺失记 `plugin-modified` 并整包跳过，且同目录名预置插件不会回退复活（fail-closed）；目录名必须等于 `plugin.json` 的 `id`（不一致记 `manifest-id-mismatch`）。
 
 ## 3. sticker-pack.json（schemaVersion = 1）
 
@@ -91,6 +93,8 @@
 | `label` | 否 | 展示名，≤40 字；超出截断并记 `label-truncated`（warning） |
 
 至少声明 `state` / `action` / `emotion` / `sticker` 之一，否则条目跳过并记 `unmapped-entry`。
+注意字段名是单数 `state`（值可为字符串；输出结构里的 `states` 数组是宿主解析结果，不是输入字段）；
+官方示例 `examples/plugins/sticker-pack/sticker-pack.json` 已按此契约修复，开箱零 `unmapped-entry` 且可正常加载帧。
 同一文件被多条 entry 引用时以**第一条有效条目**为准，后续记 `duplicate-entry`（warning）。
 
 ### 3.3 状态 / 动作词表（与 `src/petCharacters.ts` 同步）
@@ -153,7 +157,7 @@
 
 ## 5. 安装 zip 预检（防 zip 炸弹 / 路径穿越）
 
-`install_plugin` 在调用 `Expand-Archive` 之前先跑 `zip_preflight`（只读 EOCD 与中央目录，不解压、不写盘）：
+`preview_plugin_package` / `install_plugin` / `upgrade_plugin` 先做来源前置守卫（拒绝空串/URL/UNC，返回 `[source_invalid]`），再对本地 `.zip` 跑 `zip_preflight`（只读 EOCD 与中央目录，不解压、不写盘；错误统一带冻结错误码前缀并写 `denied` 审计）：
 
 - 压缩包文件本身 ≤ 200 MB；
 - 条目数 ≤ 5000；
@@ -168,7 +172,10 @@
 
 ### 6.1 `list_pet_sticker_packs`
 
-Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 盘）：
+Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 盘）。生产入口走 `scan_packs_in_roots`：
+跳过 `.` 开头目录、用 `plugin_package::validate_manifest_in_dir` 校验清单，并对用户目录强制核对
+`installed.json` 登记与整树完整性（未登记/被篡改整包跳过并记 `plugin-not-installed` / `plugin-modified`，
+同 id 预置插件不回退）；`scan_packs` 保留为不做登记校验的纯目录扫描入口供单测使用。
 
 ```json
 {
@@ -304,9 +311,9 @@ Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 
 
 | 层 | 文件 | 内容 |
 | --- | --- | --- |
-| Rust 校验/目录 | `src-tauri/src/pet_sticker_packs.rs` | 清单解析 V1–V9、`inspect_gif`、`scan_packs`、`list_pet_sticker_packs`、词表常量 |
-| Rust 单测 | `src-tauri/src/pet_sticker_packs_tests.rs` | 合法包/畸形清单/路径穿越/junction/词汇/GIF/配额/全局上限/词表同步/真实素材校验 |
-| Rust zip 预检 | `src-tauri/src/plugins.rs` | `zip_preflight` 接入 `install_plugin` + zip 炸弹/穿越/损坏单测 |
+| Rust 校验/目录 | `src-tauri/src/pet_sticker_packs.rs` | 清单解析 V1–V9、`inspect_gif`、`scan_packs` / `scan_packs_in_roots`、`list_pet_sticker_packs`、词表常量 |
+| Rust 单测 | `src-tauri/src/pet_sticker_packs_tests.rs` | 合法包/畸形清单/路径穿越/junction/词汇/GIF/配额/全局上限/词表同步/真实素材校验/登记完整性与官方示例 |
+| Rust zip 预检 | `src-tauri/src/plugins.rs` | 来源前置守卫 + `zip_preflight` 接入 `preview_plugin_package` / `install_plugin` / `upgrade_plugin` + 冻结错误码/审计/单测 |
 | 命令注册 | `src-tauri/src/lib.rs` | `mod pet_sticker_packs;` 与 `pet_sticker_packs::list_pet_sticker_packs` |
 | TS 契约/覆盖层 | `src/petStickerPackTypes.ts`、`src/petStickerPackOverlay.ts`、`src/petStickerPacks.ts`、`src/petFrameFallback.ts` | 类型、设置归一化、纯函数解析、只读 store/hooks、回退助手 |
 | 前端接线 | `src/petGifRotation.ts`、`src/App.tsx`、`src/CompanionPet.tsx`、`src/CursorPet.tsx` | 可选覆盖层参数、三处渲染入口、`onError` 回退内置 |

@@ -252,3 +252,20 @@ test("store notifies same window and reloads on cross-window storage events", ()
     else delete globalThis.window;
   }
 });
+
+test("integrity non-ok plugins are skipped from UI tabs while legacy snapshots stay compatible", () => {
+  const plugins = [
+    { id: "bad-pack", name: "Bad", ui: "host", integrity: "modified" },
+    { id: "missing-pack", name: "Missing", ui: "index.html", integrity: "missing" },
+    { id: "ok-pack", name: "OK", ui: "host", integrity: "ok" },
+    { id: "legacy-pack", name: "Legacy", ui: "index.html" },
+  ];
+  assert.deepEqual(selectUiTabPlugins(plugins).map((plugin) => plugin.id), ["ok-pack", "legacy-pack"]);
+  const tabs = buildTabs({
+    builtinLabels: LABELS,
+    plugins,
+    preferences: prefs({ "plugin:bad-pack": true, "plugin:ok-pack": true }),
+  });
+  assert.equal(tabs.some((tab) => tab.id === "plugin:bad-pack"), false);
+  assert.equal(tabs.some((tab) => tab.id === "plugin:ok-pack"), true);
+});

@@ -678,7 +678,9 @@ test("T-62 S2：resolveSceneMood 场景验收（待办/通知/聊天/活动）",
 });
 
 test("T-62 安全红线：情绪内核无外部调用，视频评论继续强制 Strict", () => {
-  const source = read("src/petEmotion.ts");
+  const source = ["src/petEmotion.ts", "src/petEmotionCore.ts", "src/petEmotionInference.ts"]
+    .map((file) => read(file))
+    .join("\n");
   assert.doesNotMatch(source, /@tauri-apps|from\s+["']react["']|child_process|\bfetch\s*\(|\bWebSocket\b|\beval\s*\(/);
   assert.doesNotMatch(source, /\binvoke\s*\(/);
 

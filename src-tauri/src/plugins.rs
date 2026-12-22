@@ -1,4 +1,4 @@
-﻿// 可安装插件。
+// 可安装插件。
 //
 // 插件是用户目录中的一个文件夹，必须包含 plugin.json。宿主不把插件代码
 // 加载进 WebView，而是只根据清单启动插件声明的命令；因此第三方插件可以
@@ -14,7 +14,6 @@
 use crate::plugin_package::{
     self, plugin_error, PluginAction, PluginError, PluginIntegrity, PluginTrust,
 };
-pub(crate) use crate::plugin_package::PluginManifest;
 use crate::plugin_store::{
     self, append_audit, audit_lifecycle, PluginAuditEvent, PluginRoots,
 };
@@ -203,32 +202,6 @@ pub(crate) fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
     Some(candidate.to_string_lossy().to_string())
 }
 
-pub(crate) fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
-    let manifest: PluginManifest = serde_json::from_str(&content)
-        .map_err(|error| format!("plugin.json 格式错误：{error}"))?;
-    if !plugin_package::valid_plugin_id(&manifest.id) {
-        return Err("插件 id 只能包含字母、数字、点、下划线和短横线。".to_string());
-    }
-    if manifest.name.trim().is_empty() {
-        return Err("插件缺少 name。".to_string());
-    }
-    if !manifest.actions.is_empty()
-        && !manifest.capabilities.iter().any(|capability| capability == "process")
-    {
-        return Err("插件声明了可执行动作，但没有声明 process 能力。".to_string());
-    }
-    for action in &manifest.actions {
-        if action.id.trim().is_empty() || action.label.trim().is_empty() {
-            return Err("插件动作缺少 id 或 label。".to_string());
-        }
-        if action.command.trim().is_empty() {
-            return Err(format!("插件动作 {} 缺少 command。", action.id));
-        }
-    }
-    Ok(manifest)
-}
 
 /// 默认不内置、不预置任何插件：包括自动刷视频、关系在内的所有插件都以
 /// 独立 zip 分发，由用户在插件中心自行安装。保留这个函数只是让列表逻辑有统一起点。
@@ -630,13 +603,15 @@ struct ZipPreflight {
 /// 返回 Err 时 `install_plugin` / `preview_plugin_package` / `upgrade_plugin` 直接拒绝，
 /// 先挡掉 zip 炸弹或路径穿越；T-49 的 `zip` 结构解包校验仍在其后作为第二道防线。
 fn zip_preflight(zip: &Path) -> Result<ZipPreflight, String> {
-    let metadata = fs::metadata(zip).map_err(|error| format!("无法读取插件压缩包：{error}"))?;
+    let metadata = fs::metadata(zip)
+        .map_err(|error| format!("[source_invalid] 无法读取插件压缩包：{error}"))?;
     if metadata.len() > MAX_ZIP_FILE_BYTES {
-        return Err("插件压缩包过大（超过 200 MB），已拒绝安装。".to_string());
+        return Err("[package_too_large] 插件压缩包过大（超过 200 MB），已拒绝安装。".to_string());
     }
-    let bytes = fs::read(zip).map_err(|error| format!("无法读取插件压缩包：{error}"))?;
+    let bytes = fs::read(zip)
+        .map_err(|error| format!("[source_invalid] 无法读取插件压缩包：{error}"))?;
     let eocd = zip_eocd_offset(&bytes)
-        .ok_or_else(|| "插件压缩包已损坏或不是有效的 zip。".to_string())?;
+        .ok_or_else(|| "[package_layout_invalid] 插件压缩包已损坏或不是有效的 zip。".to_string())?;
     let disk = read_le_u16(&bytes, eocd + 4).unwrap_or(1);
     let central_disk = read_le_u16(&bytes, eocd + 6).unwrap_or(1);
     let entries_on_disk = read_le_u16(&bytes, eocd + 8).unwrap_or(0);
@@ -644,29 +619,29 @@ fn zip_preflight(zip: &Path) -> Result<ZipPreflight, String> {
     let central_size = read_le_u32(&bytes, eocd + 12).unwrap_or(u32::MAX) as u64;
     let central_offset = read_le_u32(&bytes, eocd + 16).unwrap_or(u32::MAX) as u64;
     if disk != 0 || central_disk != 0 || entries_on_disk != entries_total {
-        return Err("插件压缩包不是单卷 zip，已拒绝安装。".to_string());
+        return Err("[package_unsupported_entry] 插件压缩包不是单卷 zip，已拒绝安装。".to_string());
     }
     if entries_total == u16::MAX || central_size == u32::MAX as u64 || central_offset == u32::MAX as u64 {
-        return Err("插件压缩包使用 zip64 或条目数达到上限（5000），已拒绝安装。".to_string());
+        return Err("[package_unsupported_entry] 插件压缩包使用 zip64 或条目数达到上限（5000），已拒绝安装。".to_string());
     }
     if entries_total as usize > MAX_ZIP_ENTRIES {
         return Err(format!(
-            "插件压缩包文件数过多（{} > {MAX_ZIP_ENTRIES}），已拒绝安装。",
+            "[package_too_many_files] 插件压缩包文件数过多（{} > {MAX_ZIP_ENTRIES}），已拒绝安装。",
             entries_total
         ));
     }
     let central_end = central_offset
         .checked_add(central_size)
         .filter(|end| *end <= bytes.len() as u64)
-        .ok_or_else(|| "插件压缩包中央目录越界，可能已损坏。".to_string())?;
+        .ok_or_else(|| "[package_layout_invalid] 插件压缩包中央目录越界，可能已损坏。".to_string())?;
     let mut cursor = central_offset as usize;
     let mut uncompressed_total: u64 = 0;
     for index in 0..entries_total {
         if cursor + 46 > bytes.len() {
-            return Err("插件压缩包中央目录不完整，可能已损坏。".to_string());
+            return Err("[package_layout_invalid] 插件压缩包中央目录不完整，可能已损坏。".to_string());
         }
         if bytes[cursor..cursor + 4] != ZIP_CENTRAL_SIGNATURE {
-            return Err("插件压缩包中央目录签名错误，可能已损坏。".to_string());
+            return Err("[package_layout_invalid] 插件压缩包中央目录签名错误，可能已损坏。".to_string());
         }
         let compressed = read_le_u32(&bytes, cursor + 20).unwrap_or(u32::MAX) as u64;
         let uncompressed = read_le_u32(&bytes, cursor + 24).unwrap_or(u32::MAX) as u64;
@@ -674,31 +649,31 @@ fn zip_preflight(zip: &Path) -> Result<ZipPreflight, String> {
         let extra_len = read_le_u16(&bytes, cursor + 30).unwrap_or(0) as usize;
         let comment_len = read_le_u16(&bytes, cursor + 32).unwrap_or(0) as usize;
         if uncompressed == u32::MAX as u64 || compressed == u32::MAX as u64 {
-            return Err("插件压缩包使用 zip64 条目，已拒绝安装。".to_string());
+            return Err("[package_unsupported_entry] 插件压缩包使用 zip64 条目，已拒绝安装。".to_string());
         }
         let name_start = cursor + 46;
         let name_end = name_start
             .checked_add(name_len)
             .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| "插件压缩包条目名越界，可能已损坏。".to_string())?;
+            .ok_or_else(|| "[package_layout_invalid] 插件压缩包条目名越界，可能已损坏。".to_string())?;
         if !zip_entry_name_is_safe(&bytes[name_start..name_end]) {
             return Err(format!(
-                "插件压缩包第 {} 个条目包含不安全的路径，已拒绝安装。",
+                "[package_unsafe_path] 插件压缩包第 {} 个条目包含不安全的路径，已拒绝安装。",
                 index + 1
             ));
         }
         uncompressed_total = uncompressed_total.saturating_add(uncompressed);
         if uncompressed_total > MAX_ZIP_UNCOMPRESSED_BYTES {
-            return Err("插件压缩包解压后总大小超过 200 MB，已拒绝安装。".to_string());
+            return Err("[package_too_large] 插件压缩包解压后总大小超过 200 MB，已拒绝安装。".to_string());
         }
         cursor = name_end
             .checked_add(extra_len)
             .and_then(|value| value.checked_add(comment_len))
             .filter(|value| *value <= bytes.len())
-            .ok_or_else(|| "插件压缩包中央目录条目越界，可能已损坏。".to_string())?;
+            .ok_or_else(|| "[package_layout_invalid] 插件压缩包中央目录条目越界，可能已损坏。".to_string())?;
     }
     if cursor as u64 > central_end {
-        return Err("插件压缩包中央目录长度不一致，可能已损坏。".to_string());
+        return Err("[package_layout_invalid] 插件压缩包中央目录长度不一致，可能已损坏。".to_string());
     }
     Ok(ZipPreflight {
         entries: entries_total as usize,
@@ -706,16 +681,52 @@ fn zip_preflight(zip: &Path) -> Result<ZipPreflight, String> {
     })
 }
 
-#[tauri::command]
-pub fn preview_plugin_package(app: AppHandle, source: String) -> Result<PluginPackagePreview, String> {
-    let roots = production_roots(&app);
-    let source_path = PathBuf::from(source.trim());
-    if source_path.is_file()
-        && source_path
+/// 来源参数前置守卫：必须在 `Path::is_file` / `metadata` / `zip_preflight` 之前调用，
+/// 防止 UNC `\\server\share\x.zip` 或 `//server/share/x.zip` 触发 SMB 外联。
+fn guard_plugin_source(source: &str) -> Result<String, String> {
+    plugin_store::validate_plugin_source_text(source)
+        .map(str::to_string)
+        .map_err(|error| error.user_message())
+}
+
+fn is_zip_archive_file(path: &Path) -> bool {
+    path.is_file()
+        && path
             .extension()
             .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
             .unwrap_or(false)
-    {
+}
+
+fn audit_command_denied(roots: &PluginRoots, event: &str, error: &str) {
+    audit_lifecycle(
+        roots,
+        event,
+        "unknown",
+        "denied",
+        plugin_package::parse_error_code(error),
+    );
+}
+
+fn prepare_plugin_source_for_command(
+    roots: &PluginRoots,
+    event: &str,
+    source: &str,
+) -> Result<String, String> {
+    match guard_plugin_source(source) {
+        Ok(source) => Ok(source),
+        Err(error) => {
+            audit_command_denied(roots, event, &error);
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn preview_plugin_package(app: AppHandle, source: String) -> Result<PluginPackagePreview, String> {
+    let roots = production_roots(&app);
+    let source = guard_plugin_source(&source)?;
+    let source_path = PathBuf::from(&source);
+    if is_zip_archive_file(&source_path) {
         zip_preflight(&source_path)?;
     }
     plugin_store::preview_plugin_package(&roots, &source).map_err(String::from)
@@ -724,14 +735,17 @@ pub fn preview_plugin_package(app: AppHandle, source: String) -> Result<PluginPa
 #[tauri::command]
 pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, String> {
     let roots = production_roots(&app);
-    let source = PathBuf::from(source.trim());
-    if source.is_file()
-        && source
-            .extension()
-            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
-            .unwrap_or(false)
-    {
-        zip_preflight(&source)?;
+    let source = prepare_plugin_source_for_command(&roots, "install", &source)?;
+    let source = PathBuf::from(source);
+    if is_zip_archive_file(&source) {
+        let preflight = (|| -> Result<(), String> {
+            zip_preflight(&source)?;
+            Ok(())
+        })();
+        if let Err(error) = preflight {
+            audit_command_denied(&roots, "install", &error);
+            return Err(error);
+        }
     }
     let source_arg = source.to_string_lossy();
     let (id, _record) = plugin_store::install_plugin_from_source_with_id(&roots, &source_arg)?;
@@ -765,14 +779,17 @@ pub fn upgrade_plugin(
     options: Option<UpgradeOptions>,
 ) -> Result<PluginInfo, String> {
     let roots = production_roots(&app);
-    let source = PathBuf::from(source.trim());
-    if source.is_file()
-        && source
-            .extension()
-            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
-            .unwrap_or(false)
-    {
-        zip_preflight(&source)?;
+    let source = prepare_plugin_source_for_command(&roots, "upgrade", &source)?;
+    let source = PathBuf::from(source);
+    if is_zip_archive_file(&source) {
+        let preflight = (|| -> Result<(), String> {
+            zip_preflight(&source)?;
+            Ok(())
+        })();
+        if let Err(error) = preflight {
+            audit_command_denied(&roots, "upgrade", &error);
+            return Err(error);
+        }
     }
     let source_arg = source.to_string_lossy();
     let options = options.unwrap_or_default();
@@ -1877,5 +1894,130 @@ Set-Content -LiteralPath $out -Value $content -Encoding UTF8
         let error = preflight_bytes(&dir, "oob.zip", &bound).expect_err("out of bounds rejected");
         assert!(error.contains("损坏") || error.contains("越界"), "{error}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_audit_events(roots: &PluginRoots) -> Vec<serde_json::Value> {
+        let mut events = Vec::new();
+        let Ok(entries) = fs::read_dir(&roots.audit_root) else {
+            return events;
+        };
+        for entry in entries.flatten() {
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                    events.push(value);
+                }
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn source_guard_rejects_network_sources_before_fs_and_audits() {
+        let roots = temp_roots("source-guard");
+        for source in [
+            "",
+            "   ",
+            "https://example.com/plugin.zip",
+            "file:///C:/plugin.zip",
+            "\\\\attacker.invalid\\share\\plugin.zip",
+            "//attacker.invalid/share/plugin.zip",
+        ] {
+            let error = guard_plugin_source(source).expect_err("network/empty source must be rejected");
+            assert!(error.starts_with("[source_invalid]"), "{source:?} -> {error}");
+            assert_eq!(plugin_package::parse_error_code(&error), Some("source_invalid"));
+        }
+        let error = prepare_plugin_source_for_command(
+            &roots,
+            "install",
+            "\\\\attacker.invalid\\share\\plugin.zip",
+        )
+        .expect_err("UNC source rejected before preflight");
+        assert!(error.starts_with("[source_invalid]"), "{error}");
+        let event = read_audit_events(&roots)
+            .into_iter()
+            .find(|event| event["event"] == "install")
+            .expect("install denial must be audited");
+        assert_eq!(event["id"], "unknown");
+        assert_eq!(event["outcome"], "denied");
+        assert_eq!(event["errorCode"], "source_invalid");
+        assert_eq!(
+            guard_plugin_source("  C:\\plugins\\demo.zip  ").unwrap(),
+            "C:\\plugins\\demo.zip"
+        );
+        let _ = fs::remove_dir_all(&roots.data_root);
+        if let Some(preset) = &roots.preset_root {
+            let _ = fs::remove_dir_all(preset);
+        }
+    }
+
+    #[test]
+    fn preflight_errors_carry_frozen_codes_and_denied_audit() {
+        let roots = temp_roots("preflight-codes-audit");
+        let dir = roots.data_root.join("inputs");
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = zip_preflight(&dir.join("missing.zip")).expect_err("missing rejected");
+        assert_eq!(plugin_package::parse_error_code(&missing), Some("source_invalid"));
+
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|index| format!("f{index}.txt")).collect();
+        let entries: Vec<TestZipEntry<'_>> = names
+            .iter()
+            .map(|name| TestZipEntry { name: name.as_bytes(), data: b"", declared_uncompressed: None })
+            .collect();
+        let many = preflight_bytes(&dir, "many.zip", &build_test_zip(&entries)).expect_err("many rejected");
+        assert_eq!(plugin_package::parse_error_code(&many), Some("package_too_many_files"));
+
+        let bomb_bytes = build_test_zip(&[TestZipEntry {
+            name: b"pack/payload.bin",
+            data: b"x",
+            declared_uncompressed: Some(300 * 1024 * 1024),
+        }]);
+        let bomb = preflight_bytes(&dir, "bomb.zip", &bomb_bytes).expect_err("bomb rejected");
+        assert_eq!(plugin_package::parse_error_code(&bomb), Some("package_too_large"));
+
+        let unsafe_bytes = build_test_zip(&[TestZipEntry {
+            name: b"../evil.txt",
+            data: b"x",
+            declared_uncompressed: None,
+        }]);
+        let unsafe_path = preflight_bytes(&dir, "unsafe.zip", &unsafe_bytes).expect_err("unsafe rejected");
+        assert_eq!(plugin_package::parse_error_code(&unsafe_path), Some("package_unsafe_path"));
+
+        let normal = build_test_zip(&[TestZipEntry {
+            name: b"pack/plugin.json",
+            data: b"{}",
+            declared_uncompressed: None,
+        }]);
+        let eocd = zip_eocd_offset(&normal).expect("eocd");
+        let mut multidisk = normal.clone();
+        multidisk[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        let multi_error = preflight_bytes(&dir, "multi.zip", &multidisk).expect_err("multidisk rejected");
+        assert_eq!(plugin_package::parse_error_code(&multi_error), Some("package_unsupported_entry"));
+
+        let corrupt = preflight_bytes(&dir, "corrupt.zip", b"not a zip").expect_err("corrupt rejected");
+        assert_eq!(plugin_package::parse_error_code(&corrupt), Some("package_layout_invalid"));
+
+        audit_command_denied(&roots, "install", &multi_error);
+        audit_command_denied(&roots, "upgrade", &corrupt);
+        let events = read_audit_events(&roots);
+        assert!(events.iter().any(|event| {
+            event["event"] == "install"
+                && event["id"] == "unknown"
+                && event["outcome"] == "denied"
+                && event["errorCode"] == "package_unsupported_entry"
+        }));
+        assert!(events.iter().any(|event| {
+            event["event"] == "upgrade"
+                && event["id"] == "unknown"
+                && event["outcome"] == "denied"
+                && event["errorCode"] == "package_layout_invalid"
+        }));
+        let _ = fs::remove_dir_all(&roots.data_root);
+        if let Some(preset) = &roots.preset_root {
+            let _ = fs::remove_dir_all(preset);
+        }
     }
 }

@@ -3,6 +3,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import type { PinnedPageDescriptor, PinnedPageResolution } from "./pinnedPageRegistry";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
+import { isPluginIntegrityBlocked, PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
 
 type BoundaryProps = { children: ReactNode; onError: (message: string) => void };
 type BoundaryState = { error: string | null };
@@ -83,6 +84,13 @@ function IframeView({ descriptor, onRuntimeError }: { descriptor: PinnedPageDesc
 export function PinnedPluginHost({ resolution, onRuntimeError }: PinnedPluginHostProps) {
   const { descriptor } = resolution;
   const pluginId = descriptor.pluginId ?? "";
+  if (isPluginIntegrityBlocked(resolution.plugin)) {
+    return (
+      <div className="pinned-plugin__empty" role="alert">
+        {PLUGIN_INTEGRITY_BLOCKED_MESSAGE}
+      </div>
+    );
+  }
   if (!descriptor.embeddable) {
     return (
       <div className="pinned-plugin__empty" role="status">

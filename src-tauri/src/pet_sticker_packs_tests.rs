@@ -187,7 +187,7 @@ fn valid_pack_is_scanned_with_sorted_entries_and_stable_revision() {
 #[test]
 fn actions_or_process_capability_rejects_the_whole_pack() {
     let root = temp_root("v7");
-    let action = json!([{"id": "run", "label": "运行", "command": "cmd"}]);
+    let action = json!([{"id": "run", "label": "运行", "command": "powershell.exe"}]);
     for (id, caps, actions) in [
         ("pack-actions", vec![CAPABILITY, "process"], action.clone()),
         ("pack-process", vec![CAPABILITY, "process"], json!([])),
@@ -701,4 +701,113 @@ fn missing_plugin_root_reports_issue_without_panicking() {
     let issue = find_issue(&catalog.issues, "plugins-dir-unavailable");
     assert_eq!(issue.severity, "error");
     assert!(catalog.revision != 0);
+}
+
+fn make_pack_dir(root: &Path, id: &str) -> PathBuf {
+    let dir = plugin_dir(root, id, &[CAPABILITY], "", json!([]));
+    write_file(&dir, "a.gif", &minimal_gif(64, 64));
+    write_pack(&dir, &base_manifest(vec![json!({"file": "a.gif", "state": "happy"})]));
+    dir
+}
+
+#[test]
+fn hidden_dirs_and_manifest_id_mismatch_are_rejected() {
+    let root = temp_root("dirs");
+    let hidden = make_pack_dir(&root.join(".staging"), "pack-hidden");
+    let _ = hidden;
+    let spoof = make_pack_dir(&root, "aaa-spoof");
+    let mut manifest: Value =
+        serde_json::from_str(&fs::read_to_string(spoof.join(crate::plugins::MANIFEST_FILE)).unwrap()).unwrap();
+    manifest["id"] = json!("pack-victim");
+    fs::write(
+        spoof.join(crate::plugins::MANIFEST_FILE),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let real = make_pack_dir(&root, "pack-victim");
+
+    let catalog = scan_packs(&root, None, &[]);
+    assert_eq!(catalog.packs.len(), 1, "only the real dir may survive: {:?}", issue_codes(&catalog.issues));
+    assert_eq!(catalog.packs[0].plugin_id, "pack-victim");
+    assert!(Path::new(&catalog.packs[0].plugin_path).ends_with(&real));
+    assert!(catalog.packs.iter().all(|pack| pack.plugin_id != "pack-hidden"));
+    let mismatch = find_issue(&catalog.issues, "manifest-id-mismatch");
+    assert_eq!(mismatch.plugin_id, "aaa-spoof");
+    assert_eq!(mismatch.severity, "error");
+    assert!(!catalog.issues.iter().any(|issue| issue.plugin_id == "pack-hidden"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn production_scan_enforces_registry_integrity_and_blocks_preset_fallback() {
+    let root = temp_root("registry");
+    let data = root.join("data");
+    let preset = root.join("preset");
+    let roots = crate::plugin_store::PluginRoots::from_data_root(&data, Some(preset.clone()));
+    roots.ensure_layout().unwrap();
+    fs::create_dir_all(&preset).unwrap();
+
+    // 已登记且完整：正常返回。
+    let good_source = make_pack_dir(&root.join("sources"), "pack-good");
+    crate::plugin_store::install_plugin_from_source_with_id(&roots, &good_source.to_string_lossy()).unwrap();
+
+    // 未登记目录：即使清单与 pack 都合法也整包跳过并报 plugin-not-installed。
+    let _rogue = make_pack_dir(&roots.plugins_root, "pack-rogue");
+
+    // 已登记但被篡改：整包跳过并报 plugin-modified。
+    let tampered_source = make_pack_dir(&root.join("sources"), "pack-tampered");
+    crate::plugin_store::install_plugin_from_source_with_id(&roots, &tampered_source.to_string_lossy()).unwrap();
+    fs::write(
+        roots.plugins_root.join("pack-tampered").join("a.gif"),
+        &minimal_gif(32, 32),
+    )
+    .unwrap();
+
+    // 同名用户目录未登记时必须遮蔽预置目录，绝不回退复活预置表情包。
+    let _preset_pack = make_pack_dir(&preset, "pack-fallback");
+    let _user_fallback = make_pack_dir(&roots.plugins_root, "pack-fallback");
+
+    // .staging 内的陈旧目录不可被扫描（T-49 事务目录）。
+    let _hidden = make_pack_dir(&roots.plugins_root.join(".staging"), "pack-hidden");
+
+    let catalog = scan_packs_in_roots(&roots, &[]);
+    let pack_ids: Vec<&str> = catalog.packs.iter().map(|pack| pack.plugin_id.as_str()).collect();
+    assert_eq!(pack_ids, vec!["pack-good"]);
+    assert!(catalog.issues.iter().any(|issue| {
+        issue.code == "plugin-not-installed" && issue.plugin_id == "pack-rogue" && issue.severity == "error"
+    }));
+    assert!(catalog.issues.iter().any(|issue| {
+        issue.code == "plugin-modified" && issue.plugin_id == "pack-tampered" && issue.severity == "error"
+    }));
+    assert!(catalog.issues.iter().any(|issue| {
+        issue.code == "plugin-not-installed" && issue.plugin_id == "pack-fallback"
+    }));
+    assert!(!catalog.issues.iter().any(|issue| issue.plugin_id == "pack-hidden"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn official_sticker_pack_example_scans_cleanly() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins");
+    let catalog = scan_packs(&examples, None, &[]);
+    let pack = catalog
+        .packs
+        .iter()
+        .find(|pack| pack.plugin_id == MANAGER_PLUGIN_ID)
+        .expect("official sticker-pack example must load");
+    assert!(!pack.entries.is_empty());
+    assert!(pack.issues.is_empty(), "{:?}", issue_codes(&pack.issues));
+    assert!(
+        catalog.issues.iter().all(|issue| issue.plugin_id != MANAGER_PLUGIN_ID),
+        "{:?}",
+        issue_codes(&catalog.issues)
+    );
+    let wave = pack
+        .entries
+        .iter()
+        .find(|entry| entry.relative_file == "demo/wave.gif")
+        .expect("official example entry");
+    assert_eq!(wave.states, vec!["happy"]);
+    assert!((MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&wave.width));
+    assert!((MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&wave.height));
 }

@@ -5,6 +5,7 @@ import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import { usePluginSettingsRequest } from "./plugins/pluginSettingsRequest";
 import { BilliardsTabPage } from "./BilliardsTabPage";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
+import { PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
 
 /**
  * 主面板内的动态插件页，按插件类型三分支：
@@ -20,11 +21,13 @@ export function PluginTabPage({
   pluginId,
   pluginName,
   pluginUi,
+  pluginIntegrity,
   loading = false,
 }: {
   pluginId: string;
   pluginName?: string;
   pluginUi?: string | null;
+  pluginIntegrity?: string | null;
   loading?: boolean;
 }) {
   const t = useTranslation();
@@ -33,11 +36,20 @@ export function PluginTabPage({
   const settingsRequest = usePluginSettingsRequest(pluginId);
   const label = pluginName ?? pluginId;
   const isHtml = Boolean(pluginUi) && pluginUi !== "host";
+  const integrityBlocked = typeof pluginIntegrity === "string" && pluginIntegrity !== "ok";
 
   if (loading) {
     return (
       <section className="plugin-tab-page" aria-label={label}>
         <p className="plugin-tab-page__empty">{t.plugins.tabLoading}</p>
+      </section>
+    );
+  }
+
+  if (integrityBlocked) {
+    return (
+      <section className="plugin-tab-page" aria-label={label}>
+        <p className="plugin-tab-page__empty" role="alert">{PLUGIN_INTEGRITY_BLOCKED_MESSAGE}</p>
       </section>
     );
   }
