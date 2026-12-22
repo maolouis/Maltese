@@ -496,6 +496,18 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 - 老用户迁移：VIDEO_TASTE_MIGRATION_KEY = maltese-skills-migrated-20261119-video-taste，
   首次加载自动把 video_taste 补进启用列表，之后仍可手动关闭。
 
+### 抖音只读 / 提案技能（T-61，2.1.1）
+
+- 技能：`douyin_ops_read`（看作品或评论，只读）、`douyin_reply_propose`（为某条评论起草回复
+  提案，绝不直接发送）；实现拆在 `src/douyinAiSkill.ts`，避免撑大 `petSkills.ts`。
+- 协议：每次调用走 Tauri 命令 `douyin_ops_ai_command`，固定 `maltese.douyin-ops/1` 信封 +
+  `pet-chat` ingress（`PetChat.tsx` 生成 `chat-<时间戳>-<随机>` requestId）；只发白名单字段，
+  不携带 confirmed / autoSubmit 等写开关。
+- 回复口径：技能返回「待确认提案……请到『抖音运营』面板核对并点确认，我没有直接发送」；
+  **绝不能对主人说已经发送**。确认与提交只能由主人在面板确认卡里操作。
+- 老用户迁移：`maltese-skills-migrated-20261222-douyin-ops` 自动把两个技能补进启用列表，
+  之后仍可手动关闭。详细设计见 [t61-douyin-ops-mvp.md](t61-douyin-ops-mvp.md)。
+
 
 ## 环回代理绕过、输入聚焦与思考流保活（2026-11-27）
 

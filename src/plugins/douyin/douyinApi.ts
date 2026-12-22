@@ -9,13 +9,14 @@ import type {
   CliEnv,
   CommentPage,
   DouyinErrorPayload,
+  DouyinOpsCapabilities,
   InstallResult,
   LoginBegin,
   LoginComplete,
   Profile,
+  ReplyProposal,
   UpdateCheck,
   VideoList,
-  WriteResult,
 } from "./types";
 
 export class DouyinApiError extends Error {
@@ -69,8 +70,18 @@ export const douyinApi = {
   videos: (count = 20) => call<VideoList>("douyin_cli_videos", { count }),
   comments: (videoId: string, pageSize = 20, pageToken?: string | null) =>
     call<CommentPage>("douyin_cli_comments", { videoId, pageSize, pageToken }),
-  replyComment: (videoId: string, commentId: string, text: string, confirmed: boolean) =>
-    call<WriteResult>("douyin_cli_comment_reply", { videoId, commentId, text, confirmed }),
+  // T-61：旧的 douyin_cli_comment_reply（调用方自证 confirmed）已锁定为报错，
+  // 这里不再暴露；回复一律先创建提案，再由主人在确认卡里确认提交。
+  opsCapabilities: () => call<DouyinOpsCapabilities>("douyin_ops_capabilities"),
+  proposeReply: (videoId: string, commentId: string, text: string) =>
+    call<ReplyProposal>("douyin_ops_propose_reply", { videoId, commentId, text }),
+  listProposals: () => call<ReplyProposal[]>("douyin_ops_list_proposals"),
+  getProposal: (proposalId: string) => call<ReplyProposal>("douyin_ops_get_proposal", { proposalId }),
+  confirmProposal: (proposalId: string, snapshotDigest: string) =>
+    call<ReplyProposal>("douyin_ops_confirm_proposal", { proposalId, snapshotDigest }),
+  submitProposal: (proposalId: string) => call<ReplyProposal>("douyin_ops_submit_proposal", { proposalId }),
+  readbackProposal: (proposalId: string) => call<ReplyProposal>("douyin_ops_readback_proposal", { proposalId }),
+  cancelProposal: (proposalId: string) => call<ReplyProposal>("douyin_ops_cancel_proposal", { proposalId }),
   accounts: () => call<AccountView>("douyin_cli_accounts"),
   rememberAccount: (loginEvent = false) =>
     call<AccountBook>("douyin_cli_account_remember", { loginEvent }),
@@ -91,6 +102,25 @@ export function describeDouyinError(error: unknown): string {
       return "登录凭据续期失败，稍后重试；仍然失败时可以重新扫码。";
     case "CONFIRMATION_REQUIRED":
       return "这次写操作还没有确认，已取消。";
+    case "LEGACY_WRITE_DISABLED":
+      return "旧的评论回复入口已禁用，未发送任何内容；请在回复提案里核对并确认。";
+    case "CLI_COMMENT_UNSUPPORTED":
+      return "当前抖音 CLI 不支持 comment 命令；真实回复需等待支持 comment 与真实确认回读的兼容版本 CLI。";
+    case "NON_INTERACTIVE_STRICT":
+      return "只能在桌宠聊天或固定页里发起这个操作，已拒绝，未访问抖音。";
+    case "ACTION_NOT_ALLOWED":
+      return "AI 只能读取数据或生成待确认提案，不能确认、提交、发布或删除内容。";
+    case "PLUGIN_NOT_INSTALLED":
+      return "还没有安装「抖音运营」插件。";
+    case "PLUGIN_DISABLED":
+      return "「抖音运营」插件已停用，请先在插件页重新启用。";
+    case "PROPOSAL_NOT_FOUND":
+    case "PROPOSAL_EXPIRED":
+    case "CONFIRM_WINDOW_EXPIRED":
+    case "CONFIRMATION_MISMATCH":
+    case "SUBMIT_IN_PROGRESS":
+    case "ALREADY_SUBMITTED":
+      return normalized.message;
     case "INVALID_ARGUMENT":
       return normalized.message;
     case "INSTALL_FAILED":

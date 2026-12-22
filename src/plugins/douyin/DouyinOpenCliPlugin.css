@@ -814,3 +814,285 @@
   margin: 0;
   font-size: 11px;
 }
+
+/* T-61：内部设置卡与回复提案卡沿用插件中心的 card hover 规范：
+   操作按钮始终留在正常文档流且可见，悬停只做视觉强调、不是唯一入口；
+   卡片或内部按钮获得键盘焦点时效果与悬停一致，并保留 focus-visible 描边；
+   触屏/无 hover 设备不依赖悬停，reduced-motion 下去掉位移动画。 */
+.douyin-settings {
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.douyin-settings:hover,
+.douyin-settings:focus-within {
+  border-color: #b7d2bd;
+  box-shadow: 0 8px 18px rgba(23, 48, 42, 0.08);
+}
+
+.douyin-settings:focus-visible {
+  outline: 2px solid rgba(47, 107, 80, 0.9);
+  outline-offset: 2px;
+}
+
+.douyin-button:focus-visible,
+.douyin-link:focus-visible,
+.douyin-icon-button:focus-visible,
+.douyin-textarea:focus-visible,
+.douyin-proposal-confirm input[type="checkbox"]:focus-visible {
+  outline: 2px solid rgba(47, 107, 80, 0.9);
+  outline-offset: 2px;
+}
+
+.douyin-proposals__count {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #cfe0ce;
+  background: var(--dy-soft);
+  color: #2f6b50;
+  font-size: 12px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.douyin-proposals__block {
+  padding: 8px 10px;
+  border: 1px solid #efd4c2;
+  border-radius: 10px;
+  background: #fff6ef;
+}
+
+.douyin-proposal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.douyin-proposal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--dy-line);
+  border-radius: 12px;
+  background: #fff;
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+}
+
+.douyin-proposal-card:hover,
+.douyin-proposal-card:focus-within {
+  border-color: #8cb79b;
+  box-shadow: 0 8px 18px rgba(23, 48, 42, 0.08);
+  transform: translateY(-1px);
+}
+
+.douyin-proposal-card:focus-visible,
+.douyin-proposal-card:focus-within:focus-visible {
+  outline: 2px solid rgba(47, 107, 80, 0.9);
+  outline-offset: 2px;
+}
+
+.douyin-proposal-card.is-submitted_verified,
+.douyin-proposal-card.is-submitted_unverified,
+.douyin-proposal-card.is-submit_unknown {
+  background: #fbfdf9;
+}
+
+.douyin-proposal-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.douyin-proposal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dy-line);
+  background: var(--dy-soft);
+  color: #2f6b50;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.douyin-proposal-badge.is-proposed,
+.douyin-proposal-badge.is-confirmed {
+  border-color: #f0c9ad;
+  background: #fff3e8;
+  color: #8a3d1d;
+}
+
+.douyin-proposal-badge.is-submitted_unverified,
+.douyin-proposal-badge.is-submit_unknown,
+.douyin-proposal-badge.is-blocked,
+.douyin-proposal-badge.is-failed {
+  border-color: #efc9b7;
+  background: #fff4ee;
+  color: #8a3d1d;
+}
+
+.douyin-proposal-badge.is-expired,
+.douyin-proposal-badge.is-cancelled {
+  background: #f4f6f3;
+  color: var(--dy-muted);
+}
+
+.douyin-proposal-card__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.douyin-proposal-card__comment {
+  color: var(--dy-muted);
+  font-size: 12.5px;
+  word-break: break-word;
+}
+
+.douyin-proposal-card__reply {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--dy-green);
+  border-radius: 6px;
+  background: var(--dy-soft);
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.douyin-proposal-card__meta {
+  font-size: 12px;
+}
+
+.douyin-proposal-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.douyin-proposal-confirm {
+  width: min(640px, 100%);
+  max-height: min(88vh, 780px);
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.douyin-proposal-confirm__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.douyin-proposal-confirm__head h3 {
+  font-size: 16px;
+}
+
+.douyin-proposal-confirm__meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dy-line);
+  border-radius: 10px;
+  background: #fbfdf9;
+}
+
+.douyin-proposal-confirm__meta div {
+  min-width: 0;
+}
+
+.douyin-proposal-confirm__meta dt {
+  color: var(--dy-muted);
+  font-size: 12px;
+}
+
+.douyin-proposal-confirm__meta dd {
+  margin: 2px 0 0;
+  font-size: 13px;
+  word-break: break-word;
+}
+
+.douyin-proposal-confirm__quote {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--dy-line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.douyin-proposal-confirm__quote blockquote {
+  margin: 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.douyin-proposal-confirm__quote--reply {
+  border-color: #bcd9c4;
+  background: var(--dy-soft);
+}
+
+.douyin-proposal-confirm__result {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #f4f8f2;
+  color: #33564a;
+  font-size: 12.5px;
+}
+
+.douyin-comment__replies {
+  margin: 4px 0 6px;
+  padding: 6px 8px 6px 20px;
+  border-radius: 8px;
+  background: var(--dy-soft);
+  color: var(--dy-muted);
+  font-size: 12.5px;
+  word-break: break-word;
+}
+
+.douyin-compose__hint {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .douyin-proposal-card:hover,
+  .douyin-settings:hover {
+    transform: none;
+  }
+
+  .douyin-proposal-card__actions .douyin-button,
+  .douyin-settings__options .douyin-button,
+  .douyin-proposal-confirm .douyin-button {
+    min-height: 40px;
+    padding: 0 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .douyin-settings,
+  .douyin-proposal-card {
+    transition: none;
+  }
+
+  .douyin-proposal-card:hover,
+  .douyin-proposal-card:focus-within {
+    transform: none;
+  }
+}

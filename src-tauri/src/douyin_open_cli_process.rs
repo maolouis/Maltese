@@ -185,6 +185,21 @@ fn interpret_cli_value(value: Value) -> Result<Value, DouyinError> {
     Ok(value)
 }
 
+/// 从 stdout 里提取 JSON 对象（不解释 ok/error 语义）。
+/// 供能力探测与回复回执解析复用：探测 help 输出时不能把 `ok:false` 当成解析失败。
+pub(crate) fn parse_json_payload(stdout: &str) -> Option<Value> {
+    let stdout = stdout.trim().trim_start_matches('\u{feff}');
+    serde_json::from_str::<Value>(stdout).ok().or_else(|| {
+        extract_json_slice(stdout).and_then(|slice| serde_json::from_str::<Value>(slice).ok())
+    })
+}
+
+/// 如果 CLI 返回了结构化业务错误（`{"ok":false,...}`），转成统一的 DouyinError。
+/// 返回 `None` 表示不是业务错误；调用方据此区分「确定未发送」与「结果未知」。
+pub(crate) fn cli_value_error(value: &Value) -> Option<DouyinError> {
+    interpret_cli_value(value.clone()).err()
+}
+
 pub fn parse_cli_json(output: &CliProcessOutput) -> Result<Value, DouyinError> {
     let stdout = output.stdout.trim().trim_start_matches('\u{feff}');
     let parsed =

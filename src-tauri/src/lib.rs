@@ -61,6 +61,8 @@ mod douyin_open_cli;
 mod douyin_open_cli_accounts;
 mod douyin_open_cli_commands;
 mod douyin_open_cli_process;
+mod douyin_ops_commands;
+mod douyin_ops_proposals;
 mod relay;
 mod relation_proxy;
 mod display_surface_watch;
@@ -8973,6 +8975,15 @@ pub fn run() {
             douyin_open_cli_commands::douyin_cli_videos,
             douyin_open_cli_commands::douyin_cli_comments,
             douyin_open_cli_commands::douyin_cli_comment_reply,
+            douyin_ops_commands::douyin_ops_ai_command,
+            douyin_ops_commands::douyin_ops_capabilities,
+            douyin_ops_commands::douyin_ops_propose_reply,
+            douyin_ops_commands::douyin_ops_list_proposals,
+            douyin_ops_commands::douyin_ops_get_proposal,
+            douyin_ops_commands::douyin_ops_confirm_proposal,
+            douyin_ops_commands::douyin_ops_submit_proposal,
+            douyin_ops_commands::douyin_ops_readback_proposal,
+            douyin_ops_commands::douyin_ops_cancel_proposal,
             douyin_open_cli_commands::douyin_cli_accounts,
             douyin_open_cli_commands::douyin_cli_account_remember,
             douyin_open_cli_commands::douyin_cli_account_forget,
