@@ -1,0 +1,22 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Build / packaging artifacts must never be committed
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Signing material must never be committed (keystore 由发布流程在仓库外单独保管)
+*.jks
+*.keystore
+keystore.properties

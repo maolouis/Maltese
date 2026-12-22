@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 正式构建与 debug 默认：禁止一切明文流量（仅 HTTPS） -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

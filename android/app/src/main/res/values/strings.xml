@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Maltese 待办</string>
+
+    <string name="widget_label">Maltese 待办小组件</string>
+    <string name="widget_description">显示未完成待办数量与同步状态，点击打开 Maltese 待办</string>
+    <string name="widget_title">Maltese 待办</string>
+    <string name="widget_count_placeholder">待完成 0 条</string>
+    <string name="widget_count_format">待完成 %1$d 条</string>
+    <string name="widget_status_default">离线 · 未配置同步</string>
+</resources>

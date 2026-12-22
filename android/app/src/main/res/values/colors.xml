@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 品牌色：浅绿 / 浅橙 -->
+    <color name="maltese_green">#7FB89C</color>
+    <color name="maltese_green_light">#DDF1E4</color>
+    <color name="maltese_orange">#E8A862</color>
+    <color name="maltese_text">#1E2A22</color>
+    <color name="maltese_muted">#4A5B50</color>
+</resources>
