@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "name": "Maltese 示例表情包",
+  "license": "CC0-1.0",
+  "source": "项目自绘占位素材（非官方微博表情包；后续由 scripts/gen-demo-sticker-pack.mjs 扩充为完整 CC0 演示包）",
+  "characters": ["xiaobai", "xiaojimao"],
+  "entries": [
+    {
+      "file": "demo/wave.gif",
+      "states": ["idle", "happy"],
+      "label": "挥手示例",
+      "weight": 1
+    }
+  ]
+}

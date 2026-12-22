@@ -113,6 +113,8 @@ import {
 import { animFrequencyToIntervalMs, usePetGifRotation } from "./usePetGifRotation";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { PET_CHARACTERS, PET_CHARACTER_LABELS, characterFramesForState, savePetCharacter, usePetCharacter } from "./petCharacters";
+import { applyBuiltinFrameFallback, clearFrameFallback } from "./petFrameFallback";
+import { usePetStickerPackOverlay } from "./petStickerPacks";
 import { clearDuoSceneEmotion, publishDuoSceneEmotion, useDuoSceneEmotion } from "./petDuoSceneEmotion";
 import { TuckGifControl } from "./TuckGifControl";
 import { useTuckGifSource } from "./tuckGif";
@@ -1677,6 +1679,7 @@ export function IslandShell({
   const petCharacter = usePetCharacter();
   const gifRotationConfig = usePetGifRotationConfig(petCharacter);
   const gifRotationStates = usePetGifRotationStates();
+  const stickerPackOverlay = usePetStickerPackOverlay(); // T-67：只读表情包覆盖层；无插件 / 全部停用时与内置帧列表一致。
   /** T-18：联动剧本场景的临时情绪覆盖；只在 duo 形象下影响同框轮播。 */
   const duoSceneEmotion = useDuoSceneEmotion();
   useEffect(() => {
@@ -1752,12 +1755,12 @@ export function IslandShell({
       // 逐个状态取帧：合并与权重由 buildIdlePlaylistStateful 负责。
       // 不能把 gifRotationStates 再传给 rotationFramesForState，否则 idle 槽会把
       // 其他勾选状态合并第二遍，并沿用 idle 的 calm 情绪。
-      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, [], petCharacter),
+      framesFor: (state) => rotationFramesForState(gifRotationConfig, state, [], petCharacter, undefined, stickerPackOverlay),
       slots: 64,
       store: loadBagStore(window.localStorage),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion]);
+  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion, stickerPackOverlay]);
   useEffect(() => {
     if (!idlePlaylist) return;
     saveBagStore(window.localStorage, idlePlaylist.store);
@@ -1770,10 +1773,11 @@ export function IslandShell({
       gifRotationStates,
       petCharacter,
       duoSceneEmotion ?? undefined,
+      stickerPackOverlay,
     );
     // vitalsBucket 是为了「数值小幅变化不重建播放列表」：只在跨分桶时重算。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion]);
+  }, [gifRotationConfig, gifRotationStates, petCharacter, petState, petVitalsEnabled, vitalsBucket, duoSceneEmotion, stickerPackOverlay]);
   const stepPetCarouselRef = useRef<(() => string | null) | null>(null);
   const rotationIntervalMs = animFrequencyToIntervalMs(animFrequency);
   const petCarouselSrc = usePetGifRotation(carouselFrames, {
@@ -2146,17 +2150,10 @@ export function IslandShell({
                 alt=""
                 draggable={false}
                 className={showingSleepPose ? "maltese-pet__rest" : ""}
-                onLoad={(event) => {
-                  // 换到正常图之后清掉回退标记，下次换到失效图仍能回退。
-                  delete event.currentTarget.dataset.fallbackApplied;
-                }}
+                onLoad={(event) => clearFrameFallback(event.currentTarget)}
                 onError={(event) => {
-                  // 自定义 GIF 被手动删除时不要让小狗变成破图，退回内置素材（只回退一次，避免死循环）。
-                  const img = event.currentTarget;
-                  if (img.dataset.fallbackApplied === "1") return;
-                  img.dataset.fallbackApplied = "1";
-                  img.src =
-                    characterFramesForState(petCharacter, petState)[0] ?? resolvePetGif(petState);
+                  // 自定义/插件 GIF 被手动删除时不要让小狗变成破图，退回内置素材（只回退一次，避免死循环）。
+                  applyBuiltinFrameFallback(event.currentTarget, characterFramesForState(petCharacter, petState)[0] ?? resolvePetGif(petState));
                 }}
               />
               {/* 只有这块（GIF 的可见像素范围）接鼠标事件，四周留白不再误触。 */}

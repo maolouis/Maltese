@@ -100,6 +100,13 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 「关注 / 评论 / 发布 / 开播」不在能力集合内，这是设计约束，不是缺失功能。
 
+拓展表情包相关能力（T-67，详见 [sticker-pack-plugin.md](sticker-pack-plugin.md)）：
+
+| 能力 | 语义 |
+| --- | --- |
+| `stickerPack` | 数据型表情包插件：在插件目录放 `sticker-pack.json` + GIF，只读覆盖层按状态/动作/情绪/贴纸追加帧；**不得**同时声明 `actions` 或 `process`（整包拒绝） |
+| `stickerPackManager` | 表情包管理插件专用；仅 `id = sticker-pack` 且 `ui = host` 的插件有效，其它插件声明会被忽略并记 `manager-capability-ignored` |
+
 ## 插件自己的页面（ui 字段）
 
 每个插件在「插件窗口」里有独立的一页，不再挤在插件中心的列表里：
@@ -117,10 +124,14 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 清单里的 `ui` 路径必须是插件目录内的相对文件名：`..`、盘符路径（`C:...`）、
   UNC（`\\server\...`）、以 `/` 或 `\` 开头的写法一律拒绝，解析后的真实路径还必须
   落在插件目录内（符号链接也逃不出去）。
-- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营就是这样分发的**：它们的
+- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营、拓展表情包就是这样分发的**：它们的
   `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、
-  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1`
+  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`、`examples/plugins/sticker-pack`，用 `scripts/pack-plugins.ps1`
   打成 zip 后由用户自行安装，应用本身不内置、不预置任何插件。
+- **拓展表情包**（`sticker-pack`，T-67）：管理宿主插件，`capabilities: ["stickerPack", "stickerPackManager"]`、
+  `ui: "host"`，面板展示已安装数据包、来源/校验状态与懒加载预览，支持单包开关、设置区与插件停用/卸载，
+  所有变更立即回退内置表情；数据型表情包插件（`capabilities: ["stickerPack"]`）只允许 `sticker-pack.json` + GIF，
+  不得声明 `actions` 或 `process`，素材只读、绝不写回 `assets/pets`。契约见 `docs/sticker-pack-plugin.md`。
 - **抖音运营**（`douyin-open-cli`，T-32）：宿主面板接入官方 `douyin-open-cli`，支持 Windows
   检测/安装、扫码登录、账号公开资料与作品/评论数据；登录凭据由 CLI 存放在 Windows 注册表 +
   DPAPI，插件只保存昵称/头像等公开资料，回复评论前必须二次确认。命令面与限制见
@@ -145,13 +156,17 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 - 每个插件打成一个独立 zip：`powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>`，
   压缩包里带一层同名目录，根目录含 `plugin.json`。
   **默认排除 `billiards` 与 `hello-world`**（Item #138：台球插件仍有问题、hello-world 只是示例，
-  不跟随 2.0.11 上线），所以默认产出 5 个：`video-automation.zip`（自动刷视频）、
+  不跟随 2.0.11 上线），所以默认产出 6 个：`video-automation.zip`（自动刷视频）、
   `relationship.zip`（关系）、`relation.zip`（关系·邀请制）、`orca-monitor.zip`（Orca 监控）、
-  `douyin-open-cli.zip`（抖音运营）。本机自用要打全量时加 `-IncludeExcluded`，
-  会额外产出 `billiards.zip`（桌面图标台球）与 `hello-world.zip`（最小示例）共 7 个；
+  `douyin-open-cli.zip`（抖音运营）、`sticker-pack.zip`（拓展表情包）。本机自用要打全量时加 `-IncludeExcluded`，
+  会额外产出 `billiards.zip`（桌面图标台球）与 `hello-world.zip`（最小示例）共 8 个；
   这两个源码仍在 `examples/plugins/`，只是不进正式发版资产。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
+- **zip 安装预检（T-67）**：调用 `Expand-Archive` 之前先只读解析 zip 的 EOCD 与中央目录——
+  条目数 ≤ 5000、声明的解压后总大小 ≤ 200 MB、压缩包 ≤ 200 MB；拒绝 zip64 / 多卷 / 损坏包，
+  以及含 `..`、`.`、前导分隔符、盘符/冒号、NUL 的条目名。预检失败直接报错，不进入解压；
+  解压或定位 `plugin.json` 失败时会清理临时 staging 目录。
 - **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
   置灰：插件窗口收到打开事件或刷新时会同步校验 `maltese-disabled-plugins`，已停用的
   第三方插件只显示「插件已停用，请在插件中心启用」，不渲染页面。
@@ -177,7 +192,8 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   视频 profile/cookie、聊天记录与 WebView2 数据）；
 - 启动时按真实 `paths::data_root()` 精确 `allow_directory()` 放行
   `plugins/`、`pet-gifs/`、`sounds/` 三个目录，兼容便携目录、`%LOCALAPPDATA%`
-  回退和 `MALTESE_DATA_DIR` 自定义路径；
+  回退和 `MALTESE_DATA_DIR` 自定义路径；拓展表情包插件的 GIF 位于 `plugins/<id>/` 下，
+  复用同一放行范围，**不会**被复制回内置 `assets/pets/` 或 `pet-gifs/`；
 - 第三方 HTML 的 opaque origin 再叠一层：即使协议范围意外放宽，页面里的
   `fetch` 也读不到跨源文件。
 

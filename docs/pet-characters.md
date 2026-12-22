@@ -464,3 +464,13 @@ Bongo/久坐提醒 `playful`、夜间 `calm`。主狗是 duo 时，`fireDuoScene
 测试：`node --test tests/pet-duo-emotion.test.mjs tests/pet-link-script.test.mjs`。
 清单生成脚本和单角色池未改动；新增同框 GIF 时若所在动作有默认情绪会自动继承，
 `idle/` 新帧必须显式标注，否则测试会报「没有标签」。
+
+## 拓展表情包覆盖层（T-67）
+
+- 插件包（`capabilities: ["stickerPack"]`）的 GIF 只作为**只读追加层**：`rotationFramesForState(..., overlay)`
+  在内置帧之后追加，每个目标状态最多 `overlayBudget(base.length, maxPerState)` 张，内置帧永远在前；
+- 匹配只看精确 `state` / `state → action` 映射 / 仅 emotion 条目的情绪推导，不走本文件的 `ACTION_FALLBACK` 扩散；
+  `duo` 额外要求包级 `characters` 含 `duo` 且与目标同框情绪有交集（与 T-18 同口径，正负向不得混写）；
+- 停用 / 卸载 / 管理插件停用 / 设置关闭 / 目录超时 / 文件缺失时无缝回退内置帧；加载失败由
+  `src/petFrameFallback.ts` 的 `applyBuiltinFrameFallback` 只回退一次；
+- 覆盖层不写回 `assets/pets/`、不改轮播配置；契约、词表与校验见 [sticker-pack-plugin.md](sticker-pack-plugin.md)。

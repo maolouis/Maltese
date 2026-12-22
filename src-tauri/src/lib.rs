@@ -50,6 +50,7 @@ mod media_control;
 mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
+mod pet_sticker_packs;
 mod plugins;
 mod pinned_window;
 mod orca_cli;
@@ -8955,6 +8956,7 @@ pub fn run() {
             plugins::run_plugin_action,
             plugins::open_plugin_window,
             plugins::get_active_plugin,
+            pet_sticker_packs::list_pet_sticker_packs,
             orca_cli::orca_snapshot,
             orca_cli_worktree::orca_activate_worktree,
             orca_cli_worktree::orca_open_worktree,
