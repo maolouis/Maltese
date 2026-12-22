@@ -90,6 +90,9 @@ pub struct VideoConfig {
     /// 仅预演：生成评论但**不真正发送**（默认 true，等用户验收后再关）。
     #[serde(default = "default_true")]
     pub comment_dry_run: bool,
+    /// T-62：真实评论前先弹气泡确认，用户点「发布」后才提交；取消/过期/关闭一律不发送（默认 false）。
+    #[serde(default)]
+    pub comment_confirm: bool,
     pub auto_like: bool,
     pub auto_favorite: bool,
     pub auto_like_daily_limit: u32,
@@ -112,6 +115,7 @@ impl Default for VideoConfig {
             // 自动评论必须由用户在面板里明确打开；打开后默认只预演，避免首次升级直接发出评论。
             auto_comment: false,
             comment_dry_run: true,
+            comment_confirm: false,
             auto_like: false,
             auto_favorite: false,
             auto_like_daily_limit: 10,
@@ -148,6 +152,8 @@ pub struct VideoConfigPatch {
     pub model_summary: Option<bool>,
     pub auto_comment: Option<bool>,
     pub comment_dry_run: Option<bool>,
+    /// T-62：评论前气泡确认；默认关，开启后每条真实评论都必须用户点「发布」。
+    pub comment_confirm: Option<bool>,
     /// 本轮开启自动实发时必须附带明确确认，且平台/账号一致；缺确认时强制保持预演。
     #[serde(default)]
     pub live_comment_confirmation: Option<LiveCommentConfirmation>,
@@ -248,6 +254,9 @@ pub fn apply_patch(base: &VideoConfig, patch: &VideoConfigPatch) -> Result<Video
     if let Some(value) = patch.comment_dry_run {
         next.comment_dry_run = value;
     }
+    if let Some(value) = patch.comment_confirm {
+        next.comment_confirm = value;
+    }
     if let Some(value) = patch.auto_like {
         next.auto_like = value;
     }
@@ -326,10 +335,12 @@ mod tests {
     fn auto_comment_requires_explicit_patch() {
         assert!(!VideoConfig::default().auto_comment);
         assert!(VideoConfig::default().comment_dry_run);
+        assert!(!VideoConfig::default().comment_confirm);
         let patch: VideoConfigPatch =
-            serde_json::from_str(r#"{"autoComment": true}"#).expect("patch");
+            serde_json::from_str(r#"{"autoComment": true, "commentConfirm": true}"#).expect("patch");
         let next = apply_patch(&VideoConfig::default(), &patch).expect("valid");
         assert!(next.auto_comment);
+        assert!(next.comment_confirm);
     }
 
     #[test]

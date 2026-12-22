@@ -702,9 +702,8 @@ test("T-62 S2 接入：App / petInteractions 统一走情绪内核，ACTIVITY_MO
   assert.match(app, /startSceneInteraction\("todo-reminder"\)/);
   assert.match(app, /startSceneInteraction\("todo-complete"\)/);
   assert.match(app, /startSceneInteraction\("notification"/);
-  assert.match(app, /scene: "activity"/);
+  assert.match(app, /performSceneInteraction\(startPetInteraction, "activity"/);
   assert.match(app, /scene: "chat"/);
-  assert.match(app, /interactionForMood\(decision\.mood/);
   assert.doesNotMatch(app, /inferPetEmotion\(/, "App 不应再直接调旧正则推断");
   assert.doesNotMatch(app, /ACTIVITY_MOODS\[/, "Activity 状态不应再直接查旧表");
   assert.doesNotMatch(app, /startPetInteraction\("duo-wave", "curious"\)/, "通知不应再写死随机/固定互动");
@@ -715,6 +714,8 @@ test("T-62 S2 接入：App / petInteractions 统一走情绪内核，ACTIVITY_MO
     /export function inferPetEmotion\(text: string, kind: string\): PetEmotion \{\s*return resolveSceneMood\(\{ scene: "chat", text, category: kind \}\)\.emotion;/,
   );
   assert.match(interactions, /export function interactionForMood\(/);
+  assert.match(interactions, /export function performSceneInteraction\(/);
+  assert.match(interactions, /interactionForMood\(decision\.mood,/);
 
   const assistantSupport = read("src/assistantSupport.ts");
   assert.match(assistantSupport, /export const ACTIVITY_MOODS/);

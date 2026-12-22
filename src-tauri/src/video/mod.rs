@@ -40,7 +40,7 @@ use model::{
 };
 use profile::ProfilePatch;
 use serde::Serialize;
-use session::VideoSnapshot;
+use session::{ProposalDecisionResult, VideoSnapshot};
 use std::fmt;
 use std::time::Instant;
 use tauri::AppHandle;
@@ -139,6 +139,15 @@ pub struct CommentReport {
 pub async fn video_post_comment(app: AppHandle, text: String) -> VideoResult<CommentReport> {
     let _guard = command_guard(&app, "video_post_comment");
     session::engine(&app).post_comment_with_app(Some(&app), &text).await
+}
+/// T-62：用户对自动评论提案的显式确认/取消（只认 proposalId，不接收任意文本/URL，不经过聊天或 agent 工具权限层）。
+#[tauri::command]
+pub fn decide_video_comment(
+    app: AppHandle,
+    proposal_id: String,
+    approve: bool,
+) -> ProposalDecisionResult {
+    session::engine(&app).decide_video_comment(&proposal_id, approve)
 }
 #[tauri::command]
 pub async fn video_start_session(

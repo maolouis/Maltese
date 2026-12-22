@@ -4098,6 +4098,8 @@ async fn show_pet_bubble(
     available_pages: Option<Vec<String>>,
     plugin_pages: Option<Vec<BubblePluginPage>>,
     action: Option<serde_json::Value>,
+    actions: Option<serde_json::Value>,
+    expires_at: Option<u64>,
 ) -> Result<(), String> {
     let main = main_window(&app)?;
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
@@ -4165,6 +4167,8 @@ async fn show_pet_bubble(
         "availablePages": available_pages,
         "pluginPages": plugin_pages,
         "action": action,
+        "actions": actions,
+        "expiresAt": expires_at,
         "side": side_before,
         "requestId": request_id,
     });
@@ -9024,6 +9028,7 @@ pub fn run() {
             video::video_diagnostics,
             video::video_clear_data,
             video::video_post_comment,
+            video::decide_video_comment,
             video::video_open_login_window,
             video::video_close_browser,
             video::video_browser_status,

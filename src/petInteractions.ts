@@ -5,6 +5,7 @@ import {
   type PetEmotion,
   type PetEmotionScene,
   type PetMood,
+  type SceneMoodInput,
 } from "./petEmotion.ts";
 
 export type { PetEmotion } from "./petEmotion.ts";
@@ -129,6 +130,23 @@ export function interactionForMood(
   if (options.scene === "todo-start") return { kind: "comfort", emotion: "encourage" };
   if (options.scene === "todo-reminder") return { kind: "comfort", emotion: "listen" };
   return { kind: interactionFromEmotion(emotion), emotion };
+}
+
+/** T-62 S2/S3：场景内容 → PetMood → 互动，统一入口，App 只保留薄回调。 */
+export function performSceneInteraction(
+  start: (kind: PetInteractionKind, emotion?: PetEmotion) => void,
+  scene: PetEmotionScene,
+  input: Omit<SceneMoodInput, "scene"> = {},
+) {
+  const decision = resolveSceneMood({ scene, ...input });
+  const action = interactionForMood(decision.mood, {
+    scene,
+    kind: input.category,
+    text: input.text ?? input.title,
+    emotion: decision.emotion,
+  });
+  start(action.kind, action.emotion);
+  return decision;
 }
 
 export function secondaryCharacter(primary: PetCharacterId): PetCharacterId {

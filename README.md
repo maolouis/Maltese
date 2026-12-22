@@ -87,7 +87,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 **刷视频**
 
 - 用独立浏览器 profile 登录 B 站 / 抖音 / 小红书（均需登录），后台自动翻页；不碰你日常浏览器的登录态。
-- 评论默认只预演，开启后才提交并回读；登录、验证码与风控由人工处理，遇到安全限制或网络风险等风控提示直接停止。自检显示各通道实际能力。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+- 评论默认只预演，开启后才提交并回读；可勾选「每条评论先弹气泡确认」，不点「发布」绝不发送，取消/过期/切走/停止均不提交（10 分钟间隔、每日 10 条、60s 超时，复用主动聊天免打扰）。视频看够 8s 后按标题/标签给桌宠换对应情绪动作 4–8s，无可用帧或低置信回落默认待机。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)、[docs/video-comment-confirm.md](docs/video-comment-confirm.md)。登录、验证码与风控由人工处理，遇到安全限制或网络风险等风控提示直接停止。自检显示各通道实际能力。
 
 **Orca 监控**
 

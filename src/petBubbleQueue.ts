@@ -33,7 +33,12 @@ export function nativeBubbleTtl(
 /** 点击动作元数据：T-15 审批气泡等后续场景可直接复用。 */
 export interface BubbleAction {
   kind: string;
+  /** 可点击按钮的稳定 id（例如 approve / decline）。 */
+  id?: string;
+  /** 可点击按钮文案；带 label 的动作会在 PetBubble 气泡窗里渲染成按钮。 */
+  label?: string;
   payload?: Record<string, unknown>;
+  style?: "primary" | "secondary";
   onClick?: () => void;
 }
 
@@ -56,6 +61,16 @@ export interface BubbleRequest {
   /** 仅对 high 生效：打断当前普通气泡并把它放回队列。 */
   interrupt?: boolean;
   action?: BubbleAction;
+  /** T-62：确认/取消按钮数组；原样透传给 PetBubble 渲染，由气泡窗执行点击命令。 */
+  actions?: BubbleAction[];
+  /** T-62：sticky 气泡不因面板展开/手动缩边被消费，也不被高优先级抢占，只等用户/到期关闭。 */
+  sticky?: boolean;
+  /** T-62：绝对过期时间（epoch ms）；到点按 ttl-expire 结束并回调 onExpire。 */
+  expiresAt?: number;
+  /** T-62：TTL 到点收起时回调（例如提案过期 → 通知后端 decline，绝不提交）。 */
+  onExpire?: () => void;
+  /** T-62：非到期收起/丢弃时回调（原生关闭、外部 dismiss、禁用下拉掉等）。 */
+  onDismiss?: (trigger: string) => void;
 }
 
 export interface BubbleItem {
@@ -72,6 +87,11 @@ export interface BubbleItem {
   streamOpen: boolean;
   force: boolean;
   action?: BubbleAction;
+  actions?: BubbleAction[];
+  sticky: boolean;
+  expiresAt?: number;
+  onExpire?: () => void;
+  onDismiss?: (trigger: string) => void;
   enqueuedAt: number;
   shownAt?: number;
   showCount: number;
@@ -210,6 +230,7 @@ export class PetBubbleQueue {
       this.pending = this.pending.filter((item) => {
         if (item.force) return true;
         this.log("dropped", item, "bubble-on-off", { detail: "pending" });
+        item.onDismiss?.("disabled");
         return false;
       });
     }
@@ -222,6 +243,7 @@ export class PetBubbleQueue {
         this.clearRenderTimer();
         this.hideFn();
         this.log("dropped", item, "bubble-on-off", { detail: "current" });
+        item.onDismiss?.("disabled");
         this.scheduleGap();
       } else if (this.ctx.mode !== "collapsed") {
         this.suspend("mode-expanded");
@@ -248,11 +270,13 @@ export class PetBubbleQueue {
     const item = this.createItem(request, source, trigger);
     if (!this.ctx.tauri) {
       this.log("dropped", item, trigger, { detail: "not-tauri" });
+      item.onDismiss?.("not-tauri");
       return -1;
     }
     if (!this.ctx.bubbleOn && !item.force) {
       // bubbleOn=false 是用户明确关闭：普通气泡不排队，避免重新打开时一次性倾泻。
       this.log("dropped", item, trigger, { detail: "bubble-on-off" });
+      item.onDismiss?.("disabled");
       return -1;
     }
     if (item.priority === "high") {
@@ -349,6 +373,7 @@ export class PetBubbleQueue {
     this.clearTtl();
     this.clearRenderTimer();
     this.log("hide", item, trigger, { detail: "consumed" });
+    item.onDismiss?.(trigger);
     this.scheduleGap();
   }
 
@@ -359,6 +384,21 @@ export class PetBubbleQueue {
     this.notifyClosed(trigger);
   }
 
+  /**
+   * 用户已在气泡按钮/后端完成决定后的静默收起：只消费当前项并隐藏窗口，
+   * 不再触发 onDismiss（避免把已确认的提案再当成关闭取消）。
+   */
+  dismissSilently(trigger = "decision"): void {
+    if (this.disposed || !this.current) return;
+    const item = this.current;
+    this.current = null;
+    this.clearTtl();
+    this.clearRenderTimer();
+    this.hideFn();
+    this.log("hide", item, trigger, { detail: "consumed-silently" });
+    this.scheduleGap();
+  }
+
   /** 面板打开 / 缩边：未看完的气泡按剩余 TTL 回队，看完的消费。 */
   suspend(trigger = "suspend"): void {
     if (this.disposed || !this.current) return;
@@ -366,14 +406,18 @@ export class PetBubbleQueue {
     const now = this.nowFn();
     const elapsed = item.shownAt === undefined ? 0 : now - item.shownAt;
     const shownEnough = elapsed >= item.ttlMs * this.minVisibleRatio;
-    const canRequeue = !shownEnough && item.requeueCount < this.maxRequeue;
+    const canRequeue = item.sticky || (!shownEnough && item.requeueCount < this.maxRequeue);
     this.current = null;
     this.clearTtl();
     this.clearRenderTimer();
     this.hideFn();
     if (canRequeue) {
       item.requeueCount += 1;
-      item.remainingMs = Math.max(400, item.ttlMs - elapsed);
+      if (item.expiresAt !== undefined) {
+        item.remainingMs = Math.max(1, item.expiresAt - now);
+      } else {
+        item.remainingMs = Math.max(400, item.ttlMs - elapsed);
+      }
       this.pending.unshift(item);
       this.log("suspend", item, trigger, {
         detail: `requeue remaining=${item.remainingMs}`,
@@ -382,6 +426,7 @@ export class PetBubbleQueue {
       this.log("hide", item, trigger, {
         detail: shownEnough ? "consumed-after-visible" : "consumed-requeue-cap",
       });
+      item.onDismiss?.(trigger);
     }
     this.scheduleGap();
   }
@@ -423,7 +468,11 @@ export class PetBubbleQueue {
   // -------------------------------------------------------------------------
 
   private createItem(request: BubbleRequest, source: string, trigger: string): BubbleItem {
-    const ttl = Math.max(400, request.ttlMs ?? this.defaultTtlFn());
+    const now = this.nowFn();
+    const baseTtl = Math.max(400, request.ttlMs ?? this.defaultTtlFn());
+    const ttl = request.expiresAt !== undefined
+      ? Math.max(1, Math.min(baseTtl, request.expiresAt - now))
+      : baseTtl;
     return {
       id: this.nextId++,
       title: request.title ?? "",
@@ -438,7 +487,12 @@ export class PetBubbleQueue {
       streamOpen: Boolean(request.streamId),
       force: request.force === true,
       action: request.action,
-      enqueuedAt: this.nowFn(),
+      actions: request.actions,
+      sticky: request.sticky === true,
+      expiresAt: request.expiresAt,
+      onExpire: request.onExpire,
+      onDismiss: request.onDismiss,
+      enqueuedAt: now,
       showCount: 0,
       requeueCount: 0,
     };
@@ -483,6 +537,8 @@ export class PetBubbleQueue {
   private preemptFor(high: BubbleItem): void {
     const current = this.current;
     if (!current || current.priority !== "normal") return;
+    // T-62：sticky 确认气泡等用户点按钮/到期，不被高优先级抢占。
+    if (current.sticky) return;
     // 同一条聊天流自己升级时才跳过打断，避免流式气泡把自己顶掉。
     if (high.streamId && current.streamId === high.streamId) return;
     const now = this.nowFn();
@@ -503,6 +559,7 @@ export class PetBubbleQueue {
       });
     } else {
       this.log("preempt", current, "high-interrupt", { detail: "consumed" });
+      current.onDismiss?.("preempted");
     }
     // 原生窗口先收起，留一个 gap 再展示高优先级，避免 hide/show 打架。
     this.scheduleGap();
@@ -516,6 +573,12 @@ export class PetBubbleQueue {
       const block = this.gateBlock(item);
       if (block === "not-tauri" || block === "disabled") {
         this.log("dropped", item, item.trigger, { detail: block });
+        item.onDismiss?.(block);
+        continue;
+      }
+      if (item.expiresAt !== undefined && item.expiresAt <= this.nowFn()) {
+        this.log("hide", item, "ttl-expire", { detail: "expired-before-show" });
+        item.onExpire?.();
         continue;
       }
       if (block) {
@@ -552,7 +615,11 @@ export class PetBubbleQueue {
     this.current = item;
     item.shownAt = now;
     item.showCount += 1;
-    const ttl = item.remainingMs ?? item.ttlMs;
+    let ttl = item.remainingMs ?? item.ttlMs;
+    if (item.expiresAt !== undefined) {
+      ttl = Math.min(ttl, item.expiresAt - now);
+    }
+    ttl = Math.max(1, ttl);
     item.remainingMs = undefined;
     if (this.ctx.tucked) this.revealFn?.();
     this.wakeFn?.();
@@ -570,12 +637,15 @@ export class PetBubbleQueue {
       this.ttlTimer = null;
       if (this.current?.id !== item.id) return;
       this.finish("ttl-expire");
-    }, ttlMs);
+    }, Math.max(1, ttlMs));
   }
 
   private restartTtl(item: BubbleItem): void {
     if (this.current?.id !== item.id) return;
-    this.startTtl(item, item.ttlMs);
+    const remaining = item.expiresAt !== undefined
+      ? Math.max(1, item.expiresAt - this.nowFn())
+      : item.ttlMs;
+    this.startTtl(item, remaining);
   }
 
   private finish(trigger: string): void {
@@ -586,6 +656,7 @@ export class PetBubbleQueue {
     this.clearRenderTimer();
     this.hideFn();
     this.log("hide", item, trigger, { detail: "ttl-end" });
+    item.onExpire?.();
     this.scheduleGap();
   }
 

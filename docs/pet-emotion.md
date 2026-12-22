@@ -164,3 +164,15 @@ buildNativePetStateHint({ state, mood?, frameHints?, ttlMs? })
 - 兼容性：12 个内置 sticker 映射、peek 选项、插件 overrides；`buildNativePetStateHint` 的 state/mood/frameHints/ttl 过滤与上限。
 - S2：`inferPetEmotion` 旧断言原样通过；`resolveSceneMood` 覆盖待办开始/提醒/完成、普通与紧急通知、聊天有/无标签、活动 game/code/video/未知；`interactionForMood` 保留 todo-start 旧动画。
 - 静态红线：`petEmotion.ts` 无外部调用；`doubao_chat.rs` 仍强制 `video-comment` Strict；App 不再直接调 `inferPetEmotion` / 查 `ACTIVITY_MOODS`。
+
+## 10. S3 视频内容情绪联动（T-62 S3）
+
+S3 在 S1 内核之上新增 `src/videoCommentFlow.ts`（纯 TS，零 React/Tauri/网络依赖）作为视频情绪与评论确认的唯一决策层，并在 `src/useVideoCommentIntegration.ts`（独立 hook，控制 `App.tsx` 行数预算）接入 overlay：
+
+- 输入事件：Rust 主循环看够 8s 后发 `video-content-mood-input`（`title / description / tags / url / itemKey / sessionId / at`，**不含评论文本**）；会话结束时发 `video-content-mood-clear`。
+- `resolveVideoMoodOverlay(payload, options)`：显式 `mood` 可识别则采用（`neutral` 拒绝）；未知字符串 → `invalid-mood`；未给 mood 时只走 `inferPetMood({source:"video", title, description, tags, at})`，低置信/低领先度 → `neutral`；`pickStateForMood` 在当前角色帧池选 state，若落回 `idle`（`no-frames`）则拒绝覆盖并保留 `candidateMood`（默认待机降级）。
+- overlay 展示时长 clamp 到 4–8s（默认 5s），`startedAt + durationMs` 到期自动清空；`petState` 优先级：`petAction > videoEmotionOverlay > activityMood > 音乐/attention/working/chatThinking > idle`。duo 角色通过 `moodToDuoEmotion` 广播；`angry → null` 时回落单角色帧池。
+- 提案事件 `video-comment-proposal` 复用 `resolveVideoProposalMood`，只消费标题/描述/标签等原始信号，**绝不看 `text` 评论文本**。
+- 证据：`localStorage["maltese-last-emotion-overlay"]` 记录 recent overlay（含 invalid-mood、neutral、no-frames、提案过期/决定清理）。
+
+确认/取消不发状态机与门控细节见 [docs/video-comment-confirm.md](video-comment-confirm.md)。

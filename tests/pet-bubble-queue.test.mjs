@@ -402,14 +402,17 @@ test("视频评论 9s TTL 原样透传，不被默认 TTL 提前收掉", () => {
 
 test("视频评论入口直接复用 petBubbleQueue，不再保留单槽覆盖逻辑", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(app, /pendingCommentBubbleRef/, "旧单槽必须删除，否则下一条会覆盖上一条");
+  // T-62 S3：视频评论气泡监听已抽到独立 hook，App 只挂载 hook。
+  const hook = readFileSync(new URL("../src/useVideoCommentIntegration.ts", import.meta.url), "utf8");
+  const combined = `${app}\n${hook}`;
+  assert.doesNotMatch(combined, /pendingCommentBubbleRef/, "旧单槽必须删除，否则下一条会覆盖上一条");
   assert.match(
-    app,
+    hook,
     /showCloudBubble\(title, text, undefined, "pet", true, "video-comment"\)/,
     "评论事件必须统一进入串行队列",
   );
   assert.doesNotMatch(
-    app,
+    combined,
     /if \(mode === "expanded"\) \{\s*pendingCommentBubbleRef/,
     "展开态不能走单槽暂存分支",
   );

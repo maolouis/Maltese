@@ -50,6 +50,7 @@ export type VideoPluginState = {
   start: (provider: Platform, accountId?: string, options?: {
     autoComment?: boolean;
     commentDryRun?: boolean;
+    commentConfirm?: boolean;
     liveCommentConfirmation?: LiveCommentConfirmation;
     commentModel?: VideoCommentModelOptions;
   }) => Promise<void>;
@@ -103,6 +104,7 @@ export function useVideoPluginState(): VideoPluginState {
     options?: {
       autoComment?: boolean;
       commentDryRun?: boolean;
+      commentConfirm?: boolean;
       liveCommentConfirmation?: LiveCommentConfirmation;
       commentModel?: VideoCommentModelOptions;
     },
@@ -111,6 +113,7 @@ export function useVideoPluginState(): VideoPluginState {
       ...shared.config,
       autoComment: options?.autoComment ?? shared.config.autoComment,
       commentDryRun: options?.commentDryRun ?? shared.config.commentDryRun,
+      commentConfirm: options?.commentConfirm ?? shared.config.commentConfirm,
     };
     await startVideoSession(
       provider,

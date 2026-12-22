@@ -268,6 +268,8 @@ export type VideoConfig = {
   modelSummary: boolean;
   autoComment: boolean;
   commentDryRun: boolean;
+  /** T-62：真实评论前先弹气泡确认；不点「发布」绝不提交（默认关）。 */
+  commentConfirm: boolean;
   autoLike: boolean;
   autoFavorite: boolean;
   autoLikeDailyLimit: number;
