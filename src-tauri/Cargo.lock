@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "maltese-assistant"
-version = "2.0.12"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
