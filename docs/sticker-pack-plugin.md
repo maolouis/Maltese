@@ -1,0 +1,294 @@
+# 拓展表情包插件契约（T-67 · S0+S1）
+
+本文是数据型表情包插件（`capabilities: ["stickerPack"]`）的清单、类型、校验与只读覆盖层契约。
+本轮落地 **S0（契约 / 类型 / 校验 / 红线）** 与 **S1（只读目录命令 + 覆盖层 + 内置回退链）**；
+管理面板 UI（S5）与聊天贴纸接线（S6）按原排期后续补上，但接口与纯函数已按本文冻结。
+目标版本 2.1.1。
+
+## 1. 角色与边界
+
+| 角色 | 说明 |
+| --- | --- |
+| 表情包插件（数据包） | 普通插件目录，`plugin.json` 的 `capabilities` 含 `stickerPack`；只提供数据（`sticker-pack.json` + GIF），**不允许** `actions` 或 `process` |
+| 管理插件（S5） | 唯一合法 id 为 `sticker-pack`，声明 `["stickerPack", "stickerPackManager"]` 且 `"ui": "host"`；负责设置页与启停开关。其它 id 声明 `stickerPackManager` 会被忽略并记 `manager-capability-ignored` |
+| 管理插件未安装 | 数据包仍然生效（默认设置即可轮播覆盖），保证只装数据包也能用 |
+| 管理插件被停用 | 前端把 `managerDisabled` 视为暂停**全部**表情包（Q3）；卸载管理插件后设置命名空间清空、恢复默认 |
+
+核心红线：
+
+- **只读**：扫描与覆盖层不写任何文件，**绝不把插件 GIF 复制回内置 `assets/pets/` 或 `pet-gifs/`**，也不改用户已保存的轮播配置（`maltese-pet-gif-rotation:*`）。
+- **不依赖 F 盘**：数据只来自 `<数据目录>/plugins` 与预置插件目录，路径由宿主解析；代码与测试不硬编码盘符。
+- **失败即内置**：任何坏包、停用、卸载、缺件、超时都无缝回退内置表情（见 §6 回退矩阵）。
+
+## 2. 插件目录与 plugin.json
+
+```
+%APPDATA%\<应用标识>\plugins\pack-neko\
+├── plugin.json
+├── sticker-pack.json
+└── stickers\
+    ├── happy\01.gif
+    └── sleep\01.gif
+```
+
+`plugin.json` 最小示例（数据包）：
+
+```json
+{
+  "id": "pack-neko",
+  "name": "猫咪表情包",
+  "version": "1.0.0",
+  "ui": "host",
+  "capabilities": ["stickerPack"],
+  "actions": []
+}
+```
+
+- `id` 遵循现有插件规则（字母数字 `.` `_` `-`，不以 `.` 开头，不含 `..`，≤64 字符）。
+- 数据包声明 `actions` 非空或声明 `process` 能力 → 整包拒绝，记 `unsupported-capability`（防越权执行命令）。
+- `ui` 为空或 `host` 正常；其它值记 warning `non-host-ui`，宿主只读数据、不加载其页面。
+- 声明了 `stickerPack` 但缺少 `sticker-pack.json` → `missing-pack-file`。
+
+## 3. sticker-pack.json（schemaVersion = 1）
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "猫咪日常",
+  "license": "CC0-1.0",
+  "source": "https://example.com/pack-neko",
+  "characters": ["xiaobai", "xiaojimao", "duo"],
+  "entries": [
+    { "file": "stickers/happy/01.gif", "state": "happy", "weight": 1.5, "label": "开心跳跳" },
+    { "file": "stickers/sleep/01.gif", "action": "sleep", "emotion": ["calm"] },
+    { "file": "stickers/duo/comfort.gif", "state": "chin", "emotion": ["comfort"] },
+    { "file": "stickers/chat/love.gif", "state": "love", "sticker": ["love", "happy"] }
+  ]
+}
+```
+
+### 3.1 包级字段
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `schemaVersion` | 是 | 必须为整数 `1`，否则 `unsupported-schema` |
+| `name` | 否 | 缺省用 `plugin.json` 的 `name`；超过 60 字截断并记 `name-truncated` |
+| `license` | **是** | 非空字符串且 ≤80 字；缺失/空 → `missing-license`，超长 → `invalid-license`（版权口径见 §7） |
+| `source` | 否 | 素材来源说明，≤300 字，超出截断并记 `source-truncated` |
+| `characters` | 否 | `["xiaobai", "xiaojimao", "duo"]` 的非空子集；缺省 `["xiaobai", "xiaojimao"]`；非法 → 整包 `invalid-characters` |
+| `entries` | 是 | 数组，1–120 条；超过 120 条只保留前 120 条并记 `too-many-entries`（warning） |
+
+### 3.2 条目字段
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `file` | 是 | 相对插件根目录的 POSIX 路径，必须以 `.gif` 结尾，≤200 字符；禁止 `..`、`.` 段、反斜杠、盘符/冒号（含 NTFS 备用流）、UNC、前导 `/`、控制字符 |
+| `state` | 否 | 25 个状态之一（下表）；未知 → 条目跳过并记 `unknown-state` |
+| `action` | 否 | 27 个动作目录之一；未知 → `unknown-action` |
+| `emotion` | 否 | 6 个同框情绪（`sad` `scared` `comfort` `happy` `playful` `calm`）的非空子集；未知 → `unknown-emotion`；正负向混写（`happy`/`playful` 与 `sad`/`scared` 同时出现）→ `emotion-polarity-mix` |
+| `sticker` | 否 | 12 个聊天贴纸 id（`happy` `celebrate` `love` `pet` `play` `sleeping` `eating` `chin` `peek` `cry` `angry` `relax`）的子集；未知 → `unknown-sticker` |
+| `weight` | 否 | 数字，默认 `1`；超出 `0.1–3.0` 钳制并记 `weight-clamped`（warning）；非数字按 `1` 处理并记 `invalid-weight`（warning） |
+| `label` | 否 | 展示名，≤40 字；超出截断并记 `label-truncated`（warning） |
+
+至少声明 `state` / `action` / `emotion` / `sticker` 之一，否则条目跳过并记 `unmapped-entry`。
+同一文件被多条 entry 引用时以**第一条有效条目**为准，后续记 `duplicate-entry`（warning）。
+
+### 3.3 状态 / 动作词表（与 `src/petCharacters.ts` 同步）
+
+| state（25） | → action | state | → action |
+| --- | --- | --- | --- |
+| `idle` | `idle` | `resting` | `relax` |
+| `listening` | `peek` | `working` | `work` |
+| `attention` | `paper` | `pet` | `pet` |
+| `eating` | `eat` | `pickup` | `pickup` |
+| `scared` | `scared` | `sleeping` | `sleep` |
+| `celebrate` | `hop` | `happy` | `happy` |
+| `relax` | `relax` | `chin` | `chin` |
+| `spin` | `spin` | `play` | `play` |
+| `hide` | `hide` | `chase` | `chase` |
+| `peek` | `peek` | `angry` | `angry` |
+| `cry` | `cry` | `love` | `love` |
+| `ride` | `ride` | `bath` | `bath` |
+| `costume` | `costume` | | |
+
+动作词表（27）= 上述 23 个状态动作的并集 + 仅出现在内置回退链里的 `groom`、`nervous`、`deep`、`walk`。
+
+判定语义（`entryMatchesTarget`，纯函数、不走内置 `ACTION_FALLBACK` 扩散）：
+
+1. `entry.state` 必须与目标状态**精确相等**；
+2. 或 `entry.action` 等于目标状态的 `state → action` 映射结果（例如 `sleeping → sleep`、`celebrate → hop`）；
+3. 只声明了 `emotion`（没有 `state` / `action`）的条目，按 `STATE_DUO_EMOTIONS` 反推可命中的状态：`sad → cry`、`scared → scared`、`comfort → pet/pickup/chin`、`happy → eating/celebrate/happy/love/costume`、`playful → spin/play/hide/chase/peek/ride`、`calm → idle/resting/listening/working/attention/sleeping/relax/bath`（`angry` 无可靠情绪，不参与推导）；一旦条目显式写了 `state` 或 `action`，不再按情绪推导；
+4. `duo` 角色还必须满足：包级 `characters` 含 `duo`，且目标同框情绪（`duoEmotionForState` / 剧本覆盖）出现在 `entry.emotions` 中；未声明 `emotion` 的条目在 `duo` 下永不命中；
+5. 包的 `characters` 必须包含当前角色（`xiaobai` / `xiaojimao` / `duo`）。
+
+## 4. 配额与校验规则（V1–V9）
+
+| 常量 | 值 | 超限行为 |
+| --- | --- | --- |
+| `MAX_GIF_BYTES` | 2 MB / 文件 | 该条目跳过，记 `gif-too-large` |
+| `MIN_GIF_DIMENSION` / `MAX_GIF_DIMENSION` | 16 / 512 像素 | 该条目跳过，记 `invalid-gif-dimensions` |
+| `MAX_ENTRIES_PER_PACK` | 120 条 / 包 | 只保留前 120 条，记 `too-many-entries` |
+| `MAX_PACK_BYTES` | 20 MB / 包 | **整包跳过**，记 `pack-too-large`（避免半残包） |
+| `MAX_GLOBAL_ENTRIES` | 360 条（所有启用包） | 按 `pluginId` 字典序保留靠前包，后续包整包跳过并记 `global-cap-limit` |
+| `MAX_GLOBAL_BYTES` | 60 MB（所有启用包） | 同上 |
+| `maxPerState`（前端设置） | 默认 12，上限 24 | 每状态追加帧数上限，见 §6 |
+
+| 规则 | 内容 | issue code |
+| --- | --- | --- |
+| V1 | `plugin.json` 合法、声明 `stickerPack`、有合法 `sticker-pack.json`，`schemaVersion = 1`，`license` 必填 | `missing-pack-file` / `invalid-json` / `invalid-manifest` / `unsupported-schema` / `missing-license` / `invalid-license` |
+| V2 | `file` 词法安全（相对 POSIX `.gif` 路径，无穿越/绝对/盘符/UNC/控制字符） | `unsafe-path` / `not-gif-extension` |
+| V3 | 文件真实存在且为普通文件；符号链接拒绝；`canonicalize()` 后仍须位于插件目录内（目录 junction 逃逸同样拒绝） | `missing-file` / `not-a-file` / `symlink-rejected` / `path-escape` |
+| V4 | GIF 魔数 `GIF87a`/`GIF89a`、逻辑屏幕宽高 16–512、结构完整（含全局色表长度与结尾 `0x3B` 哨兵，截断 GIF 拒绝） | `invalid-gif` / `invalid-gif-dimensions` |
+| V5 | 单文件/单包/全局字节配额 | `gif-too-large` / `pack-too-large` / `global-cap-limit` |
+| V6 | 词表校验（state/action/emotion/sticker/characters）、情绪极性、至少一个映射 | `unknown-state` / `unknown-action` / `unknown-emotion` / `unknown-sticker` / `emotion-polarity-mix` / `unmapped-entry` / `invalid-characters` |
+| V7 | 数据包不得声明 `actions` 或 `process`；`stickerPackManager` 仅 `id = sticker-pack` 且 `ui = host` 有效 | `unsupported-capability` / `manager-capability-ignored` |
+| V8 | 全局 360 条 / 60 MB 上限只统计启用中的包（停用包不占额度，但仍返回用于管理展示） | `global-cap-limit` |
+| V9 | 输出确定性：`packs` 按 `pluginId` 排序，条目按 `id = <pluginId>:<relativeFile>` 排序；`revision` 为内容指纹 | —（顺序与 `revision` 断言） |
+
+问题（issue）分级：
+
+- **包级 error**：整包不进入 `packs`，记在目录顶层 `issues`（含 `pluginId`、`code`、`message`、`severity`）；
+- **条目级 error**：只跳过该条目，记在 `packs[].issues`（带 `entry` 字段：相对文件名或 `#index`）；
+- **warning**：包/条目仍生效，但记入 `packs[].issues` 供管理面板展示。
+
+## 5. 安装 zip 预检（防 zip 炸弹 / 路径穿越）
+
+`install_plugin` 在调用 `Expand-Archive` 之前先跑 `zip_preflight`（只读 EOCD 与中央目录，不解压、不写盘）：
+
+- 压缩包文件本身 ≤ 200 MB；
+- 条目数 ≤ 5000；
+- 声明的解压后总大小 ≤ 200 MB（即使压缩包只有几 KB，声明 300 MB 也会被拒绝）；
+- 拒绝 zip64 标记（条目数 `0xFFFF` / 尺寸或偏移 `0xFFFFFFFF`）与多卷 zip；
+- 拒绝不安全条目名：`..` / `.` 段、前导 `/` 或 `\`、盘符与冒号（含 `C:` 与 NTFS 备用流）、NUL；允许 `dir/` 形式的目录条目；
+- 中央目录越界、签名错误、截断等损坏压缩包直接拒绝，不进入解压。
+
+解压或定位 `plugin.json` 失败时会清理临时 staging 目录。
+
+## 6. 只读目录命令与覆盖层
+
+### 6.1 `list_pet_sticker_packs`
+
+Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 盘）：
+
+```json
+{
+  "revision": 3029147291,
+  "managerDisabled": false,
+  "packs": [
+    {
+      "pluginId": "pack-neko",
+      "pluginName": "猫咪表情包",
+      "pluginVersion": "1.0.0",
+      "pluginPath": "…\\plugins\\pack-neko",
+      "packPath": "…\\plugins\\pack-neko\\sticker-pack.json",
+      "name": "猫咪表情包",
+      "license": "CC0-1.0",
+      "source": "https://example.com/pack-neko",
+      "characters": ["xiaobai", "xiaojimao"],
+      "disabled": false,
+      "entries": [
+        {
+          "id": "pack-neko:stickers/happy/01.gif",
+          "pluginId": "pack-neko",
+          "file": "…\\plugins\\pack-neko\\stickers\\happy\\01.gif",
+          "relativeFile": "stickers/happy/01.gif",
+          "states": ["happy"],
+          "actions": [],
+          "emotions": [],
+          "stickers": [],
+          "weight": 1.5,
+          "label": "开心跳跳",
+          "bytes": 64588,
+          "width": 240,
+          "height": 240
+        }
+      ],
+      "issues": []
+    }
+  ],
+  "issues": []
+}
+```
+
+- `revision` 是目录内容的 52 位确定性指纹（FNV-1a，落在 JS 安全整数范围），内容不变则不变、任何字段变化则变化；`0` 表示空/未加载。
+- `file` 返回原始普通绝对路径（不带 `\\?\` 前缀），供前端 `convertFileSrc` 匹配资产协议。
+- `disabled` 来自 `pinned_window::disabled_plugins()`；停用包仍返回（带标记）便于管理面板展示，但不计入全局配额，前端覆盖层也会跳过。
+
+### 6.2 前端加载器与设置
+
+- `src/petStickerPackTypes.ts`：纯类型、词表常量、`normalizeStickerPackSettings`、`parsePetStickerPackCatalog`（防御性解析）、`withDisabledPlugins`。
+- `src/petStickerPacks.ts`：目录 store + hooks。
+  - 首次订阅后在浏览器空闲时调用 `list_pet_sticker_packs`，**2s 超时**；失败/超时静默回退空目录（只用内置表情）。
+  - 监听 `maltese-plugins-changed`、`maltese-plugin-state-changed`、`maltese-pet-sticker-packs-changed` 与 `storage`（`maltese-disabled-plugins` / `null`）自动重扫。
+  - `usePetStickerPackOverlay()` = 目录（叠加前端 `disabledIds` 镜像）+ `sticker-pack` 设置命名空间，主狗 / 陪玩狗 / 跟随狗共用。
+- 设置命名空间 `maltese-plugin-ui-settings-v1` → `plugins["sticker-pack"]`：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `petRotation` | `true` | 桌宠轮播是否追加表情包覆盖帧 |
+| `chatStickers` | `false` | 聊天贴纸是否追加候选（S6 接线，默认关闭，不改变现有聊天链路） |
+| `maxPerState` | `12` | 每个状态追加帧上限，钳制到 `0–24`；`0` 暂停覆盖层 |
+| `packOverrides` | `{}` | 单包开关；`false` 表示该包不生效 |
+
+当前没有设置写入 UI（S5），本轮只读消费该命名空间；缺省即默认值。
+
+### 6.3 覆盖层解析与回退链
+
+- `src/petStickerPackOverlay.ts`（纯函数，Node 单测直接 import）：
+  - `overlayBudget(baseCount, maxPerState) = min(maxPerState, max(1, floor(baseCount / 2)))`（`maxPerState <= 0` → 0）。
+  - `mergePackFrames(base, overlayFrames, budget)`：内置帧永远在前，覆盖帧去重（含与内置帧相同 URL）并按预算截断；不改输入数组。
+  - `packEntriesForTargets` / `packFramesForTargets`：按 `pluginId`、`entry.id` 确定性排序，跨目标去重；过滤 `managerDisabled`、`disabled`、`packOverrides` 与 `petRotation / maxPerState`。
+  - `packEntriesForSticker` / `packStickerCandidates`：聊天候选纯函数（`chatStickers: false` 默认返回空）。
+- `src/petGifRotation.ts` 的 `rotationFramesForState(config, state, rotationStates?, character?, duoEmotion?, overlay?)`：可选第 6 参数；无 `overlay` 时行为与旧实现逐字节一致；有覆盖时每个目标状态单独计算预算并合并，最后整体去重。
+- `src/petFrameFallback.ts`：`applyBuiltinFrameFallback` / `clearFrameFallback`，`img.onError` 切回内置帧且**只回退一次**（`dataset.fallbackApplied = "1"`），`onLoad` 清理标记以便下一次 src 变化仍可回退。
+- 三个渲染入口均已接入：主狗（`src/App.tsx` 待机播放列表与轮播帧）、陪玩狗（`src/CompanionPet.tsx`）、跟随狗（`src/CursorPet.tsx`）。
+
+回退矩阵：
+
+| 场景 | 行为 |
+| --- | --- |
+| 无任何表情包插件 | 目录为空对象 → 覆盖层为空 → 帧列表 = 内置（逐项一致） |
+| 数据包被停用（Rust 或前端镜像） | 该包跳过 → 内置 |
+| 数据包被卸载 | `maltese-plugins-changed` 触发重扫，包消失；即使事件未到，`img.onError` 回退内置 |
+| 管理插件被停用 | `managerDisabled = true` → 暂停全部包 → 内置 |
+| 设置 `petRotation: false` 或 `maxPerState: 0` | 覆盖层为空 → 内置 |
+| 目录命令失败 / 2s 超时 | 空目录 → 内置 |
+| 扫描后文件被删除/移走 | 该帧加载失败 → `onError` 立即切回内置帧（一次），重扫后条目消失 |
+| 扫描时文件缺失 / 符号链接 / 损坏 GIF | 该条目被跳过并记 issue，其余条目与内置正常 |
+| 整包非法（缺 license / schema 错误 / 越权能力 / 超 20 MB） | 整包跳过并记顶层 issue → 内置 |
+
+内置回退顺序不变：`characterFramesForState()`（动作 → `ACTION_FALLBACK` 链）→ 最终兜底小白 `idle`。覆盖层只做「追加」，从不替换内置帧、不写入 `assets/pets` 或轮播配置。
+
+## 7. 版权与素材口径
+
+- `license` 必填且非空：作者必须写明素材来源与授权（自有 / CC0 / CC-BY / 已获授权等），空值整包拒绝。
+- 不得把官方微博表情包或任何未授权素材重新打包分发；内置 `assets/pets` 仅作为内置回退，插件包不得写回、覆盖或复制到该目录。
+- 插件作者对包内素材版权负责；宿主只做本地只读加载与展示，不代为分发。
+
+## 8. 代码位置与测试
+
+| 层 | 文件 | 内容 |
+| --- | --- | --- |
+| Rust 校验/目录 | `src-tauri/src/pet_sticker_packs.rs` | 清单解析 V1–V9、`inspect_gif`、`scan_packs`、`list_pet_sticker_packs`、词表常量 |
+| Rust 单测 | `src-tauri/src/pet_sticker_packs_tests.rs` | 合法包/畸形清单/路径穿越/junction/词汇/GIF/配额/全局上限/词表同步/真实素材校验 |
+| Rust zip 预检 | `src-tauri/src/plugins.rs` | `zip_preflight` 接入 `install_plugin` + zip 炸弹/穿越/损坏单测 |
+| 命令注册 | `src-tauri/src/lib.rs` | `mod pet_sticker_packs;` 与 `pet_sticker_packs::list_pet_sticker_packs` |
+| TS 契约/覆盖层 | `src/petStickerPackTypes.ts`、`src/petStickerPackOverlay.ts`、`src/petStickerPacks.ts`、`src/petFrameFallback.ts` | 类型、设置归一化、纯函数解析、只读 store/hooks、回退助手 |
+| 前端接线 | `src/petGifRotation.ts`、`src/App.tsx`、`src/CompanionPet.tsx`、`src/CursorPet.tsx` | 可选覆盖层参数、三处渲染入口、`onError` 回退内置 |
+| Node 单测 | `tests/pet-sticker-packs.test.mjs` | 覆盖层预算/合并/匹配/duo 情绪/回退/解析/词表同步/文档与红线 |
+
+验证命令：
+
+```bash
+node --test tests/pet-sticker-packs.test.mjs
+npx tsc --noEmit
+cargo test --locked --offline --lib pet_sticker_packs
+cargo test --locked --offline --lib zip_preflight
+cargo check --locked --offline --lib   # CARGO_TARGET_DIR / TEMP 指向独立临时目录
+```
+
+## 9. 后续排期（不在本轮 S0+S1 范围）
+
+- **S5**：`sticker-pack` 管理插件（host UI）：总开关、每状态上限、单包开关、坏包 issue 列表、安装/移除入口。
+- **S6**：聊天贴纸链路接入 `packStickerCandidates`（默认 `chatStickers: false`，不改变现有 `<sticker:xxx>` 行为）。
+- 原生桌宠渲染（Phase 2）如接入 GIF 轮播，复用同一份目录 JSON 与 §3.3 判定语义。

@@ -100,6 +100,13 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 「关注 / 评论 / 发布 / 开播」不在能力集合内，这是设计约束，不是缺失功能。
 
+拓展表情包相关能力（T-67，详见 [sticker-pack-plugin.md](sticker-pack-plugin.md)）：
+
+| 能力 | 语义 |
+| --- | --- |
+| `stickerPack` | 数据型表情包插件：在插件目录放 `sticker-pack.json` + GIF，只读覆盖层按状态/动作/情绪/贴纸追加帧；**不得**同时声明 `actions` 或 `process`（整包拒绝） |
+| `stickerPackManager` | 表情包管理插件专用；仅 `id = sticker-pack` 且 `ui = host` 的插件有效，其它插件声明会被忽略并记 `manager-capability-ignored` |
+
 ## 插件自己的页面（ui 字段）
 
 每个插件在「插件窗口」里有独立的一页，不再挤在插件中心的列表里：
@@ -152,6 +159,10 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   这两个源码仍在 `examples/plugins/`，只是不进正式发版资产。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
+- **zip 安装预检（T-67）**：调用 `Expand-Archive` 之前先只读解析 zip 的 EOCD 与中央目录——
+  条目数 ≤ 5000、声明的解压后总大小 ≤ 200 MB、压缩包 ≤ 200 MB；拒绝 zip64 / 多卷 / 损坏包，
+  以及含 `..`、`.`、前导分隔符、盘符/冒号、NUL 的条目名。预检失败直接报错，不进入解压；
+  解压或定位 `plugin.json` 失败时会清理临时 staging 目录。
 - **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
   置灰：插件窗口收到打开事件或刷新时会同步校验 `maltese-disabled-plugins`，已停用的
   第三方插件只显示「插件已停用，请在插件中心启用」，不渲染页面。
@@ -177,7 +188,8 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   视频 profile/cookie、聊天记录与 WebView2 数据）；
 - 启动时按真实 `paths::data_root()` 精确 `allow_directory()` 放行
   `plugins/`、`pet-gifs/`、`sounds/` 三个目录，兼容便携目录、`%LOCALAPPDATA%`
-  回退和 `MALTESE_DATA_DIR` 自定义路径；
+  回退和 `MALTESE_DATA_DIR` 自定义路径；拓展表情包插件的 GIF 位于 `plugins/<id>/` 下，
+  复用同一放行范围，**不会**被复制回内置 `assets/pets/` 或 `pet-gifs/`；
 - 第三方 HTML 的 opaque origin 再叠一层：即使协议范围意外放宽，页面里的
   `fetch` 也读不到跨源文件。
 

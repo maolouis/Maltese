@@ -8,7 +8,9 @@ import {
   usePetGifRotationStates,
 } from "./petGifRotation";
 import { usePetGifRotation } from "./usePetGifRotation";
-import { usePetCharacter } from "./petCharacters";
+import { usePetCharacter, characterFramesForState } from "./petCharacters";
+import { applyBuiltinFrameFallback, clearFrameFallback } from "./petFrameFallback";
+import { usePetStickerPackOverlay } from "./petStickerPacks";
 import { resolveCompanionRole, resolveCompanionRoles } from "./petLinkScript";
 import { companionShiftHoldMs, companionShiftTransition } from "./petLinkCompanionStyle";
 import { useTranslation } from "./i18n";
@@ -78,18 +80,35 @@ export default function CompanionPet() {
   const character = role.character;
   const gifRotationConfig = usePetGifRotationConfig(character);
   const gifRotationStates = usePetGifRotationStates();
+  // T-67：只读表情包覆盖层；禁用/卸载/缺件时无缝回退内置帧。
+  const stickerPackOverlay = usePetStickerPackOverlay();
   const idleFrames = useMemo(
-    () => rotationFramesForState(gifRotationConfig, "idle", gifRotationStates, character),
-    [character, gifRotationConfig, gifRotationStates],
+    () =>
+      rotationFramesForState(
+        gifRotationConfig,
+        "idle",
+        gifRotationStates,
+        character,
+        undefined,
+        stickerPackOverlay,
+      ),
+    [character, gifRotationConfig, gifRotationStates, stickerPackOverlay],
   );
   const [reactionState, setReactionState] = useState<string | null>(null);
   const idleSrc = usePetGifRotation(idleFrames, { intervalMs: 11_000, enabled: !reactionState });
   const reactionFrames = useMemo(
     () =>
       reactionState
-        ? rotationFramesForState(gifRotationConfig, reactionState, gifRotationStates, character)
+        ? rotationFramesForState(
+            gifRotationConfig,
+            reactionState,
+            gifRotationStates,
+            character,
+            undefined,
+            stickerPackOverlay,
+          )
         : [],
-    [character, gifRotationConfig, gifRotationStates, reactionState],
+    [character, gifRotationConfig, gifRotationStates, reactionState, stickerPackOverlay],
   );
   const reactionSrc = usePetGifRotation(reactionFrames, {
     intervalMs: 900,
@@ -285,6 +304,14 @@ export default function CompanionPet() {
         src={gifSrc}
         alt=""
         draggable={false}
+        onLoad={(event) => clearFrameFallback(event.currentTarget)}
+        onError={(event) =>
+          applyBuiltinFrameFallback(
+            event.currentTarget,
+            characterFramesForState(character, reactionState ?? "idle")[0] ??
+              characterFramesForState(character, "idle")[0],
+          )
+        }
         style={{
           width: `${112 * look.scale}px`,
           height: `${112 * look.scale}px`,

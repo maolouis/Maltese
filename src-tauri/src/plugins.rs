@@ -19,7 +19,13 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 
 const PLUGINS_DIRECTORY: &str = "plugins";
-const MANIFEST_FILE: &str = "plugin.json";
+pub(crate) const MANIFEST_FILE: &str = "plugin.json";
+/// zip 安装预检上限（T-67）：条目数与解压后总大小，用来挡 zip 炸弹（声明解压后巨大、实际很小）。
+const MAX_ZIP_ENTRIES: usize = 5000;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_ZIP_FILE_BYTES: u64 = MAX_ZIP_UNCOMPRESSED_BYTES;
+const ZIP_EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+const ZIP_CENTRAL_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PLUGIN_WINDOW_LABEL: &str = "plugin";
 const QA_HOLD_PLUGIN_ENV: &str = "MALTESE_QA_HOLD_PLUGIN";
@@ -147,14 +153,14 @@ pub struct PluginList {
     pub errors: Vec<String>,
 }
 
-fn plugins_root(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn plugins_root(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = crate::paths::data_root().join(PLUGINS_DIRECTORY);
     fs::create_dir_all(&dir).map_err(|error| format!("无法创建插件目录：{error}"))?;
     Ok(dir)
 }
 
 /// 随安装包分发的预置插件（`<安装目录>\resources\plugins`），存在就一起扫。
-fn preset_plugins_root(app: &AppHandle) -> Option<PathBuf> {
+pub(crate) fn preset_plugins_root(app: &AppHandle) -> Option<PathBuf> {
     let dir = app.path().resource_dir().ok()?.join(PLUGINS_DIRECTORY);
     if dir.is_dir() {
         Some(dir)
@@ -210,7 +216,7 @@ fn valid_plugin_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
-fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
+pub(crate) fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
     let content = fs::read_to_string(path)
         .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
     let manifest: PluginManifest = serde_json::from_str(&content)
@@ -391,6 +397,155 @@ fn locate_plugin_dir(stage: &Path) -> Result<PathBuf, String> {
     Err("zip 里没有找到 plugin.json（应位于压缩包根目录或唯一一层子目录里）。".to_string())
 }
 
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([
+        *bytes.get(offset)?,
+        *bytes.get(offset + 1)?,
+    ]))
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *bytes.get(offset)?,
+        *bytes.get(offset + 1)?,
+        *bytes.get(offset + 2)?,
+        *bytes.get(offset + 3)?,
+    ]))
+}
+
+/// 从 EOCD 记录反推中央目录位置。zip 注释最长 65535 字节，只在末尾这段窗口里找。
+fn zip_eocd_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let earliest = bytes.len().saturating_sub(22 + 0xFFFF);
+    let mut index = bytes.len() - 22;
+    loop {
+        if bytes[index..index + 4] == ZIP_EOCD_SIGNATURE {
+            let comment_len = read_le_u16(bytes, index + 20)? as usize;
+            if index + 22 + comment_len == bytes.len() {
+                return Some(index);
+            }
+        }
+        if index == earliest {
+            return None;
+        }
+        index -= 1;
+    }
+}
+
+/// zip 条目名的路径安全预检：拒绝 `..` / `.` 段、绝对路径、盘符与 NTFS 备用流写法。
+/// 目录条目（以分隔符结尾）允许存在，但不能借目录名逃逸。
+fn zip_entry_name_is_safe(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.contains(&0) {
+        return false;
+    }
+    if matches!(raw.first(), Some(b'/') | Some(b'\\')) {
+        return false;
+    }
+    let trimmed = raw
+        .strip_suffix(b"/")
+        .or_else(|| raw.strip_suffix(b"\\"))
+        .unwrap_or(raw);
+    if trimmed.is_empty() {
+        return false;
+    }
+    for segment in trimmed.split(|byte| *byte == b'/' || *byte == b'\\') {
+        if segment.is_empty() || segment == b"." || segment == b".." {
+            return false;
+        }
+        if segment.contains(&b':') {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ZipPreflight {
+    entries: usize,
+    uncompressed_bytes: u64,
+}
+
+/// 解压前预检 zip（T-67）：只读 EOCD 与中央目录，不解压、不写盘，也不依赖 F 盘或外部工具。
+/// 返回 Err 时 `install_plugin` 直接拒绝，避免 zip 炸弹或路径穿越进入 Expand-Archive。
+fn zip_preflight(zip: &Path) -> Result<ZipPreflight, String> {
+    let metadata = fs::metadata(zip).map_err(|error| format!("无法读取插件压缩包：{error}"))?;
+    if metadata.len() > MAX_ZIP_FILE_BYTES {
+        return Err("插件压缩包过大（超过 200 MB），已拒绝安装。".to_string());
+    }
+    let bytes = fs::read(zip).map_err(|error| format!("无法读取插件压缩包：{error}"))?;
+    let eocd = zip_eocd_offset(&bytes)
+        .ok_or_else(|| "插件压缩包已损坏或不是有效的 zip。".to_string())?;
+    let disk = read_le_u16(&bytes, eocd + 4).unwrap_or(1);
+    let central_disk = read_le_u16(&bytes, eocd + 6).unwrap_or(1);
+    let entries_on_disk = read_le_u16(&bytes, eocd + 8).unwrap_or(0);
+    let entries_total = read_le_u16(&bytes, eocd + 10).unwrap_or(0);
+    let central_size = read_le_u32(&bytes, eocd + 12).unwrap_or(u32::MAX) as u64;
+    let central_offset = read_le_u32(&bytes, eocd + 16).unwrap_or(u32::MAX) as u64;
+    if disk != 0 || central_disk != 0 || entries_on_disk != entries_total {
+        return Err("插件压缩包不是单卷 zip，已拒绝安装。".to_string());
+    }
+    if entries_total == u16::MAX || central_size == u32::MAX as u64 || central_offset == u32::MAX as u64 {
+        return Err("插件压缩包使用 zip64 或条目数达到上限（5000），已拒绝安装。".to_string());
+    }
+    if entries_total as usize > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "插件压缩包文件数过多（{} > {MAX_ZIP_ENTRIES}），已拒绝安装。",
+            entries_total
+        ));
+    }
+    let central_end = central_offset
+        .checked_add(central_size)
+        .filter(|end| *end <= bytes.len() as u64)
+        .ok_or_else(|| "插件压缩包中央目录越界，可能已损坏。".to_string())?;
+    let mut cursor = central_offset as usize;
+    let mut uncompressed_total: u64 = 0;
+    for index in 0..entries_total {
+        if cursor + 46 > bytes.len() {
+            return Err("插件压缩包中央目录不完整，可能已损坏。".to_string());
+        }
+        if bytes[cursor..cursor + 4] != ZIP_CENTRAL_SIGNATURE {
+            return Err("插件压缩包中央目录签名错误，可能已损坏。".to_string());
+        }
+        let compressed = read_le_u32(&bytes, cursor + 20).unwrap_or(u32::MAX) as u64;
+        let uncompressed = read_le_u32(&bytes, cursor + 24).unwrap_or(u32::MAX) as u64;
+        let name_len = read_le_u16(&bytes, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_le_u16(&bytes, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_le_u16(&bytes, cursor + 32).unwrap_or(0) as usize;
+        if uncompressed == u32::MAX as u64 || compressed == u32::MAX as u64 {
+            return Err("插件压缩包使用 zip64 条目，已拒绝安装。".to_string());
+        }
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| "插件压缩包条目名越界，可能已损坏。".to_string())?;
+        if !zip_entry_name_is_safe(&bytes[name_start..name_end]) {
+            return Err(format!(
+                "插件压缩包第 {} 个条目包含不安全的路径，已拒绝安装。",
+                index + 1
+            ));
+        }
+        uncompressed_total = uncompressed_total.saturating_add(uncompressed);
+        if uncompressed_total > MAX_ZIP_UNCOMPRESSED_BYTES {
+            return Err("插件压缩包解压后总大小超过 200 MB，已拒绝安装。".to_string());
+        }
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|value| value.checked_add(comment_len))
+            .filter(|value| *value <= bytes.len())
+            .ok_or_else(|| "插件压缩包中央目录条目越界，可能已损坏。".to_string())?;
+    }
+    if cursor as u64 > central_end {
+        return Err("插件压缩包中央目录长度不一致，可能已损坏。".to_string());
+    }
+    Ok(ZipPreflight {
+        entries: entries_total as usize,
+        uncompressed_bytes: uncompressed_total,
+    })
+}
+
 #[tauri::command]
 pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, String> {
     let source = PathBuf::from(source.trim());
@@ -404,13 +559,20 @@ pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, Stri
             .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
             .unwrap_or(false)
     {
+        zip_preflight(&source)?;
         let stage = root.join(format!(".installing-{}", std::process::id()));
         if stage.exists() {
             fs::remove_dir_all(&stage).map_err(|error| format!("无法清理临时目录：{error}"))?;
         }
         fs::create_dir_all(&stage).map_err(|error| format!("无法创建临时目录：{error}"))?;
-        expand_zip(&source, &stage)?;
-        let dir = locate_plugin_dir(&stage)?;
+        let expanded = expand_zip(&source, &stage).and_then(|_| locate_plugin_dir(&stage));
+        let dir = match expanded {
+            Ok(dir) => dir,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(error);
+            }
+        };
         staging = Some(stage);
         dir
     } else {
@@ -691,5 +853,181 @@ mod tests {
         // 没有活动插件时返回 None。
         slot = None;
         assert!(take_active_plugin(&mut slot).is_none());
+    }
+
+    struct TestZipEntry<'a> {
+        name: &'a [u8],
+        data: &'a [u8],
+        declared_uncompressed: Option<u32>,
+    }
+
+    fn build_test_zip(entries: &[TestZipEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for entry in entries {
+            let local_offset = out.len() as u32;
+            let size = entry.data.len() as u32;
+            let declared = entry.declared_uncompressed.unwrap_or(size);
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&declared.to_le_bytes());
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(entry.name);
+            out.extend_from_slice(entry.data);
+
+            central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&declared.to_le_bytes());
+            central.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(entry.name);
+        }
+        let central_offset = out.len() as u32;
+        let central_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&central_size.to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn preflight_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<ZipPreflight, String> {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        zip_preflight(&path)
+    }
+
+    #[test]
+    fn zip_preflight_accepts_normal_plugin_archive_with_directories() {
+        let dir = temp_plugin_dir("zip-ok");
+        let bytes = build_test_zip(&[
+            TestZipEntry { name: b"sticker-pack/", data: b"", declared_uncompressed: None },
+            TestZipEntry { name: b"sticker-pack/plugin.json", data: b"{\"id\":\"sticker-pack\"}", declared_uncompressed: None },
+            TestZipEntry { name: b"sticker-pack/stickers/a.gif", data: b"GIF89a....", declared_uncompressed: None },
+        ]);
+        let summary = preflight_bytes(&dir, "ok.zip", &bytes).expect("normal zip accepted");
+        assert_eq!(summary.entries, 3);
+        assert_eq!(
+            summary.uncompressed_bytes,
+            (b"{\"id\":\"sticker-pack\"}".len() + b"GIF89a....".len()) as u64
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preflight_rejects_too_many_entries() {
+        let dir = temp_plugin_dir("zip-count");
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|index| format!("f{index}.txt")).collect();
+        let entries: Vec<TestZipEntry<'_>> = names
+            .iter()
+            .map(|name| TestZipEntry { name: name.as_bytes(), data: b"", declared_uncompressed: None })
+            .collect();
+        let error = preflight_bytes(&dir, "many.zip", &build_test_zip(&entries)).expect_err("rejected");
+        assert!(error.contains("文件数过多"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preflight_rejects_zip_bomb_declared_size() {
+        let dir = temp_plugin_dir("zip-bomb");
+        let bytes = build_test_zip(&[TestZipEntry {
+            name: b"pack/payload.bin",
+            data: b"x",
+            declared_uncompressed: Some(300 * 1024 * 1024),
+        }]);
+        let error = preflight_bytes(&dir, "bomb.zip", &bytes).expect_err("bomb rejected");
+        assert!(error.contains("解压后总大小"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preflight_rejects_unsafe_entry_names() {
+        let dir = temp_plugin_dir("zip-path");
+        let bad_names: [&[u8]; 6] = [
+            b"../evil.txt",
+            b"pack/../../evil.txt",
+            b"pack\\..\\evil.txt",
+            b"C:\\evil.txt",
+            b"/abs/evil.txt",
+            b"pack/a\0b.txt",
+        ];
+        for (index, name) in bad_names.iter().enumerate() {
+            let bytes = build_test_zip(&[TestZipEntry { name, data: b"x", declared_uncompressed: None }]);
+            let error = preflight_bytes(&dir, &format!("bad-{index}.zip"), &bytes).expect_err("unsafe rejected");
+            assert!(error.contains("不安全的路径"), "{error}");
+            assert!(!dir.join("evil.txt").exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preflight_rejects_zip64_markers_and_multidisk() {
+        let dir = temp_plugin_dir("zip64");
+        let normal = build_test_zip(&[TestZipEntry { name: b"pack/plugin.json", data: b"{}", declared_uncompressed: None }]);
+        let eocd = zip_eocd_offset(&normal).expect("eocd");
+
+        let mut zip64_entries = normal.clone();
+        // zip64 标记：EOCD 的「本卷条目数」与「总条目数」同时为 0xFFFF。
+        zip64_entries[eocd + 8..eocd + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip64_entries[eocd + 10..eocd + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        let error = preflight_bytes(&dir, "z64.zip", &zip64_entries).expect_err("zip64 rejected");
+        assert!(error.contains("zip64"), "{error}");
+
+        let mut zip64_offset = normal.clone();
+        zip64_offset[eocd + 16..eocd + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = preflight_bytes(&dir, "z64-offset.zip", &zip64_offset).expect_err("zip64 offset rejected");
+        assert!(error.contains("zip64"), "{error}");
+
+        let mut multidisk = normal.clone();
+        multidisk[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        let error = preflight_bytes(&dir, "multi.zip", &multidisk).expect_err("multidisk rejected");
+        assert!(error.contains("单卷"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preflight_rejects_corrupted_archives() {
+        let dir = temp_plugin_dir("zip-corrupt");
+        let error = preflight_bytes(&dir, "plain.zip", b"not a zip at all").expect_err("garbage rejected");
+        assert!(error.contains("损坏"), "{error}");
+
+        let normal = build_test_zip(&[TestZipEntry { name: b"pack/plugin.json", data: b"{}", declared_uncompressed: None }]);
+        let eocd = zip_eocd_offset(&normal).expect("eocd");
+        let central_offset = read_le_u32(&normal, eocd + 16).unwrap() as usize;
+        let mut bad_signature = normal.clone();
+        bad_signature[central_offset] = 0x51;
+        let error = preflight_bytes(&dir, "bad-sig.zip", &bad_signature).expect_err("bad signature rejected");
+        assert!(error.contains("损坏"), "{error}");
+
+        let mut bound = normal.clone();
+        let central_size = read_le_u32(&normal, eocd + 12).unwrap();
+        bound[eocd + 12..eocd + 16].copy_from_slice(&(central_size + 512).to_le_bytes());
+        let error = preflight_bytes(&dir, "oob.zip", &bound).expect_err("out of bounds rejected");
+        assert!(error.contains("损坏") || error.contains("越界"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

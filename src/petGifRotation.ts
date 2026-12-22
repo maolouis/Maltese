@@ -17,6 +17,13 @@ import {
   filterRotationItemsByEmotion,
   type DuoRotationTarget,
 } from "./petDuoRotationPool";
+import {
+  mergePackFrames,
+  overlayBudget,
+  packEntriesForTargets,
+  type PetStickerPackOverlayInput,
+} from "./petStickerPackOverlay";
+import { normalizeStickerPackSettings } from "./petStickerPackTypes";
 
 /** 内置素材的真实清单（磁盘上确实存在、能被加载的路径）。
  *  素材库多次归位后，旧配置里还留着已移动/已删除文件的路径：这些条目在设置页
@@ -311,17 +318,35 @@ function builtinSharedEmotions(item: PetGifRotationItem): readonly DuoEmotion[] 
   return duoFrameEmotions(parts[2], parts[3]);
 }
 
+/** 插件表情包的绝对文件路径 → WebView 可加载的 asset URL；转换失败返回空串（忽略该帧）。 */
+function packFrameUrl(path: string): string {
+  try {
+    return convertFileSrc(path);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 某状态（或待机勾选的多个状态）实际要轮播的帧列表。
+ *
+ * T-67：可选 `overlay` 传入只读表情包目录 + 设置。无插件 / 包被停用 / 管理插件停用 /
+ * 文件缺失（由 img onError 回退内置）时结果与旧实现逐字节一致；有覆盖时内置帧永远在前，
+ * 每个目标状态最多追加 `overlayBudget(base.length, maxPerState)` 张插件帧。
+ */
 export function rotationFramesForState(
   config: PetGifRotationConfig,
   state: string,
   rotationStates?: string[],
   character: PetCharacterId = loadPetCharacter(),
   duoEmotion?: DuoEmotion,
+  overlay?: PetStickerPackOverlayInput,
 ): string[] {
   // 待机勾选多个状态时逐个状态取帧：每个状态用自己的动作/情绪语义，
   // 只有 idle 自己用 calm；旧版把 idle 的 calm 套给所有勾选状态，摸头/吃东西/转圈
   // 都会被 calm 安全帧顶掉。这里统一交给 duoRotationTargets 计算目标。
   const targets = duoRotationTargets(state, rotationStates, duoEmotion);
+  const overlaySettings = overlay ? normalizeStickerPackSettings(overlay.settings) : null;
 
   const framesFor = (target: DuoRotationTarget): string[] => {
     // duo 的已存配置可能是旧版「整个同框池」：读取时按该目标状态的情绪再筛一遍，
@@ -336,11 +361,21 @@ export function rotationFramesForState(
       .map(petGifItemSrc)
       .filter((src) => Boolean(src));
     // 用户把某一类表情删空时，不要显示破图，退回该形象的内置素材。
-    return configured.length > 0
-      ? configured
-      : characterFramesForState(character, target.state, {
-          duoEmotion: targetEmotion ?? undefined,
-        });
+    const base =
+      configured.length > 0
+        ? configured
+        : characterFramesForState(character, target.state, {
+            duoEmotion: targetEmotion ?? undefined,
+          });
+    if (!overlay || !overlaySettings) return base;
+    const entries = packEntriesForTargets(character, [target], overlay.catalog, overlaySettings);
+    if (entries.length === 0) return base;
+    const budget = overlayBudget(base.length, overlaySettings.maxPerState);
+    if (budget <= 0) return base;
+    const pluginFrames = entries
+      .map((entry) => packFrameUrl(entry.file))
+      .filter((url) => Boolean(url));
+    return mergePackFrames(base, pluginFrames, budget);
   };
 
   // 动作/情绪表情仍优先显示自己的 GIF；只有待机轮播会合并用户勾选的状态。
