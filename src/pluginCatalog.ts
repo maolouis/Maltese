@@ -31,6 +31,41 @@ export type PluginInfo = {
   ui: string | null;
   capabilities: string[];
   actions: PluginAction[];
+  schemaVersion: number;
+  trust: "preset" | "official" | "local" | string;
+  integrity: "ok" | "modified" | "missing" | "unknown" | string;
+};
+
+export type PluginPermissionDiff = {
+  addedCapabilities: string[];
+  removedCapabilities: string[];
+  actionsAdded: string[];
+  actionsChanged: string[];
+  uiChanged: boolean;
+};
+
+export type PluginPackagePreview = {
+  sourceKind: "zip" | "folder" | string;
+  packageSha256: string;
+  manifestSha256: string;
+  treeSha256: string;
+  id: string;
+  name: string;
+  version: string;
+  schemaVersion: number;
+  description: string;
+  author: string;
+  homepage: string;
+  license: string;
+  uiDeclared: string;
+  capabilities: string[];
+  actions: PluginAction[];
+  trust: string;
+  existingVersion: string | null;
+  existingInstalled: boolean;
+  nextAction: "install" | "upgrade" | "downgrade" | "repair" | "blocked" | string;
+  permissionDiff: PluginPermissionDiff;
+  requiresConsent: boolean;
 };
 
 export type PluginList = {
@@ -339,7 +374,7 @@ function ensureListeners() {
       if (state === "removed" && typeof id === "string" && id) {
         forgetPluginDisabled(id);
       }
-      if (state === "enabled" || state === "disabled" || state === "removed") {
+      if (state === "enabled" || state === "disabled" || state === "removed" || state === "upgraded") {
         void refreshPluginCatalog();
       }
     });

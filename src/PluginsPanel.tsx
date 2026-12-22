@@ -24,6 +24,7 @@ import {
   getPluginCatalogSnapshot,
   type PluginAction,
   type PluginInfo,
+  type PluginPackagePreview,
 } from "./pluginCatalog";
 import {
   forgetPluginTabPreference,
@@ -35,6 +36,8 @@ import {
 } from "./tabPreferences";
 import { clearPluginUiSettings } from "./plugins/pluginSettingsStore";
 import { requestPluginSettings } from "./plugins/pluginSettingsRequest";
+import { PluginInstallDialog } from "./plugins/PluginInstallDialog";
+import { describePluginError } from "./plugins/pluginErrors";
 import "./PluginsPanel.css";
 
 /**
@@ -60,6 +63,13 @@ const HELP_MARGIN = 8;
 const HELP_GAP = 8;
 const HELP_MAX_HEIGHT = 320;
 const HELP_MIN_HEIGHT = 96;
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 /**
  * 计算说明浮层的位置。
@@ -116,6 +126,12 @@ export function PluginsPanel() {
   const [installing, setInstalling] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [removeArmed, setRemoveArmed] = useState("");
+  const [removeDataDelete, setRemoveDataDelete] = useState(true);
+  const [removeDataSize, setRemoveDataSize] = useState<number | null>(null);
+  const [pendingPackage, setPendingPackage] = useState<{ preview: PluginPackagePreview } | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [allowDowngradeChecked, setAllowDowngradeChecked] = useState(false);
   const [notice, setNotice] = useState("");
   const [help, setHelp] = useState<HelpState | null>(null);
   const helpRef = useRef<HTMLElement | null>(null);
@@ -129,7 +145,11 @@ export function PluginsPanel() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!removeArmed) return;
+    if (!removeArmed) {
+      setRemoveDataSize(null);
+      setRemoveDataDelete(true);
+      return;
+    }
     const timer = window.setTimeout(() => setRemoveArmed(""), 4000);
     return () => window.clearTimeout(timer);
   }, [removeArmed]);
@@ -186,8 +206,14 @@ export function PluginsPanel() {
       }
       await invoke("open_plugin_window", { id: plugin.id });
     } catch (error) {
-      setNotice(`打开失败：${String(error)}`);
+      setNotice(`打开失败：${describePluginError(t, error)}`);
     }
+  };
+
+  const openInstallDialog = async (preview: PluginPackagePreview) => {
+    setPendingPackage({ preview });
+    setConsentChecked(false);
+    setAllowDowngradeChecked(false);
   };
 
   const install = async () => {
@@ -196,15 +222,56 @@ export function PluginsPanel() {
     setInstalling(true);
     setNotice("");
     try {
-      const plugin = await invoke<PluginInfo>("install_plugin", { source });
-      setInstallPath("");
-      setNotice(t.plugins.installed(plugin.name));
+      // T-49：安装/升级前先由后端在隔离目录校验并返回清单摘要与权限差异，
+      // 用户在确认弹窗看过能力后才真正落盘。
+      const preview = await invoke<PluginPackagePreview>("preview_plugin_package", { source });
+      await openInstallDialog(preview);
+    } catch (error) {
+      setNotice(t.plugins.installFailed + describePluginError(t, error));
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const confirmPendingPackage = async () => {
+    if (!pendingPackage || confirming) return;
+    const preview = pendingPackage.preview;
+    const source = installPath.trim();
+    if (!source) {
+      setPendingPackage(null);
+      return;
+    }
+    if (preview.existingInstalled && preview.nextAction === "blocked") return;
+    setConfirming(true);
+    setNotice("");
+    const upgrading = preview.existingInstalled;
+    try {
+      if (!upgrading) {
+        const plugin = await invoke<PluginInfo>("install_plugin", { source });
+        setInstallPath("");
+        setNotice(t.plugins.installed(plugin.name));
+      } else {
+        const plugin = await invoke<PluginInfo>("upgrade_plugin", {
+          source,
+          options: {
+            allowDowngrade: preview.nextAction === "downgrade" && allowDowngradeChecked,
+            repair: preview.nextAction === "repair",
+            acceptPermissionChanges: preview.requiresConsent ? consentChecked : false,
+          },
+        });
+        setInstallPath("");
+        setNotice(t.plugins.upgraded(plugin.name, plugin.version));
+      }
+      setPendingPackage(null);
       notifyPluginsChanged();
       await refresh();
     } catch (error) {
-      setNotice(t.plugins.installFailed + String(error));
+      const prefix = upgrading ? t.plugins.upgradeFailed : t.plugins.installFailed;
+      setPendingPackage(null);
+      setNotice(prefix + describePluginError(t, error));
+      await refresh();
     } finally {
-      setInstalling(false);
+      setConfirming(false);
     }
   };
 
@@ -212,12 +279,20 @@ export function PluginsPanel() {
     if (plugin.builtin) return;
     if (removeArmed !== plugin.id) {
       setRemoveArmed(plugin.id);
+      setRemoveDataDelete(true);
+      setRemoveDataSize(null);
+      void invoke<number>("plugin_data_size", { id: plugin.id })
+        .then((size) => {
+          if (typeof size === "number") setRemoveDataSize(size);
+        })
+        .catch(() => undefined);
       return;
     }
+    const deleteData = removeDataDelete;
     setRemoveArmed("");
     // 卸载执行期间保持原停用状态；只有目录卸载确认发生后再清理重装默认标记。
     try {
-      await invoke("remove_plugin", { id: plugin.id });
+      await invoke("remove_plugin", { id: plugin.id, deleteData });
       // 卸载后清掉 Tab 显隐、lastPage、插件 UI 偏好和停用标记：重装默认隐藏且启用，
       // 不会残留可见页签，也不会继承上一次的“已停用”或旧设置。
       forgetPluginTabPreference(plugin.id);
@@ -245,7 +320,7 @@ export function PluginsPanel() {
         );
         return;
       }
-      setNotice(message);
+      setNotice(describePluginError(t, error));
     }
   };
 
@@ -287,8 +362,8 @@ export function PluginsPanel() {
       const rollback = setPluginDisabled(plugin.id, wasDisabled);
       setNotice(
         rollback.ok
-          ? `同步插件状态失败：${String(error)}`
-          : `同步插件状态失败：${String(error)}；本地回滚也失败（${rollback.error}）`,
+          ? `同步插件状态失败：${describePluginError(t, error)}`
+          : `同步插件状态失败：${describePluginError(t, error)}；本地回滚也失败（${rollback.error}）`,
       );
     }
   };
@@ -302,7 +377,7 @@ export function PluginsPanel() {
       await invoke("pin_page_to_desktop", { page: `plugin:${plugin.id}` });
       setNotice(`${plugin.name} 已固定到桌面`);
     } catch (error) {
-      setNotice(`固定失败：${String(error)}`);
+      setNotice(`固定失败：${describePluginError(t, error)}`);
     }
   };
 
@@ -328,7 +403,7 @@ export function PluginsPanel() {
       return;
     }
     const tabId = pluginTabId(plugin.id);
-    const failed = (error: unknown) => setNotice(`打开设置失败：${String(error)}`);
+    const failed = (error: unknown) => setNotice(`打开设置失败：${describePluginError(t, error)}`);
     try {
       if (plugin.id === BILLIARDS_PLUGIN_ID) {
         if (tabVisible) {
@@ -358,7 +433,7 @@ export function PluginsPanel() {
       await invoke("run_plugin_action", { id: plugin.id, actionId: action.id });
       setNotice(`${plugin.name} · ${action.label} 已启动`);
     } catch (error) {
-      setNotice(`${plugin.name} · ${action.label} 启动失败：${String(error)}`);
+      setNotice(`${plugin.name} · ${action.label} 启动失败：${describePluginError(t, error)}`);
     } finally {
       setBusyAction("");
     }
@@ -450,11 +525,18 @@ export function PluginsPanel() {
         {plugins.map((plugin) => {
           const isDisabled = !plugin.builtin && catalog.disabledIds.includes(plugin.id);
           const canManage = !plugin.builtin && !plugin.locked;
+          const integrityBlocked = !plugin.builtin && typeof plugin.integrity === "string" && plugin.integrity !== "ok";
+          const integrityHint =
+            plugin.integrity === "modified"
+              ? t.plugins.integrityModified
+              : plugin.integrity === "missing"
+                ? t.plugins.integrityMissing
+                : t.plugins.integrityUnknown;
           // 只要清单声明了界面（host 或第三方 HTML）就能进主 Tab / 打开设置；
           // 纯 CLI/动作插件两个快捷动作都禁用并给出原因。
           const hasUi = typeof plugin.ui === "string" && plugin.ui.trim().length > 0;
-          const tabActionDisabled = !hasUi || isDisabled;
-          const settingsDisabled = !hasUi || isDisabled;
+          const tabActionDisabled = !hasUi || isDisabled || integrityBlocked;
+          const settingsDisabled = !hasUi || isDisabled || integrityBlocked;
           const tabVisible = isTabVisible(tabPreferences, pluginTabId(plugin.id), "plugin");
           const helpOpen = help?.plugin.id === plugin.id;
           return (
@@ -474,7 +556,7 @@ export function PluginsPanel() {
                   className={`plugin-card__quick-tab${tabVisible ? " plugin-card__quick-tab--active" : ""}`}
                   aria-pressed={tabVisible}
                   aria-label={`${plugin.name}：${tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}`}
-                  title={!hasUi ? t.plugins.tabNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
+                  title={!hasUi ? t.plugins.tabNoUi : integrityBlocked ? t.plugins.integrityBlockedHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
                   disabled={tabActionDisabled}
                   onClick={() => toggleTab(plugin, !tabVisible)}
                 >
@@ -484,7 +566,7 @@ export function PluginsPanel() {
                   type="button"
                   className="plugin-card__quick-settings"
                   aria-label={`${plugin.name}：${t.plugins.openSettings}`}
-                  title={!hasUi ? t.plugins.settingsNoUi : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
+                  title={!hasUi ? t.plugins.settingsNoUi : integrityBlocked ? t.plugins.integrityBlockedHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
                   disabled={settingsDisabled}
                   onClick={() => openSettings(plugin, tabVisible, isDisabled)}
                 >
@@ -496,7 +578,23 @@ export function PluginsPanel() {
                 <span className="plugin-card__badge">
                   {plugin.builtin ? t.plugins.builtin : plugin.locked ? "预置" : `v${plugin.version || "0.0.0"}`}
                 </span>
+                {!plugin.builtin && plugin.trust && plugin.trust !== "preset" && (
+                  <span
+                    className="plugin-card__badge plugin-card__badge--muted plugin-card__badge--trust"
+                    title={plugin.trust === "official" ? t.plugins.dialogTrustOfficial : t.plugins.dialogTrustLocal}
+                  >
+                    {plugin.trust === "official" ? t.plugins.trustOfficial : t.plugins.trustLocal}
+                  </span>
+                )}
                 {isDisabled && <span className="plugin-card__badge plugin-card__badge--muted">{t.plugins.disabled}</span>}
+                {integrityBlocked && (
+                  <span
+                    className="plugin-card__badge plugin-card__badge--danger"
+                    title={t.plugins.integrityBlockedHint}
+                  >
+                    {integrityHint}
+                  </span>
+                )}
                 {plugin.capabilities.includes("process") && (
                   <span className="plugin-card__badge plugin-card__badge--muted" title="此插件可启动本机进程">进程权限</span>
                 )}
@@ -516,19 +614,39 @@ export function PluginsPanel() {
                 </button>
               </div>
               <div className="plugin-card__actions">
+                {integrityBlocked ? (
+                  <button
+                    type="button"
+                    className="plugin-card__primary"
+                    disabled
+                    title={t.plugins.integrityBlockedHint}
+                    onClick={() => void openPlugin(plugin)}
+                  >
+                    {t.plugins.open}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="plugin-card__primary"
+                    disabled={isDisabled}
+                    title={isDisabled ? "插件已停用，先在插件中心启用" : undefined}
+                    onClick={() => void openPlugin(plugin)}
+                  >
+                    {t.plugins.open}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="plugin-card__primary"
-                  disabled={isDisabled}
-                  title={isDisabled ? "插件已停用，先在插件中心启用" : undefined}
-                  onClick={() => void openPlugin(plugin)}
-                >
-                  {t.plugins.open}
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasUi || isDisabled}
-                  title={!hasUi ? "插件没有可嵌入界面" : isDisabled ? "插件已停用" : "固定到桌面"}
+                  disabled={!hasUi || isDisabled || integrityBlocked}
+                  title={
+                    !hasUi
+                      ? "插件没有可嵌入界面"
+                      : integrityBlocked
+                        ? t.plugins.integrityBlockedHint
+                        : isDisabled
+                          ? "插件已停用"
+                          : "固定到桌面"
+                  }
                   onClick={() => void pinPlugin(plugin)}
                 >
                   固定到桌面
@@ -537,8 +655,12 @@ export function PluginsPanel() {
                   <button
                     type="button"
                     key={action.id}
-                    title={action.description || action.command}
-                    disabled={isDisabled || Boolean(busyAction)}
+                    title={
+                      integrityBlocked
+                        ? t.plugins.integrityBlockedHint
+                        : action.description || action.command
+                    }
+                    disabled={isDisabled || integrityBlocked || Boolean(busyAction)}
                     onClick={() => void run(plugin, action)}
                   >
                     {busyAction === `${plugin.id}:${action.id}` ? t.plugins.running : action.label}
@@ -558,6 +680,24 @@ export function PluginsPanel() {
                     {removeArmed === plugin.id ? t.plugins.removeConfirm : t.plugins.remove}
                   </button>
                 )}
+                {canManage && removeArmed === plugin.id && (
+                  <label
+                    className="plugin-card__delete-data"
+                    title={t.plugins.removeDataHint}
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={removeDataDelete}
+                      onChange={(event) => setRemoveDataDelete(event.currentTarget.checked)}
+                    />
+                    <span>
+                      {t.plugins.removeDataLabel(
+                        removeDataSize === null ? "…" : formatBytes(removeDataSize),
+                      )}
+                    </span>
+                  </label>
+                )}
               </div>
             </article>
           );
@@ -568,6 +708,22 @@ export function PluginsPanel() {
           </div>
         )}
       </div>
+
+      {pendingPackage && createPortal(
+        <PluginInstallDialog
+          preview={pendingPackage.preview}
+          consentChecked={consentChecked}
+          allowDowngradeChecked={allowDowngradeChecked}
+          busy={confirming}
+          onConsentChange={setConsentChecked}
+          onAllowDowngradeChange={setAllowDowngradeChecked}
+          onCancel={() => {
+            if (!confirming) setPendingPackage(null);
+          }}
+          onConfirm={() => void confirmPendingPackage()}
+        />,
+        document.body,
+      )}
 
       {help && helpPlugin && createPortal(
         <aside

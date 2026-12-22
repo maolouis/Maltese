@@ -81,6 +81,12 @@
 | C-P2-3 | 桥二次安装只检查 `authorization` 是否存在，未再次校验四字段非空 | 异常调用可能覆盖有效 capability | 待做 | `src/stateSyncBridge.ts:729-733` | 同上 |
 | C-P2-4 | legacy adopt 分支未校验 `input.process_epoch == self.process_epoch` | 错误 caller 可能覆盖同一 `clientId` 的授权 | 待做 | `src-tauri/src/migration_coordinator.rs:1513-1537` | 同上；条件性 P1 的开关风险见 [releases/phase-c-c8efdb1-notes.md](releases/phase-c-c8efdb1-notes.md) |
 
+## 插件安全（2.1.1 MVP · T-49）
+
+| 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| T-49 | 插件体系缺安全边界：清单无版本契约、停用名单/完整性未在后端强制、zip 无安全校验、安装无能力确认、动作可并发且继承全部环境变量、无最小审计 | 第三方插件可绕过停用/篡改检查，包与进程边界不足 | 进行中（2.1.1 MVP S1–S7 已完成本地开发，待 QA/review；S8–S10 延至 2.1.2+） | `src-tauri/src/plugin_package.rs` / `plugin_store.rs` / `plugins.rs` / `pinned_window.rs` / `lib.rs`；`src/plugins/{pluginSandbox,pluginErrors,PluginInstallDialog,PluginWindow}.tsx`；`PluginsPanel.tsx`、`PluginTabPage.tsx`、`PinnedPluginHost.tsx` | 预研见 `F:\temp\maltese-research-t49-20261222\RESEARCH.md`；契约、错误码表、兼容矩阵、事务/审计与 S8–S10 边界已写入 [plugins.md](plugins.md)「2.1.1 插件安全契约（T-49，S1–S7）」。2.1.1 MVP 不改版本号、不 push、不打 Release |
+
 ## 已评估 · 暂不实现
 
 | 编号 | 现象 / 需求 | 影响 | 当前状态 | 归属模块 | 备注 |
