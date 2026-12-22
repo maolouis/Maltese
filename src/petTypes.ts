@@ -1,25 +1,28 @@
-export type PetState =
-  | "idle"
-  | "listening"
-  | "working"
-  | "attention"
-  | "pet"
-  | "eating"
-  | "pickup"
-  | "scared"
-  | "sleeping"
-  | "celebrate"
-  | "chin"
-  | "spin"
-  | "play"
-  | "hide"
-  | "chase"
-  | "peek"
-  | "happy"
-  | "relax"
-  | "angry"
-  | "cry"
-  | "love"
-  | "ride"
-  | "bath"
-  | "costume";
+export const PET_STATES = [
+  "idle",
+  "listening",
+  "working",
+  "attention",
+  "pet",
+  "eating",
+  "pickup",
+  "scared",
+  "sleeping",
+  "celebrate",
+  "chin",
+  "spin",
+  "play",
+  "hide",
+  "chase",
+  "peek",
+  "happy",
+  "relax",
+  "angry",
+  "cry",
+  "love",
+  "ride",
+  "bath",
+  "costume",
+] as const;
+
+export type PetState = (typeof PET_STATES)[number];

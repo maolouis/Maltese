@@ -165,7 +165,7 @@ import { CustomSoundControl } from "./CustomSoundControl";
 import { usePetHitBox } from "./petHitBox";
 import {
   createPetInteraction,
-  inferPetEmotion,
+  interactionForMood,
   interactionFromAction,
   interactionFromEmotion,
   parsePetReply,
@@ -173,6 +173,11 @@ import {
   type PetInteractionKind,
   type PetInteractionSession,
 } from "./petInteractions";
+import {
+  resolveSceneMood,
+  type PetEmotionScene,
+  type SceneMoodInput,
+} from "./petEmotion";
 import {
   loadShortcutPanelHotkey,
 } from "./shortcutPanelHotkey";
@@ -207,7 +212,6 @@ import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
 import {
   ACTIVITY_LINES,
-  ACTIVITY_MOODS,
   PAGE_LABELS,
   playPetChirp,
   sleepingFrame,
@@ -4690,6 +4694,21 @@ function IslandApp({
     },
     [proactiveCharacter],
   );
+  // T-62 S2：场景互动统一走 内容→PetMood→emotion/动画，保留旧 todo-start 动画兼容。
+  const startSceneInteraction = useCallback(
+    (scene: PetEmotionScene, input: Omit<SceneMoodInput, "scene"> = {}) => {
+      const decision = resolveSceneMood({ scene, ...input });
+      const action = interactionForMood(decision.mood, {
+        scene,
+        kind: input.category,
+        text: input.text ?? input.title,
+        emotion: decision.emotion,
+      });
+      startPetInteraction(action.kind, action.emotion);
+      return decision;
+    },
+    [startPetInteraction],
+  );
   useEffect(() => () => {
     if (petInteractionTimer.current !== null) {
       window.clearTimeout(petInteractionTimer.current);
@@ -5880,7 +5899,13 @@ function IslandApp({
         line = pickProactiveFallback(observe, avoid, angle);
       }
       if (!line) return;
-      replyEmotion ??= inferPetEmotion(line, observe.kind);
+      const chatDecision = resolveSceneMood({
+        scene: "chat",
+        text: line,
+        category: observe.kind,
+        emotion: replyEmotion,
+      });
+      replyEmotion ??= chatDecision.emotion;
       replyInteraction ??= interactionFromEmotion(replyEmotion);
       startPetInteraction(replyInteraction, replyEmotion);
       rememberProactiveLine(line, { kind: observe.kind, angle });
@@ -5957,7 +5982,7 @@ function IslandApp({
           settings.todoReminderMinutes,
         ),
       );
-      startPetInteraction("comfort", "encourage");
+      startSceneInteraction("todo-start");
     }
 
     const timer = window.setInterval(() => {
@@ -5969,7 +5994,7 @@ function IslandApp({
           formatTodoElapsed(elapsed, t.localeTag),
         ),
       );
-      startPetInteraction("comfort", "encourage");
+      startSceneInteraction("todo-reminder");
     }, reminderInterval);
 
     return () => {
@@ -5984,7 +6009,7 @@ function IslandApp({
     settings.bubbleOn,
     settings.todoReminderMinutes,
     showCloudBubble,
-    startPetInteraction,
+    startSceneInteraction,
     t,
   ]);
 
@@ -6008,9 +6033,9 @@ function IslandApp({
       return;
     }
     lastCloudAtRef.current = candidate.at;
-    startPetInteraction("duo-wave", "curious");
+    startSceneInteraction("notification", { title: candidate.title, text: candidate.body });
     showCloudBubble(candidate.title, candidate.body, undefined, "system", false, candidate.source);
-  }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startPetInteraction, wechatReminders.previewReceivedAt]);
+  }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startSceneInteraction, wechatReminders.previewReceivedAt]);
 
   // 正在播放的曲目切换 → 云朵气泡（带一点情感互动）
   const lastTrackRef = useRef<string | null>(null);
@@ -6093,10 +6118,24 @@ function IslandApp({
             now - lastActivityRef.current.at > 4 * 60_000
           ) {
             lastActivityRef.current = { kind: info.kind, at: now };
-            showActivityMood(ACTIVITY_MOODS[info.kind]);
             const line = lines[Math.floor(Math.random() * lines.length)];
+            const decision = resolveSceneMood({
+              scene: "activity",
+              text: line,
+              category: info.kind,
+              hasFrames: (state) => characterFramesForState(proactiveCharacter, state).length > 0,
+            });
+            if (decision.mood !== "neutral") {
+              showActivityMood(decision.state);
+            }
             showPetSpeech(line);
-            startPetInteraction(interactionFromEmotion(inferPetEmotion(line, info.kind)), inferPetEmotion(line, info.kind));
+            const action = interactionForMood(decision.mood, {
+              scene: "activity",
+              kind: info.kind,
+              text: line,
+              emotion: decision.emotion,
+            });
+            startPetInteraction(action.kind, action.emotion);
           }
         })
         .catch(() => undefined);
@@ -6108,7 +6147,7 @@ function IslandApp({
       window.clearTimeout(first);
       window.clearInterval(timer);
     };
-  }, [mode, settings.bubbleOn, settings.observeApps, settings.proactiveBubbles, showActivityMood, showPetSpeech, startPetInteraction]);
+  }, [mode, proactiveCharacter, settings.bubbleOn, settings.observeApps, settings.proactiveBubbles, showActivityMood, showPetSpeech, startPetInteraction]);
 
   // 整点轻轻叫一声
   useEffect(() => {
@@ -6857,6 +6896,7 @@ function IslandApp({
       );
       // 完成待办：情绪 +5、亲密 +1、专注 +5（自我状态埋点）。
       petVitalsController.reportEvent("todoDone", { todoTitle: todo.title });
+      startSceneInteraction("todo-complete");
       return;
     }
 
@@ -6868,7 +6908,7 @@ function IslandApp({
       ),
     );
     recordDiaryEvent("todo", t.diary.reopened(todo.title));
-  }, [activeTodoId, petVitalsController, recordDiaryEvent, t, todos]);
+  }, [activeTodoId, petVitalsController, recordDiaryEvent, startSceneInteraction, t, todos]);
 
   const updateTodoTitle = useCallback((id: string, title: string) => {
     const nextTitle = title.trim();
