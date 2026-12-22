@@ -55,7 +55,7 @@ test("发版文档写清插件范围边界（Item #138）", () => {
 });
 
 test(
-  "pack-plugins.ps1 实跑：默认 5 个 zip，-IncludeExcluded 才会多出被排的两个",
+  "pack-plugins.ps1 实跑：默认 6 个 zip，-IncludeExcluded 才会多出被排的两个",
   { skip: process.platform !== "win32" ? "PowerShell 只在 Windows 上可跑" : false },
   () => {
     const out = mkdtempSync(join(tmpdir(), "maltese-plugins-scope-"));
@@ -76,6 +76,7 @@ test(
         "orca-monitor.zip",
         "relation.zip",
         "relationship.zip",
+        "sticker-pack.zip",
         "video-automation.zip",
       ]);
 

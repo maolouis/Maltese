@@ -1,8 +1,8 @@
-# 拓展表情包插件契约（T-67 · S0+S1）
+# 拓展表情包插件契约（T-67 · S0+S1+S5）
 
-本文是数据型表情包插件（`capabilities: ["stickerPack"]`）的清单、类型、校验与只读覆盖层契约。
-本轮落地 **S0（契约 / 类型 / 校验 / 红线）** 与 **S1（只读目录命令 + 覆盖层 + 内置回退链）**；
-管理面板 UI（S5）与聊天贴纸接线（S6）按原排期后续补上，但接口与纯函数已按本文冻结。
+本文是数据型表情包插件（`capabilities: ["stickerPack"]`）的清单、类型、校验、只读覆盖层与管理面板契约。
+已落地 **S0（契约 / 类型 / 校验 / 红线）**、**S1（只读目录命令 + 覆盖层 + 内置回退链）** 与
+**S5（`sticker-pack` 管理宿主插件面板 UI）**；聊天贴纸接线（S6）按原排期后续补上，接口与纯函数已按本文冻结。
 目标版本 2.1.1。
 
 ## 1. 角色与边界
@@ -230,7 +230,8 @@ Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 
 | `maxPerState` | `12` | 每个状态追加帧上限，钳制到 `0–24`；`0` 暂停覆盖层 |
 | `packOverrides` | `{}` | 单包开关；`false` 表示该包不生效 |
 
-当前没有设置写入 UI（S5），本轮只读消费该命名空间；缺省即默认值。
+管理面板（S5，`src/plugins/sticker-pack/stickerPackSettings.ts`）读写该命名空间；所有读取先经
+`mergePluginSettings` 补齐类型，再经 `normalizeStickerPackSettings` 钳制与过滤。未安装管理面板时缺省即默认值。
 
 ### 6.3 覆盖层解析与回退链
 
@@ -259,6 +260,40 @@ Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 
 
 内置回退顺序不变：`characterFramesForState()`（动作 → `ACTION_FALLBACK` 链）→ 最终兜底小白 `idle`。覆盖层只做「追加」，从不替换内置帧、不写入 `assets/pets` 或轮播配置。
 
+### 6.4 管理面板宿主插件（S5）
+
+- **示例插件**：`examples/plugins/sticker-pack/plugin.json`（`ui: "host"`、`capabilities: ["stickerPack", "stickerPackManager"]`、
+  `actions: []`）与自带示例包 `sticker-pack.json` + 自绘 CC0 GIF（`demo/wave.gif`）；随 `scripts/pack-plugins.ps1` 打成
+  `sticker-pack.zip`，仍由用户在插件中心自行安装，应用不预置。
+- **宿主注册**：`src/plugins/pluginHostRegistry.tsx` 注册 `"sticker-pack"` → `StickerPackPlugin`；插件中心卡片因
+  `ui: "host"` 自动启用既有的 hover「加入标签栏 / 移出标签栏 + 设置」两按钮，纯数据包无界面属预期。
+- **面板结构**（`src/plugins/sticker-pack/`）：
+  - `StickerPackPlugin.tsx`：头部标题 +「设置」按钮（`aria-expanded` / `aria-controls`）+ 刷新按钮；概览（已装包数、
+    当前生效包数、生效帧数、插件总占用与内置素材始终保留说明）；顶层校验问题列表（只读展示 `catalog.issues`）；
+    空状态（引导去插件中心安装 + 「打开插件目录」，不提供任意路径输入框）；`managerDisabled` 横幅。
+  - `StickerPackCard.tsx`：名称、`pluginId · v版本`、作者 / `license` / `source` / 适用角色、条目数与状态计数、
+    校验徽标与红/黄 issue 明细、单包「参与轮播」开关（`packOverrides`）、插件级「停用/启用插件」「卸载/确认卸载」
+    （两段点击确认，管理插件本体隐藏这两项以免自卸载）；预览默认折叠，展开后首屏最多 24 张（`loading="lazy"`），
+    其余按 24 张一页「显示更多」，加载失败显示占位不破图。
+  - `stickerPackSettings.ts`：`useStickerPackSettings`、`setStickerPackSetting`、`setStickerPackOverride`、
+    `resetStickerPackSettings`、`normalizeStoredStickerPackSettings` 等；写入 `maltese-plugin-ui-settings-v1` 的
+    `sticker-pack` 命名空间，同窗口广播 + 跨窗口 `storage` 同步。
+  - `stickerPackPanelLogic.ts`：纯函数（状态汇总、条目状态反查、`packEffectiveStatus`、`withPackOverride`、
+    `formatByteSize`、`estimateOverlayPercent` 等），Node 单测直接 import。
+  - `stickerPackPluginActions.ts`：复用既有 `set_plugin_enabled` / `remove_plugin` 命令与插件中心同款本地镜像、
+    迁移标记、卸载清理（Tab 显隐、插件命名空间、单包开关、停用标记），完成后广播 `maltese-plugins-changed` 并重扫目录。
+- **设置意图**：面板使用 `usePluginSettingsRequest("sticker-pack")` + `consumePluginSettingsRequest`，收到请求后展开
+  设置区、`scrollIntoView({ block: "nearest" })` 并聚焦首个 `role="switch"` 开关；设置区根节点带
+  `data-plugin-settings="sticker-pack"`。统一设置窗口（`SettingsWindow.tsx`）与表情轮播设置页不新增任何插件开关。
+- **设置项 UI**：`petRotation` 开关、`chatStickers` 开关（标注待聊天接入）、`maxPerState` 滑条（0–24，显示当前值、
+  以常见 80 张内置帧估算的插件候选占比）与「恢复默认设置」按钮。
+- **即时回退内置**：单包开关写入设置 store 后，主狗/陪伴狗/跟随狗订阅的 `usePetStickerPackOverlay` 立即重算并只使用内置帧；
+  插件级停用先写前端 `disabledIds` 镜像（`withDisabledPlugins` 立即剔除该包），再调 Rust 同步并重扫；卸载成功后清理本地
+  偏好并重扫目录。任何一步失败都会回滚/提示，覆盖层不会残留失效帧。
+- **i18n**：面板文案位于 `Translations.stickerPack`（`src/i18n/types.ts`、`locales/zh-CN.ts`、`locales/en.ts`）。
+- **滚动布局**：Tab 页由外层 `.plugin-tab-page__scroll` 滚动，根节点不套第二层滚动；独立插件窗口下
+  `.plugin-window__body > .sticker-pack-page` 设 `overflow-y: auto`。
+
 ## 7. 版权与素材口径
 
 - `license` 必填且非空：作者必须写明素材来源与授权（自有 / CC0 / CC-BY / 已获授权等），空值整包拒绝。
@@ -275,20 +310,23 @@ Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 
 | 命令注册 | `src-tauri/src/lib.rs` | `mod pet_sticker_packs;` 与 `pet_sticker_packs::list_pet_sticker_packs` |
 | TS 契约/覆盖层 | `src/petStickerPackTypes.ts`、`src/petStickerPackOverlay.ts`、`src/petStickerPacks.ts`、`src/petFrameFallback.ts` | 类型、设置归一化、纯函数解析、只读 store/hooks、回退助手 |
 | 前端接线 | `src/petGifRotation.ts`、`src/App.tsx`、`src/CompanionPet.tsx`、`src/CursorPet.tsx` | 可选覆盖层参数、三处渲染入口、`onError` 回退内置 |
-| Node 单测 | `tests/pet-sticker-packs.test.mjs` | 覆盖层预算/合并/匹配/duo 情绪/回退/解析/词表同步/文档与红线 |
+| 管理面板（S5） | `src/plugins/sticker-pack/StickerPackPlugin.tsx`、`StickerPackCard.tsx`、`StickerPackPlugin.css`、`stickerPackSettings.ts`、`stickerPackPanelLogic.ts`、`stickerPackPluginActions.ts`、`src/plugins/pluginHostRegistry.tsx`、`src/i18n/*` | 列表/概览/校验问题/预览/开关/设置区、设置意图、插件停用与卸载、`Translations.stickerPack` |
+| 示例插件（S5） | `examples/plugins/sticker-pack/plugin.json`、`sticker-pack.json`、`demo/wave.gif` | `ui: "host"` 管理面板 + 自绘 CC0 示例包 |
+| Node 单测 | `tests/pet-sticker-packs.test.mjs`、`tests/sticker-pack-plugin.test.mjs` | 覆盖层预算/合并/匹配/duo 情绪/回退/解析/词表同步；面板契约、设置纯函数、示例插件与红线 |
 
 验证命令：
 
 ```bash
-node --test tests/pet-sticker-packs.test.mjs
+node --test tests/pet-sticker-packs.test.mjs tests/sticker-pack-plugin.test.mjs
+node --test tests/plugin-hover-settings-contract.test.mjs tests/plugin-settings.test.mjs tests/release-plugin-scope.test.mjs
 npx tsc --noEmit
 cargo test --locked --offline --lib pet_sticker_packs
 cargo test --locked --offline --lib zip_preflight
 cargo check --locked --offline --lib   # CARGO_TARGET_DIR / TEMP 指向独立临时目录
 ```
 
-## 9. 后续排期（不在本轮 S0+S1 范围）
+## 9. 后续排期（不在本轮 S0+S1+S5 范围）
 
-- **S5**：`sticker-pack` 管理插件（host UI）：总开关、每状态上限、单包开关、坏包 issue 列表、安装/移除入口。
 - **S6**：聊天贴纸链路接入 `packStickerCandidates`（默认 `chatStickers: false`，不改变现有 `<sticker:xxx>` 行为）。
+- **S9**：演示包生成脚本（`scripts/gen-demo-sticker-pack.mjs` 与完整 CC0 演示 GIF）、QA 手测清单与发版文档收尾。
 - 原生桌宠渲染（Phase 2）如接入 GIF 轮播，复用同一份目录 JSON 与 §3.3 判定语义。

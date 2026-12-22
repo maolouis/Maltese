@@ -99,8 +99,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
 
 14. **插件发版范围**（Item #138）：`billiards` 与 `hello-world` 不跟随上线，
     `release/v<ver>/plugins/` 里出现 `billiards.zip` 或 `hello-world.zip` 就是错，
-    上传清单里的插件 zip 应为 5 个（`douyin-open-cli` / `orca-monitor` / `relation` /
-    `relationship` / `video-automation`）。`pack-plugins.ps1` 默认排除这两个，
+    上传清单里的插件 zip 应为 6 个（`douyin-open-cli` / `orca-monitor` / `relation` /
+    `relationship` / `sticker-pack` / `video-automation`）。`pack-plugins.ps1` 默认排除这两个，
     `release.mjs` 打包后还会再断言一次；源码保留在 `examples/plugins/`，不进资产。
 
 ## 关于误报与 SmartScreen
