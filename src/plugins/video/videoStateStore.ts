@@ -34,6 +34,7 @@ export const DEFAULT_VIDEO_CONFIG: VideoConfig = {
   modelSummary: true,
   autoComment: false,
   commentDryRun: true,
+  commentConfirm: false,
   autoLike: false,
   autoFavorite: false,
   autoLikeDailyLimit: 10,

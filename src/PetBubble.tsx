@@ -8,6 +8,9 @@ import "./PetBubble.css";
 
 type BubbleAction = {
   kind: string;
+  id?: string;
+  label?: string;
+  style?: "primary" | "secondary";
   payload?: Record<string, unknown>;
 };
 
@@ -28,6 +31,15 @@ type BubblePayload = {
   side?: "left" | "right" | null;
   requestId?: number | null;
   action?: BubbleAction | null;
+  /** T-62：确认/取消按钮（PetBubble 直接调用对应命令，不经过主窗口业务状态）。 */
+  actions?: BubbleAction[] | null;
+  /** T-62：绝对过期时间（epoch ms），优先于 ttlMs，避免确认气泡被默认时长提前收掉。 */
+  expiresAt?: number | null;
+};
+
+type VideoCommentDecisionResult = {
+  accepted?: boolean;
+  reason?: string | null;
 };
 
 type MediaSummary = {
@@ -55,6 +67,9 @@ export default function PetBubble() {
   const [todoLeft, setTodoLeft] = useState<number | null>(null);
   const [nowPlaying, setNowPlaying] = useState<string | null>(null);
   const [side, setSide] = useState<"left" | "right" | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const actionBusyRef = useRef(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const hideTimer = useRef<number | null>(null);
   const cloudRef = useRef<HTMLDivElement | null>(null);
 
@@ -111,6 +126,9 @@ export default function PetBubble() {
       }
       setPayload(next);
       setSide(next.side ?? null);
+      setActionBusy(false);
+      actionBusyRef.current = false;
+      setActionNotice(null);
       try {
         const color = window.localStorage.getItem("maltese-bubble-color");
         if (color) {
@@ -124,8 +142,11 @@ export default function PetBubble() {
         hideTimer.current = null;
       }
       if (next.mode === "cloud") {
-        // 云朵气泡按设置时长自动收起。
-        const ttl = typeof next.ttlMs === "number" && next.ttlMs > 0 ? next.ttlMs : 6000;
+        // 云朵气泡按设置时长自动收起；确认气泡按 expiresAt 截止，避免被默认 6s 提前收掉。
+        let ttl = typeof next.ttlMs === "number" && next.ttlMs > 0 ? next.ttlMs : 6000;
+        if (typeof next.expiresAt === "number" && Number.isFinite(next.expiresAt)) {
+          ttl = Math.max(1_000, next.expiresAt - Date.now());
+        }
         hideTimer.current = window.setTimeout(() => {
           void invoke("hide_pet_bubble").catch(() => undefined);
         }, ttl);
@@ -222,6 +243,35 @@ export default function PetBubble() {
   const petAction = (action: string) => {
     void emit("maltese-pet-action", { action });
     void invoke("hide_pet_bubble").catch(() => undefined);
+  };
+  const cloudActions = payload?.mode === "cloud" && Array.isArray(payload.actions)
+    ? payload.actions.filter((item) => item && item.kind === "decide-video-comment" && typeof item.label === "string").slice(0, 2)
+    : [];
+  const decideVideoComment = async (action: BubbleAction) => {
+    if (actionBusyRef.current) return;
+    const proposalId = typeof action.payload?.proposalId === "string" ? action.payload.proposalId : "";
+    const approve = action.payload?.approve === true;
+    if (!proposalId) return;
+    actionBusyRef.current = true;
+    setActionBusy(true);
+    let result: VideoCommentDecisionResult = { accepted: false, reason: "invoke-failed" };
+    try {
+      result = await invoke<VideoCommentDecisionResult>("decide_video_comment", { proposalId, approve });
+    } catch {
+      result = { accepted: false, reason: "invoke-failed" };
+    }
+    // 主窗口据此同步状态机（approve 才提交；cancel/expired 绝不提交）。
+    void emit("maltese-video-comment-decision", {
+      proposalId,
+      approve,
+      accepted: result?.accepted === true,
+      reason: typeof result?.reason === "string" ? result.reason : null,
+    });
+    if (!result?.accepted) {
+      setActionNotice(typeof result?.reason === "string" && result.reason ? "已处理过啦" : "这条提案已失效");
+    }
+    // 不在气泡窗口自行 hide：由主窗口收到 decision 事件后同步状态机并静默收起，
+    // 避免 native-close 的 onDismiss 抢在 approve 之前把提案误判为取消。
   };
   const availablePages = payload?.availablePages;
   const visiblePages = Array.isArray(availablePages) ? new Set(availablePages) : null;
@@ -322,6 +372,25 @@ export default function PetBubble() {
           {payload.title && <strong className="pet-bubble-cloud__title">{payload.title}</strong>}
           {payload.image && <img className="pet-bubble-cloud__image" src={payload.image} alt="" draggable={false} />}
           {payload.body && <p className="pet-bubble-cloud__body">{payload.body}</p>}
+          {cloudActions.length > 0 && (
+            <div className="pet-bubble-cloud__actions" role="group" aria-label="视频评论确认">
+              {cloudActions.map((action) => (
+                <button
+                  key={action.id ?? `${action.kind}-${action.label}`}
+                  type="button"
+                  disabled={actionBusy}
+                  className={`pet-bubble-cloud__action pet-bubble-cloud__action--${action.style === "primary" ? "primary" : "secondary"}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void decideVideoComment(action);
+                  }}
+                >
+                  {action.label}
+                </button>
+              ))}
+            </div>
+          )}
+          {actionNotice && <span className="pet-bubble-cloud__hint" role="status">{actionNotice}</span>}
           {orcaAction && <span className="pet-bubble-cloud__hint">点击打开</span>}
           <span className="pet-cloud__tail pet-cloud__tail--1" aria-hidden="true" />
           <span className="pet-cloud__tail pet-cloud__tail--2" aria-hidden="true" />

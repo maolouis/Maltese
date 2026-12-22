@@ -140,7 +140,7 @@ import { AppearanceModeControl, ColorControl, LocaleControl, NumberControl, Slid
 import { loadLocalChatConfig, markChatDefaultDecision, resetLocalChatConfig } from "./localChat";
 import { useWarmDoubaoCliStatus } from "./doubaoCliStatus";
 import { ResetSettingsButton } from "./ResetSettingsConfirm";
-import { createPetBubbleQueue, nativeBubbleTtl } from "./petBubbleQueue";
+import { createPetBubbleQueue, nativeBubbleTtl, type BubbleAction } from "./petBubbleQueue";
 import { useOrcaBubbleNotifications } from "./useOrcaBubbleNotifications";
 import { useOrcaPluginBubbleSettings } from "./orcaPluginBubbleSettings";
 import {
@@ -167,7 +167,7 @@ import { CustomSoundControl } from "./CustomSoundControl";
 import { usePetHitBox } from "./petHitBox";
 import {
   createPetInteraction,
-  inferPetEmotion,
+  performSceneInteraction,
   interactionFromAction,
   interactionFromEmotion,
   parsePetReply,
@@ -175,6 +175,12 @@ import {
   type PetInteractionKind,
   type PetInteractionSession,
 } from "./petInteractions";
+import {
+  resolveSceneMood,
+  type PetEmotionScene,
+  type SceneMoodInput,
+} from "./petEmotion";
+import { useVideoCommentIntegration } from "./useVideoCommentIntegration";
 import {
   loadShortcutPanelHotkey,
 } from "./shortcutPanelHotkey";
@@ -209,7 +215,6 @@ import { MusicLyrics, useLyrics, type LyricsState } from "./MusicLyrics";
 import type { PetState } from "./petTypes";
 import {
   ACTIVITY_LINES,
-  ACTIVITY_MOODS,
   PAGE_LABELS,
   playPetChirp,
   sleepingFrame,
@@ -244,6 +249,8 @@ type PetOverlay = {
     kind: string;
     payload?: Record<string, unknown>;
   };
+  actions?: BubbleAction[];
+  expiresAt?: number;
 };
 
 type IslandPage =
@@ -4687,6 +4694,12 @@ function IslandApp({
     },
     [proactiveCharacter],
   );
+  // T-62 S2：场景互动统一走 内容→PetMood→emotion/动画，保留旧 todo-start 动画兼容。
+  const startSceneInteraction = useCallback(
+    (scene: PetEmotionScene, input: Omit<SceneMoodInput, "scene"> = {}) =>
+      performSceneInteraction(startPetInteraction, scene, input),
+    [startPetInteraction],
+  );
   useEffect(() => () => {
     if (petInteractionTimer.current !== null) {
       window.clearTimeout(petInteractionTimer.current);
@@ -5406,6 +5419,8 @@ function IslandApp({
           availablePages: meta.pages,
           pluginPages: meta.tabs.filter((tab) => tab.kind === "plugin").map((tab) => ({ id: tab.id, label: tab.label })),
           action: next.action ?? null,
+          actions: next.actions ?? null,
+          expiresAt: next.expiresAt ?? null,
         }).catch(() => undefined);
       } else {
         void invoke("hide_pet_bubble").catch(() => undefined);
@@ -5446,7 +5461,7 @@ function IslandApp({
     bubbleQueueRef.current = createPetBubbleQueue({
       show: (item) => {
         if (overlayHideTimerRef.current !== null) { window.clearTimeout(overlayHideTimerRef.current); overlayHideTimerRef.current = null; }
-        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action }, item.remainingMs ?? item.ttlMs);
+        applyPetOverlay({ mode: "cloud", title: item.title, body: item.body, image: item.image, bubbleKind: item.bubbleKind, action: item.action, actions: item.actions, expiresAt: item.expiresAt }, item.remainingMs ?? item.ttlMs);
       },
       hide: () => { if (petOverlayRef.current?.mode === "cloud") applyPetOverlay(null); },
       reveal: revealIsland,
@@ -5565,6 +5580,14 @@ function IslandApp({
   const showCloudBubble = useCallback((title: string, body: string, image?: string, bubbleKind: "pet" | "system" = "system", force = false, source = "cloud") => {
     bubbleQueue.enqueue({ title, body, image, bubbleKind, force, source, trigger: "showCloudBubble", priority: force ? "high" : "normal" });
   }, [bubbleQueue]);
+
+  // T-62 S3：视频情绪 overlay + 评论提案确认气泡（独立 hook，避免继续膨胀 App.tsx）。
+  const { videoEmotionOverlay } = useVideoCommentIntegration({
+    proactiveCharacter, quietHours: proactivePlan(settings.proactiveLevel).quietHours,
+    bubbleOn: settings.bubbleOn, mode, isTucked,
+    pluginEnabled: !pluginCatalog.disabledIds.includes("video-automation") && (!pluginCatalog.loaded || pluginCatalog.plugins.some((plugin) => plugin.id === "video-automation")),
+    bubbleQueue, showCloudBubble, startPetInteraction,
+  });
 
   const showPetSpeech = useCallback(
     (body: string, image?: string) => showCloudBubble("", body, image, "pet", false, "pet-speech"),
@@ -5877,7 +5900,13 @@ function IslandApp({
         line = pickProactiveFallback(observe, avoid, angle);
       }
       if (!line) return;
-      replyEmotion ??= inferPetEmotion(line, observe.kind);
+      const chatDecision = resolveSceneMood({
+        scene: "chat",
+        text: line,
+        category: observe.kind,
+        emotion: replyEmotion,
+      });
+      replyEmotion ??= chatDecision.emotion;
       replyInteraction ??= interactionFromEmotion(replyEmotion);
       startPetInteraction(replyInteraction, replyEmotion);
       rememberProactiveLine(line, { kind: observe.kind, angle });
@@ -5954,7 +5983,7 @@ function IslandApp({
           settings.todoReminderMinutes,
         ),
       );
-      startPetInteraction("comfort", "encourage");
+      startSceneInteraction("todo-start");
     }
 
     const timer = window.setInterval(() => {
@@ -5966,7 +5995,7 @@ function IslandApp({
           formatTodoElapsed(elapsed, t.localeTag),
         ),
       );
-      startPetInteraction("comfort", "encourage");
+      startSceneInteraction("todo-reminder");
     }, reminderInterval);
 
     return () => {
@@ -5981,7 +6010,7 @@ function IslandApp({
     settings.bubbleOn,
     settings.todoReminderMinutes,
     showCloudBubble,
-    startPetInteraction,
+    startSceneInteraction,
     t,
   ]);
 
@@ -6005,9 +6034,9 @@ function IslandApp({
       return;
     }
     lastCloudAtRef.current = candidate.at;
-    startPetInteraction("duo-wave", "curious");
+    startSceneInteraction("notification", { title: candidate.title, text: candidate.body });
     showCloudBubble(candidate.title, candidate.body, undefined, "system", false, candidate.source);
-  }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startPetInteraction, wechatReminders.previewReceivedAt]);
+  }, [mode, qqMail.preview, qqMail.previewReceivedAt, qqNotifications.preview, qqNotifications.previewReceivedAt, settings.bubbleOn, showCloudBubble, startSceneInteraction, wechatReminders.previewReceivedAt]);
 
   // 正在播放的曲目切换 → 云朵气泡（带一点情感互动）
   const lastTrackRef = useRef<string | null>(null);
@@ -6090,10 +6119,16 @@ function IslandApp({
             now - lastActivityRef.current.at > 4 * 60_000
           ) {
             lastActivityRef.current = { kind: info.kind, at: now };
-            showActivityMood(ACTIVITY_MOODS[info.kind]);
             const line = lines[Math.floor(Math.random() * lines.length)];
+            const decision = performSceneInteraction(startPetInteraction, "activity", {
+              text: line,
+              category: info.kind,
+              hasFrames: (state) => characterFramesForState(proactiveCharacter, state).length > 0,
+            });
+            if (decision.mood !== "neutral") {
+              showActivityMood(decision.state);
+            }
             showPetSpeech(line);
-            startPetInteraction(interactionFromEmotion(inferPetEmotion(line, info.kind)), inferPetEmotion(line, info.kind));
           }
         })
         .catch(() => undefined);
@@ -6105,7 +6140,7 @@ function IslandApp({
       window.clearTimeout(first);
       window.clearInterval(timer);
     };
-  }, [mode, settings.bubbleOn, settings.observeApps, settings.proactiveBubbles, showActivityMood, showPetSpeech, startPetInteraction]);
+  }, [mode, proactiveCharacter, settings.bubbleOn, settings.observeApps, settings.proactiveBubbles, showActivityMood, showPetSpeech, startPetInteraction]);
 
   // 整点轻轻叫一声
   useEffect(() => {
@@ -6854,6 +6889,7 @@ function IslandApp({
       );
       // 完成待办：情绪 +5、亲密 +1、专注 +5（自我状态埋点）。
       petVitalsController.reportEvent("todoDone", { todoTitle: todo.title });
+      startSceneInteraction("todo-complete");
       return;
     }
 
@@ -6865,7 +6901,7 @@ function IslandApp({
       ),
     );
     recordDiaryEvent("todo", t.diary.reopened(todo.title));
-  }, [activeTodoId, petVitalsController, recordDiaryEvent, t, todos]);
+  }, [activeTodoId, petVitalsController, recordDiaryEvent, startSceneInteraction, t, todos]);
 
   const updateTodoTitle = useCallback((id: string, title: string) => {
     const nextTitle = title.trim();
@@ -8021,46 +8057,6 @@ function IslandApp({
       for (const cleanup of cleanups) cleanup();
     };
   }, [hidePetOverlay, markOverlayEnter, markOverlayLeave, minimizeIsland, openIslandPage, tabs]);
-  // 视频自动评论气泡（N11/N12）：预演与真实发布共用同一气泡组件显示文本。
-  useEffect(() => {
-    if (!isTauri()) return;
-    let unlisten: (() => void) | null = null;
-    let cancelled = false;
-    void listen<{ kind?: string; text?: string }>("video-comment-bubble", (event) => {
-      console.debug("[video-comment-bubble]", event.payload);
-      const text = event.payload?.text?.trim();
-      // 事件到达取证：无论气泡是否显示，都把 payload 写进 localStorage。
-      try {
-        window.localStorage.setItem(
-          "maltese-last-comment-bubble",
-          JSON.stringify({
-            at: Date.now(),
-            eventKind: event.payload?.kind ?? "",
-            eventText: text ?? "",
-            mode,
-            isTucked,
-            bubbleOn: settings.bubbleOn,
-          }),
-        );
-      } catch {
-        // 忽略
-      }
-      if (!text) return;
-      const title = event.payload?.kind === "dry-run" || event.payload?.kind === "selftest"
-        ? "小狗评论（预演）"
-        : "小狗评论";
-      // 评论直接进 petBubbleQueue 的有序待播队列：展开态由队列暂停并保留全部 5 条，
-      // 岛收起后按到达顺序逐条弹出；不再用单槽 pendingCommentBubble 覆盖前一条。
-      showCloudBubble(title, text, undefined, "pet", true, "video-comment");
-    }).then((cleanup) => {
-      if (cancelled) cleanup();
-      else unlisten = cleanup;
-    });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [showCloudBubble, mode, isTucked, settings.bubbleOn]);
   // 设置窗口里的「试一下联动」把主狗那句转给主窗口显示（预览可能从设置窗口点）。
   useEffect(() => {
     if (!isTauri()) return;
@@ -8175,6 +8171,10 @@ function IslandApp({
     if (petAction) {
       return petAction;
     }
+    // T-62 S3：视频/提案情绪 overlay 优先于普通活动情绪，超时/清空后回落到既有优先级。
+    if (videoEmotionOverlay) {
+      return videoEmotionOverlay.state;
+    }
     if (activityMood) {
       return activityMood;
     }
@@ -8194,7 +8194,7 @@ function IslandApp({
       return "working";
     }
     return "idle";
-  }, [activityMood, agentVisualState, chatThinking, mediaLooksLikeVideo, mediaState.audioActive, mediaState.playbackStatus, petAction, qqMail.preview, qqNotifications.preview]);
+  }, [activityMood, agentVisualState, chatThinking, mediaLooksLikeVideo, mediaState.audioActive, mediaState.playbackStatus, petAction, qqMail.preview, qqNotifications.preview, videoEmotionOverlay]);
 
   // 联动上下文跟随最新状态（触发动作的回调是稳定引用，这里用 ref 读最新值）。
   linkContextRef.current = { mode, isTucked, sleeping: petState === "sleeping" };

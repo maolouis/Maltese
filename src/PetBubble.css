@@ -198,6 +198,47 @@ body,
   opacity: 0.9;
 }
 
+/* T-62：视频评论确认气泡的按钮组（不发送 / 发布）。 */
+.pet-bubble-cloud__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pet-bubble-cloud__action {
+  border: 1px solid rgba(43, 47, 58, 0.14);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  line-height: 1.3;
+  font-weight: 600;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.82);
+  color: #525866;
+  transition: transform 0.12s ease, opacity 0.12s ease, border-color 0.12s ease;
+}
+
+.pet-bubble-cloud__action:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: rgba(127, 195, 144, 0.7);
+}
+
+.pet-bubble-cloud__action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pet-bubble-cloud__action--primary {
+  background: #7fc390;
+  border-color: #7fc390;
+  color: #ffffff;
+}
+
+.pet-bubble-cloud__action--secondary {
+  background: rgba(255, 255, 255, 0.92);
+}
+
 /* ---------- hover 互动面板（云朵形） ---------- */
 
 /* 互动面板默认宽度预算（窗口逻辑宽 400）：400 - 舞台左右 24×2 = 352。

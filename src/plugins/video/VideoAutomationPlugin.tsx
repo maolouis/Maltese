@@ -49,6 +49,8 @@ export function VideoAutomationPanel({ onNotice }: Props) {
   const [autoComment, setAutoComment] = useState(false);
   // 仅预演：只生成评论、打日志、弹气泡，不真正发送（默认开）。
   const [commentDryRun, setCommentDryRun] = useState(true);
+  // T-62：真实评论前先弹气泡确认；不点「发布」不提交（默认关）。
+  const [commentConfirm, setCommentConfirm] = useState(video.config.commentConfirm);
   // 自动实发二次确认：默认关闭，切平台/切账号/切回预演或停止会话后一律重置。
   const [confirmedLiveComment, setConfirmedLiveComment] = useState(false);
   const [commentThinking, setCommentThinking] = useState(true);
@@ -145,6 +147,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
       await video.start(provider, selectedAccountId || undefined, {
         autoComment,
         commentDryRun: effectiveDryRun,
+        commentConfirm,
         liveCommentConfirmation,
         commentModel: {
           backend: chatConfig.backend,
@@ -166,7 +169,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
       setLocalError(info);
       onNotice(`启动失败：${info.message}`);
     }
-  }, [autoComment, commentDryRun, commentThinking, confirmedLiveComment, onNotice, provider, selectedAccountId, video]);
+  }, [autoComment, commentDryRun, commentConfirm, commentThinking, confirmedLiveComment, onNotice, provider, selectedAccountId, video]);
 
   const stop = useCallback(async () => {
     setLocalError(null);
@@ -279,13 +282,14 @@ export function VideoAutomationPanel({ onNotice }: Props) {
               ...(commentDryRun ? { commentDryRun: true } : {}),
             }
           : { autoComment, commentDryRun }),
+        commentConfirm,
       });
       onNotice("本轮观看参数已生效（重开面板会回到已保存值）");
       await video.refresh();
     } catch (reason) {
       setLocalError(describeVideoError(reason, "配置超出允许范围，请检查输入。"));
     }
-  }, [autoComment, commentDryRun, dailyDeliveries, maxMinutes, onNotice, pageInterval, provider, running, sampleInterval, video]);
+  }, [autoComment, commentConfirm, commentDryRun, dailyDeliveries, maxMinutes, onNotice, pageInterval, provider, running, sampleInterval, video]);
 
   const closeBrowser = useCallback(async () => {
     setLocalError(null);
@@ -513,15 +517,31 @@ export function VideoAutomationPanel({ onNotice }: Props) {
               仅预演评论（不真正发送）
             </label>
             {autoComment && !commentDryRun && (
-              <label className="video-automation__permission">
-                <input
-                  type="checkbox"
-                  checked={confirmedLiveComment}
-                  disabled={running}
-                  onChange={(event) => setConfirmedLiveComment(event.currentTarget.checked)}
-                />
-                我已确认本次由「{selectedAccount ? selectedAccount.displayName : "默认浏览器档案"}（{provider === "bilibili" ? "B 站" : provider === "douyin" ? "抖音" : "小红书"}）」自动发布真实评论
-              </label>
+              <>
+                <label className="video-automation__permission">
+                  <input
+                    type="checkbox"
+                    checked={commentConfirm}
+                    onChange={(event) => {
+                      const checked = event.currentTarget.checked;
+                      setCommentConfirm(checked);
+                      if (running) {
+                        void video.updateConfig({ commentConfirm: checked }).catch(() => undefined);
+                      }
+                    }}
+                  />
+                  每条评论先弹气泡确认（不点「发布」绝不发送；受 10 分钟间隔与免打扰时段限制）
+                </label>
+                <label className="video-automation__permission">
+                  <input
+                    type="checkbox"
+                    checked={confirmedLiveComment}
+                    disabled={running}
+                    onChange={(event) => setConfirmedLiveComment(event.currentTarget.checked)}
+                  />
+                  我已确认本次由「{selectedAccount ? selectedAccount.displayName : "默认浏览器档案"}（{provider === "bilibili" ? "B 站" : provider === "douyin" ? "抖音" : "小红书"}）」自动发布真实评论
+                </label>
+              </>
             )}
             <label className="video-automation__check">
               <input type="checkbox" checked={commentThinking} onChange={(event) => setCommentThinking(event.currentTarget.checked)} />
@@ -532,7 +552,7 @@ export function VideoAutomationPanel({ onNotice }: Props) {
             </button>
           </div>
           <p className="video-automation__muted">
-            自动评论默认关闭，预演默认开启。预演只调用模型并显示结果，不会操作平台评论框；关闭预演后才会尝试发送，并在页面回读验证。
+            自动评论默认关闭，预演默认开启。预演只调用模型并显示结果，不会操作平台评论框；关闭预演后才会尝试发送，并在页面回读验证。勾选「每条评论先弹气泡确认」后，必须点气泡上的「发布」才会提交，取消/超时/切走/停止一律不发送（10 分钟间隔、每日 10 条、60s 超时，复用主动聊天免打扰）。
           </p>
 
           <div className="video-automation__row video-automation__browser">

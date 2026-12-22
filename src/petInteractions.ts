@@ -1,14 +1,15 @@
 import type { PetCharacterId } from "./petCharacters";
+import {
+  moodToPetEmotion,
+  resolveSceneMood,
+  type PetEmotion,
+  type PetEmotionScene,
+  type PetMood,
+  type SceneMoodInput,
+} from "./petEmotion.ts";
 
-export type PetEmotion =
-  | "happy"
-  | "comfort"
-  | "encourage"
-  | "curious"
-  | "surprised"
-  | "sleepy"
-  | "celebrate"
-  | "listen";
+export type { PetEmotion } from "./petEmotion.ts";
+export { moodToPetEmotion, petEmotionToMood } from "./petEmotion.ts";
 
 export type PetInteractionKind =
   | "single-hop"
@@ -96,15 +97,56 @@ export function parsePetReply(raw: string): ParsedPetReply {
   return { text, emotion, interaction };
 }
 
+/**
+ * T-62 S2：旧的文本情绪推断保留导出，内部改为统一情绪内核（inferPetMood）的薄封装，
+ * 避免聊天 / 活动 / 待办各自维护一套正则。
+ */
 export function inferPetEmotion(text: string, kind: string): PetEmotion {
-  if (/(庆祝|完成|成功|太棒|开心|哈哈)/u.test(text)) return "celebrate";
-  if (/(困|累|休息|晚安|睡)/u.test(text)) return "sleepy";
-  if (/(加油|可以|坚持|辛苦|别怕)/u.test(text)) return "encourage";
-  if (/(陪|在这|没关系|安心|放心)/u.test(text)) return "comfort";
-  if (/(怎么|什么|好奇|看看|发现)/u.test(text)) return "curious";
-  if (kind === "meeting" || kind === "document") return "listen";
-  if (kind === "game" || kind === "chat") return "happy";
-  return "comfort";
+  return resolveSceneMood({ scene: "chat", text, category: kind }).emotion;
+}
+
+export type MoodInteraction = {
+  kind: PetInteractionKind;
+  emotion: PetEmotion;
+};
+
+export type MoodInteractionOptions = {
+  scene?: PetEmotionScene;
+  kind?: string;
+  text?: string;
+  emotion?: PetEmotion;
+};
+
+/**
+ * T-62 S2：mood → 互动动画入参。保留 todo-start 旧动画（靠近陪伴 comfort +
+ * encourage 情绪）与 notification 的 curious/duo-wave 语义，不破坏现有互动表现。
+ */
+export function interactionForMood(
+  mood: PetMood,
+  options: MoodInteractionOptions = {},
+): MoodInteraction {
+  const emotion = options.emotion
+    ?? moodToPetEmotion(mood, { scene: options.scene, kind: options.kind, text: options.text });
+  if (options.scene === "todo-start") return { kind: "comfort", emotion: "encourage" };
+  if (options.scene === "todo-reminder") return { kind: "comfort", emotion: "listen" };
+  return { kind: interactionFromEmotion(emotion), emotion };
+}
+
+/** T-62 S2/S3：场景内容 → PetMood → 互动，统一入口，App 只保留薄回调。 */
+export function performSceneInteraction(
+  start: (kind: PetInteractionKind, emotion?: PetEmotion) => void,
+  scene: PetEmotionScene,
+  input: Omit<SceneMoodInput, "scene"> = {},
+) {
+  const decision = resolveSceneMood({ scene, ...input });
+  const action = interactionForMood(decision.mood, {
+    scene,
+    kind: input.category,
+    text: input.text ?? input.title,
+    emotion: decision.emotion,
+  });
+  start(action.kind, action.emotion);
+  return decision;
 }
 
 export function secondaryCharacter(primary: PetCharacterId): PetCharacterId {

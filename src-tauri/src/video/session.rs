@@ -50,7 +50,39 @@ pub const SAMPLE_BURST_KEEP: usize = 10;
 const MAX_CDP_FAILURES: u32 = 3;
 const MAX_RECONNECT_FAILURES: u32 = 3;
 const COMMENT_TOTAL_DEADLINE: Duration = Duration::from_secs(120);
+/// T-62：评论提案确认气泡有效期（60s），超时未确认按过期取消，绝不提交。
+const COMMENT_PROPOSAL_TTL_MS: u64 = 60_000;
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 提案确认结果（用户显式 approve/decline）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProposalDecision {
+    Approve,
+    Decline,
+}
+
+/// T-62：用户确认命令的返回，前端只据此同步气泡状态；未确认绝不触发提交。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalDecisionResult {
+    pub accepted: bool,
+    pub reason: Option<String>,
+}
+
+struct PendingCommentProposal {
+    proposal_id: String,
+    run_id: u64,
+    session_id: String,
+    expires_at_ms: u64,
+    sender: Option<tokio::sync::oneshot::Sender<ProposalDecision>>,
+}
 
 /// 专用浏览器实例的现状（面板高级设置里展示，便于判断「会不会复用上次的浏览器」）。
 #[derive(Clone, Debug, Default, Serialize)]
@@ -499,6 +531,9 @@ pub struct SessionEngine {
     guard: Mutex<Guard>,
     browser: Mutex<Option<OwnedBrowser>>,
     comment_task: Mutex<Option<(u64, tauri::async_runtime::JoinHandle<()>)>>,
+    /// T-62：同一时间只允许 1 条等待用户确认的评论提案。
+    pending_proposal: Mutex<Option<PendingCommentProposal>>,
+    proposal_seq: AtomicU64,
     comment_exec_lock: tokio::sync::Mutex<()>,
     stop_notify: Arc<tokio::sync::Notify>,
     stop: AtomicBool,
@@ -527,6 +562,8 @@ pub fn engine(app: &AppHandle) -> Arc<SessionEngine> {
                 guard: Mutex::new(Guard::default_guard()),
                 browser: Mutex::new(None),
                 comment_task: Mutex::new(None),
+                pending_proposal: Mutex::new(None),
+                proposal_seq: AtomicU64::new(0),
                 comment_exec_lock: tokio::sync::Mutex::new(()),
                 stop_notify: Arc::new(tokio::sync::Notify::new()),
                 stop: AtomicBool::new(false),
@@ -1469,6 +1506,8 @@ impl SessionEngine {
             guard: Mutex::new(Guard::default_guard()),
             browser: Mutex::new(None),
             comment_task: Mutex::new(None),
+            pending_proposal: Mutex::new(None),
+            proposal_seq: AtomicU64::new(0),
             comment_exec_lock: tokio::sync::Mutex::new(()),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
             stop: AtomicBool::new(false),
@@ -1527,6 +1566,14 @@ impl SessionEngine {
             return false;
         };
         self.cancel_comment_task(Some(run_id));
+        // T-62：会话结束即通知桌宠清掉本轮视频情绪/提案气泡。
+        let _ = app.emit(
+            "video-content-mood-clear",
+            serde_json::json!({
+                "sessionId": session_id,
+                "reason": error_code,
+            }),
+        );
         self.store.log(DiagnosticEntry {
             at: now_seconds(),
             session_id,
@@ -1726,7 +1773,12 @@ impl SessionEngine {
                 let wants_live_upgrade = (patch.comment_dry_run == Some(false)
                     && (!state.live_comment_authorized || state.live_comment_revoked))
                     || (patch.auto_comment == Some(true)
-                        && (!base.auto_comment || state.live_comment_revoked || !state.live_comment_authorized));
+                        && (!base.auto_comment || state.live_comment_revoked || !state.live_comment_authorized))
+                    // T-62：运行中不能把「逐条确认」关掉来放宽实发门槛。
+                    || (base.comment_confirm
+                        && patch.comment_confirm == Some(false)
+                        && state.live_comment_authorized
+                        && !state.live_comment_revoked);
                 if wants_live_upgrade {
                     return Err(VideoError::new(
                         "SESSION_RUNNING",
@@ -1761,6 +1813,79 @@ impl SessionEngine {
             }
         }
         Ok(next)
+    }
+
+    fn next_proposal_id(&self, run_id: u64) -> String {
+        let seq = self.proposal_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("proposal-{run_id}-{}-{seq}", now_unix_ms())
+    }
+
+    fn clear_pending_proposal(&self, proposal_id: &str) {
+        let mut guard = match self.pending_proposal.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_ref().map(|pending| pending.proposal_id.as_str()) == Some(proposal_id) {
+            *guard = None;
+        }
+    }
+
+    /// T-62：用户对评论提案的显式决定。只接受当前 pending 的 proposalId，
+    /// 不接收正文/URL，也不经过 chat/agent 权限层；重复调用幂等返回 already-decided。
+    pub fn decide_video_comment(&self, proposal_id: &str, approve: bool) -> ProposalDecisionResult {
+        let pending = {
+            let mut guard = match self.pending_proposal.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let Some(current) = guard.as_ref() else {
+                return ProposalDecisionResult {
+                    accepted: false,
+                    reason: Some("already-decided".to_string()),
+                };
+            };
+            if current.proposal_id != proposal_id {
+                return ProposalDecisionResult {
+                    accepted: false,
+                    reason: Some("not-found".to_string()),
+                };
+            }
+            guard.take()
+        };
+        let Some(mut pending) = pending else {
+            return ProposalDecisionResult {
+                accepted: false,
+                reason: Some("already-decided".to_string()),
+            };
+        };
+        if !self.comment_run_active(pending.run_id) {
+            return ProposalDecisionResult {
+                accepted: false,
+                reason: Some("session-stopped".to_string()),
+            };
+        }
+        if now_unix_ms() >= pending.expires_at_ms {
+            return ProposalDecisionResult {
+                accepted: false,
+                reason: Some("expired".to_string()),
+            };
+        }
+        let sent = pending
+            .sender
+            .take()
+            .map(|sender| sender.send(if approve { ProposalDecision::Approve } else { ProposalDecision::Decline }).is_ok())
+            .unwrap_or(false);
+        if sent {
+            ProposalDecisionResult {
+                accepted: true,
+                reason: None,
+            }
+        } else {
+            ProposalDecisionResult {
+                accepted: false,
+                reason: Some("already-decided".to_string()),
+            }
+        }
     }
 
     fn live_comment_permitted(
@@ -2659,6 +2784,8 @@ impl SessionEngine {
         let mut stall_logged = false;
         let mut commented_urls: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // T-62：每条视频只上报一次情绪输入信号（由前端 PetMood 内核推断表情）。
+        let mut mood_input_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_comment_at = 0u64;
         let mut comment_count = 0u32;
         let mut last_skip_reason: Option<String> = None;
@@ -3357,6 +3484,22 @@ impl SessionEngine {
                     } else {
                         facts.position_seconds.saturating_mul(1000)
                     };
+                    // T-62：看够 8s 后把标题/描述/标签（不含评论文本）作为情绪信号发给桌宠；
+                    // 只做展示情绪联动，不进入任何工具或权限通道。
+                    if watched_ms >= 8_000 && mood_input_urls.insert(safe_url.clone()) {
+                        let _ = app.emit(
+                            "video-content-mood-input",
+                            serde_json::json!({
+                                "sessionId": session_id,
+                                "url": safe_url,
+                                "itemKey": facts.item_key.clone(),
+                                "title": facts.title.clone(),
+                                "description": facts.description.clone(),
+                                "tags": facts.tags.clone(),
+                                "at": now_unix_ms(),
+                            }),
+                        );
+                    }
                     let allowed = config.auto_comment
                         && comment_count < 10
                         && watched_ms >= 8_000
@@ -4219,6 +4362,18 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                     }
                 }
             }
+            // T-62：任务被停止/换代 abort 或正常结束时，都要清掉属于自己的 pending 提案槽位。
+            struct ProposalSlotGuard {
+                engine: Arc<SessionEngine>,
+                proposal_id: Option<String>,
+            }
+            impl Drop for ProposalSlotGuard {
+                fn drop(&mut self) {
+                    if let Some(proposal_id) = self.proposal_id.take() {
+                        self.engine.clear_pending_proposal(&proposal_id);
+                    }
+                }
+            }
             let _task_guard = TaskClearGuard {
                 engine: engine.clone(),
                 run_id,
@@ -4451,6 +4606,172 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 );
                 let _ = app.emit("video-session-updated", engine.snapshot());
                 return;
+            }
+
+            // T-62：开启逐条确认后，真实评论必须先进入唯一 pending 提案并等用户点「发布」。
+            // 取消/过期/会话停止/授权撤销/气泡关闭一律不提交；未确认前 submit 次数严格为 0。
+            let mut confirmed_proposal_id: Option<String> = None;
+            if engine.config().comment_confirm {
+                let proposal_id = engine.next_proposal_id(run_id);
+                let created_at_ms = now_unix_ms();
+                let expires_at_ms = created_at_ms.saturating_add(COMMENT_PROPOSAL_TTL_MS);
+                let (decision_tx, mut decision_rx) =
+                    tokio::sync::oneshot::channel::<ProposalDecision>();
+                {
+                    let mut guard = match engine.pending_proposal.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard.is_some() {
+                        engine.log_event(
+                            Some(&session_id),
+                            Some(ChannelType::Cdp),
+                            "info",
+                            "COMMENT_DECLINED",
+                            format!("proposalId=busy url={safe_fact_url} reason=pending-exists"),
+                        );
+                        return;
+                    }
+                    *guard = Some(PendingCommentProposal {
+                        proposal_id: proposal_id.clone(),
+                        run_id,
+                        session_id: session_id.clone(),
+                        expires_at_ms,
+                        sender: Some(decision_tx),
+                    });
+                }
+                let mut slot_guard = ProposalSlotGuard {
+                    engine: engine.clone(),
+                    proposal_id: Some(proposal_id.clone()),
+                };
+                engine.log_event(
+                    Some(&session_id),
+                    Some(ChannelType::Cdp),
+                    "info",
+                    "COMMENT_PROPOSAL",
+                    format!(
+                        "proposalId={} url={} expiresAt={}",
+                        proposal_id, safe_fact_url, expires_at_ms
+                    ),
+                );
+                let _ = app.emit(
+                    "video-comment-proposal",
+                    serde_json::json!({
+                        "proposalId": proposal_id,
+                        "sessionId": session_id,
+                        "kind": "confirm",
+                        "text": comment,
+                        "title": facts.title.clone(),
+                        "url": safe_fact_url,
+                        "itemKey": facts.item_key.clone(),
+                        "description": facts.description.clone(),
+                        "tags": facts.tags.clone(),
+                        "expiresAt": expires_at_ms,
+                        "previewOnly": false,
+                        "at": created_at_ms,
+                    }),
+                );
+                let decision: Result<(), &'static str> = loop {
+                    if !engine.comment_run_active(run_id) {
+                        break Err("session-stopped");
+                    }
+                    let now_ms = now_unix_ms();
+                    if now_ms >= expires_at_ms {
+                        break Err("expired");
+                    }
+                    let wait_ms = (expires_at_ms - now_ms).clamp(1, 250);
+                    match tokio::time::timeout(
+                        Duration::from_millis(wait_ms),
+                        &mut decision_rx,
+                    )
+                    .await
+                    {
+                        Ok(Ok(ProposalDecision::Approve)) => break Ok(()),
+                        Ok(Ok(ProposalDecision::Decline)) => break Err("declined"),
+                        Ok(Err(_)) => break Err("expired"),
+                        Err(_) => continue,
+                    }
+                };
+                engine.clear_pending_proposal(&proposal_id);
+                slot_guard.proposal_id = None;
+                match decision {
+                    Ok(()) => {
+                        if now_unix_ms() >= expires_at_ms {
+                            engine.log_event(
+                                Some(&session_id),
+                                Some(ChannelType::Cdp),
+                                "info",
+                                "COMMENT_DECLINED",
+                                format!("proposalId={} url={} reason=expired", proposal_id, safe_fact_url),
+                            );
+                            return;
+                        }
+                        if !engine.live_comment_permitted(run_id, platform, account_id.as_deref()) {
+                            engine.log_event(
+                                Some(&session_id),
+                                Some(ChannelType::Cdp),
+                                "info",
+                                "COMMENT_DECLINED",
+                                format!("proposalId={} url={} reason=revoked", proposal_id, safe_fact_url),
+                            );
+                            let text = "授权已变化，这条评论已取消，没有发送。";
+                            let _ = app.emit(
+                                "video-comment-bubble",
+                                serde_json::json!({
+                                    "kind": "cancelled",
+                                    "proposalId": proposal_id,
+                                    "reason": "revoked",
+                                    "text": text,
+                                }),
+                            );
+                            let _ = app.emit(
+                                "video-auto-comment",
+                                serde_json::json!({ "ok": false, "message": text }),
+                            );
+                            let _ = app.emit("video-session-updated", engine.snapshot());
+                            return;
+                        }
+                        engine.log_event(
+                            Some(&session_id),
+                            Some(ChannelType::Cdp),
+                            "info",
+                            "COMMENT_CONFIRMED",
+                            format!("proposalId={} url={}", proposal_id, safe_fact_url),
+                        );
+                        confirmed_proposal_id = Some(proposal_id.clone());
+                    }
+                    Err(reason) => {
+                        let text = match reason {
+                            "expired" => "那条评论等太久，已经取消啦，没有发送。",
+                            "declined" => "好，这条不发了。",
+                            _ => "本轮观看已停止，那条评论没有发送。",
+                        };
+                        engine.log_event(
+                            Some(&session_id),
+                            Some(ChannelType::Cdp),
+                            "info",
+                            "COMMENT_DECLINED",
+                            format!("proposalId={} url={} reason={}", proposal_id, safe_fact_url, reason),
+                        );
+                        if reason != "session-stopped" {
+                            let _ = app.emit(
+                                "video-comment-bubble",
+                                serde_json::json!({
+                                    "kind": "cancelled",
+                                    "proposalId": proposal_id,
+                                    "reason": reason,
+                                    "text": text,
+                                }),
+                            );
+                            let _ = app.emit(
+                                "video-auto-comment",
+                                serde_json::json!({ "ok": false, "message": text }),
+                            );
+                            let _ = app.emit("video-session-updated", engine.snapshot());
+                        }
+                        return;
+                    }
+                }
             }
 
             // 获取与手动评论互斥的执行锁，并全程复用同一绑定 target/docId 路径执行。
@@ -4904,7 +5225,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
                 });
                 let _ = app.emit(
                     "video-comment-bubble",
-                    serde_json::json!({ "kind": "failed", "text": bubble_text }),
+                    serde_json::json!({ "kind": "failed", "text": bubble_text, "proposalId": confirmed_proposal_id.clone() }),
                 );
                 let _ = app.emit(
                     "video-auto-comment",
@@ -4955,7 +5276,7 @@ const COMMENT_SUBMIT_PROBE_JS: &str = r#"
             });
             let _ = app.emit(
                 "video-comment-bubble",
-                serde_json::json!({ "kind": "posted", "text": bubble_text }),
+                serde_json::json!({ "kind": "posted", "text": bubble_text, "proposalId": confirmed_proposal_id }),
             );
             let _ = app.emit(
                 "video-auto-comment",
