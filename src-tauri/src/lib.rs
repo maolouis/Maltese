@@ -50,6 +50,8 @@ mod media_control;
 mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
+mod plugin_package;
+mod plugin_store;
 mod plugins;
 mod pinned_window;
 mod orca_cli;
@@ -8709,6 +8711,21 @@ pub fn run() {
         .setup(move |app| {
             // 插件窗口与主岛都在这里之后才加载资产，先按真实数据根放行协议范围。
             allow_runtime_asset_scope(app);
+            // T-49：启动时恢复未完成的插件安装/升级/卸载事务并清理陈旧工作目录。
+            match plugins::reconcile_plugin_state_at_startup(app.handle()) {
+                Ok(report)
+                    if !report.recovered.is_empty()
+                        || report.cleaned_staging > 0
+                        || report.cleaned_backups > 0 =>
+                {
+                    eprintln!(
+                        "plugin state recovery: recovered={:?} staging_cleaned={} backups_cleaned={}",
+                        report.recovered, report.cleaned_staging, report.cleaned_backups
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("plugin state reconcile failed: {error}"),
+            }
             build_tray(app)?;
             // 升级 / 换目录后把自启项指回当前 exe，避免开机拉起旧路径。
             sync_startup_path();
@@ -8949,8 +8966,11 @@ pub fn run() {
             collapse_shortcut::set_collapse_shortcut,
             shortcut_hotkeys::set_shortcut_panel_hotkey,
             plugins::list_plugins,
+            plugins::preview_plugin_package,
             plugins::install_plugin,
+            plugins::upgrade_plugin,
             plugins::remove_plugin,
+            plugins::plugin_data_size,
             plugins::open_plugins_directory,
             plugins::run_plugin_action,
             plugins::open_plugin_window,

@@ -25,6 +25,7 @@ import {
   resolveVerifiedPluginWindowState,
   type PluginWindowPayload,
 } from "./pluginWindowState";
+import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./pluginSandbox";
 import "./PluginWindow.css";
 
 type PluginInfo = {
@@ -32,6 +33,7 @@ type PluginInfo = {
   name: string;
   builtin: boolean;
   ui: string | null;
+  integrity?: string;
 };
 
 type ActivePlugin = {
@@ -53,11 +55,14 @@ export function PluginWindow() {
   const [notice, setNotice] = useState("");
   const [removedMessage, setRemovedMessage] = useState("");
   const [disabledIds, setDisabledIds] = useState<string[]>(loadDisabledPlugins);
+  const [reloadNonce, setReloadNonce] = useState(0);
   // 已收到并展示过首帧 `maltese-plugin-open` 的标记：迟到的 get_active_plugin
   // 只用于兜底，不能再覆盖当前分区（否则会把设置区刷掉或重复发设置意图）。
   const openedByEventRef = useRef<string | null>(null);
   const pluginRef = useRef<PluginWindowPayload | null>(null);
   pluginRef.current = plugin;
+  const sectionRef = useRef<string | null>(section);
+  sectionRef.current = section;
   const disabledIdsRef = useRef<string[]>(disabledIds);
   disabledIdsRef.current = disabledIds;
   const openSeqRef = useRef(0);
@@ -192,6 +197,11 @@ export function PluginWindow() {
           invalidateRemovedPlugin();
         }
       }
+      if (payload.state === "upgraded" && targetId && pluginRef.current?.id === targetId) {
+        // 升级替换插件目录后旧 iframe 仍指向旧文件；重挂 iframe 并重新核实清单。
+        setReloadNonce((nonce) => nonce + 1);
+        void verifyAndOpenPlugin(targetId, sectionRef.current);
+      }
       void syncDisabledAndVerifyInstalled();
     });
     const unlistenList = listen(PLUGINS_CHANGED_EVENT, () => {
@@ -222,10 +232,13 @@ export function PluginWindow() {
   };
 
   const blocked = isPluginBlockedInWindow(plugin, disabledIds);
-  const hostContent = plugin && !blocked && isHostPlugin(plugin)
+  const integrityBlocked = Boolean(
+    plugin && !plugin.builtin && plugin.integrity && plugin.integrity !== "ok",
+  );
+  const hostContent = plugin && !blocked && !integrityBlocked && isHostPlugin(plugin)
     ? renderHostPlugin(plugin.id, setNotice)
     : null;
-  const htmlSrc = plugin && !blocked && plugin.ui && !isHostPlugin(plugin)
+  const htmlSrc = plugin && !blocked && !integrityBlocked && plugin.ui && !isHostPlugin(plugin)
     ? `${convertFileSrc(plugin.ui)}${section ? SETTINGS_HASH : ""}`
     : "";
 
@@ -246,17 +259,23 @@ export function PluginWindow() {
             <p className="plugin-window__empty" role="status">
               插件已停用，请在插件中心启用。
             </p>
+          ) : integrityBlocked ? (
+            <p className="plugin-window__empty" role="status">
+              插件文件校验异常，请在插件中心重新安装或升级。
+            </p>
           ) : isHostPlugin(plugin) ? (
             hostContent ?? <p className="plugin-window__empty">这个内置插件还没有界面。</p>
           ) : htmlSrc ? (
             <iframe
-              key={`${plugin.id}:${section ?? ""}`}
+              key={`${plugin.id}:${section ?? ""}:${reloadNonce}`}
               className="plugin-window__frame"
               title={plugin.name}
               src={htmlSrc}
               // 不加 allow-same-origin：第三方 HTML 落在 opaque origin，读不到
-              // asset.localhost 上的其它文件、也拿不到宿主 localStorage。
-              sandbox="allow-scripts allow-forms allow-popups"
+              // asset.localhost 上的其它文件、也拿不到宿主 localStorage；
+              // 共享 CSP 禁网并禁止嵌套其它 frame。
+              sandbox={PLUGIN_IFRAME_SANDBOX}
+              csp={PLUGIN_IFRAME_CSP}
             />
           ) : (
             <p className="plugin-window__empty">

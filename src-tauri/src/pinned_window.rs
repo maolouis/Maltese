@@ -555,6 +555,10 @@ pub fn set_plugin_enabled(
     let can_finalize =
         !crate::webview_profile_guard::is_fallback_webview_profile()
             && finalize_migration.unwrap_or(false);
+    // T-49：启用前先校验完整性；被篡改的插件不允许重新启用。
+    if enabled {
+        crate::plugins::ensure_plugin_enable_allowed(&app, &id)?;
+    }
     let mut state = state_lock().lock().map_err(|_| "固定页状态锁已损坏".to_string())?;
     let (next, invalidated) = apply_plugin_enabled_state(
         &state,
@@ -585,6 +589,11 @@ pub fn set_plugin_enabled(
         );
     }
     emit_state(&app, &id, if enabled { "enabled" } else { "disabled" }, generation, "user");
+    if enabled {
+        crate::plugins::on_plugin_enabled(&app, &id);
+    } else {
+        crate::plugins::on_plugin_disabled(&app, &id);
+    }
     Ok(())
 }
 
@@ -633,7 +642,7 @@ where
         Err(error) => {
             // 写盘失败时绝不发布未落盘的假 generation；但若磁盘目录已被卸载删除，
             // 仍必须清理内存态并广播失效通知，阻止已删插件在固定窗或独立窗继续运行。
-            let emit_lifecycle_events = matches!(lifecycle, "removed" | "installed");
+            let emit_lifecycle_events = matches!(lifecycle, "removed" | "installed" | "upgraded");
             if lifecycle == "removed" {
                 state.disabled_plugin_ids.retain(|item| item != id);
                 if invalidated {

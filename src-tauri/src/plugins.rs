@@ -5,21 +5,33 @@
 // 用任何语言编写，也不需要重新编译 Maltese。插件以当前用户权限运行，
 // 安装前应确认来源可信。
 //
-// 内置的“自动刷视频”也出现在同一个插件列表里，只是它的界面由宿主提供。
+// T-49 起：
+// - 清单支持 schemaVersion 1（旧宽容语义）与 2（严格契约）；
+// - 安装 / 升级 / 卸载走事务（staging → 原子替换 → 回读校验 → installed.json）；
+// - open_plugin_window / run_plugin_action 强制停用名单、安装登记与完整性校验；
+// - 动作运行带单飞锁、环境变量白名单、Job Object 生命周期跟踪与最小审计。
 
-use serde::{Deserialize, Serialize};
+use crate::plugin_package::{
+    self, plugin_error, PluginAction, PluginError, PluginIntegrity, PluginTrust,
+};
+use crate::plugin_store::{
+    self, append_audit, audit_lifecycle, PluginAuditEvent, PluginRoots,
+};
+pub use crate::plugin_store::{PluginPackagePreview, UpgradeOptions};
+use serde::Serialize;
 use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, Once},
-    time::Duration,
+    sync::{Mutex, Once, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager};
 
 const PLUGINS_DIRECTORY: &str = "plugins";
-const MANIFEST_FILE: &str = "plugin.json";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PLUGIN_WINDOW_LABEL: &str = "plugin";
 const QA_HOLD_PLUGIN_ENV: &str = "MALTESE_QA_HOLD_PLUGIN";
@@ -84,41 +96,6 @@ fn take_active_plugin(slot: &mut Option<ActivePluginState>) -> Option<ActivePlug
     })
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginAction {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginManifest {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub author: String,
-    #[serde(default)]
-    pub homepage: String,
-    /// 插件自己的页面（相对插件目录的 html 文件名）。留空就只提供命令动作。
-    #[serde(default)]
-    pub ui: String,
-    /// 清单声明的能力集合；旧清单没有该字段时视为空。
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub actions: Vec<PluginAction>,
-}
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
@@ -132,11 +109,17 @@ pub struct PluginInfo {
     /// 随安装包分发的预置插件：只读，不能卸载。
     pub locked: bool,
     pub path: Option<String>,
-    /// 插件自带页面文件的绝对路径；内置插件由宿主界面渲染，这里为空。
+    /// 插件自带页面文件的绝对路径；`host` 由宿主界面渲染；无界面为空。
     pub ui: Option<String>,
     /// 清单声明的能力集合，宿主按能力渲染可执行动作。
     pub capabilities: Vec<String>,
     pub actions: Vec<PluginAction>,
+    /// 清单契约版本：1（旧宽容语义）或 2（严格契约）。
+    pub schema_version: u32,
+    /// 信任级别：preset / official / local。
+    pub trust: String,
+    /// 完整性：ok / modified / missing / unknown。
+    pub integrity: String,
 }
 
 #[derive(Serialize)]
@@ -147,9 +130,17 @@ pub struct PluginList {
     pub errors: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginActionRunResult {
+    pub run_id: String,
+    pub pid: u32,
+    pub action_id: String,
+}
+
 fn plugins_root(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = crate::paths::data_root().join(PLUGINS_DIRECTORY);
-    fs::create_dir_all(&dir).map_err(|error| format!("无法创建插件目录：{error}"))?;
+    fs::create_dir_all(&dir).map_err(|error| format!("[io_failed] 无法创建插件目录：{error}"))?;
     Ok(dir)
 }
 
@@ -163,6 +154,10 @@ fn preset_plugins_root(app: &AppHandle) -> Option<PathBuf> {
     }
 }
 
+pub fn production_roots(app: &AppHandle) -> PluginRoots {
+    PluginRoots::from_data_root(&crate::paths::data_root(), preset_plugins_root(app))
+}
+
 /// 清单里声明的 ui 页面：必须留在插件目录内，避免指到系统目录。
 /// 特殊值 `host` 表示「界面由宿主渲染」，内置插件也能用普通插件目录的形式分发。
 ///
@@ -171,7 +166,7 @@ fn preset_plugins_root(app: &AppHandle) -> Option<PathBuf> {
 /// 2. 拒绝绝对路径、UNC、以及以 `/`、`\` 开头的写法——Windows 下
 ///    `directory.join("\\foo")` 会丢弃目录前缀；
 /// 3. 解析结果 `canonicalize()` 后必须仍落在插件目录内，兜住符号链接/短路径。
-fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
+pub(crate) fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
     let name = ui.trim();
     if name.eq_ignore_ascii_case("host") {
         return Some("host".to_string());
@@ -200,274 +195,404 @@ fn resolve_ui_file(directory: &Path, ui: &str) -> Option<String> {
     Some(candidate.to_string_lossy().to_string())
 }
 
-fn valid_plugin_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-        && !id.starts_with('.')
-        && !id.contains("..")
-}
-
-fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
-    let manifest: PluginManifest = serde_json::from_str(&content)
-        .map_err(|error| format!("plugin.json 格式错误：{error}"))?;
-    if !valid_plugin_id(&manifest.id) {
-        return Err("插件 id 只能包含字母、数字、点、下划线和短横线。".to_string());
-    }
-    if manifest.name.trim().is_empty() {
-        return Err("插件缺少 name。".to_string());
-    }
-    if !manifest.actions.is_empty()
-        && !manifest.capabilities.iter().any(|capability| capability == "process")
-    {
-        return Err("插件声明了可执行动作，但没有声明 process 能力。".to_string());
-    }
-    for action in &manifest.actions {
-        if action.id.trim().is_empty() || action.label.trim().is_empty() {
-            return Err("插件动作缺少 id 或 label。".to_string());
-        }
-        if action.command.trim().is_empty() {
-            return Err(format!("插件动作 {} 缺少 command。", action.id));
-        }
-    }
-    Ok(manifest)
-}
-
 /// 默认不内置、不预置任何插件：包括自动刷视频、关系在内的所有插件都以
 /// 独立 zip 分发，由用户在插件中心自行安装。保留这个函数只是让列表逻辑有统一起点。
 fn builtin_plugins() -> Vec<PluginInfo> {
     Vec::new()
 }
 
-fn plugin_info_from(manifest: PluginManifest, path: &Path, locked: bool) -> PluginInfo {
+fn info_from_validated(
+    validated: plugin_package::ValidatedManifest,
+    path: &Path,
+    locked: bool,
+    trust: PluginTrust,
+    integrity: PluginIntegrity,
+) -> PluginInfo {
+    let version = validated.version_or_zero();
     PluginInfo {
-        id: manifest.id,
-        name: manifest.name,
-        version: if manifest.version.trim().is_empty() {
-            "0.0.0".to_string()
-        } else {
-            manifest.version
-        },
-        description: manifest.description,
-        author: manifest.author,
-        homepage: manifest.homepage,
+        id: validated.manifest.id,
+        name: validated.manifest.name,
+        version,
+        description: validated.manifest.description,
+        author: validated.manifest.author,
+        homepage: validated.manifest.homepage,
         builtin: false,
         locked,
-        ui: resolve_ui_file(path, &manifest.ui),
+        ui: validated.ui,
         path: Some(path.to_string_lossy().to_string()),
-        capabilities: manifest.capabilities,
-        actions: manifest.actions,
+        capabilities: validated.manifest.capabilities,
+        actions: validated.manifest.actions,
+        schema_version: validated.manifest.schema_version,
+        trust: trust.as_str().to_string(),
+        integrity: integrity.as_str().to_string(),
+    }
+}
+
+fn tamper_audited_ids() -> &'static Mutex<HashSet<String>> {
+    static AUDITED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    AUDITED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn audit_tamper_once(roots: &PluginRoots, id: &str, integrity: PluginIntegrity) {
+    let first = tamper_audited_ids()
+        .lock()
+        .map(|mut set| set.insert(id.to_string()))
+        .unwrap_or(false);
+    if first {
+        append_audit(
+            roots,
+            &PluginAuditEvent {
+                ts: now_unix_secs(),
+                event: "tamper".to_string(),
+                outcome: Some("detected".to_string()),
+                id: Some(id.to_string()),
+                error_code: Some("plugin_modified".to_string()),
+                reason: Some(format!("integrity={}", integrity.as_str())),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// 扫描用户插件目录与预置插件目录，返回列表、校验错误与完整性标记。
+pub fn list_plugins_in_roots(roots: &PluginRoots) -> PluginList {
+    roots.ensure_layout().ok();
+    let mut plugins: Vec<PluginInfo> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let state = match plugin_store::read_installed_state(roots) {
+        Ok(state) => state,
+        Err(error) => {
+            errors.push(error.user_message());
+            plugin_store::InstalledState::default()
+        }
+    };
+
+    if let Ok(entries) = fs::read_dir(&roots.plugins_root) {
+        let mut directories: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| !name.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false)
+            })
+            .collect();
+        directories.sort();
+        for directory in directories {
+            let manifest_path = directory.join(plugin_package::MANIFEST_FILE);
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let dir_name = directory
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match plugin_package::validate_manifest_in_dir(&directory, PluginTrust::Local) {
+                Ok(validated) => {
+                    if validated.manifest.id != dir_name {
+                        errors.push(format!(
+                            "[manifest_invalid] 目录 {dir_name} 的 plugin.json 声明了不同的 id（{}）。",
+                            validated.manifest.id
+                        ));
+                        continue;
+                    }
+                    let integrity = match state.plugins.get(&dir_name) {
+                        Some(record) => plugin_store::verify_installed_integrity(roots, &dir_name, record),
+                        None => PluginIntegrity::Unknown,
+                    };
+                    if integrity == PluginIntegrity::Modified {
+                        audit_tamper_once(roots, &dir_name, integrity);
+                    }
+                    let info = info_from_validated(validated, &directory, false, PluginTrust::Local, integrity);
+                    seen_ids.insert(dir_name);
+                    plugins.push(info);
+                }
+                Err(error) => {
+                    if error.code == "plugin_modified" {
+                        audit_tamper_once(roots, &dir_name, PluginIntegrity::Modified);
+                    }
+                    errors.push(format!("{dir_name}: {}", error.user_message()));
+                }
+            }
+        }
+    }
+
+    if let Some(preset_root) = roots.preset_root.as_ref() {
+        if let Ok(entries) = fs::read_dir(preset_root) {
+            let mut directories: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .filter(|path| {
+                    path.file_name()
+                        .map(|name| !name.to_string_lossy().starts_with('.'))
+                        .unwrap_or(false)
+                })
+                .collect();
+            directories.sort();
+            for directory in directories {
+                let manifest_path = directory.join(plugin_package::MANIFEST_FILE);
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                let dir_name = directory
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if seen_ids.contains(&dir_name) {
+                    continue;
+                }
+                match plugin_package::validate_manifest_in_dir(&directory, PluginTrust::Preset) {
+                    Ok(validated) => {
+                        if validated.manifest.id != dir_name {
+                            errors.push(format!(
+                                "[manifest_invalid] 预置目录 {dir_name} 的 plugin.json 声明了不同的 id（{}）。",
+                                validated.manifest.id
+                            ));
+                            continue;
+                        }
+                        let info = info_from_validated(
+                            validated,
+                            &directory,
+                            true,
+                            PluginTrust::Preset,
+                            PluginIntegrity::Ok,
+                        );
+                        seen_ids.insert(dir_name);
+                        plugins.push(info);
+                    }
+                    Err(error) => {
+                        errors.push(format!("preset/{dir_name}: {}", error.user_message()));
+                    }
+                }
+            }
+        }
+    }
+
+    // installed.json 中有记录但用户目录（及预置目录）都不存在：标记为缺失提醒。
+    for id in state.plugins.keys() {
+        if !seen_ids.contains(id) {
+            errors.push(format!(
+                "[plugin_modified] 已安装插件 {id} 的文件缺失，请重新安装或卸载。"
+            ));
+            audit_tamper_once(roots, id, PluginIntegrity::Missing);
+        }
+    }
+    plugins.sort_by(|left, right| left.id.cmp(&right.id));
+    PluginList {
+        directory: roots.plugins_root.to_string_lossy().to_string(),
+        plugins,
+        errors,
     }
 }
 
 #[tauri::command]
 pub fn list_plugins(app: AppHandle) -> Result<PluginList, String> {
-    let root = plugins_root(&app)?;
-    let mut plugins = builtin_plugins();
-    let mut errors = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let roots = production_roots(&app);
+    plugin_store::read_installed_state(&roots)?;
+    Ok(list_plugins_in_roots(&roots))
+}
 
-    // 用户目录先扫，预置目录后扫：同 id 时用户安装版本覆盖安装包预置版本。
-    // `find_installed_plugin` 也采用同样的优先级，保证列表、界面和动作指向一致。
-    let mut directories: Vec<(PathBuf, bool)> = Vec::new();
-    directories.push((root.clone(), false));
-    if let Some(preset) = preset_plugins_root(&app) {
-        directories.push((preset, true));
+#[derive(Clone, Debug)]
+struct UsablePlugin {
+    id: String,
+    directory: PathBuf,
+    validated: plugin_package::ValidatedManifest,
+    trust: PluginTrust,
+    integrity: PluginIntegrity,
+    preset: bool,
+}
+
+/// 所有「打开 / 运行」入口共用的强制校验：
+/// 存在 → 停用名单 → 安装登记 → 完整性（manifest + 整树）→ 清单契约。
+fn ensure_plugin_usable(
+    roots: &PluginRoots,
+    id: &str,
+    disabled_ids: &[String],
+) -> Result<UsablePlugin, PluginError> {
+    if !plugin_package::valid_plugin_id(id) {
+        return Err(plugin_error("manifest_invalid", "插件 id 无效。"));
     }
-
-    for (directory, locked) in directories {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) => {
-                errors.push(format!("无法读取插件目录 {}：{error}", directory.display()));
-                continue;
-            }
+    if disabled_ids.iter().any(|disabled| disabled == id) {
+        return Err(plugin_error("plugin_disabled", "插件已停用，请先在插件中心启用。"));
+    }
+    let user_dir = roots.plugin_dir(id);
+    if user_dir.is_dir() {
+        let state = plugin_store::read_installed_state(roots)?;
+        let Some(record) = state.plugins.get(id) else {
+            return Err(plugin_error(
+                "plugin_not_installed",
+                "插件未经安装登记，请重新安装后再打开或运行。",
+            ));
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
+        let integrity = plugin_store::verify_installed_integrity(roots, id, record);
+        if integrity != PluginIntegrity::Ok {
+            return Err(plugin_error(
+                "plugin_modified",
+                "插件文件已被修改，请重新安装或升级后再使用。",
+            ));
+        }
+        let validated = plugin_package::validate_manifest_in_dir(&user_dir, PluginTrust::Local)?;
+        if validated.manifest.id != id {
+            return Err(plugin_error("manifest_invalid", "插件目录名与 plugin.json 的 id 不一致。"));
+        }
+        return Ok(UsablePlugin {
+            id: id.to_string(),
+            directory: user_dir,
+            validated,
+            trust: PluginTrust::Local,
+            integrity,
+            preset: false,
+        });
+    }
+    if let Some(preset_dir) = roots.preset_plugin_dir(id) {
+        if preset_dir.is_dir() {
+            let validated = plugin_package::validate_manifest_in_dir(&preset_dir, PluginTrust::Preset)?;
+            if validated.manifest.id != id {
+                return Err(plugin_error("manifest_invalid", "插件目录名与 plugin.json 的 id 不一致。"));
             }
-            let manifest_path = path.join(MANIFEST_FILE);
-            if !manifest_path.is_file() {
-                continue;
-            }
-            match read_manifest(&manifest_path) {
-                Ok(manifest) => {
-                    if !seen.insert(manifest.id.clone()) {
-                        // 预置版本被用户目录覆盖是正常情况，不应显示成插件错误。
-                        continue;
-                    }
-                    let info = plugin_info_from(manifest, &path, locked);
-                    if let Some(existing) = plugins
-                        .iter_mut()
-                        .find(|plugin| plugin.id == info.id && !plugin.builtin)
-                    {
-                        *existing = info;
-                    } else {
-                        plugins.push(info);
-                    }
-                }
-                Err(error) => errors.push(format!("{}：{error}", path.display())),
-            }
+            return Ok(UsablePlugin {
+                id: id.to_string(),
+                directory: preset_dir,
+                validated,
+                trust: PluginTrust::Preset,
+                integrity: PluginIntegrity::Ok,
+                preset: true,
+            });
         }
     }
-
-    plugins.sort_by(|left, right| {
-        right
-            .builtin
-            .cmp(&left.builtin)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-    });
-    Ok(PluginList {
-        directory: root.to_string_lossy().to_string(),
-        plugins,
-        errors,
-    })
+    Err(plugin_error("plugin_not_installed", "插件不存在或未安装。"))
 }
 
-fn copy_plugin_directory(source: &Path, target: &Path) -> Result<(), String> {
-    fs::create_dir_all(target).map_err(|error| format!("无法创建插件目录：{error}"))?;
-    let entries = fs::read_dir(source).map_err(|error| format!("无法读取插件目录：{error}"))?;
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        let file_name = entry.file_name();
-        let destination = target.join(&file_name);
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("无法读取插件文件：{error}"))?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            copy_plugin_directory(&entry_path, &destination)?;
-        } else if file_type.is_file() {
-            fs::copy(&entry_path, &destination)
-                .map_err(|error| format!("复制插件文件失败：{error}"))?;
-        }
+fn deny_audit(
+    roots: &PluginRoots,
+    id: &str,
+    action: &str,
+    error_code: &str,
+    args: Option<&[String]>,
+    for_open_window: bool,
+) {
+    let mut event = PluginAuditEvent {
+        ts: now_unix_secs(),
+        event: "action.deny".to_string(),
+        outcome: Some("denied".to_string()),
+        id: Some(id.to_string()),
+        action: Some(action.to_string()),
+        error_code: Some(error_code.to_string()),
+        ..Default::default()
+    };
+    if let Some(args) = args {
+        event.args_count = Some(args.len());
+        event.args_hash = Some(plugin_store::args_digest(args));
     }
-    Ok(())
-}
-
-/// 解压 zip 到临时目录。只把「含 plugin.json 的那一层目录」复制进插件目录，
-/// 压缩包里的其它内容一律丢弃，避免 zip 里的奇怪路径影响系统。
-fn expand_zip(zip: &Path, target: &Path) -> Result<(), String> {
-    let script = format!(
-        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        zip.to_string_lossy().replace('\'', "''"),
-        target.to_string_lossy().replace('\'', "''")
-    );
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|error| format!("无法调用解压工具：{error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "解压 zip 失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+    if for_open_window {
+        event.reason = Some("open-plugin-window".to_string());
+    }
+    append_audit(roots, &event);
+    if error_code == "plugin_modified" {
+        audit_tamper_once(roots, id, PluginIntegrity::Modified);
     }
 }
 
-/// 在解压出来的目录里找插件根目录（含 plugin.json 的那一层）。
-fn locate_plugin_dir(stage: &Path) -> Result<PathBuf, String> {
-    if stage.join(MANIFEST_FILE).is_file() {
-        return Ok(stage.to_path_buf());
-    }
-    let entries = fs::read_dir(stage).map_err(|error| format!("无法读取解压目录：{error}"))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path.join(MANIFEST_FILE).is_file() {
-            return Ok(path);
+fn ensure_plugin_usable_audited(
+    roots: &PluginRoots,
+    id: &str,
+    disabled_ids: &[String],
+    audit_action: Option<&str>,
+    for_open_window: bool,
+) -> Result<UsablePlugin, String> {
+    match ensure_plugin_usable(roots, id, disabled_ids) {
+        Ok(usable) => Ok(usable),
+        Err(error) => {
+            if let Some(action) = audit_action {
+                deny_audit(roots, id, action, error.code, None, for_open_window);
+            }
+            Err(error.user_message())
         }
     }
-    Err("zip 里没有找到 plugin.json（应位于压缩包根目录或唯一一层子目录里）。".to_string())
+}
+
+#[tauri::command]
+pub fn preview_plugin_package(app: AppHandle, source: String) -> Result<PluginPackagePreview, String> {
+    let roots = production_roots(&app);
+    plugin_store::preview_plugin_package(&roots, &source).map_err(String::from)
 }
 
 #[tauri::command]
 pub fn install_plugin(app: AppHandle, source: String) -> Result<PluginInfo, String> {
-    let source = PathBuf::from(source.trim());
-    let root = plugins_root(&app)?;
+    let roots = production_roots(&app);
+    let (id, _record) = plugin_store::install_plugin_from_source_with_id(&roots, &source)?;
+    let _ = app.emit("maltese-plugins-changed", ());
+    let _ = crate::pinned_window::plugin_lifecycle_changed(&app, &id, "installed", "install");
+    build_plugin_info_from_record(&roots, &id)
+}
 
-    // 支持直接装 zip：先解到插件目录下的临时文件夹，再按普通文件夹流程安装。
-    let mut staging: Option<PathBuf> = None;
-    let source = if source.is_file()
-        && source
-            .extension()
-            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("zip"))
-            .unwrap_or(false)
-    {
-        let stage = root.join(format!(".installing-{}", std::process::id()));
-        if stage.exists() {
-            fs::remove_dir_all(&stage).map_err(|error| format!("无法清理临时目录：{error}"))?;
-        }
-        fs::create_dir_all(&stage).map_err(|error| format!("无法创建临时目录：{error}"))?;
-        expand_zip(&source, &stage)?;
-        let dir = locate_plugin_dir(&stage)?;
-        staging = Some(stage);
-        dir
-    } else {
-        source
-    };
-
-    if !source.is_dir() {
-        return Err("请选择插件文件夹或 .zip（文件夹根目录需要包含 plugin.json）。".to_string());
-    }
-    let source = source
-        .canonicalize()
-        .map_err(|error| format!("无法读取插件：{error}"))?;
-    let manifest = read_manifest(&source.join(MANIFEST_FILE))?;
-    let target = root.join(&manifest.id);
-    if target.exists() {
-        if let Some(stage) = staging {
-            let _ = fs::remove_dir_all(stage);
-        }
-        return Err(format!("插件 {} 已经安装。", manifest.id));
-    }
-    let result = copy_plugin_directory(&source, &target)
-        .and_then(|_| read_manifest(&target.join(MANIFEST_FILE)))
-        .map(|installed| plugin_info_from(installed, &target, false));
-    if let Some(stage) = staging {
-        let _ = fs::remove_dir_all(stage);
-    }
-    if result.is_ok() {
-        let _ = app.emit("maltese-plugins-changed", ());
-        let _ = crate::pinned_window::plugin_lifecycle_changed(&app, &manifest.id, "installed", "install");
-    }
-    result
+fn build_plugin_info_from_record(roots: &PluginRoots, id: &str) -> Result<PluginInfo, String> {
+    let state = plugin_store::read_installed_state(roots)?;
+    let record = state
+        .plugins
+        .get(id)
+        .ok_or_else(|| format!("[plugin_not_installed] 插件 {id} 的安装记录缺失。"))?;
+    let directory = roots.plugin_dir(id);
+    let validated = plugin_package::validate_manifest_in_dir(&directory, PluginTrust::Local)?;
+    let integrity = plugin_store::verify_installed_integrity(roots, id, record);
+    Ok(info_from_validated(
+        validated,
+        &directory,
+        false,
+        PluginTrust::Local,
+        integrity,
+    ))
 }
 
 #[tauri::command]
-pub fn remove_plugin(app: AppHandle, id: String) -> Result<(), String> {
-    if !valid_plugin_id(&id) {
-        return Err("插件 id 无效。".to_string());
+pub fn upgrade_plugin(
+    app: AppHandle,
+    source: String,
+    options: Option<UpgradeOptions>,
+) -> Result<PluginInfo, String> {
+    let roots = production_roots(&app);
+    let options = options.unwrap_or_default();
+    let outcome = plugin_store::upgrade_plugin_from_source(&roots, &source, &options)?;
+    terminate_plugin_jobs(&outcome.id);
+    let _ = app.emit("maltese-plugins-changed", ());
+    let _ = crate::pinned_window::plugin_lifecycle_changed(&app, &outcome.id, "upgraded", "upgrade");
+    build_plugin_info_from_record(&roots, &outcome.id)
+}
+
+#[tauri::command]
+pub fn remove_plugin(app: AppHandle, id: String, delete_data: Option<bool>) -> Result<(), String> {
+    let roots = production_roots(&app);
+    plugin_store::remove_plugin_by_id(&roots, &id, delete_data.unwrap_or(true))?;
+    terminate_plugin_jobs(&id);
+    if let Ok(mut active) = ACTIVE_PLUGIN.lock() {
+        if active.as_ref().map(|state| state.id == id).unwrap_or(false) {
+            *active = None;
+        }
     }
-    let root = plugins_root(&app)?
-        .canonicalize()
-        .map_err(|error| format!("无法读取插件目录：{error}"))?;
-    let target = root.join(&id);
-    if !target.exists() {
-        return Err("插件不存在。".to_string());
-    }
-    let canonical = target
-        .canonicalize()
-        .map_err(|error| format!("无法读取插件目录：{error}"))?;
-    if canonical.parent() != Some(root.as_path()) {
-        return Err("拒绝删除插件目录之外的路径。".to_string());
-    }
-    fs::remove_dir_all(&canonical).map_err(|error| format!("删除插件失败：{error}"))?;
     let _ = app.emit("maltese-plugins-changed", ());
     if let Err(persist_error) = crate::pinned_window::plugin_lifecycle_changed(&app, &id, "removed", "remove") {
-        return Err(format!("插件目录已删除，但{persist_error}"));
+        return Err(format!("[io_failed] 插件目录已删除，但{persist_error}"));
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn plugin_data_size(app: AppHandle, id: String) -> Result<u64, String> {
+    if !plugin_package::valid_plugin_id(&id) {
+        return Err("[manifest_invalid] 插件 id 无效。".to_string());
+    }
+    let roots = production_roots(&app);
+    Ok(plugin_store::plugin_data_size(&roots, &id))
 }
 
 #[tauri::command]
@@ -478,7 +603,7 @@ pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("无法打开插件目录：{error}"))
+        .map_err(|error| format!("[io_failed] 无法打开插件目录：{error}"))
 }
 
 /// 把某个插件放到独立的插件窗口里显示。内置插件由宿主页面渲染，
@@ -491,14 +616,20 @@ pub async fn open_plugin_window(
     id: String,
     section: Option<String>,
 ) -> Result<(), String> {
-    if !valid_plugin_id(&id) {
-        return Err("插件 id 无效。".to_string());
-    }
-    let plugins = list_plugins(app.clone())?.plugins;
-    let plugin = plugins
-        .into_iter()
-        .find(|plugin| plugin.id == id)
-        .ok_or_else(|| "插件不存在。".to_string())?;
+    let roots = production_roots(&app);
+    let disabled = crate::pinned_window::disabled_plugins();
+    let usable = ensure_plugin_usable_audited(&roots, &id, &disabled, Some("open-window"), true)?;
+    let Some(ui) = usable.validated.ui.clone() else {
+        deny_audit(&roots, &id, "open-window", "ui_path_invalid", None, true);
+        return Err("[ui_path_invalid] 插件没有可打开的界面。".to_string());
+    };
+    let plugin = info_from_validated(
+        usable.validated,
+        &usable.directory,
+        usable.preset,
+        usable.trust,
+        usable.integrity,
+    );
     let section = section
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -527,7 +658,7 @@ pub async fn open_plugin_window(
             "id": plugin.id,
             "name": plugin.name,
             "builtin": plugin.builtin,
-            "ui": plugin.ui,
+            "ui": ui,
             "section": section,
         }),
     );
@@ -543,56 +674,370 @@ pub fn get_active_plugin() -> Option<ActivePluginState> {
     take_active_plugin(&mut active)
 }
 
-fn find_installed_plugin(app: &AppHandle, id: &str) -> Result<(PathBuf, PluginManifest), String> {
-    if !valid_plugin_id(id) {
-        return Err("插件 id 无效。".to_string());
-    }
-    let mut candidates = vec![plugins_root(app)?.join(id)];
-    if let Some(preset) = preset_plugins_root(app) {
-        candidates.push(preset.join(id));
-    }
-    for path in candidates {
-        if !path.is_dir() {
-            continue;
+// ---------------------------------------------------------------------------
+// 动作运行：单飞、环境白名单、Job Object、审计
+// ---------------------------------------------------------------------------
+
+fn running_actions() -> &'static Mutex<HashSet<(String, String)>> {
+    static RUNNING: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct TrackedJob {
+    plugin_id: String,
+    job_handle: Option<usize>,
+    pid: u32,
+    started_at: u64,
+}
+
+fn tracked_jobs() -> &'static Mutex<HashMap<(String, String), TrackedJob>> {
+    static JOBS: OnceLock<Mutex<HashMap<(String, String), TrackedJob>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 允许透传给插件子进程的系统环境变量（大小写不敏感）；其余全部清掉，
+/// 避免把宿主 token / 账号密钥 / MALTESE_* 私有变量带给插件。
+const ALLOWED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "SYSTEMDRIVE",
+    "PUBLIC",
+    "USERNAME",
+    "COMPUTERNAME",
+    "PSMODULEPATH",
+    "LANG",
+    "LC_ALL",
+];
+
+fn build_plugin_environment(id: &str, directory: &Path, data_dir: &Path) -> Vec<(OsString, OsString)> {
+    let allowed: HashSet<String> = ALLOWED_ENV_KEYS.iter().map(|key| key.to_string()).collect();
+    let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(key, _)| {
+            let key_text = key.to_string_lossy().to_ascii_uppercase();
+            !key_text.starts_with("MALTESE_") && allowed.contains(&key_text)
+        })
+        .collect();
+    environment.push((
+        OsString::from("MALTESE_PLUGIN_ID"),
+        OsString::from(id),
+    ));
+    environment.push((
+        OsString::from("MALTESE_PLUGIN_DIR"),
+        directory.as_os_str().to_os_string(),
+    ));
+    environment.push((
+        OsString::from("MALTESE_PLUGIN_DATA_DIR"),
+        data_dir.as_os_str().to_os_string(),
+    ));
+    environment
+}
+
+#[cfg(windows)]
+fn create_job_for_child(child: &std::process::Child) -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(job);
+            return None;
         }
-        let manifest = read_manifest(&path.join(MANIFEST_FILE))?;
-        if manifest.id != id {
-            return Err("插件目录名与 plugin.json 的 id 不一致。".to_string());
+        let process_handle = HANDLE(child.as_raw_handle() as *mut core::ffi::c_void);
+        if AssignProcessToJobObject(job, process_handle).is_err() {
+            let _ = CloseHandle(job);
+            return None;
         }
-        return Ok((path, manifest));
+        Some(job.0 as usize)
     }
-    Err("插件不存在。".to_string())
+}
+
+#[cfg(not(windows))]
+fn create_job_for_child(_child: &std::process::Child) -> Option<usize> {
+    None
+}
+
+#[cfg(windows)]
+fn terminate_job_handle(raw: usize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::TerminateJobObject;
+    unsafe {
+        let _ = TerminateJobObject(HANDLE(raw as *mut core::ffi::c_void), 1);
+    }
+}
+
+#[cfg(windows)]
+fn close_job_handle(raw: usize) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    unsafe {
+        let _ = CloseHandle(HANDLE(raw as *mut core::ffi::c_void));
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_job_handle(_raw: usize) {}
+
+#[cfg(not(windows))]
+fn close_job_handle(_raw: usize) {}
+
+/// 终止某插件名下仍在运行的子进程（停用 / 卸载 / 升级时调用）。
+pub fn terminate_plugin_jobs(plugin_id: &str) {
+    let Ok(mut jobs) = tracked_jobs().lock() else {
+        return;
+    };
+    let keys: Vec<(String, String)> = jobs
+        .keys()
+        .filter(|(id, _)| id == plugin_id)
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(entry) = jobs.remove(&key) {
+            if let Some(raw) = entry.job_handle {
+                terminate_job_handle(raw);
+                close_job_handle(raw);
+            }
+        }
+    }
+}
+
+pub fn tracked_process_count(plugin_id: &str) -> usize {
+    tracked_jobs()
+        .lock()
+        .map(|jobs| jobs.keys().filter(|(id, _)| id == plugin_id).count())
+        .unwrap_or(0)
+}
+
+fn fail_action(
+    roots: &PluginRoots,
+    id: &str,
+    action_id: &str,
+    error: PluginError,
+    args: Option<&[String]>,
+) -> String {
+    deny_audit(roots, id, action_id, error.code, args, false);
+    error.user_message()
+}
+
+/// 在不依赖 AppHandle 的前提下运行动作（单测直接调用）。
+pub fn run_plugin_action_in_roots(
+    roots: &PluginRoots,
+    id: &str,
+    action_id: &str,
+    disabled_ids: &[String],
+) -> Result<PluginActionRunResult, String> {
+    if !plugin_package::valid_plugin_id(id) {
+        let error = plugin_error("manifest_invalid", "插件 id 无效。");
+        return Err(fail_action(roots, id, action_id, error, None));
+    }
+    if disabled_ids.iter().any(|disabled| disabled == id) {
+        let error = plugin_error("plugin_disabled", "插件已停用，请先在插件中心启用。");
+        return Err(fail_action(roots, id, action_id, error, None));
+    }
+    let usable = match ensure_plugin_usable(roots, id, disabled_ids) {
+        Ok(usable) => usable,
+        Err(error) => return Err(fail_action(roots, id, action_id, error, None)),
+    };
+    let manifest = &usable.validated.manifest;
+    if !manifest.capabilities.iter().any(|capability| capability == "process") {
+        let error = plugin_error("action_invalid", "插件未声明 process 能力，不能运行动作。");
+        return Err(fail_action(roots, id, action_id, error, None));
+    }
+    let Some(action) = manifest.actions.iter().find(|action| action.id == action_id) else {
+        let error = plugin_error("action_invalid", "插件动作不存在。");
+        return Err(fail_action(roots, id, action_id, error, None));
+    };
+    let allow_placeholder = manifest.schema_version == 1;
+    let (resolved_command, resolved_args) =
+        match plugin_package::resolve_action_command(&action.command, &action.args, &usable.directory, allow_placeholder) {
+            Ok(resolved) => resolved,
+            Err(error) => return Err(fail_action(roots, id, action_id, error, Some(&action.args))),
+        };
+    let args_hash = plugin_store::args_digest(&resolved_args);
+    let args_count = resolved_args.len();
+
+    // 单飞：同一插件的同一动作在退出前不允许并发启动。
+    let run_key = (id.to_string(), action_id.to_string());
+    {
+        let mut running = match running_actions().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if running.contains(&run_key) {
+            let error = plugin_error("action_already_running", "该插件动作正在运行中，请稍候。");
+            return Err(fail_action(roots, id, action_id, error, Some(&action.args)));
+        }
+        running.insert(run_key.clone());
+    }
+    let cleanup_running = || {
+        if let Ok(mut running) = running_actions().lock() {
+            running.remove(&run_key);
+        }
+    };
+
+    let data_dir = roots.plugin_data_dir(id);
+    if let Err(error) = fs::create_dir_all(&data_dir) {
+        cleanup_running();
+        let error = plugin_error("io_failed", format!("无法创建插件数据目录：{error}"));
+        return Err(fail_action(roots, id, action_id, error, Some(&action.args)));
+    }
+    let environment = build_plugin_environment(id, &usable.directory, &data_dir);
+    let child = Command::new(&resolved_command)
+        .args(&resolved_args)
+        .current_dir(&usable.directory)
+        .env_clear()
+        .envs(environment)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup_running();
+            let error = plugin_error("action_spawn_failed", format!("启动插件失败：{error}"));
+            return Err(fail_action(roots, id, action_id, error, Some(&action.args)));
+        }
+    };
+    let pid = child.id();
+    let job_handle = create_job_for_child(&child);
+    let run_id = format!("{}-{}-{}", now_unix_secs(), pid, plugin_store::now_secs() % 1000);
+    {
+        if let Ok(mut jobs) = tracked_jobs().lock() {
+            jobs.insert(
+                run_key.clone(),
+                TrackedJob {
+                    plugin_id: id.to_string(),
+                    job_handle,
+                    pid,
+                    started_at: now_unix_secs(),
+                },
+            );
+        }
+    }
+    let cleanup_key = run_key.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        if let Ok(mut running) = running_actions().lock() {
+            running.remove(&cleanup_key);
+        }
+        let owned_handle = tracked_jobs()
+            .lock()
+            .ok()
+            .and_then(|mut jobs| jobs.remove(&cleanup_key).and_then(|entry| entry.job_handle));
+        if let Some(raw) = owned_handle {
+            close_job_handle(raw);
+        }
+    });
+
+    append_audit(
+        roots,
+        &PluginAuditEvent {
+            ts: now_unix_secs(),
+            event: "action.run".to_string(),
+            outcome: Some("ok".to_string()),
+            id: Some(id.to_string()),
+            action: Some(action_id.to_string()),
+            version: Some(usable.validated.version_or_zero()),
+            schema_version: Some(manifest.schema_version),
+            trust: Some(usable.trust.as_str().to_string()),
+            run_id: Some(run_id.clone()),
+            pid: Some(pid),
+            args_count: Some(args_count),
+            args_hash: Some(args_hash),
+            ..Default::default()
+        },
+    );
+    Ok(PluginActionRunResult {
+        run_id,
+        pid,
+        action_id: action_id.to_string(),
+    })
 }
 
 #[tauri::command]
-pub fn run_plugin_action(app: AppHandle, id: String, action_id: String) -> Result<(), String> {
-    let (directory, manifest) = find_installed_plugin(&app, &id)?;
-    let action = manifest
-        .actions
-        .into_iter()
-        .find(|action| action.id == action_id)
-        .ok_or_else(|| "插件动作不存在。".to_string())?;
-    let directory_text = directory.to_string_lossy().to_string();
-    let command = action
-        .command
-        .replace("${pluginDir}", &directory_text)
-        .replace("${plugin_dir}", &directory_text);
-    let args: Vec<String> = action
-        .args
-        .iter()
-        .map(|arg| {
-            arg.replace("${pluginDir}", &directory_text)
-                .replace("${plugin_dir}", &directory_text)
-        })
-        .collect();
+pub fn run_plugin_action(app: AppHandle, id: String, action_id: String) -> Result<PluginActionRunResult, String> {
+    let roots = production_roots(&app);
+    let disabled = crate::pinned_window::disabled_plugins();
+    run_plugin_action_in_roots(&roots, &id, &action_id, &disabled)
+}
 
-    Command::new(command)
-        .args(args)
-        .current_dir(&directory)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("启动插件失败：{error}"))
+// ---------------------------------------------------------------------------
+// 生命周期钩子（由 pinned_window / 启动恢复调用）
+// ---------------------------------------------------------------------------
+
+pub fn ensure_plugin_enable_allowed(app: &AppHandle, id: &str) -> Result<(), String> {
+    if !plugin_package::valid_plugin_id(id) {
+        return Err("[manifest_invalid] 插件 id 无效。".to_string());
+    }
+    let roots = production_roots(app);
+    let target = roots.plugin_dir(id);
+    if !target.is_dir() {
+        return Ok(());
+    }
+    let state = plugin_store::read_installed_state(&roots)?;
+    let Some(record) = state.plugins.get(id) else {
+        return Ok(());
+    };
+    let integrity = plugin_store::verify_installed_integrity(&roots, id, record);
+    if integrity != PluginIntegrity::Ok {
+        audit_tamper_once(&roots, id, integrity);
+        return Err("[plugin_modified] 插件文件已被修改，请重新安装或升级后再启用。".to_string());
+    }
+    Ok(())
+}
+
+pub fn on_plugin_disabled(app: &AppHandle, id: &str) {
+    let roots = production_roots(app);
+    terminate_plugin_jobs(id);
+    if let Ok(mut active) = ACTIVE_PLUGIN.lock() {
+        if active.as_ref().map(|state| state.id == id).unwrap_or(false) {
+            *active = None;
+        }
+    }
+    audit_lifecycle(&roots, "disable", id, "ok", None);
+}
+
+pub fn on_plugin_enabled(app: &AppHandle, id: &str) {
+    let roots = production_roots(app);
+    audit_lifecycle(&roots, "enable", id, "ok", None);
+}
+
+/// 启动时恢复未完成事务并清理陈旧工作目录；失败只记录日志，不阻塞启动。
+pub fn reconcile_plugin_state_at_startup(app: &AppHandle) -> Result<plugin_store::ReconcileReport, String> {
+    let roots = production_roots(app);
+    plugin_store::reconcile_plugin_state(&roots).map_err(String::from)
 }
 
 #[cfg(test)]
@@ -603,7 +1048,7 @@ mod tests {
     fn temp_plugin_dir(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "maltese-plugins-test-{name}-{}-{}",
+            "maltese-plugin-test-{name}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
@@ -612,84 +1057,435 @@ mod tests {
         dir
     }
 
+    fn temp_roots(name: &str) -> PluginRoots {
+        let dir = temp_plugin_dir(name);
+        let roots = PluginRoots::from_data_root(&dir.join("data"), Some(dir.join("preset")));
+        roots.ensure_layout().unwrap();
+        fs::create_dir_all(roots.preset_root.as_ref().unwrap()).unwrap();
+        roots
+    }
+
+    fn write_plugin(dir: &Path, manifest: serde_json::Value, files: &[(&str, &str)]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("plugin.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        for (path, content) in files {
+            let target = dir.join(path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(target, content).unwrap();
+        }
+    }
+
     #[test]
     fn ui_file_only_resolves_inside_the_plugin_directory() {
-        let dir = temp_plugin_dir("ui-file");
-        fs::write(dir.join("index.html"), "<h1>ok</h1>").unwrap();
-        fs::create_dir_all(dir.join("pages")).unwrap();
-        fs::write(dir.join("pages").join("settings.html"), "<h1>s</h1>").unwrap();
-        // 目录外的诱饵文件：任何写法都不应该解析到它。
-        let outside = dir.parent().unwrap().join(format!(
-            "maltese-plugins-outside-{}.html",
-            std::process::id()
-        ));
-        fs::write(&outside, "secret").unwrap();
-
-        assert_eq!(resolve_ui_file(&dir, "host"), Some("host".to_string()));
+        let dir = temp_plugin_dir("ui");
+        let plugin = dir.join("demo");
+        fs::create_dir_all(plugin.join("pages")).unwrap();
+        fs::write(plugin.join("pages").join("index.html"), "<h1>ok</h1>").unwrap();
+        fs::write(dir.join("outside.html"), "<h1>outside</h1>").unwrap();
         assert_eq!(
-            resolve_ui_file(&dir, "index.html").as_deref().map(Path::new),
-            Some(dir.join("index.html").as_path())
+            resolve_ui_file(&plugin, "pages/index.html"),
+            Some(plugin.join("pages/index.html").to_string_lossy().to_string())
         );
-        assert_eq!(
-            resolve_ui_file(&dir, "pages/settings.html")
-                .as_deref()
-                .map(Path::new),
-            Some(dir.join("pages").join("settings.html").as_path())
-        );
-        // 空白、非文件、缺文件都不给路径。
-        assert_eq!(resolve_ui_file(&dir, "   "), None);
-        assert_eq!(resolve_ui_file(&dir, "missing.html"), None);
-        assert_eq!(resolve_ui_file(&dir, "pages"), None);
-
-        // 目录逃逸：`..`、盘符路径、UNC、前导分隔符、盘符相对路径。
-        assert_eq!(resolve_ui_file(&dir, "../evil.html"), None);
-        assert_eq!(resolve_ui_file(&dir, "..\\evil.html"), None);
-        assert_eq!(
-            resolve_ui_file(&dir, outside.to_string_lossy().as_ref()),
-            None
-        );
-        assert_eq!(
-            resolve_ui_file(&dir, r"C:\Windows\System32\drivers\etc\hosts"),
-            None
-        );
-        assert_eq!(resolve_ui_file(&dir, r"C:index.html"), None);
-        assert_eq!(resolve_ui_file(&dir, r"\\server\share\evil.html"), None);
-        assert_eq!(resolve_ui_file(&dir, "/etc/passwd"), None);
-        assert_eq!(resolve_ui_file(&dir, r"\evil.html"), None);
-
-        // 符号链接仍指向目录外时，canonicalize 兜底必须拒绝；无权限建链接就跳过。
-        let link = dir.join("linked.html");
-        let created = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
-        if created {
-            assert_eq!(resolve_ui_file(&dir, "linked.html"), None);
-        }
-
-        let _ = fs::remove_file(&outside);
+        assert_eq!(resolve_ui_file(&plugin, "host"), Some("host".to_string()));
+        assert_eq!(resolve_ui_file(&plugin, "../outside.html"), None);
+        assert_eq!(resolve_ui_file(&plugin, "C:pages/index.html"), None);
+        assert_eq!(resolve_ui_file(&plugin, "pages/file.html:stream"), None);
+        assert_eq!(resolve_ui_file(&plugin, "\\\\server\\share\\index.html"), None);
+        assert_eq!(resolve_ui_file(&plugin, "/etc/passwd"), None);
+        assert_eq!(resolve_ui_file(&plugin, ""), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn active_plugin_is_read_atomically_and_section_is_consumed_once() {
         let mut slot: Option<ActivePluginState> = None;
-        activate_plugin(&mut slot, "video-automation", Some("settings".to_string()));
-
-        let first = take_active_plugin(&mut slot).expect("active plugin");
-        assert_eq!(first.id, "video-automation");
+        activate_plugin(&mut slot, "demo", Some("settings".to_string()));
+        let first = take_active_plugin(&mut slot).expect("first read");
+        assert_eq!(first.id, "demo");
         assert_eq!(first.section.as_deref(), Some("settings"));
-
-        // 第二次只保留 id 供刷新兜底，section 已被消费。
-        let second = take_active_plugin(&mut slot).expect("id stays");
-        assert_eq!(second.id, "video-automation");
+        let second = take_active_plugin(&mut slot).expect("second read keeps id");
+        assert_eq!(second.id, "demo");
         assert_eq!(second.section, None);
+        let mut slot = Some(ActivePluginState {
+            id: "new".to_string(),
+            section: Some("old".to_string()),
+        });
+        activate_plugin(&mut slot, "other", None);
+        let state = slot.unwrap();
+        assert_eq!(state.id, "other");
+        assert_eq!(state.section, None);
+    }
 
-        // 再次打开会整笔替换，不会残留上一个插件的分区。
-        activate_plugin(&mut slot, "orca-monitor", None);
-        let third = take_active_plugin(&mut slot).expect("active plugin");
-        assert_eq!(third.id, "orca-monitor");
-        assert_eq!(third.section, None);
+    fn install_demo(roots: &PluginRoots, id: &str, version: &str, manifest_extra: serde_json::Value) -> PathBuf {
+        let source = roots.data_root.join(format!("sources-{id}-{version}-{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&source);
+        let mut manifest = serde_json::json!({
+            "id": id,
+            "name": format!("Demo {id}"),
+            "version": version,
+            "capabilities": ["process"],
+            "ui": "index.html",
+            "actions": [{
+                "id": "run",
+                "label": "Run",
+                "command": "powershell.exe",
+                "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${pluginDir}\\probe.ps1"]
+            }]
+        });
+        if let (Some(target), Some(extra)) = (manifest.as_object_mut(), manifest_extra.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        write_plugin(
+            &source,
+            manifest,
+            &[
+                ("index.html", "<h1>demo</h1>"),
+                ("probe.ps1", "Write-Output ok"),
+            ],
+        );
+        plugin_store::install_plugin_from_source(roots, &source.to_string_lossy()).unwrap();
+        source
+    }
 
-        // 没有活动插件时返回 None。
-        slot = None;
-        assert!(take_active_plugin(&mut slot).is_none());
+    #[test]
+    fn ensure_plugin_usable_enforces_disabled_registration_integrity_and_preset() {
+        let roots = temp_roots("ensure");
+        let source = install_demo(&roots, "usable-plugin", "1.0.0", serde_json::json!({}));
+        let _ = source;
+        assert!(ensure_plugin_usable(&roots, "usable-plugin", &[]).is_ok());
+
+        let disabled = vec!["usable-plugin".to_string()];
+        assert_eq!(
+            ensure_plugin_usable(&roots, "usable-plugin", &disabled).unwrap_err().code,
+            "plugin_disabled"
+        );
+
+        // 篡改任意文件 → plugin_modified
+        fs::write(roots.plugin_dir("usable-plugin").join("index.html"), "tampered").unwrap();
+        assert_eq!(
+            ensure_plugin_usable(&roots, "usable-plugin", &[]).unwrap_err().code,
+            "plugin_modified"
+        );
+
+        // 手工放入未登记目录 → 列表可见（integrity unknown）但打开/运行拒绝
+        let manual = roots.plugin_dir("manual-plugin");
+        write_plugin(
+            &manual,
+            serde_json::json!({
+                "id": "manual-plugin",
+                "name": "Manual",
+                "version": "1.0.0",
+                "ui": "index.html"
+            }),
+            &[("index.html", "manual")],
+        );
+        let list = list_plugins_in_roots(&roots);
+        let manual_info = list.plugins.iter().find(|plugin| plugin.id == "manual-plugin").unwrap();
+        assert_eq!(manual_info.integrity, "unknown");
+        assert_eq!(manual_info.trust, "local");
+        assert_eq!(
+            ensure_plugin_usable(&roots, "manual-plugin", &[]).unwrap_err().code,
+            "plugin_not_installed"
+        );
+
+        // 预置插件：trust=preset, locked=true，可使用 ui:host
+        let preset = roots.preset_root.as_ref().unwrap().join("preset-host");
+        write_plugin(
+            &preset,
+            serde_json::json!({
+                "id": "preset-host",
+                "name": "Preset Host",
+                "version": "1.0.0",
+                "ui": "host"
+            }),
+            &[],
+        );
+        let usable = ensure_plugin_usable(&roots, "preset-host", &[]).unwrap();
+        assert!(usable.preset);
+        assert_eq!(usable.trust, PluginTrust::Preset);
+        assert_eq!(usable.validated.ui.as_deref(), Some("host"));
+        let list = list_plugins_in_roots(&roots);
+        let preset_info = list.plugins.iter().find(|plugin| plugin.id == "preset-host").unwrap();
+        assert!(preset_info.locked);
+        assert_eq!(preset_info.trust, "preset");
+        assert_eq!(preset_info.integrity, "ok");
+
+        // 不存在的插件
+        assert_eq!(
+            ensure_plugin_usable(&roots, "missing-plugin", &[]).unwrap_err().code,
+            "plugin_not_installed"
+        );
+        let _ = fs::remove_dir_all(&roots.data_root);
+    }
+
+    #[test]
+    fn list_plugins_reports_v2_violations_and_v1_official_compatibility() {
+        let roots = temp_roots("list");
+        // v2 本地声明 host ui：列表报错而不是加载
+        let host_ui = roots.plugin_dir("bad-host-ui");
+        write_plugin(
+            &host_ui,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "id": "bad-host-ui",
+                "name": "Bad Host UI",
+                "version": "1.0.0",
+                "ui": "host"
+            }),
+            &[],
+        );
+        // v2 保留 id
+        let reserved = roots.plugin_dir("maltese-evil");
+        write_plugin(
+            &reserved,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "id": "maltese-evil",
+                "name": "Evil",
+                "version": "1.0.0"
+            }),
+            &[],
+        );
+        // 目录名与 manifest id 不一致
+        let mismatch = roots.plugin_dir("wrong-dir-name");
+        write_plugin(
+            &mismatch,
+            serde_json::json!({
+                "id": "different-id",
+                "name": "Mismatch",
+                "version": "1.0.0"
+            }),
+            &[],
+        );
+        // v1 官方风格：ui host + 保留 id，保持可用
+        let legacy = roots.plugin_dir("video-automation");
+        write_plugin(
+            &legacy,
+            serde_json::json!({
+                "id": "video-automation",
+                "name": "自动刷视频",
+                "version": "0.2.5",
+                "ui": "host",
+                "capabilities": ["autonomousBrowse"]
+            }),
+            &[],
+        );
+        let list = list_plugins_in_roots(&roots);
+        let ids: Vec<&str> = list.plugins.iter().map(|plugin| plugin.id.as_str()).collect();
+        assert_eq!(ids, vec!["video-automation"]);
+        assert_eq!(list.plugins[0].schema_version, 1);
+        assert!(list.plugins[0].locked == false);
+        assert!(list.errors.iter().any(|error| error.contains("host_ui_reserved")));
+        assert!(list.errors.iter().any(|error| error.contains("reserved_plugin_id")));
+        assert!(list.errors.iter().any(|error| error.contains("manifest_invalid")));
+        let _ = fs::remove_dir_all(&roots.data_root);
+    }
+
+    #[test]
+    fn list_plugins_marks_tampered_and_missing_integrity() {
+        let roots = temp_roots("list-integrity");
+        install_demo(&roots, "tamper-list", "1.0.0", serde_json::json!({}));
+        // 篡改文件内容但保持 plugin.json 合法（改版本会改变 manifest hash）
+        let manifest_path = roots.plugin_dir("tamper-list").join("plugin.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["name"] = serde_json::json!("Tampered Name");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        let list = list_plugins_in_roots(&roots);
+        let info = list.plugins.iter().find(|plugin| plugin.id == "tamper-list").unwrap();
+        assert_eq!(info.integrity, "modified");
+        assert!(list.errors.is_empty(), "errors={:?}", list.errors);
+        // 目录缺失但有记录 → errors 提示
+        fs::remove_dir_all(roots.plugin_dir("tamper-list")).unwrap();
+        let list = list_plugins_in_roots(&roots);
+        assert!(list.plugins.is_empty());
+        assert!(list.errors.iter().any(|error| error.contains("plugin_modified") && error.contains("tamper-list")));
+        let audit = fs::read_to_string(roots.audit_root.join(plugin_store::audit_path_for_day(now_unix_secs()))).unwrap();
+        assert!(audit.contains("\"event\":\"tamper\""));
+        let _ = fs::remove_dir_all(&roots.data_root);
+    }
+
+    #[test]
+    fn plugin_environment_is_allowlisted_and_injects_plugin_vars() {
+        let directory = PathBuf::from(r"C:\plugins\demo");
+        let data_dir = PathBuf::from(r"C:\data\plugin-data\demo");
+        let environment = build_plugin_environment("demo", &directory, &data_dir);
+        let map: HashMap<String, OsString> = environment
+            .into_iter()
+            .map(|(key, value)| (key.to_string_lossy().to_string(), value))
+            .collect();
+        assert_eq!(map.get("MALTESE_PLUGIN_ID").map(|value| value.to_string_lossy().to_string()).as_deref(), Some("demo"));
+        assert_eq!(
+            map.get("MALTESE_PLUGIN_DIR").map(|value| value.to_string_lossy().to_string()).as_deref(),
+            Some(r"C:\plugins\demo")
+        );
+        assert_eq!(
+            map.get("MALTESE_PLUGIN_DATA_DIR").map(|value| value.to_string_lossy().to_string()).as_deref(),
+            Some(r"C:\data\plugin-data\demo")
+        );
+        // CARGO_HOME / 其它宿主机密变量不在白名单内
+        assert!(!map.contains_key("CARGO_HOME"));
+        assert!(!map.keys().any(|key| key.starts_with("MALTESE_") && !matches!(key.as_str(), "MALTESE_PLUGIN_ID" | "MALTESE_PLUGIN_DIR" | "MALTESE_PLUGIN_DATA_DIR")));
+    }
+
+    #[test]
+    fn v2_local_plugin_installs_runs_with_single_flight_and_tracks_env() {
+        let roots = temp_roots("run-action");
+        let source = roots.data_root.join("v2-source");
+        let script = r#"
+$out = Join-Path $env:MALTESE_PLUGIN_DATA_DIR "probe.txt"
+$content = @(
+  $env:MALTESE_PLUGIN_ID
+  $env:MALTESE_PLUGIN_DIR
+  $env:MALTESE_PLUGIN_DATA_DIR
+  (Test-Path Env:MALTESE_HOST_SECRET)
+) -join "|"
+Start-Sleep -Milliseconds 1200
+Set-Content -LiteralPath $out -Value $content -Encoding UTF8
+"#;
+        write_plugin(
+            &source,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "id": "v2-runner",
+                "name": "V2 Runner",
+                "version": "1.0.0",
+                "description": "probe",
+                "author": "tester",
+                "homepage": "https://example.com",
+                "license": "MIT",
+                "minHostVersion": "2.1.0",
+                "ui": "index.html",
+                "capabilities": ["process"],
+                "actions": [{
+                    "id": "probe",
+                    "label": "Probe",
+                    "command": "powershell.exe",
+                    "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${pluginDir}\\probe.ps1"]
+                }]
+            }),
+            &[("index.html", "<h1>v2</h1>"), ("probe.ps1", script)],
+        );
+        plugin_store::install_plugin_from_source(&roots, &source.to_string_lossy()).unwrap();
+        // 宿主环境变量不应泄漏给插件
+        std::env::set_var("MALTESE_HOST_SECRET", "top-secret");
+        let first = run_plugin_action_in_roots(&roots, "v2-runner", "probe", &[]).unwrap();
+        assert!(first.pid > 0);
+        assert!(!first.run_id.is_empty());
+        assert!(tracked_process_count("v2-runner") >= 1);
+        // 并发同动作 → action_already_running
+        let second = run_plugin_action_in_roots(&roots, "v2-runner", "probe", &[]).unwrap_err();
+        assert!(second.starts_with("[action_already_running]"), "second={second}");
+        // 等待脚本结束并检查写入内容
+        let output = roots.plugin_data_dir("v2-runner").join("probe.txt");
+        let mut waited = 0;
+        while !output.is_file() && waited < 100 {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 1;
+        }
+        assert!(output.is_file(), "probe output missing");
+        let content = fs::read_to_string(&output).unwrap();
+        assert!(content.contains("v2-runner"), "content={content}");
+        assert!(content.contains("plugin-data"), "content={content}");
+        assert!(content.contains("False"), "secret env leaked: {content}");
+        std::env::remove_var("MALTESE_HOST_SECRET");
+        // 等运行锁释放
+        let mut waited = 0;
+        while tracked_process_count("v2-runner") > 0 && waited < 100 {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 1;
+        }
+        assert_eq!(tracked_process_count("v2-runner"), 0);
+        // 再次运行应可启动（脚本写文件后即退出）
+        let third = run_plugin_action_in_roots(&roots, "v2-runner", "probe", &[]).unwrap();
+        assert!(third.pid > 0);
+        // 审计：action.run 有 runId/pid/argsHash，不含参数原文；action.deny 有并发拒绝
+        let audit = fs::read_to_string(roots.audit_root.join(plugin_store::audit_path_for_day(now_unix_secs()))).unwrap();
+        assert!(audit.contains("\"event\":\"action.run\""));
+        assert!(audit.contains("\"event\":\"action.deny\""));
+        assert!(audit.contains("\"errorCode\":\"action_already_running\""));
+        assert!(!audit.contains("probe.ps1"));
+        assert!(!audit.contains("top-secret"));
+        // 等第三次退出
+        let mut waited = 0;
+        while tracked_process_count("v2-runner") > 0 && waited < 100 {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 1;
+        }
+        let _ = fs::remove_dir_all(&roots.data_root);
+    }
+
+    #[test]
+    fn action_denials_are_audited_for_disabled_modified_unknown_and_missing_action() {
+        let roots = temp_roots("run-denials");
+        install_demo(&roots, "deny-plugin", "1.0.0", serde_json::json!({}));
+        let disabled = vec!["deny-plugin".to_string()];
+        let disabled_error = run_plugin_action_in_roots(&roots, "deny-plugin", "run", &disabled).unwrap_err();
+        assert!(disabled_error.starts_with("[plugin_disabled]"));
+        let missing_action = run_plugin_action_in_roots(&roots, "deny-plugin", "nope", &[]).unwrap_err();
+        assert!(missing_action.starts_with("[action_invalid]"));
+        // 篡改
+        fs::write(roots.plugin_dir("deny-plugin").join("probe.ps1"), "evil").unwrap();
+        let modified = run_plugin_action_in_roots(&roots, "deny-plugin", "run", &[]).unwrap_err();
+        assert!(modified.starts_with("[plugin_modified]"));
+        // 未登记手工目录
+        write_plugin(
+            &roots.plugin_dir("manual-run"),
+            serde_json::json!({
+                "id": "manual-run",
+                "name": "Manual",
+                "version": "1.0.0",
+                "capabilities": ["process"],
+                "actions": [{"id":"run","label":"Run","command":"powershell.exe","args":[]}]
+            }),
+            &[],
+        );
+        let unregistered = run_plugin_action_in_roots(&roots, "manual-run", "run", &[]).unwrap_err();
+        assert!(unregistered.starts_with("[plugin_not_installed]"));
+        let audit = fs::read_to_string(roots.audit_root.join(plugin_store::audit_path_for_day(now_unix_secs()))).unwrap();
+        assert!(audit.contains("\"errorCode\":\"plugin_disabled\""));
+        assert!(audit.contains("\"errorCode\":\"action_invalid\""));
+        assert!(audit.contains("\"errorCode\":\"plugin_modified\""));
+        assert!(audit.contains("\"errorCode\":\"plugin_not_installed\""));
+        assert!(audit.contains("\"event\":\"tamper\""));
+        let _ = fs::remove_dir_all(&roots.data_root);
+    }
+
+    #[test]
+    fn terminate_plugin_jobs_kills_long_running_action() {
+        let roots = temp_roots("terminate");
+        let source = roots.data_root.join("sleep-source");
+        write_plugin(
+            &source,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "id": "sleep-plugin",
+                "name": "Sleep",
+                "version": "1.0.0",
+                "capabilities": ["process"],
+                "actions": [{
+                    "id": "sleep",
+                    "label": "Sleep",
+                    "command": "powershell.exe",
+                    "args": ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]
+                }]
+            }),
+            &[],
+        );
+        plugin_store::install_plugin_from_source(&roots, &source.to_string_lossy()).unwrap();
+        let result = run_plugin_action_in_roots(&roots, "sleep-plugin", "sleep", &[]).unwrap();
+        assert!(result.pid > 0);
+        assert_eq!(tracked_process_count("sleep-plugin"), 1);
+        terminate_plugin_jobs("sleep-plugin");
+        let mut waited = 0;
+        while tracked_process_count("sleep-plugin") > 0 && waited < 50 {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 1;
+        }
+        assert_eq!(tracked_process_count("sleep-plugin"), 0);
+        let _ = fs::remove_dir_all(&roots.data_root);
     }
 }

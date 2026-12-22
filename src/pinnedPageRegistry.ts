@@ -58,6 +58,8 @@ export type PinnedPageDescriptor = {
 export const PINNED_FALLBACK_PAGE_ID = "builtin:assistant" as const;
 /** 失效回退提示的显示时长（研究结论：5–8 秒）。 */
 export const PINNED_FALLBACK_NOTICE_MS = 6000;
+// 与 src/plugins/pluginSandbox.ts 的 PLUGIN_IFRAME_SANDBOX 保持一致（本文件需被
+// node --test 直接导入，不能依赖无扩展名的 TS 模块导入）。
 export const PINNED_IFRAME_SANDBOX = "allow-scripts allow-forms allow-popups";
 
 /** 旧版 PinnedPanel 的 localStorage 键，只读一次后迁移到 v2。 */

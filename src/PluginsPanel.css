@@ -576,3 +576,352 @@
   border-color: #dfe6dd;
   color: #46604f;
 }
+
+/* T-49：安装/升级确认弹窗、可信状态徽标与卸载数据选项。 */
+.plugin-card__badge--danger {
+  background: rgba(255, 107, 107, 0.22);
+  color: #ffc0c0;
+}
+
+.plugin-card__delete-data {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: rgba(0, 0, 0, 0.2);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.plugin-card__delete-data input {
+  accent-color: #ff8b6b;
+  cursor: pointer;
+}
+
+.plugin-install-dialog__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.plugin-install-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border: 1px solid rgba(255, 216, 170, 0.32);
+  border-radius: 16px;
+  background: #1f2523;
+  color: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  padding: 16px 18px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.plugin-install-dialog__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.plugin-install-dialog__head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.plugin-install-dialog__identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 12px;
+}
+
+.plugin-install-dialog__identity strong {
+  color: rgba(255, 255, 255, 0.95);
+  font-size: 14px;
+}
+
+.plugin-install-dialog__close {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.plugin-install-dialog__description {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.plugin-install-dialog__meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.plugin-install-dialog__meta dt {
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 11px;
+}
+
+.plugin-install-dialog__meta dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.plugin-install-dialog__homepage {
+  color: #ffe6cb;
+}
+
+.plugin-install-dialog__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plugin-install-dialog__section h4 {
+  margin: 0;
+  font-size: 13px;
+  color: #ffe6cb;
+}
+
+.plugin-install-dialog__muted {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.plugin-install-dialog__chips,
+.plugin-install-dialog__actions,
+.plugin-install-dialog__diff {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plugin-install-dialog__chip {
+  align-self: flex-start;
+  border-radius: 999px;
+  background: rgba(255, 216, 170, 0.16);
+  color: #ffe6cb;
+  padding: 3px 10px;
+}
+
+.plugin-install-dialog__actions li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  padding: 6px 9px;
+}
+
+.plugin-install-dialog__actions li span {
+  color: rgba(255, 255, 255, 0.66);
+}
+
+.plugin-install-dialog__actions code {
+  color: #cfe8d4;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.plugin-install-dialog__section--diff {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 216, 170, 0.3);
+  background: rgba(255, 216, 170, 0.08);
+  padding: 9px 11px;
+}
+
+.plugin-install-dialog__diff--added {
+  color: #b9f0c6;
+}
+
+.plugin-install-dialog__diff--removed {
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.plugin-install-dialog__diff--changed {
+  color: #ffe6cb;
+}
+
+.plugin-install-dialog__note {
+  margin: 0;
+  border-radius: 9px;
+  background: rgba(255, 216, 170, 0.14);
+  color: #ffe6cb;
+  padding: 8px 10px;
+}
+
+.plugin-install-dialog__note--danger {
+  background: rgba(255, 107, 107, 0.18);
+  color: #ffc0c0;
+}
+
+.plugin-install-dialog__consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.plugin-install-dialog__consent input {
+  margin-top: 3px;
+  accent-color: #ffb56b;
+}
+
+.plugin-install-dialog__warning {
+  margin: 0;
+  color: #ffd0a3;
+  font-size: 12px;
+}
+
+.plugin-install-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.plugin-install-dialog__footer button {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.95);
+  font: inherit;
+  padding: 7px 14px;
+  cursor: pointer;
+}
+
+.plugin-install-dialog__footer button:hover:not(:disabled) {
+  border-color: rgba(255, 216, 170, 0.7);
+  background: rgba(255, 216, 170, 0.22);
+}
+
+.plugin-install-dialog__footer button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.plugin-install-dialog__footer .plugin-install-dialog__primary {
+  border-color: #8ed3a0;
+  background: #eaf8ee;
+  color: #1c5b34;
+  font-weight: 600;
+}
+
+.island__expanded .plugin-card__badge--danger {
+  background: #ffe3e0;
+  color: #9b2c1c;
+}
+
+.island__expanded .plugin-card__delete-data {
+  background: #f4f6f4;
+  color: #365244;
+}
+
+.island__expanded .plugin-install-dialog {
+  border-color: #dfe6dd;
+  background: #ffffff;
+  color: #1b3a2f;
+}
+
+.island__expanded .plugin-install-dialog__identity,
+.island__expanded .plugin-install-dialog__description,
+.island__expanded .plugin-install-dialog__meta dt,
+.island__expanded .plugin-install-dialog__muted {
+  color: #5a6d63;
+}
+
+.island__expanded .plugin-install-dialog__identity strong,
+.island__expanded .plugin-install-dialog__meta dd {
+  color: #1b3a2f;
+}
+
+.island__expanded .plugin-install-dialog__meta {
+  background: #f4f7f4;
+}
+
+.island__expanded .plugin-install-dialog__section h4,
+.island__expanded .plugin-install-dialog__chip,
+.island__expanded .plugin-install-dialog__homepage {
+  color: #8a561b;
+}
+
+.island__expanded .plugin-install-dialog__chip {
+  background: #fff0dc;
+}
+
+.island__expanded .plugin-install-dialog__actions li {
+  background: #f4f7f4;
+}
+
+.island__expanded .plugin-install-dialog__actions code {
+  color: #1b3a2f;
+}
+
+.island__expanded .plugin-install-dialog__section--diff {
+  border-color: #f0d3a8;
+  background: #fff8ee;
+}
+
+.island__expanded .plugin-install-dialog__diff--added {
+  color: #1c5b34;
+}
+
+.island__expanded .plugin-install-dialog__diff--changed,
+.island__expanded .plugin-install-dialog__note,
+.island__expanded .plugin-install-dialog__warning {
+  color: #7a4a1c;
+}
+
+.island__expanded .plugin-install-dialog__note {
+  background: #fff3e5;
+}
+
+.island__expanded .plugin-install-dialog__note--danger {
+  background: #ffe3e0;
+  color: #9b2c1c;
+}
+
+.island__expanded .plugin-install-dialog__consent {
+  background: #f4f7f4;
+}
+
+.island__expanded .plugin-install-dialog__footer button {
+  border-color: #d5e0d4;
+  background: #ffffff;
+  color: #1b3a2f;
+}
+
+.island__expanded .plugin-install-dialog__footer .plugin-install-dialog__primary {
+  border-color: #8ed3a0;
+  background: #eaf8ee;
+  color: #1c5b34;
+}

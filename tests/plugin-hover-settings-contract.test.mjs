@@ -56,9 +56,9 @@ test("PluginTabPage renders host, billiards and third-party HTML branches with s
   assert.match(tabPage, /<iframe/);
   assert.match(tabPage, /convertFileSrc\(pluginUi\)/);
   assert.match(tabPage, /#maltese-settings=1/);
-  assert.match(tabPage, /sandbox="allow-scripts allow-forms allow-popups"/);
-  const tabSandbox = tabPage.match(/sandbox="([^"]*)"/)?.[1] ?? "";
-  assert.equal(tabSandbox.split(" ").includes("allow-same-origin"), false);
+  assert.match(tabPage, /sandbox=\{PLUGIN_IFRAME_SANDBOX\}/);
+  assert.match(tabPage, /csp=\{PLUGIN_IFRAME_CSP\}/);
+  assert.match(tabPage, /from "\.\/plugins\/pluginSandbox"/);
   assert.equal(tabPage.includes("allow-top-navigation"), false);
   assert.match(tabPage, /usePluginSettingsRequest\(pluginId\)/);
 });
@@ -126,16 +126,27 @@ test("plugin window and Rust commands carry the optional settings section withou
 });
 
 test("third-party html iframes cannot read other asset-protocol files", () => {
-  // 两个 iframe 都不再携带 allow-same-origin，第三方页面落在 opaque origin。
-  for (const page of [tabPage, pluginWindow]) {
-    const sandboxes = [...page.matchAll(/sandbox="([^"]*)"/g)].map((match) => match[1]);
-    assert.ok(sandboxes.length > 0, "iframe sandbox must be declared");
-    assert.ok(
-      sandboxes.every((value) => !value.split(" ").includes("allow-same-origin")),
-      `allow-same-origin must be removed: ${sandboxes.join(" | ")}`,
-    );
+  // 三个 iframe 共用同一个 sandbox 常量：不携带 allow-same-origin，页面落在 opaque origin；
+  // 同时使用共享 CSP 禁网并禁止嵌套 frame。
+  const pinnedHost = read("src/PinnedPluginHost.tsx");
+  const sandboxModule = read("src/plugins/pluginSandbox.ts");
+  for (const page of [tabPage, pluginWindow, pinnedHost]) {
+    assert.match(page, /PLUGIN_IFRAME_SANDBOX/);
+    assert.match(page, /PLUGIN_IFRAME_CSP/);
+    assert.equal(/sandbox="[^"]*allow-same-origin/.test(page), false);
+    assert.equal(page.includes("allow-top-navigation"), false);
   }
-  assert.equal(tabPage.includes("allow-top-navigation"), false);
+  assert.match(sandboxModule, /export const PLUGIN_IFRAME_SANDBOX = "allow-scripts allow-forms allow-popups"/);
+  assert.equal(
+    sandboxModule.match(/PLUGIN_IFRAME_SANDBOX = "([^"]*)"/)?.[1]?.split(" ").includes("allow-same-origin"),
+    false,
+  );
+  assert.match(sandboxModule, /connect-src 'none'/);
+  assert.match(sandboxModule, /frame-src 'none'/);
+  assert.match(sandboxModule, /object-src 'none'/);
+  assert.match(sandboxModule, /base-uri 'none'/);
+  assert.match(sandboxModule, /form-action 'none'/);
+  assert.match(sandboxModule, /default-src 'none'/);
 
   // 资产协议不再整盘放行 $RESOURCE，只保留静态资源子目录。
   assert.equal(tauriConf.includes('"$RESOURCE/**"'), false);

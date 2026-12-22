@@ -2,6 +2,7 @@ import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import type { PinnedPageDescriptor, PinnedPageResolution } from "./pinnedPageRegistry";
+import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
 
 type BoundaryProps = { children: ReactNode; onError: (message: string) => void };
 type BoundaryState = { error: string | null };
@@ -63,7 +64,8 @@ function IframeView({ descriptor, onRuntimeError }: { descriptor: PinnedPageDesc
         className="pinned-plugin__iframe"
         title={descriptor.label}
         src={src}
-        sandbox={descriptor.sandbox ?? "allow-scripts allow-forms allow-popups"}
+        sandbox={descriptor.sandbox ?? PLUGIN_IFRAME_SANDBOX}
+        csp={PLUGIN_IFRAME_CSP}
         onLoad={() => {
           if (timer.current !== null) window.clearTimeout(timer.current);
           setState("ready");

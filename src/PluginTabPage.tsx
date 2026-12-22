@@ -4,6 +4,7 @@ import { useTranslation } from "./i18n";
 import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import { usePluginSettingsRequest } from "./plugins/pluginSettingsRequest";
 import { BilliardsTabPage } from "./BilliardsTabPage";
+import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
 
 /**
  * 主面板内的动态插件页，按插件类型三分支：
@@ -54,7 +55,8 @@ export function PluginTabPage({
           // fetch 读取 asset.localhost 下的其它文件，也拿不到主壳 localStorage。
           // 经典相对 script/style/图片仍可加载；ES module（type="module"/import）
           // 与 fetch 需要同源/CORS，请内联或打包进单个 HTML。
-          sandbox="allow-scripts allow-forms allow-popups"
+          sandbox={PLUGIN_IFRAME_SANDBOX}
+          csp={PLUGIN_IFRAME_CSP}
         />
         <div className="plugin-tab-page__bar">
           <span>第三方插件页面；设置由插件页面自行提供。</span>
