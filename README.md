@@ -7,7 +7,7 @@
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.0.11-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.1.0-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -20,6 +20,8 @@
 Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一条线条小狗常驻桌面，把待办、剪贴板、音乐、消息提醒、快捷入口和 AI 聊天收进一个轻量面板。
 
 所有感知与消息预览都在本机完成：不内嵌第三方登录页，不上传聊天、剪贴板或通知内容；消息提醒只保留「有新消息」这个信号。
+
+电脑操控（Agent computer use）尚未上线：系统级网络防旁路尚未实证，生产环境保持关闭，见 [docs/t58-computer-use.md](docs/t58-computer-use.md)。
 
 ## 快速开始
 
@@ -52,11 +54,13 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 体力 / 情绪 / 亲密 / 专注只影响待机时轮播哪张表情，默认开启、可一键关。细节见 [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md)。
 - 可指定主屏 / 副屏，DPI 与拔插恢复都按那块屏算，见 [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md)。
 - 睡觉缩边、Bongo 键盘模式、云朵气泡（串行排队，聊天与通知不丢条）、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
+- 小狗日记：展开小狗后点顶栏 📖，或从系统托盘打开，查看最近 500 条互动与待办记录；主动聊天是否写入日记可在设置里单独开关。见 [docs/t55-diary.md](docs/t55-diary.md)。
 
 **快捷面板**
 
 - 打开即聚焦的应用搜索，↑↓ 选择、Enter 打开；快捷方式支持拖动排序。
 - 插件中心按 zip 安装，可停用 / 卸载；桌面图标台球等玩法都在插件里，见 [docs/plugins.md](docs/plugins.md)。
+- 📌 固定到桌面支持内置页与插件页；固定窗的「快捷」页单独排版，插件停用或卸载后对应固定页回到快捷页。
 
 **待办 / 剪贴板 / 音乐**
 
@@ -67,6 +71,9 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 **聊天**
 
 - 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
+- 主动聊天可分别开关「记录到聊天框」「记录到小狗日记」；默认只写聊天框，气泡始终照常显示。
+- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按 CLI 分别保存；仅豆包支持非严格档，DSH 和本地 CLI 固定严格。默认严格；「全部」档须每次启动后显式确认，聊天页可一键降级；审计不可写时自动回落严格。工具写路径拦截自保护目录，但命令执行不等价于 OS 沙箱，请自行核对命令风险并在用完后降级。详见 [docs/agent-permissions.md](docs/agent-permissions.md)。
+- 收尾只回收自己拉起的 `acp serve` 进程，不影响豆包 CLI 共享的后台服务；旧会话失效会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
 
 **消息提醒**
@@ -76,8 +83,12 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **刷视频**
 
-- 用独立浏览器 profile 登录 B 站 / 抖音，后台自动翻页；不碰你日常浏览器的登录态。
-- 评论默认只预演，开启后才提交并回读；遇到验证码直接停止，不绕过风控。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+- 用独立浏览器 profile 登录 B 站 / 抖音 / 小红书（均需登录），后台自动翻页；不碰你日常浏览器的登录态。
+- 评论默认只预演，开启后才提交并回读；登录、验证码与风控由人工处理，遇到安全限制或网络风险等提示直接停止。自检显示各通道实际能力。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+
+**关系（闭门内测）**
+
+- ≤20 人闭门内测。2.1.0 起绑定改为双方确认的双向配对；关系页可发起双犬踢球（30 秒限时邀请，同意后六回合攻防，比分、超时与断线由服务端结算，离开关系页即停止同步）。生产构建不内置公网端点，需管理员在高级设置填写 `https://` 端点。见 [docs/t56-relation-pairing.md](docs/t56-relation-pairing.md) · [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
 
 **Orca 监控**
 
@@ -92,8 +103,9 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.0.11.md](docs/releases/v2.0.11.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.1.0.md](docs/releases/v2.1.0.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
+| Agent 权限与审计 | [docs/agent-permissions.md](docs/agent-permissions.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
 | 插件开发 | [docs/plugins.md](docs/plugins.md) |
@@ -103,10 +115,8 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 ## 正在研发
 
-- **2.0.12（已排期）**：刷视频插件的抖音功能补齐并可用，不再以实验特性交付；固定到桌面支持插件页，固定窗「快捷」页在固定尺寸下显示清晰；B 站链路不退化。详见 [docs/TODO.md](docs/TODO.md)。
-- **2.1.0（已排期，2.0.12 上线后立即启动）**：Agent「全部」权限档改为风险告知 + 显式确认即可开启（取消评审前置）；Agent computer use 技能——小狗在专用隔离浏览器中操作网页与桌面，不抢用户鼠标，并以宠物光标动画显示工作状态；小狗日记增加固定查看入口；展开面板紧贴桌宠，整体更紧凑；桌宠改用原生 Tauri / Rust 分层窗口渲染，消除透明 WebView 隐形框与虚大占位（框架重构）；关系插件大批量开放，邀请制改配对制，并新增关系双方小狗踢球；自定义插件标准——第三方插件按声明能力放行，不得影响应用本体，也不得借应用做超出能力范围的事；抖音运营插件支持通过 CLI 接入 AI 并下达运营指令（含在他人视频评论区发表评论）；优化桌宠表情情绪与观察内容匹配，看视频时给出相应表情反应并间歇冒气泡评论，评论是否发布到评论区由用户决定；新增拓展表情包插件——把 F 盘「maltese素材」里新增的线条小狗表情包做成拓展表情包插件，随 2.1.0 发布。另有 Orca bot 聊天、Android 客户端等，详见 [docs/TODO.md](docs/TODO.md)。
-- **2.1.1（已排期）**：小狗 3D 世界——以插件形式上线，玩家可从上帝视角或小狗视角进入小狗的 3D 世界；3D 小狗形象在桌面常驻；小狗建模模特图由自媒体运营提供；由 Codex 6.3 astra persistent 完成；重新核对并修正追球等动作与表情的对应关系（追球现在播出的不是追球画面）。详见 [docs/TODO.md](docs/TODO.md)。
-- **待排期（版本待确认）**：小狗的灵魂 hover——在聊天界面把小狗的灵魂做成悬停即可看到的浮层；新增支持创建定时任务。详见 [docs/TODO.md](docs/TODO.md)。
+- **2.1.1（研发中）**：小狗 3D 世界插件——玩家可从上帝视角或小狗视角进入，由 Codex 6.3 astra persistent 完成，小狗建模模特图由自媒体运营提供（T-63）；重新核对并修正全部动作与表情的对应关系（T-68）。2.1.1 候选已合入、待验证发布：Android 客户端 MVP（T-45）、自定义插件安全标准（T-49）、抖音运营插件 AI 指令（T-61）、表情情绪匹配与看视频评论气泡（T-62）、拓展表情包插件（T-67）。
+- **待排期（版本待确认）**：3D 小狗形象在桌面常驻（T-64）；小狗的灵魂 hover——在聊天界面把小狗的灵魂做成悬停即可看到的浮层（T-65）；支持创建定时任务（T-66）。详见 [docs/TODO.md](docs/TODO.md)。
 
 ## 桌宠形象预览
 

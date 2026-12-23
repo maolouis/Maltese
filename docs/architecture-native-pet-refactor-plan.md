@@ -303,7 +303,7 @@ stateDiagram-v2
     - `src/App.tsx`（继续缩减至 ≤ 7,600 行）：当 `native_pet_renderer` 启用时，挂载为纯展开面板容器（跳过前端重复的后台轮询与收起态 DOM 测量）；
     - `src/PetChat.tsx`：接入草稿 300ms 防抖同步至 `state/chat-store.json`。
 - **Feature Flag 回滚开关**：
-  - `native_pet_renderer`（默认 `true`；可通过环境变量 `MALTESE_NATIVE_PET=0` 或 `state/settings.json` 中 `"nativePetRenderer": false` 一键切回传统常驻 `main + bubble` WebView2 路径，托盘诊断菜单亦提供紧急切换入口）。
+  - `native_pet_renderer`（当前默认 `false`：2.1.0 只交付底座，默认走传统常驻 `main + bubble` WebView2 路径；可用环境变量 `MALTESE_NATIVE_PET=1` 或 `state/settings.json` 中 `"nativePetRenderer": true` 启用实验，`MALTESE_NATIVE_PET=0` 可强制回传统路径；托盘诊断菜单亦提供紧急切换入口）。
 - **依赖前置条件**：Phase 1 完成并通过门禁。
 - **Hydrogen 量化验收门禁**：
   1. **模拟 `System32` 开机自启 20 轮**：20/20 PASS，原生桌宠首帧可见 **p50 ≤ 65ms / p95 ≤ 120ms**；

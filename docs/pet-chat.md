@@ -4,7 +4,7 @@
 
 - **DSH**：通过本机 DSH CLI 的 `headless` profile 对话，复用已保存的会话。
 - **本地模型**：连接本地 OpenAI 兼容服务（Ollama、LM Studio、llama.cpp 等）的 Chat Completions 接口，地址与模型名在聊天设置里手动填写。
-- **豆包 CLI**：走本机已登录的 `doubao acp serve`，只做闲聊，不提供工具；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
+- **豆包 CLI**：走本机已登录的 `doubao acp serve`，默认严格档下拒绝一切工具调用（可在「Agent 权限」按需提档），且不支持图片输入；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
 
 聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，三种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
 
@@ -49,7 +49,7 @@
   - 同一个情境只主动说一次；两次之间至少有「最短间隔」（即上面那个分钟数）的冷却。
 
 - 到点且小狗处于**挂机（收起态）**时，读取前台程序、正在播放的音乐、系统闲置时长和当前时间，交给当前后端（本地模型 / DSH）生成一句不超过 30 字的中文关心。
-- 生成后弹出只显示正文的云朵聊天气泡，同时写入聊天记录 `focusd-island-pet-chat-messages`，下次打开聊天能看到这句话。情绪由现有 GIF 和互动场景表达，不再用「小狗想你了」类标题表达情绪。
+- 生成后弹出只显示正文的云朵聊天气泡。记录位置由两个独立开关控制，**开关关掉只影响记录，气泡仍照常显示**：「记录到聊天框」默认开，写入 `focusd-island-pet-chat-messages`，下次打开聊天能看到这句话；「记录到小狗日记」默认关，打开后写入 `focusd-island-diary-events`（kind=`pet`）。两个开关独立持久化在 `focusd-island-settings`，重启后准确恢复。情绪由现有 GIF 和互动场景表达，不再用「小狗想你了」类标题表达情绪。
 - 面板展开或正在聊天时本轮跳过，等回到挂机状态再说，避免打断。
 - 模型未配置、调用失败或返回空内容时，用按时间段准备的本地兜底台词，保证气泡照常出现。
 - 主动聊天提示词会按当前形象加入《亲爱的小狗》的故事语气。小白是安静细心、略害羞的白色马尔济斯，小鸡毛是活泼黏人、带一点贪吃和撒娇的金黄色小金毛；选择两只一起时保留一静一动的陪伴感。模型不可用时，兜底台词也按形象切换。
@@ -117,12 +117,13 @@
 ## 豆包 CLI 工作方式
 
 - 聊天设置里把模型后端切到「豆包 CLI」。前端 `src/PetChat.tsx` 调 `doubao_chat` / `doubao_chat_cancel`；Rust `src-tauri/src/doubao_chat.rs` 负责超时、取消和进程树回收，`doubao_acp.rs` 只做 ACP 协议收发，`doubao_stream.rs` 管流式事件。
-- 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`；设置里点「检查 CLI」可以看到版本与登录状态（实测 `doubao 2.38.4`）。
-- 启动命令是 `doubao acp serve --permission-mode default`，然后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
+- T-43 起：**新装默认后端是豆包 CLI**；已有聊天设置或旧应用数据的 profile 判为老用户，保留原 backend，不静默切换。
+- 先决条件：本机安装豆包 CLI（`npm install -g @bytedance/doubao-cli`）并执行过 `doubao login`。缺 CLI 或未登录时，设置页 / 聊天错误区提供「安装豆包 CLI」（只打开官方 npm 包页并支持复制安装命令，不自动执行 npm）与「登录豆包 CLI」（在新控制台执行 `doubao login`，前端轮询登录态，成功后无需重启）。状态显示版本 / 路径 / 登录态（实测 `doubao 2.38.4`，路径中的用户目录脱敏）。
+- 启动命令先不带 `--permission-mode` 做 ACP 模式发现：优先 `default`，受限账号才按档位条件回退 `auto`，永不使用 `bypass_permissions` / `-y`；随后按会话声明的 `configOptions` 下发参数。T-35 起：模型不再手填自由文本，而是从本机 `doubao model list --json` 的实际清单里搜索/下拉选择（设置页与聊天栏共用 `src/DoubaoModelPicker.tsx`，数据来自只读命令 `doubao_model_catalog`，3 分钟缓存、失败降级不阻塞启动）；**留空 = 跟随 CLI 默认（最稳）**。推理强度只在 CLI + 该模型都明确声明支持后才下发：`session/new` 的 effort 是全局五档，但每个模型 `efforts` 不同（如 GLM 5.4 只有 low/high/max），不支持时自动回退「跟随 CLI」并在消息下附非阻断提示，聊天不会中断。`session/load`（续聊）不返回 `configOptions` 时，先用 `doubao model list` 校验所选模型；清单也拿不到就**不下发未经校验的 model / effort**，直接走 CLI 默认并记录降级说明。
 - 参数被拒时的错误文案必须含「当前值 + 可用值（列表或无声明说明）+ 下一步」，由 `src-tauri/src/doubao_acp.rs` 的 `model_error` / effort 提示和 `src/chatGuard.ts` 的 `doubaoArgumentMessage` 共同保证，不再用一句通用指引盖掉细节。
-- 安全边界：ACP 下所有有副作用的工具调用都会先发 `session/request_permission`，客户端一律拒绝；收到 `tool_call` 立即 `session/cancel`，只读 `Read` 也会被拦下。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。
+- 安全边界：ACP 下所有工具调用先经过四档门禁（严格默认拒绝、只读 / 读写按白名单、全部档仍受审计与自保护）；`session/request_permission` 只允许 `allow_once`，收到拒绝即 `session/cancel` 并按档位 0ms / 200ms 强杀。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。四档配置、确认流程与审计字段见 [agent-permissions.md](agent-permissions.md)。
 - 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
-- 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
+- 能力边界：豆包后端不支持图片输入；严格档（默认）下不提供任何文件 / 命令 / 技能工具，只读 / 读写 / 全部档按 T-46 / T-54 权限规则放行并写审计。
 - 小狗人设：聊天头部可选「跟随当前形象（默认）/ 小白 / 小鸡毛 / 双狗 / 纯助手（关闭人设）」。关闭时前端传 `assistant` 哨兵，豆包 CLI、DSH、本地模型三个后端统一切纯助手 system prompt，不再拼小狗后缀或贴纸指令；默认 follow 保持原角色。选择按发送这一刻读取，存 `localStorage` 的 `maltese-dog-persona`。
 - 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受，文案带当前值、可用值与下一步操作）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
 
@@ -139,6 +140,7 @@
 | --- | --- |
 | `MALTESE_DSH_CLI` | 指定 `dsh.cmd` 绝对路径，优先于自动探测 |
 | `MALTESE_DSH_CHAT_PATCH` | 指定凭据 patch 文件，跳过自动生成 |
+| `MALTESE_DOUBAO_CLI` | 指定 `doubao.exe` 绝对路径，优先于自动探测（状态页会显示实际路径供核对） |
 
 自动探测顺序：`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`、`E:\dsh\resources\runtime\cli\bin\dsh.cmd`、`C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`。
 
