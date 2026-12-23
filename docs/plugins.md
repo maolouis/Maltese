@@ -1,7 +1,6 @@
 # Maltese 插件
 
-Maltese 的「插件」页同时管理内置功能页和第三方插件。当前的「自动刷视频」是
-内置功能页（`src/VideoPage.tsx`），同时在 `examples/plugins/video-automation` 提供同 id 的插件 zip；
+Maltese 的「插件」页同时管理内置功能页和第三方插件。当前的「自动刷视频」按内置插件方式分发（`ui: "host"`，同时提供同 id 插件 zip）；
 第三方开发者不需要重新编译 Maltese，只要提供插件文件夹即可。
 
 > **2.1.1 在研（T-49）**：插件安全 MVP（S1–S7）已合入 2.1.1 集成分支，尚未随正式版发布；当前发布版（2.1.0）仍按下文现状执行。正式发布后会升级为成文的《第三方插件标准》——固定清单字段与能力语义、按声明能力放行、越权拒绝，并保证插件不影响应用本体。
@@ -110,8 +109,20 @@ Maltese 的「插件」页同时管理内置功能页和第三方插件。当前
 - 第三方插件在清单里写 `"ui": "index.html"`，宿主就把插件目录里的这个文件装进
   iframe 显示。页面可以是任何前端技术写的静态文件，页面内的相对路径资源同样
   会从插件目录加载。
-- **iframe 安全边界（2.0.9 起）**：第三方 HTML 的 sandbox 只有 `allow-scripts allow-forms allow-popups`，不含 `allow-same-origin`。页面落在 opaque origin：拿不到主壳 `localStorage`，也不能用 `fetch`/XHR 读取 `asset.localhost` 上的其它文件（包括 `data_root` 下的剪贴板历史、视频 profile、聊天记录）。相对路径的经典 `<script>` / `<link>` / `<img>` 仍可加载；`<script type="module">`、`import`、`fetch` 这类需要同源/CORS 的写法会被拦截，请内联或打包进单个 HTML，状态放在内存里。清单里的 `ui` 路径必须在插件目录内，`..`、盘符、UNC、绝对路径与符号链接逃逸一律拒绝。
-- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营就是这样分发的**：它们的 `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、`examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1` 打成 zip 后由用户自行安装，应用默认不预装任何插件。
+- **iframe 安全边界（2.0.9 起）**：第三方 HTML 的 sandbox 只有
+  `allow-scripts allow-forms allow-popups`，**不再包含 `allow-same-origin`**。页面因此
+  落在 opaque origin：拿不到主壳 `localStorage`，也不能用 `fetch`/XHR 读取
+  `asset.localhost` 上的其它文件（包括 `data_root` 下的剪贴板历史、视频 profile、聊天记录）。
+  相对路径的经典 `<script>` / `<link>` / `<img>` 仍可加载；`<script type="module">`、
+  `import`、`fetch` 这类需要同源/CORS 的写法会被拦截，请内联或打包进单个 HTML，
+  状态放在内存里（不要依赖 `localStorage`）。
+- 清单里的 `ui` 路径必须是插件目录内的相对文件名：`..`、盘符路径（`C:...`）、
+  UNC（`\\server\...`）、以 `/` 或 `\` 开头的写法一律拒绝，解析后的真实路径还必须
+  落在插件目录内（符号链接也逃不出去）。
+- 写 `"ui": "host"` 表示界面由宿主渲染。**自动刷视频、关系、Orca 监控、抖音运营就是这样分发的**：它们的
+  `plugin.json` 在 `examples/plugins/video-automation`、`examples/plugins/relationship`、
+  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`，用 `scripts/pack-plugins.ps1`
+  打成 zip 后由用户自行安装，应用本身不内置、不预置任何插件。
 - **抖音运营**（`douyin-open-cli`，T-32）：宿主面板接入官方 `douyin-open-cli`，支持 Windows
   检测/安装、扫码登录、账号公开资料与作品/评论数据；登录凭据由 CLI 存放在 Windows 注册表 +
   DPAPI，插件只保存昵称/头像等公开资料，回复评论前必须二次确认。命令面与限制见
@@ -119,6 +130,13 @@ Maltese 的「插件」页同时管理内置功能页和第三方插件。当前
 - **桌面图标台球也是独立插件**：`examples/plugins/billiards`（`ui: "host"`），装好后插件页出现
   「桌面图标台球」，它的「打开」走覆盖桌面的独立窗口（`open_billiards_window`），
   玩法与安全设计见 `docs/billiards.md`。
+- **宿主插件滚动布局（2.0.9 起）**：独立插件窗口由 `.plugin-window__body` 的 flex 定高约束，
+  插件根节点自己设 `min-height: 0; overflow-y: auto`（如 `.relation`）；主面板标签页统一由
+  `.plugin-tab-page__scroll` 作为唯一滚动层，`.plugin-tab-page` 本身不设 `overflow-y`。
+  视频页还多 `.plugins-page` / `.plugin-video-card` 两层，独立窗内两层都要
+  `flex:1; min-height:0`，由 `.video-automation` 自身滚动；Tab 页由外层滚动层负责，
+  `.video-section__body` 在独立窗/Tab 页不再开内层滚动，避免双滚动条。
+  新增 host 插件时不要再套第二层滚动容器，否则会出现双滚动条或提示条被裁切。
 
 插件页面里的 iframe 与宿主隔离，只能用自己的前端能力；需要启动本机程序时，仍然
 在插件中心点它声明的动作。
@@ -127,11 +145,18 @@ Maltese 的「插件」页同时管理内置功能页和第三方插件。当前
 
 - **默认不安装任何插件**，插件中心初始是空的。
 - 每个插件打成一个独立 zip：`powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>`，
-  压缩包里带一层同名目录，根目录含 `plugin.json`。默认排除 `billiards` 与 `hello-world`（源码仍在 `examples/plugins/`，只是不进正式发版资产），默认产出 5 个：
-  `video-automation.zip`（自动刷视频）、`relationship.zip`（关系）、`relation.zip`（关系·邀请制）、`orca-monitor.zip`（Orca 监控）、`douyin-open-cli.zip`（抖音运营）。本机自用要打全量时加 `-IncludeExcluded`，会额外产出 `billiards.zip`（桌面图标台球）与 `hello-world.zip`（最小示例）共 7 个。
+  压缩包里带一层同名目录，根目录含 `plugin.json`。
+  **默认排除 `billiards` 与 `hello-world`**（Item #138：台球插件仍有问题、hello-world 只是示例，
+  不跟随 2.0.11 上线），所以默认产出 5 个：`video-automation.zip`（自动刷视频）、
+  `relationship.zip`（关系）、`relation.zip`（关系·邀请制）、`orca-monitor.zip`（Orca 监控）、
+  `douyin-open-cli.zip`（抖音运营）。本机自用要打全量时加 `-IncludeExcluded`，
+  会额外产出 `billiards.zip`（桌面图标台球）与 `hello-world.zip`（最小示例）共 7 个；
+  这两个源码仍在 `examples/plugins/`，只是不进正式发版资产。
 - **安装**：把插件 zip 或文件夹路径粘进插件中心点「安装插件」即可，zip 由宿主解压
   （只取含 `plugin.json` 的那一层目录）；也可以把文件夹放进插件目录后点「刷新」。
-- **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。
+- **停用**：只在本机记录停用状态，不删除文件；重新启用后动作恢复。停用不只让卡片按钮
+  置灰：插件窗口收到打开事件或刷新时会同步校验 `maltese-disabled-plugins`，已停用的
+  第三方插件只显示「插件已停用，请在插件中心启用」，不渲染页面。
 - **卸载**：只删除 `%APPDATA%` 插件目录里的副本，不会动你原来的开发目录和 zip。
 - **预置目录**：宿主也会扫描 `<安装目录>\resources\plugins`（标「预置」、只读），
   但默认发布不带任何预置插件；用户目录里同 id 的插件会覆盖它。
@@ -147,11 +172,22 @@ Maltese 的「插件」页同时管理内置功能页和第三方插件。当前
 - 不要要求用户以管理员身份运行 Maltese；
 - 如果插件需要长期后台运行，应自己提供退出方式，避免残留进程。
 
-资产协议（`asset.localhost`）只放行插件页面本身和桌宠素材：打包资源只开 `$RESOURCE/assets/**` 与 `$RESOURCE/resources/**`（不再整盘放行 `$RESOURCE/**`），启动时按真实 `paths::data_root()` 只放行 `plugins/`、`pet-gifs/`、`sounds/` 三个目录，兼容便携目录、`%LOCALAPPDATA%` 回退和 `MALTESE_DATA_DIR` 自定义路径。第三方 HTML 的 opaque origin 再叠一层：即使协议范围意外放宽，页面里的 `fetch` 也读不到跨源文件。
+资产协议（`asset.localhost`）只放行插件页面本身和桌宠素材：
+
+- 打包资源只开 `$RESOURCE/assets/**` 与 `$RESOURCE/resources/**`，不再整盘放行
+  `$RESOURCE/**`（Windows 下 `$RESOURCE` 就是 exe 所在目录，`data/` 里有剪贴板历史、
+  视频 profile/cookie、聊天记录与 WebView2 数据）；
+- 启动时按真实 `paths::data_root()` 精确 `allow_directory()` 放行
+  `plugins/`、`pet-gifs/`、`sounds/` 三个目录，兼容便携目录、`%LOCALAPPDATA%`
+  回退和 `MALTESE_DATA_DIR` 自定义路径；
+- 第三方 HTML 的 opaque origin 再叠一层：即使协议范围意外放宽，页面里的
+  `fetch` 也读不到跨源文件。
 
 ## 最小示例
 
-仓库里的 `examples/plugins/hello-world/` 是最小示例。它**不在默认打包范围**内，要打成 `hello-world.zip` 必须显式加 `-IncludeExcluded`：
+仓库里的 `examples/plugins/hello-world/` 是最小示例。它**不在默认打包范围**内
+（Item #138：示例插件不跟随发版），要打成 `hello-world.zip` 必须显式加
+`-IncludeExcluded`：
 
 ```powershell
 powershell -File scripts/pack-plugins.ps1 -OutputDir dist-plugins -IncludeExcluded
