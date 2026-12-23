@@ -48,6 +48,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getGeometryStatus } from "./nativeGeometry";
+import { SyncSettings, notifyTodoExplicitlyDeleted } from "./SyncSettings";
 import {
   QQNotificationControls,
   useQQNotifications,
@@ -3151,6 +3152,7 @@ function LayoutEditor({
           max={180}
           onChange={(todoReminderMinutes) => onSettingsChange({ ...settings, todoReminderMinutes })}
         />
+        <SyncSettings />
       </section>
 
       <section className="settings-section settings-section--agent-hooks">
@@ -6962,7 +6964,7 @@ function IslandApp({
     [activeTodoId, recordDiaryEvent, setIslandMode, t, todos],
   );
 
-  const deleteTodo = useCallback((id: string) => {
+  const deleteTodo = useCallback((id: string) => { notifyTodoExplicitlyDeleted(id);
     setTodos((currentTodos) => currentTodos.filter((todo) => todo.id !== id));
     setActiveTodoId((currentId) => (currentId === id ? null : currentId));
   }, []);

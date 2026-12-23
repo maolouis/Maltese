@@ -48,6 +48,7 @@ export function setupEnv(overrides: Partial<Env> = {}): Harness {
     BOOTSTRAP_INVITE_CODE: BOOTSTRAP_CODE,
     DISABLE_RATE_LIMIT: "1",
     ACCOUNT_V2_ENABLED: "1",
+    ACCOUNT_V2_REGISTER_ENABLED: "1",
     PAIRING_ENABLED: "1",
     PAIRING_HMAC_SECRET: PAIRING_SECRET,
     MAX_ACCOUNTS: "20",

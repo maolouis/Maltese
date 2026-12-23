@@ -99,7 +99,7 @@ test("回环 /readyz 保持完整字段，且不占用 IP 闸门额度", async (
     assert.equal(body.db, "ok");
     assert.equal(body.service, "maltese-relation-worker");
     assert.equal(body.environment, "test");
-    assert.equal(body.user_version, 4);
+    assert.equal(body.user_version, 5);
     assert.equal(typeof body.uptime_seconds, "number");
     assert.match(body.server_time_utc, /^\d{4}-\d{2}-\d{2}T/);
   }

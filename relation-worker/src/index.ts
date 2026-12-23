@@ -56,6 +56,8 @@ import { blockAccount } from "./blocks.ts";
 import { submitReport } from "./reports.ts";
 import { reviewReports } from "./report-admin.ts";
 import { accountRoute } from "./account-v2.ts";
+import { syncRoute } from "./sync.ts";
+import { chatRelayRoute } from "./chat-relay.ts";
 import { soccerRoute } from "./soccer.ts";
 import {
   handleRelationDelete,
@@ -97,11 +99,14 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       paid_turn: false,
       presence_relay: true,
       webrtc_p2p: true,
+      todo_sync: env.SYNC_ENABLED !== "0",
+      chat_relay: env.CHAT_RELAY_ENABLED !== "0",
       soccer: true,
     },
     auth: {
       registration: "bootstrap-only",
       account_v2: env.ACCOUNT_V2_ENABLED === "1",
+      account_v2_register: env.ACCOUNT_V2_REGISTER_ENABLED === "1",
       pairing_enabled: env.PAIRING_ENABLED === "1",
       max_accounts: maxAccounts,
       bootstrap_invite_code: Boolean(env.BOOTSTRAP_INVITE_CODE),
@@ -187,6 +192,19 @@ export function healthPayload(env: Env, now: Date = new Date()) {
       "GET /v1/reminders",
       "PUT /v1/reminders",
       "DELETE /v1/reminders/:id",
+      "GET /v1/sync/snapshot",
+      "GET /v1/sync/pull",
+      "GET /v1/sync/todos",
+      "POST /v1/sync/push",
+      "POST /v1/sync/todos/push",
+      "GET /v1/sync/mobile-manifest",
+      "PUT /v1/sync/mobile-manifest",
+      "DELETE /v1/sync/data",
+      "POST /v1/chat-relay/messages",
+      "GET /v1/chat-relay/messages/:request_id",
+      "POST /v1/chat-relay/messages/:request_id/ack",
+      "POST /v1/chat-relay/poll",
+      "POST /v1/chat-relay/replies",
     ],
   };
 }
@@ -329,6 +347,12 @@ export default {
     if (accountV2Route) {
       if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });
       return accountRoute({ request, env, url, params: { action: accountV2Route[1] ?? "" } });
+    }
+    if (url.pathname === "/v1/sync" || url.pathname.startsWith("/v1/sync/")) {
+      return syncRoute({ request, env, url, params: {} });
+    }
+    if (url.pathname === "/v1/chat-relay" || url.pathname.startsWith("/v1/chat-relay/")) {
+      return chatRelayRoute({ request, env, url, params: {} });
     }
     if (url.pathname === "/v1/reports") {
       if (method !== "POST") return json({ error: { code: "method_not_allowed", message: "POST only" } }, 405, { allow: "POST" });

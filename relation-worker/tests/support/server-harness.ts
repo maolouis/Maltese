@@ -62,6 +62,7 @@ export async function startTestServer(options: TestServerOptions = {}): Promise<
     ENVIRONMENT: "test",
     ...(options.bootstrapCode === undefined ? { BOOTSTRAP_INVITE_CODE: BOOTSTRAP_INVITE_CODE } : { BOOTSTRAP_INVITE_CODE: options.bootstrapCode }),
     ACCOUNT_V2_ENABLED: "1",
+    ACCOUNT_V2_REGISTER_ENABLED: "1",
     PAIRING_ENABLED: "1",
     PAIRING_HMAC_SECRET: PAIRING_SECRET,
     MAX_ACCOUNTS: "20",

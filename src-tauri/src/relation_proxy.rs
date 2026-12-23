@@ -33,8 +33,14 @@ use crate::paths;
 /// 开发联调时，只有显式打开 `MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK=1`
 /// 才会回落到本机 `relation-worker` 默认监听地址。
 const DEV_LOOPBACK_ENDPOINT: &str = "http://127.0.0.1:8787";
+/// T-70 内测唯一受控公网明文例外：腾讯云内测节点固定 IP + 固定端口（仅限精确根源，不含路径/参数/账号信息）。
+const BETA_CLEARTEXT_ENDPOINT: &str = "http://119.91.31.134:8787";
+const BETA_CLEARTEXT_HOST: &str = "119.91.31.134";
+const BETA_CLEARTEXT_PORT: u16 = 8787;
 const ENDPOINT_ENV: &str = "MALTESE_RELATION_ENDPOINT";
 const INSECURE_LOOPBACK_ENV: &str = "MALTESE_RELATION_ALLOW_INSECURE_LOOPBACK";
+/// 内测公网明文例外开关：默认开启（内测过渡），设 "0"/"false" 可立即关回 HTTPS-only。
+const BETA_CLEARTEXT_ENV: &str = "MALTESE_RELATION_ALLOW_BETA_CLEARTEXT";
 const CONFIG_FILE_NAME: &str = "relation-config.json";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -331,6 +337,16 @@ fn insecure_loopback_allowed() -> bool {
         .unwrap_or(false)
 }
 
+/// T-70 内测公网明文例外默认开启（内测过渡），`MALTESE_RELATION_ALLOW_BETA_CLEARTEXT=0|false` 显式关闭。
+fn beta_cleartext_allowed() -> bool {
+    std::env::var(BETA_CLEARTEXT_ENV)
+        .map(|raw| {
+            let value = raw.trim();
+            value != "0" && !value.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let normalized = host.trim_matches(|ch| ch == '[' || ch == ']').to_ascii_lowercase();
     if normalized == "localhost" || normalized == "::1" {
@@ -343,8 +359,24 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// 端点校验：默认 HTTPS-only；明文只允许「回环主机 + 显式开发开关」。
-fn normalize_endpoint_with(raw: &str, allow_insecure_loopback: bool) -> Result<String, RelationProxyError> {
+/// 精确判定 T-70 内测公网明文源：仅 `http://119.91.31.134:8787`（userinfo/path/query/fragment 由外层统一校验）。
+fn is_beta_cleartext_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some(BETA_CLEARTEXT_HOST)
+        && url.port() == Some(BETA_CLEARTEXT_PORT)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (url.path().is_empty() || url.path() == "/")
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// 端点校验纯函数：默认 HTTPS-only；明文仅允许「回环主机 + 显式开发开关」或「精确内测源 + 内测开关」。
+fn normalize_endpoint_with_policy(
+    raw: &str,
+    allow_insecure_loopback: bool,
+    allow_beta_cleartext: bool,
+) -> Result<String, RelationProxyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 200 {
         return Err(RelationProxyError::config("服务端端点长度不合法"));
@@ -364,9 +396,14 @@ fn normalize_endpoint_with(raw: &str, allow_insecure_loopback: bool) -> Result<S
     match url.scheme() {
         "https" => {}
         "http" if allow_insecure_loopback && is_loopback_host(host) => {}
+        "http" if allow_beta_cleartext && is_beta_cleartext_url(&url) => {
+            if trimmed.trim_end_matches('/') != BETA_CLEARTEXT_ENDPOINT {
+                return Err(RelationProxyError::config("服务端端点格式不合法"));
+            }
+        }
         "http" => {
             return Err(RelationProxyError::config(
-                "服务端端点必须使用 https://；明文 http:// 仅限本机回环的开发开关",
+                "服务端端点必须使用 https://；明文 http:// 仅限本机回环开发开关或指定内测节点",
             ));
         }
         _ => return Err(RelationProxyError::config("服务端端点必须以 https:// 开头")),
@@ -380,27 +417,36 @@ fn normalize_endpoint_with(raw: &str, allow_insecure_loopback: bool) -> Result<S
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
-    normalize_endpoint_with(raw, insecure_loopback_allowed())
+/// 旧两参数接口保持「仅回环明文」语义（供不开启内测例外的显式校验使用）。
+fn normalize_endpoint_with(raw: &str, allow_insecure_loopback: bool) -> Result<String, RelationProxyError> {
+    normalize_endpoint_with_policy(raw, allow_insecure_loopback, false)
 }
 
-fn endpoint_from_env_with(allow_insecure_loopback: bool) -> Option<String> {
+fn normalize_endpoint(raw: &str) -> Result<String, RelationProxyError> {
+    normalize_endpoint_with_policy(raw, insecure_loopback_allowed(), beta_cleartext_allowed())
+}
+
+fn endpoint_from_env_with(
+    allow_insecure_loopback: bool,
+    allow_beta_cleartext: bool,
+) -> Option<String> {
     std::env::var(ENDPOINT_ENV)
         .ok()
-        .and_then(|raw| normalize_endpoint_with(&raw, allow_insecure_loopback).ok())
+        .and_then(|raw| normalize_endpoint_with_policy(&raw, allow_insecure_loopback, allow_beta_cleartext).ok())
 }
 
 /// 生效端点：配置文件的 https 端点 > 环境变量 > 开发回环默认；否则视为未配置。
-fn effective_endpoint_with(
+fn effective_endpoint_with_policy(
     config: &RelationConfigFile,
     allow_insecure_loopback: bool,
+    allow_beta_cleartext: bool,
 ) -> Result<String, RelationProxyError> {
     if let Some(raw) = config.endpoint.as_deref() {
-        if let Ok(normalized) = normalize_endpoint_with(raw, allow_insecure_loopback) {
+        if let Ok(normalized) = normalize_endpoint_with_policy(raw, allow_insecure_loopback, allow_beta_cleartext) {
             return Ok(normalized);
         }
     }
-    if let Some(from_env) = endpoint_from_env_with(allow_insecure_loopback) {
+    if let Some(from_env) = endpoint_from_env_with(allow_insecure_loopback, allow_beta_cleartext) {
         return Ok(from_env);
     }
     if allow_insecure_loopback {
@@ -409,12 +455,23 @@ fn effective_endpoint_with(
     Err(RelationProxyError::unconfigured())
 }
 
+fn effective_endpoint_with(
+    config: &RelationConfigFile,
+    allow_insecure_loopback: bool,
+) -> Result<String, RelationProxyError> {
+    effective_endpoint_with_policy(config, allow_insecure_loopback, false)
+}
+
 fn effective_endpoint_from(config: &RelationConfigFile) -> Result<String, RelationProxyError> {
-    effective_endpoint_with(config, insecure_loopback_allowed())
+    effective_endpoint_with_policy(config, insecure_loopback_allowed(), beta_cleartext_allowed())
 }
 
 fn config_endpoint() -> Result<String, RelationProxyError> {
-    effective_endpoint_with(&load_config_lenient(&config_path()), insecure_loopback_allowed())
+    effective_endpoint_with_policy(
+        &load_config_lenient(&config_path()),
+        insecure_loopback_allowed(),
+        beta_cleartext_allowed(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +524,6 @@ fn validate_route(
         || raw_path.contains('@')
         || raw_path.contains(':')
         || raw_path.contains('#')
-        || raw_path.contains('&')
         || raw_path
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -538,16 +594,32 @@ fn validate_route(
         ("GET", ["v1", "reminders"]) => "GET /v1/reminders",
         ("PUT", ["v1", "reminders"]) => "PUT /v1/reminders",
         ("DELETE", ["v1", "reminders", id]) if is_uuid(id) => "DELETE /v1/reminders/:id",
+        // T-70 待办同步与「同步到手机」清单（spec 路由 + Track 2 实际路由双白名单）
+        ("POST", ["v1", "sync", "push"]) => "POST /v1/sync/push",
+        ("POST", ["v1", "sync", "todos", "push"]) => "POST /v1/sync/todos/push",
+        ("GET", ["v1", "sync", "pull"]) => "GET /v1/sync/pull",
+        ("GET", ["v1", "sync", "todos"]) => "GET /v1/sync/todos",
+        ("GET", ["v1", "sync", "snapshot"]) => "GET /v1/sync/snapshot",
+        ("GET", ["v1", "sync", "mobile-manifest"]) => "GET /v1/sync/mobile-manifest",
+        ("PUT", ["v1", "sync", "mobile-manifest"]) => "PUT /v1/sync/mobile-manifest",
+        ("GET", ["v1", "sync", "manifest"]) => "GET /v1/sync/manifest",
+        ("PUT", ["v1", "sync", "manifest"]) => "PUT /v1/sync/manifest",
+        ("DELETE", ["v1", "sync", "data"]) => "DELETE /v1/sync/data",
+        // T-70 路线 A 纯内存聊天中继（桌面轮询/回复桥接与消息查询/ack）
+        ("POST", ["v1", "chat-relay", "messages"]) => "POST /v1/chat-relay/messages",
+        ("GET", ["v1", "chat-relay", "messages", id]) if is_uuid(id) => "GET /v1/chat-relay/messages/:id",
+        ("DELETE", ["v1", "chat-relay", "messages", id]) if is_uuid(id) => {
+            "DELETE /v1/chat-relay/messages/:id"
+        }
+        ("POST", ["v1", "chat-relay", "messages", id, "ack"]) if is_uuid(id) => {
+            "POST /v1/chat-relay/messages/:id/ack"
+        }
+        ("POST", ["v1", "chat-relay", "poll"]) => "POST /v1/chat-relay/poll",
+        ("POST", ["v1", "chat-relay", "replies"]) => "POST /v1/chat-relay/replies",
         _ => return Err(RelationProxyError::bad_request(request_id)),
     };
 
-    match (route_label, query) {
-        ("GET /v1/soccer/matches/active", Some(raw)) if raw.strip_prefix("relation_id=").is_some_and(is_uuid) => {}
-        ("GET /v1/soccer/matches/active", _) => return Err(RelationProxyError::bad_request(request_id)),
-        ("GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals", Some(raw)) if valid_since_seq(raw) => {}
-        (_, Some(_)) => return Err(RelationProxyError::bad_request(request_id)),
-        (_, None) => {}
-    }
+    validate_query_for_route(route_label, query, request_id)?;
 
     if body.is_some() && method != reqwest::Method::POST && method != reqwest::Method::PUT {
         return Err(RelationProxyError::bad_request(request_id));
@@ -569,14 +641,115 @@ fn validate_route(
     })
 }
 
-fn valid_since_seq(raw: &str) -> bool {
-    let Some(value) = raw.strip_prefix("since_seq=") else {
-        return false;
-    };
-    if value.is_empty() || value.len() > 10 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+const MAX_SAFE_SEQ: u64 = 9_007_199_254_740_991;
+
+/// 严格 query 解析器：不允许空键/空值、百分号/编码、非法字符或重复参数名，返回键值对列表。
+fn parse_query_pairs(raw: &str) -> Option<Vec<(&str, &str)>> {
+    if raw.is_empty() || raw.len() > 160 {
+        return None;
     }
-    value.parse::<u32>().is_ok()
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for piece in raw.split('&') {
+        let (key, value) = piece.split_once('=')?;
+        if key.is_empty()
+            || value.is_empty()
+            || key.len() > 24
+            || value.len() > 64
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return None;
+        }
+        if pairs.iter().any(|(existing, _)| *existing == key) {
+            return None;
+        }
+        pairs.push((key, value));
+    }
+    Some(pairs)
+}
+
+fn valid_decimal_bounded(raw: &str, min: u64, max: u64) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 16
+        && raw.bytes().all(|byte| byte.is_ascii_digit())
+        && raw.parse::<u64>().ok().is_some_and(|value| value >= min && value <= max)
+}
+
+fn valid_since_seq_value(value: &str) -> bool {
+    value.len() <= 10
+        && !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u32>().is_ok()
+}
+
+fn validate_query_for_route(
+    route_label: &str,
+    query: Option<&str>,
+    request_id: &str,
+) -> Result<(), RelationProxyError> {
+    let bad = || RelationProxyError::bad_request(request_id);
+    match route_label {
+        "GET /v1/soccer/matches/active" => {
+            let raw = query.ok_or_else(bad)?;
+            let pairs = parse_query_pairs(raw).ok_or_else(bad)?;
+            if pairs.len() == 1 && pairs[0].0 == "relation_id" && is_uuid(pairs[0].1) {
+                Ok(())
+            } else {
+                Err(bad())
+            }
+        }
+        "GET /v1/presence/:id" | "GET /v1/rtc/sessions/:id/signals" => {
+            let raw = query.ok_or_else(bad)?;
+            let pairs = parse_query_pairs(raw).ok_or_else(bad)?;
+            if pairs.len() == 1 && pairs[0].0 == "since_seq" && valid_since_seq_value(pairs[0].1) {
+                Ok(())
+            } else {
+                Err(bad())
+            }
+        }
+        "GET /v1/sync/pull" | "GET /v1/sync/todos" => {
+            let Some(raw) = query else {
+                return Ok(());
+            };
+            let pairs = parse_query_pairs(raw).ok_or_else(bad)?;
+            for (key, value) in pairs {
+                match key {
+                    "since_seq" if valid_decimal_bounded(value, 0, MAX_SAFE_SEQ) => {}
+                    "limit" if valid_decimal_bounded(value, 1, 200) => {}
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(())
+        }
+        "GET /v1/sync/snapshot" => {
+            let Some(raw) = query else {
+                return Ok(());
+            };
+            let pairs = parse_query_pairs(raw).ok_or_else(bad)?;
+            for (key, value) in pairs {
+                match key {
+                    "todo_seq" | "manifest_seq" if valid_decimal_bounded(value, 0, MAX_SAFE_SEQ) => {}
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(())
+        }
+        "DELETE /v1/sync/data" => match query {
+            None | Some("confirm=DELETE_CLOUD_SYNC_DATA") => Ok(()),
+            _ => Err(bad()),
+        },
+        _ => {
+            if query.is_some() {
+                Err(bad())
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 fn safe_header_value(value: Option<&str>, fallback: &str, max: usize) -> String {
@@ -625,6 +798,112 @@ fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Stri
         .map(str::to_string)
 }
 
+/// Rust 内部其它模块（待办同步 / 聊天桥接）共用的鉴权请求入口：
+/// 复用路由白名单、64hex token 校验、严格端点校验、固定客户端（禁跟随重定向/不走代理）与 64KB 响应上限。
+/// 日志只打静态路由标签，绝不打 URL、query、token 或正文。
+pub(crate) async fn send_authorized_request(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    token: &str,
+    platform: Option<&str>,
+) -> Result<RelationHttpResponse, RelationProxyError> {
+    let request_id = request_id();
+    let route = validate_route(method, path, body, &request_id)?;
+    if !is_hex64(token) {
+        return Err(RelationProxyError::bad_request(&request_id));
+    }
+    send_validated_request(&route, &request_id, body, Some(token), platform, None).await
+}
+
+async fn send_validated_request(
+    route: &ValidatedRoute,
+    request_id: &str,
+    body: Option<&str>,
+    token: Option<&str>,
+    platform: Option<&str>,
+    app_version: Option<&str>,
+) -> Result<RelationHttpResponse, RelationProxyError> {
+    let endpoint = config_endpoint()?;
+    let client = http_client()?;
+    let url = format!("{endpoint}{}", route.path);
+    let started = Instant::now();
+
+    let mut builder = client
+        .request(route.method.clone(), &url)
+        .header("accept", "application/json")
+        .header(
+            "x-maltese-platform",
+            safe_header_value(platform, "unknown", 32),
+        )
+        .header(
+            "x-maltese-app-version",
+            safe_header_value(app_version, env!("CARGO_PKG_VERSION"), 32),
+        );
+    if let Some(payload) = body {
+        builder = builder
+            .header("content-type", "application/json")
+            .body(payload.to_string());
+    }
+    if let Some(secret) = token {
+        builder = builder.bearer_auth(secret);
+    }
+
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let code = if error.is_timeout() { "NET-02" } else { "NET-01" };
+            eprintln!(
+                "[relation-proxy] {} request_failed code={} ms={}",
+                route.label,
+                code,
+                started.elapsed().as_millis()
+            );
+            return Err(RelationProxyError::net(code, request_id));
+        }
+    };
+
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(RelationProxyError::net("NET-03", request_id));
+    }
+
+    let response_request_id = header_value(response.headers(), "x-request-id");
+    let retry_after_seconds = header_value(response.headers(), "retry-after")
+        .and_then(|value| value.parse::<u64>().ok());
+    let contract_version = header_value(response.headers(), "x-contract-version");
+
+    let mut collected = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(RelationProxyError::net("NET-04", request_id)),
+        };
+        if collected.len() + chunk.len() > RESPONSE_LIMIT_BYTES {
+            return Err(RelationProxyError::net("NET-04", request_id));
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    let body_text = String::from_utf8(collected)
+        .map_err(|_| RelationProxyError::net("NET-04", request_id))?;
+
+    eprintln!(
+        "[relation-proxy] {} status={} ms={}",
+        route.label,
+        status.as_u16(),
+        started.elapsed().as_millis()
+    );
+
+    Ok(RelationHttpResponse {
+        status: status.as_u16(),
+        body: body_text,
+        request_id: response_request_id,
+        retry_after_seconds,
+        contract_version,
+    })
+}
+
 #[tauri::command]
 pub async fn relation_request(
     method: String,
@@ -641,86 +920,15 @@ pub async fn relation_request(
             return Err(RelationProxyError::bad_request(&request_id));
         }
     }
-
-    let endpoint = config_endpoint()?;
-    let client = http_client()?;
-    let url = format!("{endpoint}{}", route.path);
-    let started = Instant::now();
-
-    let mut builder = client
-        .request(route.method.clone(), &url)
-        .header("accept", "application/json")
-        .header(
-            "x-maltese-platform",
-            safe_header_value(platform.as_deref(), "unknown", 32),
-        )
-        .header(
-            "x-maltese-app-version",
-            safe_header_value(app_version.as_deref(), env!("CARGO_PKG_VERSION"), 32),
-        );
-    if let Some(payload) = body.as_ref() {
-        builder = builder
-            .header("content-type", "application/json")
-            .body(payload.clone());
-    }
-    if let Some(secret) = token.as_ref() {
-        builder = builder.bearer_auth(secret);
-    }
-
-    let response = match builder.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            let code = if error.is_timeout() { "NET-02" } else { "NET-01" };
-            eprintln!(
-                "[relation-proxy] {} {} code={} ms={}",
-                route.label,
-                "request_failed",
-                code,
-                started.elapsed().as_millis()
-            );
-            return Err(RelationProxyError::net(code, &request_id));
-        }
-    };
-
-    let status = response.status();
-    if status.is_redirection() {
-        return Err(RelationProxyError::net("NET-03", &request_id));
-    }
-
-    let response_request_id = header_value(response.headers(), "x-request-id");
-    let retry_after_seconds = header_value(response.headers(), "retry-after")
-        .and_then(|value| value.parse::<u64>().ok());
-    let contract_version = header_value(response.headers(), "x-contract-version");
-
-    let mut collected = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(bytes) => bytes,
-            Err(_) => return Err(RelationProxyError::net("NET-04", &request_id)),
-        };
-        if collected.len() + chunk.len() > RESPONSE_LIMIT_BYTES {
-            return Err(RelationProxyError::net("NET-04", &request_id));
-        }
-        collected.extend_from_slice(&chunk);
-    }
-    let body_text = String::from_utf8(collected)
-        .map_err(|_| RelationProxyError::net("NET-04", &request_id))?;
-
-    eprintln!(
-        "[relation-proxy] {} status={} ms={}",
-        route.label,
-        status.as_u16(),
-        started.elapsed().as_millis()
-    );
-
-    Ok(RelationHttpResponse {
-        status: status.as_u16(),
-        body: body_text,
-        request_id: response_request_id,
-        retry_after_seconds,
-        contract_version,
-    })
+    send_validated_request(
+        &route,
+        &request_id,
+        body.as_deref(),
+        token.as_deref(),
+        platform.as_deref(),
+        app_version.as_deref(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

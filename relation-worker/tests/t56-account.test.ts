@@ -8,7 +8,7 @@ test("independent registration, login and one-time recovery rotate credentials a
  const db=new SqliteD1(":memory:");
  try {
   db.migrate(fileURLToPath(new URL("../migrations/",import.meta.url)));
-  const env={DB:db,ACCOUNT_V2_ENABLED:"1",DISABLE_RATE_LIMIT:"1",MAX_ACCOUNTS:"2"};
+  const env={DB:db,ACCOUNT_V2_ENABLED:"1",ACCOUNT_V2_REGISTER_ENABLED:"1",DISABLE_RATE_LIMIT:"1",MAX_ACCOUNTS:"2"};
   const send=(action:string,body:unknown)=>worker.fetch(new Request(`http://local/v2/auth/${action}`,{method:"POST",body:JSON.stringify(body)}),env);
   const response=await send("register",{display_name:"alice",device_name:"laptop",password:"correct horse battery"});
   assert.equal(response.status,200);

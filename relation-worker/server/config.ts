@@ -41,6 +41,12 @@ export interface ServerConfig {
   tlsKeyPath?: string;
   reportAdminToken?: string;
   accountV2Enabled?: boolean;
+  /** 公网免邀请密码注册开关（默认 false；仅内测受控开放时设 1）。 */
+  accountV2RegisterEnabled: boolean;
+  /** 双向同步接口开关（默认 true）。 */
+  syncEnabled: boolean;
+  /** 路线 A 纯内存聊天中继开关（默认 true）。 */
+  chatRelayEnabled: boolean;
   /** ["*"] 表示反射为 CORS `*`；否则只允许列出的 origin。 */
   allowedOrigins: string[];
   /** 只有挂在可信反代后才允许解析 X-Forwarded-For。 */
@@ -171,6 +177,9 @@ export function loadConfig(
   const reportAdminToken = rawValue(env, "REPORT_ADMIN_TOKEN");
   if (reportAdminToken && !/^[a-f0-9]{64}$/.test(reportAdminToken)) throw new ConfigError("REPORT_ADMIN_TOKEN", "must be a 32-byte lowercase hex token");
   const accountV2Enabled = parseBooleanField(env, "ACCOUNT_V2_ENABLED", false);
+  const accountV2RegisterEnabled = parseBooleanField(env, "ACCOUNT_V2_REGISTER_ENABLED", false);
+  const syncEnabled = parseBooleanField(env, "SYNC_ENABLED", true);
+  const chatRelayEnabled = parseBooleanField(env, "CHAT_RELAY_ENABLED", true);
 
   const bootstrapRaw = rawValue(env, "BOOTSTRAP_INVITE_CODE");
   if (bootstrapRaw !== undefined && !BOOTSTRAP_PATTERN.test(bootstrapRaw)) {
@@ -209,6 +218,9 @@ export function loadConfig(
     tlsKeyPath: tlsKeyPath ? resolvePath(tlsKeyPath, cwd) : undefined,
     reportAdminToken,
     accountV2Enabled,
+    accountV2RegisterEnabled,
+    syncEnabled,
+    chatRelayEnabled,
     allowedOrigins: parseOrigins(env),
     trustProxy,
     maxBodyBytes,
@@ -231,6 +243,10 @@ export function describeConfig(config: ServerConfig): Record<string, unknown> {
     bootstrap_invite_code: Boolean(config.bootstrapInviteCode),
     max_accounts: config.maxAccounts ?? 0,
     pairing_enabled: config.pairingEnabled ?? false,
+    account_v2_enabled: config.accountV2Enabled ?? false,
+    account_v2_register_enabled: config.accountV2RegisterEnabled,
+    sync_enabled: config.syncEnabled,
+    chat_relay_enabled: config.chatRelayEnabled,
     tls_enabled: Boolean(config.tlsCertPath && config.tlsKeyPath),
   };
 }

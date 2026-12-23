@@ -86,9 +86,9 @@ export class SqliteD1 implements D1DatabaseLike {
     this.db.exec(sql);
   }
 
-  /** 按文件名顺序执行 migrations/ 下的全部迁移（0001 → 0002）。 */
+  /** 按文件名顺序执行 migrations/ 下的全部迁移（0001 → 0005）。 */
   migrateAll(migrationsDir: string): void {
-    for (const file of ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql", "0004_soccer_invitations.sql"]) {
+    for (const file of ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql", "0004_soccer_invitations.sql", "0005_sync.sql"]) {
       this.applyMigration(readFileSync(path.join(migrationsDir, file), "utf8"));
     }
   }

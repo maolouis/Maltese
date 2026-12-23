@@ -40,6 +40,12 @@ export interface Env {
   PAIRING_HMAC_SECRET?: string;
   REPORT_ADMIN_TOKEN?: string;
   ACCOUNT_V2_ENABLED?: string;
+  /** 公网开放密码注册开关（默认 "0" 关闭；设为 "1" 才允许 /v2/auth/register 免邀请建号）。 */
+  ACCOUNT_V2_REGISTER_ENABLED?: string;
+  /** 双向同步接口开关（默认开启；设为 "0" 时 /v1/sync/* 返回 503 sync_disabled）。 */
+  SYNC_ENABLED?: string;
+  /** 路线 A 纯内存聊天中继开关（默认开启；设为 "0" 时 /v1/chat-relay/* 返回 503 chat_relay_disabled）。 */
+  CHAT_RELAY_ENABLED?: string;
   /** 测试专用：设为 "1" 时关闭进程内注册限流（不影响邀请码的 D1 限流）。 */
   DISABLE_RATE_LIMIT?: string;
 }

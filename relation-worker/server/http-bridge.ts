@@ -84,7 +84,9 @@ export function normalizeRemoteAddress(address: string | undefined): string {
 
 export function resolveClientIp(req: IncomingMessage, trustProxy: boolean): string {
   const socketIp = normalizeRemoteAddress(req.socket.remoteAddress);
-  if (!trustProxy) return socketIp;
+  // 双保险：即使配置了 TRUST_PROXY=1，也只有直连 socket 是本机回环（本机可信反代）
+  // 时才采信 XFF；非回环直连永远只信 socket IP，外部无法伪造来源 IP。
+  if (!trustProxy || !isLoopbackClientIp(socketIp)) return socketIp;
   const forwarded = req.headers["x-forwarded-for"];
   const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
   if (!raw) return socketIp;
@@ -232,6 +234,9 @@ function sendBridgeError(
   const headers = baseResponseHeaders(config, requestId, singleHeader(req.headers.origin) ?? null);
   if (extra["retry_after_seconds"] !== undefined) {
     headers.set("retry-after", String(extra["retry_after_seconds"]));
+    if (extra["retry_after"] === undefined) {
+      extra = { ...extra, retry_after: extra["retry_after_seconds"] };
+    }
   }
   writeJsonResponse(
     res,
@@ -290,6 +295,9 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
     ...(config.pairingHmacSecret ? { PAIRING_HMAC_SECRET: config.pairingHmacSecret } : {}),
     ...(config.reportAdminToken ? { REPORT_ADMIN_TOKEN: config.reportAdminToken } : {}),
     ACCOUNT_V2_ENABLED: config.accountV2Enabled ? "1" : "0",
+    ACCOUNT_V2_REGISTER_ENABLED: config.accountV2RegisterEnabled ? "1" : "0",
+    SYNC_ENABLED: config.syncEnabled ? "1" : "0",
+    CHAT_RELAY_ENABLED: config.chatRelayEnabled ? "1" : "0",
     ...options.envOverrides,
   });
 
@@ -467,7 +475,10 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       });
     } catch (error) {
       sendBridgeError(req, res, config, requestId, 400, "invalid_request", "请求构造失败");
-      logger.warn("request construct failed", { request_id: requestId, error });
+      logger.warn("request construct failed", {
+        request_id: requestId,
+        error_name: error instanceof Error ? error.name : "Error",
+      });
       log(400);
       return;
     }
@@ -477,11 +488,12 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       response = await workerImpl.fetch(webRequest, workerEnv());
     } catch (error) {
       sendBridgeError(req, res, config, requestId, 500, "internal_error", "服务内部错误");
+      // 红线：异常 message / stack 可能拼接了请求 URL、SQL 片段或标题正文，绝不写日志。
       logger.error("worker fetch failed", {
         request_id: requestId,
         method,
         path: redactPath(pathname),
-        error,
+        error_name: error instanceof Error ? error.name : "Error",
       });
       gate.noteResponse(clientIp, pathname, 500);
       log(500);
@@ -497,7 +509,10 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       responseBody = raw;
     } catch (error) {
       sendBridgeError(req, res, config, requestId, 500, "internal_error", "响应序列化失败");
-      logger.error("response body failed", { request_id: requestId, error });
+      logger.error("response body failed", {
+        request_id: requestId,
+        error_name: error instanceof Error ? error.name : "Error",
+      });
       gate.noteResponse(clientIp, pathname, 500);
       log(500);
       return;
@@ -551,7 +566,9 @@ export function createRelationServer(options: RelationServerOptions): RelationSe
       } else {
         res.destroy();
       }
-      logger.error("unhandled bridge error", { error });
+      logger.error("unhandled bridge error", {
+        error_name: error instanceof Error ? error.name : "Error",
+      });
     });
   };
 

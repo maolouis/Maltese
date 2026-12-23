@@ -160,14 +160,25 @@ export async function startServer(
   };
 
   logger.info("maltese-relation server listening", {
-    ...describeConfig(config),
+    host: config.host,
     port: actualPort,
-    pid: process.pid,
-    node_version: process.version,
+    environment: config.environment,
+    trust_proxy: config.trustProxy,
+    account_v2_enabled: config.accountV2Enabled,
+    account_v2_register_enabled: config.accountV2RegisterEnabled,
+    sync_enabled: config.syncEnabled,
+    chat_relay_enabled: config.chatRelayEnabled,
+    pairing_enabled: config.pairingEnabled,
+    max_accounts: config.maxAccounts ?? 0,
+    tls_enabled: Boolean(config.tlsCertPath && config.tlsKeyPath),
     user_version: migration.to,
     tables: db.countTables(),
     journal_mode: db.journalMode,
+    node_version: process.version,
     bootstrap_invite_code: Boolean(config.bootstrapInviteCode),
+    log_level: config.logLevel,
+    max_body_bytes: config.maxBodyBytes,
+    allowed_origins: config.allowedOrigins,
   });
 
   return {

@@ -1,0 +1,90 @@
+.todo-sync-settings {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(80, 120, 90, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.todo-sync-settings__subheader {
+  font-weight: 600;
+  color: var(--text-primary, #2f4736);
+}
+
+.todo-sync-settings__note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary, #5b6f60);
+  word-break: break-word;
+}
+
+.todo-sync-settings__warning {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 236, 179, 0.45);
+  color: #7a5310;
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.todo-sync-settings__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.todo-sync-settings label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.todo-sync-settings input[type="text"],
+.todo-sync-settings input[type="password"] {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(80, 120, 90, 0.3);
+  background: rgba(255, 255, 255, 0.85);
+  font-size: 12px;
+}
+
+.todo-sync-settings button {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(80, 120, 90, 0.35);
+  background: rgba(255, 255, 255, 0.92);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.todo-sync-settings button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.todo-sync-settings__primary {
+  background: #dff3e4 !important;
+  border-color: rgba(72, 145, 92, 0.55) !important;
+}
+
+.todo-sync-settings__danger {
+  background: #fde8e8 !important;
+  border-color: rgba(200, 80, 80, 0.45) !important;
+  color: #8a2b2b;
+}
+
+.todo-sync-settings__code {
+  font-family: monospace;
+  font-size: 11px;
+  color: #7c4b12;
+  word-break: break-all;
+}
