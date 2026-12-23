@@ -16,15 +16,16 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        // MVP 骨架展示版本：不触及仓库 package.json / tauri.conf.json / Cargo.toml 的发布版本号
+        // 固定 MVP 展示版本：不触及仓库 package.json / tauri.conf.json / Cargo.toml 的发布版本号
         versionName = "0.1.0-mvp"
-        // 安全基线：不内置任何私有端点或密钥；同步地址由用户在「我的」中显式配置
-        buildConfigField("String", "DEFAULT_SYNC_BASE_URL", "\"\"")
+        // 内测默认同步端点：精确 http://119.91.31.134:8787（EndpointPolicy 白名单锁定，不扩张其它 http 地址）
+        buildConfigField("String", "DEFAULT_SYNC_BASE_URL", "\"http://119.91.31.134:8787\"")
     }
 
     buildTypes {
         debug {
-            // 仅调试构建允许回环地址（10.0.2.2 / 127.0.0.1 / localhost / ::1）的 http:// 联调
+            // 仅调试构建额外允许回环地址（10.0.2.2 / 127.0.0.1 / localhost）的 http:// 联调
+            // （内测白名单 119.91.31.134:8787 在 debug 与 release 均允许）
             buildConfigField("boolean", "ALLOW_CLEARTEXT_LOOPBACK", "true")
             isMinifyEnabled = false
         }

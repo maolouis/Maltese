@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Maltese 待办</string>
+    <string name="app_name">Maltese</string>
 
     <string name="widget_label">Maltese 待办小组件</string>
-    <string name="widget_description">显示未完成待办数量与同步状态，点击打开 Maltese 待办</string>
+    <string name="widget_description">在桌面查看小狗和最近待办</string>
     <string name="widget_title">Maltese 待办</string>
     <string name="widget_count_placeholder">待完成 0 条</string>
     <string name="widget_count_format">待完成 %1$d 条</string>
-    <string name="widget_status_default">离线 · 未配置同步</string>
+    <string name="widget_all_done">全部完成</string>
+    <string name="widget_empty">暂无待办，点这里新建</string>
+    <string name="widget_status_local">仅保存在本机</string>
+    <string name="widget_logo_desc">Maltese 线条小狗</string>
+    <string name="widget_add_desc">打开待办页新增待办</string>
 </resources>

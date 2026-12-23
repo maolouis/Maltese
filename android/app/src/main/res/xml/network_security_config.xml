@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 正式构建与 debug 默认：禁止一切明文流量（仅 HTTPS） -->
+<!--
+  正式构建与默认：base-config 禁止一切明文流量；
+  仅放行内测白名单 IP 119.91.31.134（应用层 EndpointPolicy 进一步锁定精确 http://119.91.31.134:8787，
+  拒绝其它端口/路径/查询/片段/userinfo）。不包含任何通配域名或其它内网/公网 IP。
+-->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">119.91.31.134</domain>
+    </domain-config>
 </network-security-config>
