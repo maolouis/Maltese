@@ -535,7 +535,7 @@ sudo journalctl -u maltese-relation -n 50 --no-pager
 | 双路径兼容 | `GET /v1/sync/pull` 与 `GET /v1/sync/todos`、`POST /v1/sync/push` 与 `/v1/sync/todos/push` | 对应别名响应形状一致 |
 | 同步 LWW / 幂等 / GC / 防回填 | 桌面或测试客户端推送+游标+清云端演练 | 重复 `op_id` 幂等、`stale`/`applied` 两态、`next_seq` 游标正常；`DELETE /v1/sync/data` 后旧游标收到 `cloud_cleared` |
 | 聊天纯内存中继 | 手机/脚本 `POST /v1/chat-relay/messages` → 桌面 `poll`/`replies` → 手机 `GET` 取回复 → `ack` | 状态流转正确；`ack` 后 `GET` 404；非原设备 `GET` 404；数据库无聊天正文表/列；journal 无正文 |
-| S3 冻结契约 parity 与全量单测 | 开发机 `relation-worker` 下 `E:\node.js\node.exe scripts/run-tests.mjs` | 全绿（293 tests / 293 pass，含既有 15 端点 parity 与新增同步/聊天 61 条测试） |
+| S3 冻结契约 parity 与全量单测 | 开发机 `relation-worker` 下 `E:\node.js\node.exe scripts/run-tests.mjs` | 全绿（294 tests / 294 pass，含既有 15 端点 parity；相对基线 `bf3deef` 净增 62 个测试：5 个新增文件 61 个 + `schema.test.ts` 新增 1 个；红线防篡改用例对照固定基线 `bf3deefe940c0cbf0bf0186082c0d8ca5b61cab4` 的哈希与名单断言，不依赖 `.git`，`git archive` 导出同样全绿） |
 | `doctor` 正反例 | 正常 env 跑 `doctor`；`HOST=0.0.0.0` 跑 `DOCTOR_SKIP_HTTP=1 doctor` | 正常 0；异常非 0 且报对应 `ConfigError` 原因 |
 | S4 16KB 与伪造 XFF | >16KB body；带伪造 `X-Forwarded-For` 高频登录 | 413 `payload_too_large`；XFF 伪造不绕过真实 IP 限流（Nginx 用 `$remote_addr` 覆盖） |
 | 日志脱敏金丝雀 | 推送含特殊标记的待办标题与聊天正文后 `journalctl` | journal 中标记字符串、token、Bearer 出现次数为 0 |

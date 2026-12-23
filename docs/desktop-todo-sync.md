@@ -151,4 +151,18 @@ src/todoSync.ts（单飞/防抖/事件桥） ──invoke──► todo_sync::to
 ## 9. 测试覆盖摘要
 
 - Rust `src-tauri/src/relation_proxy_tests.rs`（白名单、URL 归一化绕过如尾随点 FQDN、query 严格校验、16KB/64KB 限制、内测开关）与 `src-tauri/src/todo_sync/tests.rs`（mock server 下 LWW、显式删除墓碑、跨午夜归档不打墓碑、游标空洞/前进保护、push 后游标不被 `todo_seq` 污染、400 二分隔离、隔离不被远端覆盖、清云端确认、`auth/refresh` 单飞轮换、401 清 token、跨午夜等 32 项 T-70 测试通过）。
-- 前端 `src/todoSync.ts` 纯逻辑在 Node 26 测试覆盖（见 `tests/` 下相关测试），并通过 `item130-track2.test.mjs` 架构守卫（`App.tsx` 对基线净增 ≤30 行约束）。
+- 前端 `src/todoSync.ts` 由独立测试文件 **`tests/todo-sync.test.mjs`** 覆盖（Node 26 直接 import 真实 `../src/todoSync.ts`，用 `module.registerHooks` mock `@tauri-apps/api/core`、`@tauri-apps/api/event`、`@tauri-apps/api/window`、`./localChat` 与 `./petCharacters`；在仓库根目录执行 `E:\node.js\node.exe --test tests/todo-sync.test.mjs`），**共 12 个顶层用例**（无嵌套子测试，Node TAP `tests 12 / pass 12` 与文件内 `test(...)` 数一致）：
+  1. 常量 `TODOS_STORAGE_KEY` 与纯读取 `readPrefillAccountId`（只读 session 的 `account_id`、异常输入回退 `""`、不读 token 键不发 IPC）；
+  2. 非 Tauri 降级：返回结构化关闭状态（`ok:false` 等全字段），模型注入、显式删除与启动桥均为零 IPC no-op；
+  3. 自启边界：非 `main` 窗口与非 Tauri 加载模块不自启后台桥（不拉 `todo_sync_status`、不 `listen`）；
+  4. 仅显式删除发墓碑：`notifyTodoExplicitlyDeleted` 只对非空 id 在 Tauri 下转发 `todo_sync_note_explicit_delete`（IPC 失败静默吞掉），并静态核对 `src/App.tsx` 中 `notifyTodoExplicitlyDeleted(` 唯一调用点为 `deleteTodo`；
+  5. 跨午夜不发删除墓碑：模拟 `rolloverToToday` 归档已完成项后本地只含结转未完成项，更新 localStorage、派发 `maltese-todos-updated` 与执行 `runTodoSyncNow` 全程 `todo_sync_note_explicit_delete` 调用为 0，并静态核对 `rolloverToToday` 源码块只按 `!todo.completed` 结转、不含删除通知；
+  6. 本地输入容错：缺失/空串/非法 JSON/非数组 localStorage 统一归一为 `"[]"` 传给 Rust，合法数组字符串原样透传（保证 `sourceLocalTodosJson` 严格字符串比对有效）；
+  7. `runTodoSyncNow` 单飞：并发调用 `strictEqual` 同一 Promise、只发一次 `todo_sync_sync_now`，settle 后释放 `inFlight` 可再次同步；
+  8. 两阶段提交成功顺序：严格断言「`setItem` 写回 `localTodosJson` → 派发 `maltese-todos-updated` → `todo_sync_commit_local_write({ commitToken })`（提交时 localStorage 已是合并结果）」；
+  9. 两阶段提交门控：`needsCommit=false` 或空 `commitToken` 均不写回不 commit；`localTodosJson` 与本地一致时免 `setItem`/免事件但仍 commit 游标；
+  10. 两阶段提交回滚保护：请求在途期间用户修改 `localStorage` 时，放弃写回、保留用户新输入且不调用 `commit_local_write`；
+  11. 错误分类与重试恢复：Rust 返回的 `needsLogin`/`NEEDS_LOGIN` 与 `cloudClearedPaused`/`CLOUD_CLEARED_PAUSED` 状态原样透传且不 commit；IPC reject（如 `RATE_LIMITED`）原样 reject 且不 commit；`setItem` 抛错映射为 `LOCAL_STORAGE_WRITE_FAILED` 且不 commit；三种失败后 `inFlight` 均正确释放、下一次重试成功；
+  12. 后台桥生命周期与防回环：重复 `startTodoSyncBridge()` 幂等返回同一清理函数、启动 4s 定时器、外部 `maltese-todos-updated` 3s 防抖、`applyingLocal` 抑制自身写回回声不排二次同步、`todo-sync-tick` 立即同步、`storage` 键过滤、`stop()` 清空定时器并解绑全部 window 与 Rust 监听、停止后可重启。
+
+  另通过 `tests/item130-track2.test.mjs` 架构守卫（`App.tsx` 对基线净增 ≤30 行约束）。

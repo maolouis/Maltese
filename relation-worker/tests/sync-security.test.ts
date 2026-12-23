@@ -5,7 +5,7 @@
  * - 敏感未知字段白名单剥离、跨账号隔离、并发写入 server_seq 唯一性与收敛。
  * - ACCOUNT_V2_REGISTER_ENABLED 默认 0 / "0" → 403 registration_disabled，login/refresh 不受影响。
  * - loadConfig 三个新布尔开关默认与非法值 ConfigError；TRUST_PROXY XFF 回环采信修复。
- * - v1 / v4 → v5 真实 migrate 跨版本迁移后立即可同步，未来版本拒绝启动；红线数组零改动静态核对。
+ * - v1 / v4 → v5 真实 migrate 跨版本迁移后立即可同步，未来版本拒绝启动；红线定义对照固定基线 bf3deef 校验（不依赖 .git）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -13,11 +13,12 @@ import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { IncomingMessage } from "node:http";
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 import worker from "../src/index.ts";
+import { isSensitiveFieldName } from "../src/core.ts";
 import type { D1DatabaseLike, Env } from "../src/db.ts";
 import { ConfigError, loadConfig } from "../server/config.ts";
 import { SqliteD1 } from "../server/sqlite-d1.ts";
@@ -584,7 +585,7 @@ test("XFF 伪造防护（resolveClientIp）：仅回环 socket 在 trustProxy=tr
   assert.equal(fakeReq("127.0.0.1", CANARY, true), "127.0.0.1");
 });
 
-test("迁移演练：v1/v4 库经 SqliteD1.migrate 升级到 26 表 user_version=5、数据保留、同步立即可用；user_version=6 拒绝启动；红线零改动", async () => {
+test("迁移演练：v1/v4 库经 SqliteD1.migrate 升级到 26 表 user_version=5、数据保留、同步立即可用；user_version=6 拒绝启动", async () => {
   const relationRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
   for (const stage of [1, 4] as const) {
@@ -676,6 +677,16 @@ test("迁移演练：v1/v4 库经 SqliteD1.migrate 升级到 26 表 user_version
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
+});
+
+test("安全红线防篡改：禁表/禁列/敏感字段定义与固定基线 bf3deef 一致（固定哈希+契约断言，无 .git 导出同样执行）", () => {
+  // 为什么刻意不调用 git、也不与 HEAD 自比：
+  // 1) 与 HEAD 自比在当前提交落盘后恒真，抓不到已提交的红线放宽；
+  // 2) git show 在无 .git 的 git archive / 纯源码包导出中必然失败。
+  // 因此这里直接对照内置的固定基线提交 bf3deefe940c0cbf0bf0186082c0d8ca5b61cab4 的块 SHA-256、
+  // 完整字符串名单 deepEqual 与 isSensitiveFieldName 运行时行为，在无 .git 导出中也明确全量执行（不跳过）。
+  const REDLINE_BASELINE_COMMIT = "bf3deefe940c0cbf0bf0186082c0d8ca5b61cab4";
+  const relationRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const repoRoot = path.resolve(relationRoot, "..");
   const extractBlock = (src: string, startMarker: string, endMarker: string): string => {
     const s = src.indexOf(startMarker);
@@ -684,26 +695,136 @@ test("迁移演练：v1/v4 库经 SqliteD1.migrate 升级到 26 表 user_version
     assert.notEqual(e, -1, `未找到 ${endMarker}（从 ${startMarker} 起）`);
     return src.slice(s, e + endMarker.length).replace(/\r\n/g, "\n");
   };
-  const headSchemaTest = execFileSync("git", ["show", "HEAD:relation-worker/tests/schema.test.ts"], { cwd: repoRoot, encoding: "utf8" });
-  const headCore = execFileSync("git", ["show", "HEAD:relation-worker/src/core.ts"], { cwd: repoRoot, encoding: "utf8" });
-  const coreSrc = readFileSync(path.join(repoRoot, "relation-worker", "src", "core.ts"), "utf8");
-  const schemaTestSrc = readFileSync(path.join(repoRoot, "relation-worker", "tests", "schema.test.ts"), "utf8");
+  const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+  const quotedStrings = (block: string): string[] => [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1] ?? "");
 
-  assert.equal(
-    extractBlock(schemaTestSrc, "const FORBIDDEN_TABLES", "\n];"),
-    extractBlock(headSchemaTest, "const FORBIDDEN_TABLES", "\n];"),
-    "FORBIDDEN_TABLES 定义块必须与 HEAD 字节级一致",
-  );
-  assert.equal(
-    extractBlock(schemaTestSrc, "const FORBIDDEN_COLUMNS", "\n];"),
-    extractBlock(headSchemaTest, "const FORBIDDEN_COLUMNS", "\n];"),
-    "FORBIDDEN_COLUMNS 定义块必须与 HEAD 字节级一致",
-  );
-  assert.equal(
-    extractBlock(coreSrc, "export function isSensitiveFieldName", "\n}"),
-    extractBlock(headCore, "export function isSensitiveFieldName", "\n}"),
-    "isSensitiveFieldName 函数体必须与 HEAD 字节级一致",
-  );
+  const schemaTestSrc = readFileSync(path.join(repoRoot, "relation-worker", "tests", "schema.test.ts"), "utf8");
+  const coreSrc = readFileSync(path.join(repoRoot, "relation-worker", "src", "core.ts"), "utf8");
+
+  const tablesBlock = extractBlock(schemaTestSrc, "const FORBIDDEN_TABLES", "\n];");
+  const columnsBlock = extractBlock(schemaTestSrc, "const FORBIDDEN_COLUMNS", "\n];");
+  const exactFieldsBlock = extractBlock(coreSrc, "const SENSITIVE_EXACT_FIELDS", "\n]);");
+  const namePatternBlock = extractBlock(coreSrc, "const SENSITIVE_NAME_PATTERN", "/i;");
+  const sensitiveFnBlock = extractBlock(coreSrc, "export function isSensitiveFieldName", "\n}");
+
+  const expectedHashes: Record<string, string> = {
+    FORBIDDEN_TABLES: "55ce59bb44d6efa1c707377ab76aa0d8e1a11511c1f330335719aa54e5f64324",
+    FORBIDDEN_COLUMNS: "5f4e3ca0a6af00fca1a259ae16c47c1c4bbd2b675744ffe3c302ee0d085c154c",
+    SENSITIVE_EXACT_FIELDS: "3b6159a82a62d404ff9e1ff33cdefa50058459144b3162323afc653000b72d20",
+    SENSITIVE_NAME_PATTERN: "94f636321e2a56cefa54394c626afe5b91ab15c29859ea2ad6ae4003bf4f2682",
+    isSensitiveFieldName: "5c947789c21e1d9239f5b276ecf481cde3a17cd5214b65c5683d4e6f074993be",
+  };
+  const blocks: Record<string, string> = {
+    FORBIDDEN_TABLES: tablesBlock,
+    FORBIDDEN_COLUMNS: columnsBlock,
+    SENSITIVE_EXACT_FIELDS: exactFieldsBlock,
+    SENSITIVE_NAME_PATTERN: namePatternBlock,
+    isSensitiveFieldName: sensitiveFnBlock,
+  };
+  for (const [label, block] of Object.entries(blocks)) {
+    assert.equal(
+      sha256(block),
+      expectedHashes[label],
+      `${label} 定义块相对固定基线 ${REDLINE_BASELINE_COMMIT} 哈希不一致（疑似放宽隐私红线，禁止提交）`,
+    );
+  }
+
+  assert.deepEqual(quotedStrings(tablesBlock), [
+    "group",
+    "groups",
+    "group_members",
+    "group_messages",
+    "group_invites",
+    "chats",
+    "chat",
+    "messages",
+    "clipboard",
+    "clipboard_history",
+    "notifications",
+    "todos",
+  ]);
+  assert.deepEqual(quotedStrings(columnsBlock), [
+    "message",
+    "messages",
+    "text",
+    "body",
+    "content",
+    "chat",
+    "chat_text",
+    "chat_message",
+    "clipboard",
+    "clipboard_text",
+    "clipboard_history",
+    "notification",
+    "notification_body",
+    "todo",
+    "todo_text",
+    "todo_title",
+    "title",
+    "window",
+    "window_title",
+    "window_x",
+    "path",
+    "file_path",
+    "filename",
+    "html",
+    "markdown",
+    "transcript",
+    "attachment",
+    "screenshot",
+    "image",
+    "image_url",
+  ]);
+  assert.deepEqual(quotedStrings(exactFieldsBlock), [
+    "message",
+    "messages",
+    "text",
+    "body",
+    "content",
+    "chat",
+    "chats",
+    "chat_text",
+    "chat_message",
+    "clipboard",
+    "clipboard_text",
+    "clipboard_history",
+    "notification",
+    "notification_body",
+    "notifications",
+    "todo",
+    "todos",
+    "todo_text",
+    "todo_title",
+    "title",
+    "titles",
+    "path",
+    "paths",
+    "file",
+    "filename",
+    "file_path",
+    "window",
+    "window_title",
+    "window_x",
+    "window_y",
+    "windows",
+    "screenshot",
+    "image",
+    "image_url",
+    "attachment",
+    "transcript",
+    "html",
+    "markdown",
+    "keyword",
+    "api_key",
+    "token",
+  ]);
+
+  for (const sensitive of ["message", "chat_text", "clipboard_history", "notification_body", "title", "file_path", "html", "api_key", "token", "todo_title", "body_text", "user_chat"]) {
+    assert.equal(isSensitiveFieldName(sensitive), true, `isSensitiveFieldName(${sensitive}) 必须为 true`);
+  }
+  for (const allowed of ["summary", "id", "completed", "completed_at", "created_at", "updated_at_ms", "elapsed_ms", "deleted", "last_op_id"]) {
+    assert.equal(isSensitiveFieldName(allowed), false, `isSensitiveFieldName(${allowed}) 必须为 false`);
+  }
 });
 
 test("原型污染防护：item 中携带 __proto__/constructor/prototype 键被白名单忽略，Object.prototype 不被污染", async () => {
