@@ -6,8 +6,6 @@
 
   <p>一只住在 Windows 桌面上的线条小狗：陪聊、管待办、记剪贴板、控制音乐、提醒消息，还能帮你刷 B 站和抖音。</p>
 
-  <p>固定到桌面的台球页提供打开全屏窗口的入口；停用或卸载的插件页会回到快捷页。</p>
-
   <p>
     <img alt="Version" src="https://img.shields.io/badge/version-2.1.0-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
@@ -17,15 +15,13 @@
   </p>
 </div>
 
-关系页提供双犬踢球：配对双方需打开关系页才能发现限时邀请，可接受或拒绝邀请并在球场中进行六回合进攻与守门。比分、超时与断线恢复由服务端结算；离开关系页会停止对局同步。接口与部署说明见 [relation-worker/README.md](relation-worker/README.md)，客户端设计见 [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
-
 ## 这是什么
 
 Maltese 是基于 **Tauri 2 + React 19 + Rust** 的 Windows 桌面宠物。一条线条小狗常驻桌面，把待办、剪贴板、音乐、消息提醒、快捷入口和 AI 聊天收进一个轻量面板。
 
-电脑操控功能尚未上线：系统级网络防旁路尚未实证，联网自动操控保持关闭。开发状态和剩余安全门槛见 [docs/t58-computer-use.md](docs/t58-computer-use.md)。
-
 所有感知与消息预览都在本机完成：不内嵌第三方登录页，不上传聊天、剪贴板或通知内容；消息提醒只保留「有新消息」这个信号。
+
+电脑操控（Agent computer use）尚未上线：系统级网络防旁路尚未实证，生产环境保持关闭，见 [docs/t58-computer-use.md](docs/t58-computer-use.md)。
 
 ## 快速开始
 
@@ -58,11 +54,13 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 - 体力 / 情绪 / 亲密 / 专注只影响待机时轮播哪张表情，默认开启、可一键关。细节见 [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md)。
 - 可指定主屏 / 副屏，DPI 与拔插恢复都按那块屏算，见 [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md)。
 - 睡觉缩边、Bongo 键盘模式、云朵气泡（串行排队，聊天与通知不丢条）、显示 / 隐藏快捷键、开机自启、OTA 自动更新。
+- 小狗日记：展开小狗后点顶栏 📖，或从系统托盘打开，查看最近 500 条互动与待办记录；主动聊天是否写入日记可在设置里单独开关。见 [docs/t55-diary.md](docs/t55-diary.md)。
 
 **快捷面板**
 
 - 打开即聚焦的应用搜索，↑↓ 选择、Enter 打开；快捷方式支持拖动排序。
-- 插件中心按 zip 安装，可停用 / 卸载；桌面图标台球等玩法都在插件里，见 [docs/plugins.md](docs/plugins.md)。
+- 插件中心按 zip 安装，可停用 / 卸载；桌面图标台球等玩法都在插件里，见 [docs/plugins.md](docs/plugins.md)。随包分发 5 个插件 zip（自动刷视频 / 关系 / 关系·邀请制 / Orca 监控 / 抖音运营），默认不预装、需自行安装；台球与 hello-world 只在源码示例，不随包。
+- 📌 固定到桌面支持内置页与插件页；固定窗的「快捷」页单独排版，插件停用或卸载后对应固定页回到快捷页。
 
 **待办 / 剪贴板 / 音乐**
 
@@ -74,10 +72,9 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 - 三种后端：本机 DSH CLI、OpenAI 兼容的本地模型、豆包 CLI；**新装默认豆包 CLI**，缺 CLI 时只做安装/登录引导（不自动执行 npm），老用户保留原后端。支持多轮、图片、公式渲染与表情包。
 - 主动聊天可分别开关「记录到聊天框」「记录到小狗日记」；默认只写聊天框，气泡始终照常显示。
+- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按 CLI 分别保存；仅豆包支持非严格档，DSH 和本地 CLI 固定严格。默认严格；「全部」档须每次启动后显式确认，聊天页可一键降级；审计不可写时自动回落严格。工具写路径拦截自保护目录，但命令执行不等价于 OS 沙箱，请自行核对命令风险并在用完后降级。详见 [docs/agent-permissions.md](docs/agent-permissions.md)。
+- 收尾只回收自己拉起的 `acp serve` 进程，不影响豆包 CLI 共享的后台服务；旧会话失效会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 - 生成过程可随时停止，取消不会留下半句记录。配置与排错见 [docs/pet-chat.md](docs/pet-chat.md)。
-
-- Agent 工具权限分四档（严格 / 只读 / 读写 / 全部），按 CLI 分别保存；仅豆包支持全部档，DSH 和本地 CLI 固定严格。全部档须显式确认，重启后重新确认，聊天页可一键降级；审计不可写时有效状态收敛到严格。工具写路径与路径参数拦截自保护目录，但命令执行不等价于 OS 沙箱，命令可能间接访问受保护目录，请自行核对命令风险并在用完后降级。详见 [docs/agent-permissions.md](docs/agent-permissions.md)。
-- 收尾只回收自己拉起的那个 `acp serve`（单进程 `taskkill /F /PID`，**不带 `/T`**），绝不会连带打死豆包 CLI 全机共享的 `doubao.exe --type=service`；旧会话句柄失效（工作目录变了/被清理）会自动新建会话重试。详见 [docs/t48-doubao-cli-process-and-session.md](docs/t48-doubao-cli-process-and-session.md)。
 
 **消息提醒**
 
@@ -87,7 +84,11 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 **刷视频**
 
 - 用独立浏览器 profile 登录 B 站 / 抖音 / 小红书（均需登录），后台自动翻页；不碰你日常浏览器的登录态。
-- 评论默认只预演，开启后才提交并回读；登录、验证码与风控由人工处理，遇到安全限制或网络风险等风控提示直接停止。自检显示各通道实际能力。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+- 评论默认只预演，开启后才提交并回读；登录、验证码与风控由人工处理，遇到安全限制或网络风险等提示直接停止。自检显示各通道实际能力。见 [docs/video-plugin-usage.md](docs/video-plugin-usage.md)。
+
+**关系（闭门内测）**
+
+- ≤20 人闭门内测。2.1.0 起绑定改为双方确认的双向配对；关系页可发起双犬踢球（30 秒限时邀请，同意后六回合攻防，比分、超时与断线由服务端结算，离开关系页即停止同步）。生产构建不内置公网端点，需管理员在高级设置填写 `https://` 端点。见 [docs/t56-relation-pairing.md](docs/t56-relation-pairing.md) · [docs/t57-soccer-client.md](docs/t57-soccer-client.md)。
 
 **Orca 监控**
 
@@ -104,18 +105,18 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
 | 安装、升级、校验 SHA-256 | [docs/releases/v2.1.0.md](docs/releases/v2.1.0.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
+| Agent 权限与审计 | [docs/agent-permissions.md](docs/agent-permissions.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |
 | 插件开发 | [docs/plugins.md](docs/plugins.md) |
 | 数据目录与迁移 | [docs/data-directory-plan.md](docs/data-directory-plan.md) |
-| 原生桌宠 / 面板紧贴的底座契约（T-60、T-59 切片 A） | [docs/t60-slice-a-contracts.md](docs/t60-slice-a-contracts.md) |
-| 原生桌宠窗口实验与当前边界（默认关闭；交接、关闭确认与退出收尾） | [docs/t60-slice-b-native-pet.md](docs/t60-slice-b-native-pet.md) |
 | 启动卡死、快捷键失效 | [docs/diagnostics/startup-hang-playbook.md](docs/diagnostics/startup-hang-playbook.md) · [docs/keyboard-shortcuts.md](docs/keyboard-shortcuts.md) |
 | 待办进度与已知问题 | [docs/TODO.md](docs/TODO.md) |
 
 ## 正在研发
 
-完整清单、状态与影响统一维护在 [docs/TODO.md](docs/TODO.md)，首页不再逐条罗列。
+- **2.1.1（研发中）**：小狗 3D 世界插件——玩家可从上帝视角或小狗视角进入，由 Codex 6.3 astra persistent 完成，小狗建模模特图由自媒体运营提供（T-63）；重新核对并修正全部动作与表情的对应关系（T-68）。2.1.1 候选已合入、待验证发布：Android 客户端 MVP（T-45）、自定义插件安全标准（T-49）、抖音运营插件 AI 指令（T-61）、表情情绪匹配与看视频评论气泡（T-62）、拓展表情包插件（T-67）。
+- **待排期（版本待确认）**：3D 小狗形象在桌面常驻（T-64）；小狗的灵魂 hover——在聊天界面把小狗的灵魂做成悬停即可看到的浮层（T-65）；支持创建定时任务（T-66）。详见 [docs/TODO.md](docs/TODO.md)。
 
 ## 桌宠形象预览
 
@@ -140,27 +141,3 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 代码采用 [MIT License](LICENSE)；线条小狗美术素材不适用 MIT License，禁止商用。
 
 > 数据默认存放在安装目录 `data/`；安装目录只读时回退到 `%LOCALAPPDATA%\com.maolouis.maltese\data`，可用 `MALTESE_DATA_DIR` 覆盖。
-
-The proactive chat self-test closes the island before running. The same action is available in the embedded and separate settings windows and still respects the hourly limit and proactive level.
-# 小狗日记
-
-展开小狗后可使用顶栏的 📖 按钮，或从系统托盘菜单直接打开小狗日记，查看最近 500 条互动和待办记录。主动聊天是否写入日记可在设置中控制。
-关系账号恢复码仅在当前界面临时展示，不保存在浏览器存储中；请在关闭前妥善保存。
-
-窗口隐藏或失焦后，迟到的账号响应不会重新展示恢复码。
-
-电脑操控在生产环境固定关闭；全部权限需在设置窗口确认风险。
-
-<!-- T-59 C-3a -->
-原生桌宠模式提供独立的草稿面板；旧渲染模式仍为默认设置。
-草稿保存失败时可继续编辑并重试；恢复到旧渲染窗口后会重新测量布局。
-
-### 原生状态迁移
-
-启用原生渲染时，仅迁移必要的位置与语言偏好。启动时会清理状态文件中旧版遗留的完整本地存储快照。
-
-原生草稿面板使用 `?window=panel` 入口，并兼容原有 `?view=panel` 入口。
-
-草稿恢复时，未完成持久化的内容保持可编辑和可重试，直到保存成功；关系账号旧会话会移除历史恢复码字段。
-
-Read-root expansion requires a successful audit record; narrowing remains available if auditing fails.

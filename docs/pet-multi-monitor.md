@@ -63,11 +63,7 @@ export function cornerRect(monitor, logicalWidth, logicalHeight, corner: "tl" | 
 ```
 
 - 裁剪（`clampToWorkArea`）只在**目标屏**内做，不跨屏夹到主屏。
-- 展开面板的「往右长 / 往左翻」判定也用目标屏的 `work_left/work_right`。判定口径（`expanded_panel_side`，物理像素、留 8px 边距）：
-  - 右侧可用 `right_space = max(work_right - 8 - dog_x, 0)`（窗口左沿就是狗槽左沿）；
-  - 左侧可用 `left_space = max(dog_x + slot_w - (work_left + 8), 0)`（窗口右沿是狗槽右沿）；
-  - 右够就右、否则左够就左；**两侧都不够（超宽面板/窄屏）时选空间大的一侧**，相等时取右（保证同一输入结果确定），最终由 `clamp` 兜底，绝不跨屏夹到主屏。
-  - 左侧副屏的负坐标只影响算术取值，不做任何截断：把整块 work area 平移 +1920 结论不变。
+- 展开面板的「往右长 / 往左翻」判定也用目标屏的 `work_left/work_right`。判定口径（`expanded_panel_side`，物理像素、留 8px 边距）：右侧可用 `right_space = max(work_right - 8 - dog_x, 0)`、左侧可用 `left_space = max(dog_x + slot_w - (work_left + 8), 0)`；右够就右、否则左够就左，两侧都不够时选空间大的一侧（相等取右，结果确定），最终由 `clamp` 兜底，绝不跨屏夹到主屏。左侧副屏的负坐标只参与算术，不做截断。
 - DPI：窗口 `set_size` 用 `LogicalSize` + **目标屏 scale**；`set_position` 用物理坐标。
   跨屏拖动结束后监听 `ScaleFactorChanged` 重新读该屏 scale 再套一次几何。
 
@@ -339,8 +335,3 @@ lockCorner / apply_stage_geometry 默认锚点）。任何一环在启动顺序�
 **验收（待构建窗口放行后执行）**：展开态下退出 → 重启 → `STARTUP_RESTORE … mode=collapsed rect=…`
 且 `GetWindowRect` 等于退出前狗槽；副屏设置下重复 5 次。
 
-
-
-### Native draft panel route
-
-The panel window uses `index.html?window=panel`, matching other lazy windows. The frontend also accepts the earlier `?view=panel` route and the Tauri `panel` window label so startup continues to select the panel view.

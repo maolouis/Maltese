@@ -4,7 +4,7 @@
 
 - **DSH**：通过本机 DSH CLI 的 `headless` profile 对话，复用已保存的会话。
 - **本地模型**：连接本地 OpenAI 兼容服务（Ollama、LM Studio、llama.cpp 等）的 Chat Completions 接口，地址与模型名在聊天设置里手动填写。
-- **豆包 CLI**：走本机已登录的 `doubao acp serve`，只做闲聊，不提供工具；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
+- **豆包 CLI**：走本机已登录的 `doubao acp serve`，默认严格档下拒绝一切工具调用（可在「Agent 权限」按需提档），且不支持图片输入；安装、超时与安全边界见下文「豆包 CLI 工作方式」。
 
 聊天记录保存在浏览器 `localStorage`（`focusd-island-pet-chat-messages`），DSH 会话 id 保存在 `focusd-island-pet-chat-session`；点右上角垃圾桶会清空这两项。模型后端配置保存在 `maltese-local-chat-settings`，三种后端共用同一份聊天记录。每次请求还会带上当前桌宠形象（小白 / 小鸡毛 / 两只一起），所以切换形象后，新回复会使用对应的性格。
 
@@ -128,7 +128,7 @@
 - 参数被拒时的错误文案必须含「当前值 + 可用值（列表或无声明说明）+ 下一步」，由 `src-tauri/src/doubao_acp.rs` 的 `model_error` / effort 提示和 `src/chatGuard.ts` 的 `doubaoArgumentMessage` 共同保证，不再用一句通用指引盖掉细节。
 - 安全边界：ACP 下所有工具调用先经过四档门禁（严格默认拒绝、只读/读写按白名单、全部档仍受审计与自保护）；`session/request_permission` 只允许 `allow_once`，收到拒绝即 `session/cancel` 并按档位 0ms/200ms 强杀。聊天工作目录固定为 `<数据目录>\doubao-chat`，不接受调用方传入目录。四档配置、确认流程与审计字段见 [agent-permissions.md](agent-permissions.md)。
 - 超时与取消：启动握手 20 秒、首正文 45 秒、输出后空窗 45 秒、单轮总 240 秒；前端另有 300 秒总上限（两端口径待统一，见 [TODO T-23](TODO.md)）。「停止生成」会发 `session/cancel` 再杀进程树，已经生成的部分保留。
-- 能力边界：豆包后端只做闲聊，不支持图片输入，也不提供文件 / 命令 / 技能工具；需要这些能力请切 DSH 或本地模型。
+- 能力边界：豆包后端不支持图片输入；严格档（默认）下不提供任何文件 / 命令 / 技能工具，只读 / 读写 / 全部档按 T-46 / T-54 权限规则放行并写审计。
 - 小狗人设：聊天头部可选「跟随当前形象（默认）/ 小白 / 小鸡毛 / 双狗 / 纯助手（关闭人设）」。关闭时前端传 `assistant` 哨兵，豆包 CLI、DSH、本地模型三个后端统一切纯助手 system prompt，不再拼小狗后缀或贴纸指令；默认 follow 保持原角色。选择按发送这一刻读取，存 `localStorage` 的 `maltese-dog-persona`。
 - 常见错误码由界面转成下一步提示：`CHAT_DOUBAO_AUTH`（未登录）、`CHAT_DOUBAO_MISSING`（未安装）、`CHAT_DOUBAO_ARGUMENTS`（模型 / 强度参数不被接受，文案带当前值、可用值与下一步操作）、`CHAT_DOUBAO_EXIT`（进程异常退出）、`CHAT_DOUBAO_PROTOCOL`（ACP 协议不匹配）、`CHAT_DOUBAO_BUSY`（正忙）、`CHAT_DOUBAO_TIMEOUT`（超时）。`CHAT_DOUBAO_EXIT` / `CHAT_DOUBAO_PROTOCOL` 标记 `notDsh`，DSH / 本地模型的空窗超时回落到 `CHAT_TIMEOUT`，不会被豆包规则误判。
 
@@ -510,10 +510,8 @@ eply 直接作为聊天确认（由 Rust video_update_taste 生成，含实际�
 - **高优不吞普通**：审批/系统提示可传 `priority:"high"` 插到队头；只有显式 `interrupt:true` 才打断当前普通气泡，被打断的那条按剩余 TTL 回队重播。
 - 设计细节、门控策略与诊断日志字段见 [t34-bubble-queue-design.md](t34-bubble-queue-design.md)。
 
-## Proactive chat self-test
+## 主动聊天自测与权限补充
 
-Both settings surfaces send one request to the main window. The main window collapses the island and waits for the collapsed state before starting the existing forced tick; a bounded timeout reports failure, and concurrent requests are suppressed. The normal hourly limit, zero-level restriction and independent recording switches still apply.
-
-全部权限的确认仅接受设置窗口发起的请求；电脑操控在生产环境固定关闭。
-
-Read-root expansion shares the audit writer with tier and tool events. Audit failure blocks expansion while narrowing remains available. When the top-level tool kind is absent, only unambiguous compatibility declarations are accepted; ordinary `name` arguments are not tool kinds.
+- 主动聊天自测：两个设置入口都只向主窗口发一次请求；主窗口先收起岛屿并等待进入收起态，再触发既有的强制 tick；超时给出失败提示，并发请求被抑制。正常的时间间隔上限、零级限制与两个独立记录开关仍然生效。
+- 「全部」权限的确认只接受设置窗口发起的请求；电脑操控在生产环境固定关闭。
+- 授权只读目录的扩展与档位、工具事件共用同一个审计写入器：审计不可写时扩展被阻止，但收紧档位 / 移除目录仍然可用。工具顶层 kind 缺失时只接受无歧义的兼容声明，普通 `name` 参数不会被当作工具类型。

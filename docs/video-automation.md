@@ -1,6 +1,6 @@
 # 小狗刷视频（自主观看与小结回传）
 
-这个插件的定位是：**小狗使用自己的账号 profile 看推荐流**，按兴趣整理成小结和运营日志草稿，再通过聊天消息和云朵气泡回传给你。没有账号时仍可使用临时观看模式。账号注册、投稿、直播和公开评论保留官方页面交接。
+这个插件的定位是：**小狗使用自己的账号 profile 看推荐流**，按兴趣整理成小结和运营日志草稿，再通过聊天消息和云朵气泡回传给你。B 站、抖音、小红书均须在隔离专用浏览器中扫码登录后使用（默认档案也必须登录）。账号注册、投稿、直播和公开评论保留官方页面交接。
 
 完整的重构背景和“大肥鱼”模式调研见 [`docs/video-agent-refactor.md`](./video-agent-refactor.md)。
 
@@ -93,4 +93,3 @@
 - 自动点赞/收藏的选择器随适配器迭代；默认关闭。
 - 专用浏览器最小化会被 Chromium 节流；建议窗口置后但不要最小化。
 - 如果浏览器被关闭、页面连续无响应或 CDP 重连失败，插件会结束本轮并在面板显示明确错误，不会继续保持“正在看”的假状态。
-- Douyin feed is a supported collection path with bounded virtual-list sampling and detail extraction. Login, captcha and risk-control states require manual handling; the plugin does not bypass or click verification.
