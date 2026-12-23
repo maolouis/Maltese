@@ -128,7 +128,7 @@ ad-hoc 包通过浏览器或 GitHub 下载到另一台 Mac 时会带有 `com.app
     （可执行文件名以 `Contents/MacOS/` 下实际文件为准；由于 Finder 图标双击不继承 shell 环境变量，日常固定自定义目录建议从带该环境变量的启动脚本启动，且只做测试用。）
   - 校验规则（`src-tauri/src/paths.rs`）：只接受 `/` 开头的绝对路径；拒绝相对路径与任何路径段为 `.app` 的路径，防止把数据写进应用包内部破坏签名或在覆盖安装时丢失。
   - 注意：若自定义到非默认数据根目录，读取目录内宠物 GIF/插件资源时 `$APPDATA` 静态资源作用域仍指向默认 Application Support 目录，自定义目录下的本地资源加载能力以真机验证为准。
-- **回退目录**：仅在默认 Application Support 目录不可写且没有有效 `MALTESE_DATA_DIR` 覆盖时，回退到同级目录 `~/Library/Application Support/com.maolouis.maltese-fallback`。macOS 分支不做旧目录改名迁移（`migrate_if_needed` 在非 Windows 返回 `None`）。
+- **回退目录**：最终解析出的数据根目录（无论是默认 Application Support 目录、引导文件目录，还是合法的 `MALTESE_DATA_DIR` 覆盖目录）只要创建失败或实测不可写，都会回退到同级目录 `~/Library/Application Support/com.maolouis.maltese-fallback`（见 `src-tauri/src/paths.rs` 的 `data_root()`）。macOS 分支不做旧目录改名迁移（`migrate_if_needed` 在非 Windows 返回 `None`）。
 - **单实例锁**：`instance_lock` 与 Tauri single-instance 均跨平台可用，锁文件位于数据目录中；第二个实例启动只唤回已有实例，不会开出两只独立小狗。
 - **开机自启**：`startup_env.rs` 的 macOS 分支通过 `~/Library/LaunchAgents/` 下的 LaunchAgent plist 实现（检查 `RunAtLoad` 与可执行路径，原子写入 plist）。设置页「开机自启动」开关保留可用，也可在 macOS「系统设置 → 通用 → 登录项与扩展」查看/移除。
 - **Keychain 存储**：`Cargo.toml` 中 `keyring` 配置为 `default-features = false, features = ["v1"]`，macOS 上使用系统 Keychain 后端存取 API Key / 授权码（不再依赖 Windows 凭据管理器后端）。
@@ -157,7 +157,7 @@ ad-hoc 包通过浏览器或 GitHub 下载到另一台 Mac 时会带有 `com.app
 
 | 模块 | 降级方式与边界 |
 | --- | --- |
-| 全局热键录制显示标签 | macOS 上 Carbon 把 `0x0008` 修饰位映射为 `Cmd` 键，但设置页录制 `Cmd` 时前端字符串仍显示为 `Win+...`（底层映射为 Command 键位，功能对应 Cmd）。与系统快捷键冲突时后端返回中文错误。Dock 图标点击重新唤回（`RunEvent::Reopen`）首版未专门接线，需真机验证 Dock 行为，当前隐藏后请用托盘或热键唤回。 |
+| 全局热键录制显示标签 | 前端/Win32 标签里的 Win 修饰位（Win32 `MOD_WIN = 0x0008`）在 `carbon_modifiers()` 中映射为 Carbon 的 `CMD_KEY = 0x0100`（`Cmd` 键）；`Ctrl` 修饰位则映射为 Carbon `CONTROL_KEY`（Control 键）而非 `Cmd`。在设置页录制 `Cmd` 时前端字符串仍显示为 `Win+...`（底层映射为 Command 键位，功能对应 Cmd），因此含 `Ctrl` 的快捷键在 Mac 上按 Control 而非 Command。与系统快捷键冲突时后端返回中文错误。Dock 图标点击重新唤回（`RunEvent::Reopen`）首版未专门接线，需真机验证 Dock 行为，当前隐藏后请用托盘或热键唤回。 |
 | 有道翻译划词 | 翻译全局热键触发只打开翻译窗口，**不模拟 `Cmd+C` 划词复制取词**（避免要求辅助功能 Accessibility 权限与后台监听键盘）。 |
 | 豆包 CLI 聊天通道 | 仅使用 Mac 本机已安装且默认路径/默认账号的豆包 CLI（不启用多账号配置目录隔离）；CLI 路径探测与 `doubao login` 拉起在 macOS 的兼容性需真机验证；异常或不可用时按错误提示切回 API / 本地模型通道。 |
 | QQ 邮箱提醒 | 邮件拉取协议跨平台（`qq_mail.rs`），授权码可存 Keychain，设置中手动开启可用。**默认关闭自动轮询，作为实验项保留**，气泡提醒时机在 Mac 待真机验证。 |

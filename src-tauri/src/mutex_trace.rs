@@ -26,7 +26,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 
 #[cfg(windows)]
 fn current_thread_id() -> u32 {
-    current_thread_id()
+    unsafe { GetCurrentThreadId() }
 }
 
 #[cfg(not(windows))]
@@ -260,5 +260,46 @@ pub fn try_lock<'a, T>(index: usize, mutex: &'a Mutex<T>) -> Option<TraceGuard<'
                 index,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_id_is_stable_within_same_thread() {
+        let first = thread_id();
+        let second = thread_id();
+        assert_eq!(first, second);
+        assert_ne!(first, 0);
+    }
+
+    #[test]
+    fn lock_entrypoints_acquire_and_release_without_leaking_holders() {
+        let local = Mutex::new(10u32);
+        let index = WINDOW_STATE;
+
+        {
+            let mut guard = lock(index, &local);
+            assert_eq!(*guard, 10);
+            *guard = 11;
+        }
+        assert_eq!(holder(index), 0, "lock guard drop must clear holder slot");
+
+        {
+            let guard = lock_opt(index, &local).expect("lock_opt must return Some");
+            assert_eq!(*guard, 11);
+        }
+        assert_eq!(holder(index), 0, "lock_opt guard drop must clear holder slot");
+
+        assert_eq!(read(index, &local), Some(11));
+        assert_eq!(holder(index), 0, "read must drop internal guard immediately");
+
+        {
+            let guard = try_lock(index, &local).expect("uncontended try_lock must succeed");
+            assert_eq!(*guard, 11);
+        }
+        assert_eq!(holder(index), 0, "try_lock guard drop must clear holder slot");
     }
 }

@@ -982,13 +982,20 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "PSMODULEPATH",
     "LANG",
     "LC_ALL",
-    "HOME",
-    "TMPDIR",
-    "USER",
 ];
 
+#[cfg(not(windows))]
+const NON_WINDOWS_ALLOWED_ENV_KEYS: &[&str] = &["HOME", "TMPDIR", "USER"];
+
 fn build_plugin_environment(id: &str, directory: &Path, data_dir: &Path) -> Vec<(OsString, OsString)> {
+    #[cfg(windows)]
     let allowed: HashSet<String> = ALLOWED_ENV_KEYS.iter().map(|key| key.to_string()).collect();
+    #[cfg(not(windows))]
+    let allowed: HashSet<String> = ALLOWED_ENV_KEYS
+        .iter()
+        .chain(NON_WINDOWS_ALLOWED_ENV_KEYS.iter())
+        .map(|key| key.to_string())
+        .collect();
     let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| {
             let key_text = key.to_string_lossy().to_ascii_uppercase();

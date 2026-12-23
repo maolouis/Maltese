@@ -78,8 +78,8 @@ extern "C" {
         name: u32,
         desired_type: u32,
         actual_type: *mut u32,
-        size: u32,
-        actual_size: *mut u32,
+        size: usize,
+        actual_size: *mut usize,
         data: *mut c_void,
     ) -> OSStatus;
 }
@@ -247,14 +247,14 @@ extern "C" fn hotkey_event_handler(
         signature: 0,
         id: 0,
     };
-    let mut actual_size: u32 = 0;
+    let mut actual_size: usize = 0;
     let status = unsafe {
         GetEventParameter(
             event,
             K_EVENT_PARAM_DIRECT_OBJECT,
             TYPE_EVENT_HOT_KEY_ID,
             ptr::null_mut(),
-            std::mem::size_of::<EventHotKeyID>() as u32,
+            std::mem::size_of::<EventHotKeyID>(),
             &mut actual_size,
             &mut hotkey_id as *mut EventHotKeyID as *mut c_void,
         )

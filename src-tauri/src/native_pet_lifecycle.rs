@@ -593,7 +593,7 @@ pub fn request_start(app: &AppHandle) {
 #[cfg(not(windows))]
 pub fn request_start(app: &AppHandle) {
 let _ = app;
-}fn run_worker(
+} fn run_worker(
     app: &AppHandle,
     generation: u64,
     authority: Arc<geometry_authority::Authority>,
