@@ -1,20 +1,34 @@
 // 从文件路径提取系统图标（快捷方式 / exe / 脚本），转成 PNG 的 data URL。
+#[cfg(windows)]
 use base64::Engine;
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC,
     SelectObject,
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn get_shortcut_icon(path: String) -> Result<Option<String>, String> {
     Ok(read_icon_png(&path))
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn get_shortcut_icon(path: String) -> Result<Option<String>, String> {
+let _ = path;
+Ok(None)
+}
+#[cfg(windows)]
 fn read_icon_png(path: &str) -> Option<String> {
     if !Path::new(path).exists() {
         return None;
@@ -38,6 +52,7 @@ fn read_icon_png(path: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 fn icon_to_png(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<String> {
     unsafe {
         let mut icon_info = ICONINFO::default();

@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::AppHandle;
+#[cfg(windows)]
 use windows::{
     core::PWSTR,
     Win32::{
@@ -103,6 +104,7 @@ pub struct DesktopFocusResult {
     pub foreground: bool,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug)]
 struct WindowEntry {
     hwnd: HWND,
@@ -213,6 +215,7 @@ fn matches_title(spec: &DesktopAgentSpec, title: &str) -> bool {
     })
 }
 
+#[cfg(windows)]
 unsafe fn window_title(hwnd: HWND) -> Option<String> {
     let length = GetWindowTextLengthW(hwnd);
     if length <= 0 || length as usize > 4096 {
@@ -232,6 +235,7 @@ unsafe fn window_title(hwnd: HWND) -> Option<String> {
     Some(title.chars().take(MAX_TITLE_CHARS).collect())
 }
 
+#[cfg(windows)]
 unsafe fn process_image_name(pid: u32) -> Option<String> {
     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buffer = vec![0u16; 1024];
@@ -252,6 +256,7 @@ unsafe fn process_image_name(pid: u32) -> Option<String> {
         .map(|name| name.to_string_lossy().to_string())
 }
 
+#[cfg(windows)]
 unsafe fn is_window_candidate(hwnd: HWND) -> bool {
     if !IsWindowVisible(hwnd).as_bool() {
         return false;
@@ -269,6 +274,7 @@ unsafe fn is_window_candidate(hwnd: HWND) -> bool {
     true
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
     let windows = &mut *(lparam.0 as *mut Vec<WindowEntry>);
     if windows.len() >= MAX_WINDOWS {
@@ -297,6 +303,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> windo
     true.into()
 }
 
+#[cfg(windows)]
 fn enumerate_windows() -> Vec<WindowEntry> {
     let mut windows: Vec<WindowEntry> = Vec::new();
     let pointer = &mut windows as *mut Vec<WindowEntry> as isize;
@@ -307,6 +314,7 @@ fn enumerate_windows() -> Vec<WindowEntry> {
     windows
 }
 
+#[cfg(windows)]
 fn foreground_window() -> Option<(HWND, u32, String, String)> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -361,6 +369,7 @@ fn update_activity(
     map.clone()
 }
 
+#[cfg(windows)]
 fn build_snapshot(dir: &Path) -> Result<DesktopAgentsSnapshot, String> {
     let started = Instant::now();
     let specs = load_specs(dir)?;
@@ -451,6 +460,7 @@ fn store_snapshot(snapshot: &DesktopAgentsSnapshot) {
 }
 
 /// 枚举当前桌面 AI 应用。`refresh=false` 且缓存 ≤3s 时直接返回缓存。
+#[cfg(windows)]
 #[tauri::command]
 pub async fn desktop_agents_status(
     app: AppHandle,
@@ -473,6 +483,16 @@ pub async fn desktop_agents_status(
     Ok(snapshot)
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn desktop_agents_status(
+    app: AppHandle,
+    refresh: Option<bool>,
+) -> Result<DesktopAgentsSnapshot, String> {
+let _ = (app, refresh);
+Err("桌面 AI 应用窗口枚举依赖 Win32 窗口遍历，macOS 首版暂不支持".to_string())
+}
+#[cfg(windows)]
 fn focus_now(dir: &Path, id: &str) -> Result<DesktopFocusResult, String> {
     let specs = load_specs(dir)?;
     let spec = specs
@@ -551,6 +571,7 @@ fn focus_now(dir: &Path, id: &str) -> Result<DesktopFocusResult, String> {
 }
 
 /// 把指定桌面 agent 的窗口切到前台（最小化先还原）。失败立即返回中文原因。
+#[cfg(windows)]
 #[tauri::command]
 pub async fn desktop_agent_focus(app: AppHandle, id: String) -> Result<DesktopFocusResult, String> {
     let started = Instant::now();
@@ -563,13 +584,19 @@ pub async fn desktop_agent_focus(app: AppHandle, id: String) -> Result<DesktopFo
     result
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn desktop_agent_focus(app: AppHandle, id: String) -> Result<DesktopFocusResult, String> {
+let _ = (app, id);
+Err("桌面 AI 应用窗口聚焦仅支持 Windows，macOS 首版暂不支持".to_string())
+}
 /// 给控制台/技能用的纯函数入口（不依赖 AppHandle，便于实机测试）。
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn snapshot_for_test(dir: &Path) -> Result<DesktopAgentsSnapshot, String> {
     build_snapshot(dir)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn focus_for_test(dir: &Path, id: &str) -> Result<DesktopFocusResult, String> {
     focus_now(dir, id)
 }
@@ -626,6 +653,7 @@ mod tests {
         assert!(matches_title(&spec, "通义千问"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn cache_returns_snapshot_within_ttl() {
         let dir = std::env::current_dir()
@@ -641,6 +669,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn enumeration_is_fast_and_reports_shape() {
         // 实机枚举（只读）；当前机器上不一定有目标应用，只校验结构/耗时。
@@ -662,6 +691,7 @@ mod tests {
 
     /// 实机：打印当前桌面 AI 应用，并尝试聚焦第一个运行中的应用。
     /// `cargo test --lib desktop_agents::tests::real_list_and_focus -- --ignored --nocapture`
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn real_list_and_focus() {

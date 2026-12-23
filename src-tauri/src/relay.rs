@@ -5,13 +5,16 @@
 // 配对码派生密钥、加解密都在前端完成，宿主不碰明文。
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
 
 const DEFAULT_BASE: &str = "https://ntfy.sh";
 const TIMEOUT_SECONDS: u64 = 12;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const INTERNET_SETTINGS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -24,6 +27,7 @@ pub struct RelayMessage {
 }
 
 /// 读取注册表中的系统代理（与更新器 `get_updater_proxy` 同一口径）。
+#[cfg(windows)]
 fn registry_proxy_server() -> Option<String> {
     let output = Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
@@ -56,6 +60,10 @@ fn registry_proxy_server() -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(not(windows))]
+fn registry_proxy_server() -> Option<String> {
+None
+}
 fn normalize_proxy(raw: &str) -> String {
     let entries: Vec<&str> = raw.split(';').map(str::trim).filter(|entry| !entry.is_empty()).collect();
     let server = ["https=", "http="]

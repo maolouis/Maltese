@@ -5,6 +5,7 @@
 //     等扫码由 `doubaoCliStatus` 每 2 秒串行轮询，最长 180 秒；成功自动刷新。
 // 安全：只展示 installed / version / path / loggedIn，不展示 auth status 原文与任何凭据。
 
+import { isMac } from "./platformCapabilities.ts";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -241,7 +242,7 @@ export function DoubaoCliSetup({
             {t.chat.doubaoCliLogin}
           </button>
         )}
-        {info?.installed && authState === "authUnavailable" && (
+        {!isMac && info?.installed && authState === "authUnavailable" && (
           <button type="button" className="is-primary" onClick={() => void copyFixCommand()}>
             <ClipboardCopy size={12} strokeWidth={2} aria-hidden="true" />
             {fixCopied ? t.chat.doubaoCliFixCopied : t.chat.doubaoCliCopyFix}

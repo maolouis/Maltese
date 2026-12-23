@@ -46,6 +46,21 @@ pub enum InstanceGuard {
 /// 应用数据目录：与 Tauri 的 `app_data_dir` 一致（`%APPDATA%\<identifier>`）。
 /// 解析失败时返回 `None`，调用方退回到只依赖 single-instance 插件。
 pub fn resolve_data_dir(identifier: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        // 与 paths::legacy_root 在 macOS 上保持一致：$HOME/Library/Application Support/<identifier>
+        return crate::paths::macos_application_support_dir_for(identifier);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Ok(home) = env::var("HOME") {
+            if !home.trim().is_empty() {
+                return Some(PathBuf::from(home).join(".local/share").join(identifier));
+            }
+        }
+        return None;
+    }
+    #[cfg(windows)]
     for key in ["APPDATA", "LOCALAPPDATA"] {
         if let Ok(value) = env::var(key) {
             let trimmed = value.trim();

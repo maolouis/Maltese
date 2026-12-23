@@ -3,7 +3,9 @@
 //! 这几件事只能由原生层做：
 //! - 剪贴板要用 Win32 Clipboard API（`navigator.clipboard` 在 WebView 里需要额外权限且不可靠）；
 //! - 打字要模拟 Unicode 键盘事件，才能把中文送进浏览器评论框这类控件。
+#[cfg(windows)]
 use std::{thread, time::Duration};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL},
     System::{
@@ -18,8 +20,10 @@ use windows::Win32::{
         KEYEVENTF_UNICODE, VIRTUAL_KEY,
     },
 };
+#[cfg(windows)]
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+#[cfg(windows)]
 fn clipboard_open() -> Result<(), String> {
     // 别的程序可能正占着剪贴板，重试几次再放弃。
     for _ in 0..10 {
@@ -31,6 +35,7 @@ fn clipboard_open() -> Result<(), String> {
     Err("剪贴板被其它程序占用，稍后再试。".to_string())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn read_clipboard_text() -> Result<String, String> {
     clipboard_open()?;
@@ -62,6 +67,19 @@ pub fn read_clipboard_text() -> Result<String, String> {
     result
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn read_clipboard_text() -> Result<String, String> {
+match arboard::Clipboard::new() {
+        Ok(mut clipboard) => match clipboard.get_text() {
+            Ok(text) => Ok(text),
+            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+            Err(error) => Err(format!("读取剪贴板失败：{error}")),
+        },
+        Err(error) => Err(format!("无法连接系统剪贴板：{error}")),
+    }
+}
+#[cfg(windows)]
 #[tauri::command]
 pub fn set_clipboard_text(text: String) -> Result<(), String> {
     clipboard_open()?;
@@ -91,8 +109,16 @@ pub fn set_clipboard_text(text: String) -> Result<(), String> {
     result
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn set_clipboard_text(text: String) -> Result<(), String> {
+arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .map_err(|error| format!("写入剪贴板失败：{error}"))
+}
 /// 把一段文字用 Unicode 键盘事件打进当前焦点窗口。
 /// 中文/emoji 都靠 `KEYEVENTF_UNICODE`，不依赖输入法状态。
+#[cfg(windows)]
 #[tauri::command]
 pub fn type_text(text: String) -> Result<(), String> {
     if text.is_empty() {
@@ -125,10 +151,20 @@ pub fn type_text(text: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn type_text(text: String) -> Result<(), String> {
+if text.is_empty() {
+        return Ok(());
+    }
+    Err("macOS 首版暂不支持模拟键盘打字（需辅助功能权限，首版未开启输入模拟）".to_string())
+}
 /// 按下几个快捷键：支持 "enter" / "ctrl+v" / "ctrl+enter" 这类组合。
 /// 自动评论用它把剪贴板里的评论粘贴出去并回车发送。
+#[cfg(windows)]
 #[tauri::command]
 pub fn press_shortcut(shortcut: String) -> Result<(), String> {
+    #[cfg(windows)]
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_RETURN, VK_V};
     let normalized = shortcut.trim().to_lowercase();
     let (modifiers, key): (Vec<VIRTUAL_KEY>, VIRTUAL_KEY) = match normalized.as_str() {
@@ -153,6 +189,13 @@ pub fn press_shortcut(shortcut: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn press_shortcut(shortcut: String) -> Result<(), String> {
+let _ = shortcut;
+Err("macOS 首版暂不支持模拟组合键（需辅助功能权限）".to_string())
+}
+#[cfg(windows)]
 fn key_input(key: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,

@@ -30,6 +30,7 @@ import { PetStateBar } from "./PetStateBar";
 import type { Translations } from "./i18n";
 import type { LocalChatConfig } from "./localChat";
 import type { ChatErrorAction } from "./chatGuard";
+import { isMac } from "./platformCapabilities.ts";
 import {
   DOUBAO_FIX_COMMAND,
   DOUBAO_INSTALL_COMMAND,
@@ -125,7 +126,7 @@ export function PetChatView({
   stopGeneration,
   stateNotices,
   error,
-  errorAction,
+  errorAction: rawErrorAction,
   onSwitchBackend,
   failedPrompt,
   retryFailed,
@@ -138,6 +139,8 @@ export function PetChatView({
   send,
   stickerPreview,
 }: PetChatViewProps) {
+  // macOS 没有 Windows icacls 凭据目录 ACL 修复；authUnavailable 在 Mac 提供重新检测动作而非复制 Windows 命令。
+  const errorAction: ChatErrorAction | null = isMac && rawErrorAction === "storage-doubao" ? "check-doubao" : rawErrorAction;
   // T-43（D7）：错误区的安装 / 登录 / 重查动作；登录轮询状态来自共享 store。
   const cliStatus = useDoubaoCliStatus();
   const [copied, setCopied] = useState(false);

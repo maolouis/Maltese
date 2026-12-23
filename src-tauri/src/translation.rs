@@ -2,15 +2,18 @@ use crate::clipboard_history::{parse_shortcut_binding, ShortcutBinding};
 use arboard::Clipboard;
 use keyring::{Entry, Error as KeyringError};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex, OnceLock,
+        Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size};
+#[cfg(windows)]
 use windows::{
     core::w,
     Win32::{
@@ -32,16 +35,22 @@ use windows::{
 const WINDOW_LABEL: &str = "translation";
 const DEFAULT_SHORTCUT: &str = "Alt+C";
 const HOTKEY_ID: i32 = 0x4654;
+#[cfg(windows)]
 const CHANGE_HOTKEY_MESSAGE: u32 = WM_APP + 0x52;
 const MAX_CHARACTERS: usize = 5_000;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static HAS_POSITIONED_WINDOW: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static HOTKEY_WINDOW: Mutex<Option<isize>> = Mutex::new(None);
 static ACTIVE_BINDING: Mutex<Option<ShortcutBinding>> = Mutex::new(None);
+#[cfg(not(windows))]
+static DESIRED_BINDING: Mutex<Option<ShortcutBinding>> = Mutex::new(None);
+#[cfg(windows)]
 static PENDING_BINDING: Mutex<Option<(ShortcutBinding, mpsc::Sender<Result<String, String>>)>> =
     Mutex::new(None);
 
+#[cfg(windows)]
 pub fn init(app: &AppHandle) {
     if APP.set(app.clone()).is_ok() {
         thread::spawn(|| {
@@ -52,6 +61,46 @@ pub fn init(app: &AppHandle) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn init(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = APP.set(app.clone());
+        crate::macos_hotkey::init(app);
+        if let Some(binding) = parse_shortcut_binding(DEFAULT_SHORTCUT) {
+            if let Ok(mut desired) = DESIRED_BINDING.lock() {
+                *desired = Some(binding.clone());
+            }
+            match crate::macos_hotkey::set_hotkey(HOTKEY_ID as u32, &binding.label, macos_translation_trigger) {
+                Ok(label) => {
+                    if let Ok(mut active) = ACTIVE_BINDING.lock() {
+                        *active = parse_shortcut_binding(&label).or(Some(binding));
+                    }
+                }
+                Err(error) => {
+                    eprintln!("macOS 全局快捷键初始注册失败（后台最多重试 30 次）：{error}");
+                    thread::spawn(|| {
+                        for _ in 0..30 {
+                            thread::sleep(Duration::from_secs(2));
+                            if ACTIVE_BINDING.lock().map(|slot| slot.is_some()).unwrap_or(false) {
+                                return;
+                            }
+                            let desired = DESIRED_BINDING.lock().ok().and_then(|slot| slot.clone());
+                            if let Some(item) = desired {
+                                if crate::macos_hotkey::set_hotkey(HOTKEY_ID as u32, &item.label, macos_translation_trigger).is_ok() {
+                                    if let Ok(mut active) = ACTIVE_BINDING.lock() {
+                                        *active = Some(item);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
 #[tauri::command]
 pub async fn toggle_translation_window(app: AppHandle) -> Result<(), String> {
     // 懒创建窗口不能在主线程发起（Windows 下同步命令跑在主线程的 WebView2
@@ -71,14 +120,18 @@ fn toggle_translation_window_sync(app: &AppHandle) -> Result<(), String> {
         let monitors = window
             .available_monitors()
             .map_err(|error| error.to_string())?;
-        let foreground = unsafe { GetForegroundWindow() };
-        let mut rect = RECT::default();
-        let center =
+        #[cfg(windows)]
+        let center = {
+            let foreground = unsafe { GetForegroundWindow() };
+            let mut rect = RECT::default();
             if !foreground.0.is_null() && unsafe { GetWindowRect(foreground, &mut rect) }.is_ok() {
                 Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
             } else {
                 None
-            };
+            }
+        };
+        #[cfg(not(windows))]
+        let center: Option<(i32, i32)> = None;
         let monitor = monitors
             .into_iter()
             .find(|monitor| {
@@ -382,6 +435,7 @@ async fn translate_with_youdao(
     Ok(output.to_string())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn set_translation_shortcut(shortcut: String) -> Result<String, String> {
     let binding = parse_shortcut_binding(&shortcut)
@@ -420,6 +474,47 @@ pub fn set_translation_shortcut(shortcut: String) -> Result<String, String> {
         .map_err(|error| format!("快捷键更新超时：{error}"))?
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn set_translation_shortcut(shortcut: String) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if shortcut.trim().is_empty() {
+            let label = crate::macos_hotkey::set_hotkey(
+                HOTKEY_ID as u32,
+                "",
+                macos_translation_trigger,
+            )?;
+            *ACTIVE_BINDING.lock().map_err(|error| error.to_string())? = None;
+            *DESIRED_BINDING.lock().map_err(|error| error.to_string())? = None;
+            return Ok(label);
+        }
+        let binding = parse_shortcut_binding(&shortcut)
+            .ok_or_else(|| "快捷键无效，请使用至少一个修饰键。".to_string())?;
+        let label = crate::macos_hotkey::set_hotkey(
+            HOTKEY_ID as u32,
+            &binding.label,
+            macos_translation_trigger,
+        )?;
+        let active_binding = parse_shortcut_binding(&label);
+        *ACTIVE_BINDING.lock().map_err(|error| error.to_string())? = active_binding.clone();
+        *DESIRED_BINDING.lock().map_err(|error| error.to_string())? = active_binding.or(Some(binding));
+        Ok(label)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = shortcut;
+        Err("全局翻译唤起快捷键在当前平台暂不支持，请使用翻译窗口手动翻译。".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_translation_trigger(app: AppHandle) {
+    if let Err(error) = toggle_translation_window_sync(&app) {
+        eprintln!("macOS 翻译快捷键唤起窗口失败：{error}");
+    }
+}
+#[cfg(windows)]
 fn run_hotkey_loop() -> Result<(), String> {
     unsafe {
         let class_name = w!("FocuSDTranslationHotkey");
@@ -465,6 +560,7 @@ fn run_hotkey_loop() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn register_binding(hwnd: HWND, binding: &ShortcutBinding) -> Result<(), String> {
     unsafe {
         RegisterHotKey(
@@ -477,6 +573,7 @@ fn register_binding(hwnd: HWND, binding: &ShortcutBinding) -> Result<(), String>
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn hotkey_window_proc(
     hwnd: HWND,
     message: u32,

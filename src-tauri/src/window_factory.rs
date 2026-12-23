@@ -77,10 +77,15 @@ impl Drop for InFlightCreateGuard {
 fn wait_window_materialized(window: &WebviewWindow, label: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
+        #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             if !hwnd.0.is_null() {
                 return true;
             }
+        }
+        #[cfg(not(windows))]
+        if window.outer_position().is_ok() && window.outer_size().is_ok() {
+            return true;
         }
         if Instant::now() >= deadline {
             eprintln!(

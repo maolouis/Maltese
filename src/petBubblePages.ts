@@ -9,6 +9,7 @@ import {
   type PluginCatalogEntry,
   type TabDescriptor,
 } from "./tabPreferences.ts";
+import { isMac } from "./platformCapabilities.ts";
 
 export const VIDEO_PLUGIN_ID = "video-automation";
 /** 气泡里代表「视频插件独立窗口」的显式标记，不是真实页面 id。 */
@@ -19,8 +20,9 @@ export const VIDEO_TAB_ID = `plugin:${VIDEO_PLUGIN_ID}`;
 export function videoPluginUsable(
   plugins: readonly PluginCatalogEntry[],
   disabledIds: readonly string[] = [],
+  mac: boolean = isMac,
 ): boolean {
-  return selectUiTabPlugins(plugins, disabledIds).some((plugin) => plugin.id === VIDEO_PLUGIN_ID);
+  return selectUiTabPlugins(plugins, disabledIds, mac).some((plugin) => plugin.id === VIDEO_PLUGIN_ID);
 }
 
 /** 主窗口内置回退面板是否渲染独立「看视频」入口；已进主 Tab 时由插件按钮接管。 */
@@ -28,8 +30,10 @@ export function showVideoWindowLink(
   tabs: readonly TabDescriptor[],
   plugins: readonly PluginCatalogEntry[],
   disabledIds: readonly string[] = [],
+  mac: boolean = isMac,
 ): boolean {
-  return !tabs.some((tab) => tab.id === VIDEO_TAB_ID) && videoPluginUsable(plugins, disabledIds);
+  if (mac) return false;
+  return !tabs.some((tab) => tab.id === VIDEO_TAB_ID) && videoPluginUsable(plugins, disabledIds, mac);
 }
 
 /**
@@ -40,9 +44,10 @@ export function bubbleAvailablePages(
   tabs: readonly TabDescriptor[],
   plugins: readonly PluginCatalogEntry[],
   disabledIds: readonly string[] = [],
+  mac: boolean = isMac,
 ): string[] {
   const pages: string[] = tabs.map((tab) => tab.id);
-  if (showVideoWindowLink(tabs, plugins, disabledIds)) pages.push(VIDEO_WINDOW_PAGE);
+  if (showVideoWindowLink(tabs, plugins, disabledIds, mac)) pages.push(VIDEO_WINDOW_PAGE);
   return pages;
 }
 
@@ -53,7 +58,9 @@ export function bubbleAvailablePages(
 export function bubbleShowsVideoLink(
   availablePages: readonly string[] | null | undefined,
   pluginPages: readonly { id: string }[] | null | undefined,
+  mac: boolean = isMac,
 ): boolean {
+  if (mac) return false;
   const pages = Array.isArray(availablePages) ? new Set(availablePages) : null;
   if (pages && !pages.has(VIDEO_WINDOW_PAGE)) return false;
   return !pluginPages?.some((link) => link.id === VIDEO_TAB_ID);

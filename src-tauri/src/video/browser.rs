@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::OnceLock,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// 新 profile 根：`<data_root()>/video-browsers`（默认 `default`，账号 `accounts/<id>`）。
 pub const PROFILE_ROOT_NAME: &str = "video-browsers";
@@ -157,6 +159,7 @@ pub async fn wait_for_cdp_async(port: u16, timeout: Duration) -> bool {
 }
 
 /// pid 还活着、且进程镜像确实是 Chrome / Edge（防止 pid 被系统复用后误杀/误判）。
+#[cfg(windows)]
 pub fn pid_alive_browser(pid: u32) -> bool {
     let Some(name) = process_image_name(pid) else {
         return false;
@@ -165,6 +168,19 @@ pub fn pid_alive_browser(pid: u32) -> bool {
     name.ends_with("chrome.exe") || name.ends_with("msedge.exe")
 }
 
+#[cfg(not(windows))]
+pub fn pid_alive_browser(pid: u32) -> bool {
+let Some(name) = process_image_name(pid) else {
+    return false;
+};
+let name = name.to_ascii_lowercase();
+name.ends_with("chrome.exe")
+    || name.ends_with("msedge.exe")
+    || name.ends_with("google chrome")
+    || name.contains("chrome for testing")
+    || name.ends_with("msedge")
+    || name.ends_with("chromium")
+}
 /// 上次留下的同 profile 实例：标记匹配 + pid 存活 + CDP 可连接才复用。
 ///
 /// 标记缺失时（旧版本启动的残留实例、或标记被删）退回「命令行匹配」：
@@ -220,9 +236,11 @@ struct ProfileBrowser {
     executable: Option<String>,
 }
 
+#[cfg(windows)]
 const BROWSER_QUERY_SCRIPT: &str = "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
 
 /// 用 PowerShell CIM 查一次浏览器进程命令行（只在没有实例标记时调用，约 0.3–1s）。
+#[cfg(windows)]
 fn query_profile_browsers(profile: &Path) -> Vec<ProfileBrowser> {
     let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
@@ -284,6 +302,43 @@ fn query_profile_browsers(profile: &Path) -> Vec<ProfileBrowser> {
     browsers
 }
 
+#[cfg(not(windows))]
+fn query_profile_browsers(profile: &Path) -> Vec<ProfileBrowser> {
+let output = Command::new("/bin/ps").args(["-eo", "pid=,command="]).output();
+let Ok(output) = output else {
+    return Vec::new();
+};
+if !output.status.success() {
+    return Vec::new();
+}
+let raw = String::from_utf8_lossy(&output.stdout);
+let wanted = normalize_profile(&profile.to_string_lossy());
+let mut browsers = Vec::new();
+for line in raw.lines() {
+    let trimmed = line.trim();
+    let Some((pid_str, command_line)) = trimmed.split_once(char::is_whitespace) else {
+        continue;
+    };
+    let Ok(pid) = pid_str.trim().parse::<u32>() else {
+        continue;
+    };
+    if pid == 0 || pid == std::process::id() {
+        continue;
+    }
+    let normalized = normalize_profile(command_line);
+    if !normalized.contains(&wanted) || !command_line.contains("--remote-debugging-port=") {
+        continue;
+    }
+    let port = extract_cmd_flag_value(command_line, "--remote-debugging-port=")
+        .and_then(|value| value.parse::<u16>().ok());
+    browsers.push(ProfileBrowser {
+        pid,
+        port,
+        executable: None,
+    });
+}
+browsers
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebugBrowserProcess {
     pub pid: u32,
@@ -370,6 +425,7 @@ pub fn port_belongs_to_profile(
 }
 
 /// 列出当前机器上所有带 `--remote-debugging-port=` 的 Chrome/Edge 主进程。
+#[cfg(windows)]
 pub fn list_debug_browsers() -> Vec<DebugBrowserProcess> {
     let output = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
@@ -384,6 +440,41 @@ pub fn list_debug_browsers() -> Vec<DebugBrowserProcess> {
     parse_browser_debug_processes(&String::from_utf8_lossy(&output.stdout))
 }
 
+#[cfg(not(windows))]
+pub fn list_debug_browsers() -> Vec<DebugBrowserProcess> {
+let output = Command::new("/bin/ps").args(["-eo", "pid=,command="]).output();
+let Ok(output) = output else {
+    return Vec::new();
+};
+if !output.status.success() {
+    return Vec::new();
+}
+let raw = String::from_utf8_lossy(&output.stdout);
+let mut out = Vec::new();
+for line in raw.lines() {
+    let trimmed = line.trim();
+    let Some((pid_str, command_line)) = trimmed.split_once(char::is_whitespace) else {
+        continue;
+    };
+    let Ok(pid) = pid_str.trim().parse::<u32>() else {
+        continue;
+    };
+    if !command_line.contains("--remote-debugging-port=") {
+        continue;
+    }
+    if let Some(port) = extract_cmd_flag_value(command_line, "--remote-debugging-port=")
+        .and_then(|value| value.parse::<u16>().ok())
+    {
+        let user_data_dir = extract_cmd_flag_value(command_line, "--user-data-dir=").unwrap_or_default();
+        out.push(DebugBrowserProcess {
+            pid,
+            port,
+            user_data_dir,
+        });
+    }
+}
+out
+}
 /// 关掉同 profile 的所有残留实例（优先用标记，标记缺失时用命令行匹配）。
 /// 返回关掉的实例数；只杀「确实是浏览器且带调试端口」的进程树。
 pub fn close_profile_instance(profile: &Path) -> usize {
@@ -409,6 +500,7 @@ pub fn close_profile_instance(profile: &Path) -> usize {
 }
 
 /// 关闭专用浏览器进程树（Chrome 会派生子进程，必须 /T）。
+#[cfg(windows)]
 pub fn terminate_process_tree(pid: u32) {
     let _ = Command::new("taskkill.exe")
         .creation_flags(CREATE_NO_WINDOW)
@@ -416,7 +508,17 @@ pub fn terminate_process_tree(pid: u32) {
         .output();
 }
 
+#[cfg(not(windows))]
+pub fn terminate_process_tree(pid: u32) {
+if pid == 0 || pid == std::process::id() {
+    return;
+}
+let _ = Command::new("/bin/kill")
+    .args(["-TERM", &pid.to_string()])
+    .status();
+}
 /// 某个进程拥有的可见顶层窗口数：用来确认「打开登录窗」真的出现了窗口。
+#[cfg(windows)]
 pub fn visible_window_count_for_pid(pid: u32) -> usize {
     use windows::{
         core::BOOL,
@@ -451,6 +553,12 @@ pub fn visible_window_count_for_pid(pid: u32) -> usize {
     search.count
 }
 
+#[cfg(not(windows))]
+pub fn visible_window_count_for_pid(pid: u32) -> usize {
+let _ = pid;
+// 非 Windows 首版不请求辅助功能权限枚举他应用窗口，如实返回 0（不谎报窗口可见）。
+0
+}
 pub fn wait_for_visible_window(pid: u32, timeout: Duration) -> bool {
     let started = Instant::now();
     loop {
@@ -532,7 +640,23 @@ fn process_image_name(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let output = Command::new("/bin/ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn process_image_name(_pid: u32) -> Option<String> {
     None
 }

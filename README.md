@@ -104,6 +104,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
 | 安装、升级、校验 SHA-256 | [docs/releases/v2.1.1.md](docs/releases/v2.1.1.md) |
+| macOS Apple Silicon 内部演示版手动 CI 构建、Gatekeeper 解除与模块边界 | [docs/macos-build.md](docs/macos-build.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |
 | 多屏与窗口位置 | [docs/pet-multi-monitor.md](docs/pet-multi-monitor.md) |

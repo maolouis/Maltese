@@ -1501,8 +1501,10 @@ pub(crate) fn taskkill_child(child: &mut Child, pid: u32) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW：Release GUI 构建下避免每轮聊天结束闪现控制台黑窗。
+        #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         let _ = command.status();
     }

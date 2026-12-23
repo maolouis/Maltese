@@ -21,7 +21,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentThreadId;
+
+#[cfg(windows)]
+fn current_thread_id() -> u32 {
+    current_thread_id()
+}
+
+#[cfg(not(windows))]
+fn current_thread_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static TID: u32 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|value| *value)
+}
 
 /// 锁编号：新增锁时同时补 `LOCK_NAMES` / `LOCK_COUNT`。
 pub const WINDOW_STATE: usize = 0;
@@ -77,7 +93,7 @@ fn trace_mode() -> TraceMode {
 }
 
 fn thread_id() -> u32 {
-    unsafe { GetCurrentThreadId() }
+    current_thread_id()
 }
 
 pub fn name(index: usize) -> &'static str {

@@ -1,0 +1,108 @@
+name: macos-demo-build
+
+# T-69 第一阶段：macOS Apple Silicon 内部演示包（ad-hoc 签名、不公证、不走 updater / Release 流水线）。
+# 只能通过 GitHub Actions 页面或 gh CLI 手动触发；绝不自动发布、不写入仓库、不修改任何线上更新清单。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-demo-build
+  cancel-in-progress: false
+
+jobs:
+  build-demo:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      # ad-hoc 签名身份：bundler 会对 .app 执行 codesign -s -，避免 Apple Silicon 未签名包被判为「已损坏」。
+      APPLE_SIGNING_IDENTITY: "-"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Assert Apple Silicon runner and macOS version
+        run: |
+          uname -a
+          sw_vers
+          test "$(uname -m)" = "arm64" || { echo "Expected arm64 Apple Silicon runner"; exit 1; }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable with aarch64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Architecture budget check
+        run: node scripts/verify-architecture.mjs
+
+      - name: Build macOS Apple Silicon demo (.app + .dmg, ad-hoc)
+        run: |
+          # 仅通过命令行覆盖本地产物打包参数，不改动仓库 tauri.conf.json：
+          # 1) targets 由上方 --bundles app,dmg 指定；createUpdaterArtifacts=false 避免无 updater 私钥时报错；
+          # 2) hardenedRuntime=false 用于 ad-hoc 内部包，避免无 Team ID 的 ad-hoc 签名叠加运行时库校验导致动态库加载受限。
+          pnpm exec tauri build \
+            --target aarch64-apple-darwin \
+            --bundles app,dmg \
+            --ci \
+            --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-","minimumSystemVersion":"13.0","hardenedRuntime":false}}}'
+
+      - name: Verify ad-hoc signature, arm64 slice and minimum macOS
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Maltese.app"
+          test -d "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=4 "$APP_PATH" 2>&1 || true
+          lipo -info "$APP_PATH/Contents/MacOS/"*
+          MIN_OS="$(plutil -extract LSMinimumSystemVersion raw "$APP_PATH/Contents/Info.plist")"
+          echo "LSMinimumSystemVersion=$MIN_OS"
+          test "$MIN_OS" = "13.0"
+          test -z "$(find src-tauri/target/aarch64-apple-darwin/release/bundle -maxdepth 3 -type f -name '*.tar.gz' -print -quit)"
+          find src-tauri/target/aarch64-apple-darwin/release/bundle -maxdepth 3 -type f -name '*.dmg' -print
+
+      - name: Package artifacts and SHA-256 manifest
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Maltese.app"
+          STAGE_DIR="$RUNNER_TEMP/maltese-macos-demo-artifacts"
+          mkdir -p "$STAGE_DIR"
+          # ditto 保留 .app 内符号链接、权限与资源分支；--keepParent 使解压后顶层即为 Maltese.app。
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$STAGE_DIR/Maltese-aarch64-adhoc.app.zip"
+          cp src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg "$STAGE_DIR/"
+          (cd "$STAGE_DIR" && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)
+          ls -lh "$STAGE_DIR"
+          cat "$STAGE_DIR/SHA256SUMS.txt"
+
+      - name: Upload demo artifact (Actions Artifact only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: maltese-macos-demo-aarch64
+          path: ${{ runner.temp }}/maltese-macos-demo-artifacts
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

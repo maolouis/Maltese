@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(windows)]
 use windows::{
     core::w,
     Win32::{
@@ -45,6 +46,7 @@ const SHORT_DUPLICATE_WINDOW_MS: i64 = 2_000;
 const MAX_IMAGE_PNG_BYTES: usize = 10 * 1024 * 1024;
 const THUMBNAIL_MAX_SIDE: u32 = 128;
 const MAX_NOTE_CHARACTERS: usize = 80;
+#[cfg(windows)]
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLIPBOARD_WRITE_RETRY_ATTEMPTS: usize = 8;
 const CLIPBOARD_WRITE_RETRY_DELAY: Duration = Duration::from_millis(35);
@@ -176,11 +178,20 @@ enum ClipboardCapture {
     },
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn get_clipboard_history() -> Result<ClipboardHistorySnapshot, String> {
     service()?.snapshot()
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn get_clipboard_history() -> Result<ClipboardHistorySnapshot, String> {
+    let service = service()?;
+    // 非 Windows 首版不启用后台自动监听：用户主动打开/刷新剪贴板面板时手动读取当前剪贴板。
+    service.capture_current_clipboard();
+    service.snapshot()
+}
 #[tauri::command]
 pub fn set_clipboard_history_settings(
     settings: ClipboardHistorySettings,
@@ -773,6 +784,7 @@ fn create_item_id(timestamp: i64, hash: &str) -> String {
     format!("{timestamp}-{short_hash}")
 }
 
+#[cfg(windows)]
 fn start_workers() {
     // Clipboard reads can block while another process owns the clipboard. Keep at most one
     // pending read so a busy clipboard cannot build an unbounded backlog of work.
@@ -799,6 +811,12 @@ fn start_workers() {
     });
 }
 
+#[cfg(not(windows))]
+fn start_workers() {
+    // macOS 首版关闭后台剪贴板自动监听与轮询（避免后台持续读取系统剪贴板的隐私/权限提示）；
+    // 剪贴板历史保留：用户打开/刷新剪贴板面板时手动采集当前剪贴板，手动复制写回照常可用。
+    let _ = CLIPBOARD_NOTIFY_TX.set(Mutex::new(None));
+}
 fn notify_clipboard_changed() {
     if let Some(sender) = CLIPBOARD_NOTIFY_TX
         .get()
@@ -809,6 +827,7 @@ fn notify_clipboard_changed() {
     }
 }
 
+#[cfg(windows)]
 fn run_windows_clipboard_listener() -> Result<(), String> {
     unsafe {
         let class_name = w!("FocuSDClipboardHistoryListener");
@@ -855,6 +874,7 @@ fn run_windows_clipboard_listener() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn clipboard_window_proc(
     hwnd: HWND,
     message: u32,
@@ -910,22 +930,50 @@ pub(crate) fn parse_shortcut_binding(shortcut: &str) -> Option<ShortcutBinding> 
 
     if has_ctrl {
         label_parts.push("Ctrl".to_string());
-        modifiers |= MOD_CONTROL.0;
+        #[cfg(windows)]
+        {
+            modifiers |= MOD_CONTROL.0;
+        }
+        #[cfg(not(windows))]
+        {
+            modifiers |= 0x0002;
+        }
     }
 
     if has_alt {
         label_parts.push("Alt".to_string());
-        modifiers |= MOD_ALT.0;
+        #[cfg(windows)]
+        {
+            modifiers |= MOD_ALT.0;
+        }
+        #[cfg(not(windows))]
+        {
+            modifiers |= 0x0001;
+        }
     }
 
     if has_shift {
         label_parts.push("Shift".to_string());
-        modifiers |= MOD_SHIFT.0;
+        #[cfg(windows)]
+        {
+            modifiers |= MOD_SHIFT.0;
+        }
+        #[cfg(not(windows))]
+        {
+            modifiers |= 0x0004;
+        }
     }
 
     if has_win {
         label_parts.push("Win".to_string());
-        modifiers |= MOD_WIN.0;
+        #[cfg(windows)]
+        {
+            modifiers |= MOD_WIN.0;
+        }
+        #[cfg(not(windows))]
+        {
+            modifiers |= 0x0008;
+        }
     }
 
     label_parts.push(key_label?);

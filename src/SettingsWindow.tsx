@@ -11,6 +11,7 @@ import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale 
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
 import { AgentPermissionSettings } from "./AgentPermissionSettings";
+import { isMac, supportsBongoKeyboard, supportsDesktopIcons, supportsFollowCursor, supportsFullscreenAvoid, supportsMessengerNotifications, supportsStartAppsScan } from "./platformCapabilities.ts";
 import { resetLocalChatConfig } from "./localChat";
 import { ResetSettingsConfirm } from "./ResetSettingsConfirm";
 import {
@@ -481,7 +482,7 @@ export default function SettingsWindow() {
         </p>
         )}
         <Slider label="小狗数量（含主狗）" value={settings.petCount} min={1} max={5} step={1} suffix="只" onChange={(value) => update("petCount", value)} />
-        <Switch label="Bongo 模式" hint="小狗趴在键盘上，跟着按键动" checked={settings.bongoEnabled} onChange={(value) => update("bongoEnabled", value)} />
+        {supportsBongoKeyboard && (<Switch label="Bongo 模式" hint="小狗趴在键盘上，跟着按键动" checked={settings.bongoEnabled} onChange={(value) => update("bongoEnabled", value)} />)}
         {PET_LINK_ENABLED && (settings.petCount > 1 || settings.bongoEnabled) && (
           <Switch
             label="实例联动"
@@ -507,7 +508,7 @@ export default function SettingsWindow() {
           试一下联动
         </button>
         )}
-        {settings.bongoEnabled && (
+        {supportsBongoKeyboard && settings.bongoEnabled && (
           <>
             <Slider label="Bongo 大小" value={settings.bongoSize} min={220} max={700} step={10} suffix="px" onChange={(value) => update("bongoSize", value)} />
             <Slider label="Bongo 不透明度" value={settings.bongoOpacity} min={30} max={100} step={1} suffix="%" onChange={(value) => update("bongoOpacity", value)} />
@@ -526,8 +527,8 @@ export default function SettingsWindow() {
             />
           </>
         )}
-        <Switch label="跟随鼠标" hint="在光标旁显示一只小尺寸小狗" checked={settings.followMouse} onChange={(value) => update("followMouse", value)} />
-        {settings.followMouse && (
+        {supportsFollowCursor && (<Switch label="跟随鼠标" hint="在光标旁显示一只小尺寸小狗" checked={settings.followMouse} onChange={(value) => update("followMouse", value)} />)}
+        {supportsFollowCursor && settings.followMouse && (
           <Slider label="跟随宠大小" value={settings.cursorPetSize} min={30} max={180} step={1} suffix="px" onChange={(value) => update("cursorPetSize", value)} />
         )}
         <ScreenPlacementCard
@@ -640,19 +641,26 @@ export default function SettingsWindow() {
           items={[["", "底部居中"], ["tl", "左上"], ["tr", "右上"], ["bl", "左下"], ["br", "右下"]]}
           onChange={(value) => update("lockCorner", value)}
         />
-        <Segments
-          label="全屏时"
-          value={settings.fullscreenAvoid}
-          items={[["tuck", "缩边"], ["hide", "隐藏"], ["off", "不处理"]]}
-          onChange={(value) => update("fullscreenAvoid", value)}
-        />
-        <Switch
-          label="全屏时 Bongo 也收起来"
-          hint="与上面「全屏时小狗」互不影响"
-          checked={settings.fullscreenHideBongo}
-          onChange={(value) => update("fullscreenHideBongo", value)}
-        />
-        {settings.fullscreenAvoid !== "off" && (
+        {supportsFullscreenAvoid && (
+          <>
+            <Segments
+              label="全屏时"
+              value={settings.fullscreenAvoid}
+              items={[["tuck", "缩边"], ["hide", "隐藏"], ["off", "不处理"]]}
+              onChange={(value) => update("fullscreenAvoid", value)}
+            />
+            <Switch
+              label="全屏时 Bongo 也收起来"
+              hint="与上面「全屏时小狗」互不影响"
+              checked={settings.fullscreenHideBongo}
+              onChange={(value) => update("fullscreenHideBongo", value)}
+            />
+          </>
+        )}
+        {isMac && (
+          <p className="sw-hint sw-hint--block">macOS 全屏 App 独占独立 Space，小狗不会遮挡全屏内容，无需开启 Windows 前台全屏轮询避让。</p>
+        )}
+        {supportsFullscreenAvoid && settings.fullscreenAvoid !== "off" && (
           <Switch
             label="全屏时连陪伴狗 / 跟随小狗一起隐藏"
             hint="陪伴狗/跟随狗一起收起（不含 Bongo）"
@@ -717,6 +725,7 @@ export default function SettingsWindow() {
 
       <section className="sw-card">
         <h2>消息提醒</h2>
+        {supportsMessengerNotifications && (
         <div className="sw-row">
           <span className="sw-copy">
             <span className="sw-label">QQ 消息提醒</span>
@@ -732,6 +741,8 @@ export default function SettingsWindow() {
             打开权限设置
           </button>
         </div>
+        )}
+        {supportsMessengerNotifications && (
         <div className="sw-row">
           <span className="sw-copy">
             <span className="sw-label">微信提醒</span>
@@ -747,6 +758,7 @@ export default function SettingsWindow() {
             开启
           </button>
         </div>
+        )}
         <Switch
           label="显示消息预览"
           hint="默认关闭；不读聊天内容，只提示「有新消息」"
@@ -757,39 +769,45 @@ export default function SettingsWindow() {
 
       <section className="sw-card">
         <h2>其他</h2>
+        {supportsDesktopIcons && (
         <Switch
           label="显示桌面图标"
           hint={desktopIconsVisible === null ? "当前系统状态读取失败，点一下即可切换" : "一键隐藏 / 恢复桌面上的图标"}
           checked={desktopIconsVisible ?? true}
           onChange={(value) => void toggleDesktopIcons(value)}
         />
+        )}
         <Switch label="随机闲逛" hint="空闲时小狗在桌面慢慢挪一小步" checked={settings.roam} onChange={(value) => update("roam", value)} />
-        <Switch
-          label="自动识别快捷方式"
-          hint="关闭后只保留自定义入口"
-          checked={shortcutAutoDetect}
-          onChange={(value) => {
-            setShortcutAutoDetect(value);
-            saveShortcutAutoDetect(value);
-          }}
-        />
-        <div className="sw-row sw-row--stack">
-          <span className="sw-copy">
-            <span className="sw-label">快捷方式扫描目录</span>
-            <span className="sw-hint">留空只扫桌面；填写后只识别该目录。</span>
-          </span>
-          <input
-            className="sw-input sw-input--wide"
-            value={shortcutScanDir}
-            placeholder="例如 D:\\我的快捷方式"
-            spellCheck={false}
-            onChange={(event) => {
-              const next = event.currentTarget.value;
-              setShortcutScanDir(next);
-              saveShortcutScanDir(next);
+        {supportsStartAppsScan && (
+          <>
+          <Switch
+            label="自动识别快捷方式"
+            hint="关闭后只保留自定义入口"
+            checked={shortcutAutoDetect}
+            onChange={(value) => {
+              setShortcutAutoDetect(value);
+              saveShortcutAutoDetect(value);
             }}
           />
-        </div>
+          <div className="sw-row sw-row--stack">
+            <span className="sw-copy">
+              <span className="sw-label">快捷方式扫描目录</span>
+              <span className="sw-hint">留空只扫桌面；填写后只识别该目录。</span>
+            </span>
+            <input
+              className="sw-input sw-input--wide"
+              value={shortcutScanDir}
+              placeholder="例如 D:\\我的快捷方式"
+              spellCheck={false}
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                setShortcutScanDir(next);
+                saveShortcutScanDir(next);
+              }}
+            />
+          </div>
+          </>
+        )}
       </section>
 
       <section className="sw-card">

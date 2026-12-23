@@ -1,15 +1,20 @@
 // 读取当前前台进程，判断用户正在做什么（写代码 / 写文档 / 开会 / 看视频……）。
 // 纯本地：只读窗口标题与进程可执行文件名，不截屏、不联网。
 use serde::Serialize;
+#[cfg(windows)]
 use windows::core::PWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HWND};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveActivity {
@@ -21,6 +26,7 @@ pub struct ActiveActivity {
     pub title: String,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn classify(process: &str, title: &str) -> &'static str {
     let p = process.to_ascii_lowercase();
     let t = title.to_lowercase();
@@ -151,10 +157,12 @@ fn classify(process: &str, title: &str) -> &'static str {
     "other"
 }
 
+#[cfg(windows)]
 fn foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
+#[cfg(windows)]
 fn window_title(window: HWND) -> String {
     unsafe {
         let mut buffer = [0u16; 512];
@@ -163,6 +171,7 @@ fn window_title(window: HWND) -> String {
     }
 }
 
+#[cfg(windows)]
 fn window_process(window: HWND) -> String {
     unsafe {
         let mut process_id = 0u32;
@@ -187,6 +196,7 @@ fn window_process(window: HWND) -> String {
     }
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn get_active_activity() -> Result<ActiveActivity, String> {
     let window = foreground_window();
@@ -204,4 +214,10 @@ pub fn get_active_activity() -> Result<ActiveActivity, String> {
         process,
         title,
     })
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn get_active_activity() -> Result<ActiveActivity, String> {
+Err("macOS 首版暂不支持前台窗口活动感知。".to_string())
 }
