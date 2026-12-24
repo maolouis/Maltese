@@ -1,16 +1,14 @@
 {
+  "schemaVersion": 2,
   "id": "video-automation",
   "name": "小狗刷视频",
   "version": "0.2.5",
   "description": "小狗用自己的浏览器实例看 B 站/抖音推荐流，按兴趣整理小结，再通过聊天和气泡回传；不代你评论、关注或发布。",
   "author": "Maltese",
   "homepage": "https://github.com/maolouis/Maltese",
+  "license": "MIT",
+  "minHostVersion": "2.1.1",
   "ui": "host",
-  "capabilities": [
-    "autonomousBrowse",
-    "collectFacts",
-    "interestScoring",
-    "digestDelivery",
-    "readOnlyInteraction"
-  ]
+  "capabilities": [],
+  "actions": []
 }

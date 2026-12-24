@@ -10,7 +10,7 @@
 | 角色 | 说明 |
 | --- | --- |
 | 表情包插件（数据包） | 普通插件目录，`plugin.json` 的 `capabilities` 含 `stickerPack`；只提供数据（`sticker-pack.json` + GIF），**不允许** `actions` 或 `process` |
-| 管理插件（S5） | 唯一合法 id 为 `sticker-pack`，声明 `["stickerPack", "stickerPackManager"]` 且 `"ui": "host"`；负责设置页与启停开关。其它 id 声明 `stickerPackManager` 会被忽略并记 `manager-capability-ignored` |
+| 管理插件（S5，T-71 起随包 Preset 预置） | 唯一合法 id 为 `sticker-pack`。v1 清单可声明 `["stickerPack", "stickerPackManager"]`；**v2 Preset 预置清单只声明 `capabilities: ["stickerPack"]` 与 `"ui": "host"`**（v2 白名单不含 `stickerPackManager`，写进 v2 会报 `unknown_capability`），管理器身份在宿主内按 `plugin_id == "sticker-pack"` 与 `id = sticker-pack` 目录规则判定，负责设置页与启停开关。v1 其它 id 声明 `stickerPackManager` 会被忽略并记 `manager-capability-ignored`（v2 直接 `unknown_capability`） |
 | 管理插件未安装 | 数据包仍然生效（默认设置即可轮播覆盖），保证只装数据包也能用 |
 | 管理插件被停用 | 前端把 `managerDisabled` 视为暂停**全部**表情包（Q3）；卸载管理插件后设置命名空间清空、恢复默认 |
 
@@ -145,7 +145,7 @@
 | V4 | GIF 魔数 `GIF87a`/`GIF89a`、逻辑屏幕宽高 16–512、结构完整（含全局色表长度与结尾 `0x3B` 哨兵，截断 GIF 拒绝） | `invalid-gif` / `invalid-gif-dimensions` |
 | V5 | 单文件/单包/全局字节配额 | `gif-too-large` / `pack-too-large` / `global-cap-limit` |
 | V6 | 词表校验（state/action/emotion/sticker/characters）、情绪极性、至少一个映射 | `unknown-state` / `unknown-action` / `unknown-emotion` / `unknown-sticker` / `emotion-polarity-mix` / `unmapped-entry` / `invalid-characters` |
-| V7 | 数据包不得声明 `actions` 或 `process`；`stickerPackManager` 仅 `id = sticker-pack` 且 `ui = host` 有效 | `unsupported-capability` / `manager-capability-ignored` |
+| V7 | 数据包不得声明 `actions` 或 `process`；v1 的 `stickerPackManager` 仅 `id = sticker-pack` 且 `ui = host` 有效（v2 清单只允许 `stickerPack` 数据能力，预置 `sticker-pack` 因 `id = sticker-pack` 天然满足管理器身份且不触发 `manager-capability-ignored`）；预置根下的数据包还会核对 `preset-baseline.json` 发行哈希，不一致整包跳过 | `unsupported-capability` / `manager-capability-ignored` / `plugin-modified` |
 | V8 | 全局 360 条 / 60 MB 上限只统计启用中的包（停用包不占额度，但仍返回用于管理展示） | `global-cap-limit` |
 | V9 | 输出确定性：`packs` 按 `pluginId` 排序，条目按 `id = <pluginId>:<relativeFile>` 排序；`revision` 为内容指纹 | —（顺序与 `revision` 断言） |
 
@@ -269,9 +269,14 @@ Rust 命令（只读扫描用户插件目录 + 预置插件目录；不依赖 F 
 
 ### 6.4 管理面板宿主插件（S5）
 
-- **示例插件**：`examples/plugins/sticker-pack/plugin.json`（`ui: "host"`、`capabilities: ["stickerPack", "stickerPackManager"]`、
-  `actions: []`）与自带示例包 `sticker-pack.json` + 自绘 CC0 GIF（`demo/wave.gif`）；随 `scripts/pack-plugins.ps1` 打成
-  `sticker-pack.zip`，仍由用户在插件中心自行安装，应用不预置。
+- **预置插件（T-71 起随包 Preset 分发）**：`examples/plugins/sticker-pack/plugin.json`（`schemaVersion: 2`、`license: "MIT"`、
+  `ui: "host"`、`capabilities: ["stickerPack"]`、`actions: []`）与自带示例包 `sticker-pack.json` + 自绘 CC0 GIF（`demo/wave.gif`）；
+  由 `tauri.conf.json` `bundle.resources`（NSIS `<安装目录>/plugins/sticker-pack`）与 `scripts/pack-plugins.ps1`（便携
+  `<安装目录>/resources/plugins/sticker-pack`）随应用预置到预置根，按 `Preset` 信任与 `preset-baseline.json` 哈希加载，
+  **应用预置、开箱即用，不再需要用户安装**。旧分发方式里的 `sticker-pack.zip` **不再随版本产出或上传 GitHub Release**，
+  也不得让用户手装（本地 Local 安装 `ui: "host"` 或 `sticker-pack` 保留 id 会被 `host_ui_reserved` / `reserved_plugin_id` 拒绝）。
+  预置卡片支持停用/启用（停用通过 `disabledIds` 让扫描返回 `managerDisabled: true`，暂停全部表情包并回退内置帧），
+  不可卸载（`locked: true`，后端 `plugin_locked`）。
 - **宿主注册**：`src/plugins/pluginHostRegistry.tsx` 注册 `"sticker-pack"` → `StickerPackPlugin`；插件中心卡片因
   `ui: "host"` 自动启用既有的 hover「加入标签栏 / 移出标签栏 + 设置」两按钮，纯数据包无界面属预期。
 - **面板结构**（`src/plugins/sticker-pack/`）：

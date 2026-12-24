@@ -1,0 +1,3 @@
+# Keep preset plugin files and preset-baseline.json on LF so SHA-256 stays identical under core.autocrlf.
+examples/plugins/** text eol=lf
+examples/preset-baseline/*.json text eol=lf

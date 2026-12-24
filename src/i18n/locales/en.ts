@@ -854,6 +854,7 @@ const en: Translations = {
     integrityUnknown: "Unregistered",
     integrityMissing: "Files missing",
     integrityBlockedHint: "Plugin files failed integrity checks. Reinstall or upgrade it before use.",
+    presetIntegrityBlockedHint: "Bundled plugin files do not match the release baseline. Repair or reinstall the app instead of installing a plugin zip.",
     removeDataLabel: (size) => `Also delete plugin data (${size})`,
     removeDataHint: "Plugin data lives in plugin-data/<plugin id>; uncheck to keep it after uninstall",
     errors: {

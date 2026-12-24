@@ -3,7 +3,12 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import type { PinnedPageDescriptor, PinnedPageResolution } from "./pinnedPageRegistry";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
-import { isPluginIntegrityBlocked, PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import {
+  isPluginIntegrityBlocked,
+  isPresetPluginEntry,
+  PLUGIN_INTEGRITY_BLOCKED_MESSAGE,
+  PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE,
+} from "./pluginIntegrity.ts";
 
 type BoundaryProps = { children: ReactNode; onError: (message: string) => void };
 type BoundaryState = { error: string | null };
@@ -85,9 +90,12 @@ export function PinnedPluginHost({ resolution, onRuntimeError }: PinnedPluginHos
   const { descriptor } = resolution;
   const pluginId = descriptor.pluginId ?? "";
   if (isPluginIntegrityBlocked(resolution.plugin)) {
+    const message = isPresetPluginEntry(resolution.plugin)
+      ? PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE
+      : PLUGIN_INTEGRITY_BLOCKED_MESSAGE;
     return (
       <div className="pinned-plugin__empty" role="alert">
-        {PLUGIN_INTEGRITY_BLOCKED_MESSAGE}
+        {message}
       </div>
     );
   }

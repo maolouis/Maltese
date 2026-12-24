@@ -857,6 +857,7 @@ const zhCN: Translations = {
     integrityUnknown: "未登记",
     integrityMissing: "文件缺失",
     integrityBlockedHint: "插件文件校验异常，请重新安装或升级后再使用",
+    presetIntegrityBlockedHint: "预置插件文件与发行基线不一致，请修复或重新安装应用（无需手动安装插件 zip）",
     removeDataLabel: (size) => `同时删除插件数据（${size}）`,
     removeDataHint: "插件数据位于 plugin-data/<插件 id>；取消勾选则卸载时保留",
     errors: {

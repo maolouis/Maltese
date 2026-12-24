@@ -5,7 +5,8 @@ import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import { usePluginSettingsRequest } from "./plugins/pluginSettingsRequest";
 import { BilliardsTabPage } from "./BilliardsTabPage";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
-import { PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import { PLUGIN_INTEGRITY_BLOCKED_MESSAGE, PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import { usePluginCatalog } from "./pluginCatalog";
 
 /**
  * 主面板内的动态插件页，按插件类型三分支：
@@ -31,6 +32,7 @@ export function PluginTabPage({
   loading?: boolean;
 }) {
   const t = useTranslation();
+  const catalog = usePluginCatalog();
   const [notice, setNotice] = useState("");
   const [reloadNonce, setReloadNonce] = useState(0);
   const settingsRequest = usePluginSettingsRequest(pluginId);
@@ -47,9 +49,13 @@ export function PluginTabPage({
   }
 
   if (integrityBlocked) {
+    const current = catalog.plugins?.find((item) => item.id === pluginId) ?? null;
+    const message = current?.locked || current?.trust === "preset"
+      ? PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE
+      : PLUGIN_INTEGRITY_BLOCKED_MESSAGE;
     return (
       <section className="plugin-tab-page" aria-label={label}>
-        <p className="plugin-tab-page__empty" role="alert">{PLUGIN_INTEGRITY_BLOCKED_MESSAGE}</p>
+        <p className="plugin-tab-page__empty" role="alert">{message}</p>
       </section>
     );
   }

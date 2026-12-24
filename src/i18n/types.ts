@@ -927,6 +927,7 @@ export type Translations = {
     integrityUnknown: string;
     integrityMissing: string;
     integrityBlockedHint: string;
+    presetIntegrityBlockedHint: string;
     removeDataLabel: (size: string) => string;
     removeDataHint: string;
     errors: Record<string, string>;

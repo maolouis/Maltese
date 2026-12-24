@@ -1,11 +1,16 @@
 {
+  "schemaVersion": 2,
   "id": "sticker-pack",
   "name": "拓展表情包",
   "version": "1.0.0",
   "description": "管理本机已安装的拓展表情包插件：预览、开关、来源与校验状态。只读展示，不写回内置表情。",
   "author": "Maltese",
   "homepage": "https://github.com/maolouis/Maltese",
+  "license": "MIT",
+  "minHostVersion": "2.1.1",
   "ui": "host",
-  "capabilities": ["stickerPack", "stickerPackManager"],
+  "capabilities": [
+    "stickerPack"
+  ],
   "actions": []
 }

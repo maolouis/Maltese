@@ -552,5 +552,11 @@ test("plugin manifests declare a read-only host plugin", () => {
     ui: "host",
     capabilities: ["readOnly"],
   });
-  assert.deepEqual(packaged, source);
+  // T-71：打包分发的预置清单走 v2 Preset 契约（src/plugins/ 下开发描述保留 readOnly 宿主声明）。
+  assert.equal(packaged.schemaVersion, 2);
+  assert.equal(packaged.id, "orca-monitor");
+  assert.equal(packaged.ui, "host");
+  assert.deepEqual(packaged.capabilities, []);
+  assert.equal(typeof packaged.license, "string");
+  assert.ok(packaged.license.trim().length > 0);
 });

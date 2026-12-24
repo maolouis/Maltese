@@ -34,6 +34,8 @@ type PluginInfo = {
   builtin: boolean;
   ui: string | null;
   integrity?: string;
+  locked?: boolean;
+  trust?: string;
 };
 
 type ActivePlugin = {
@@ -247,7 +249,9 @@ export function PluginWindow() {
       <header className="plugin-window__head">
         <div className="plugin-window__title">
           <strong>{plugin?.name ?? "插件"}</strong>
-          <span className="plugin-window__badge">{plugin?.builtin ? "内置" : "第三方"}</span>
+          <span className="plugin-window__badge">
+            {plugin?.locked || plugin?.trust === "preset" ? "预置" : plugin?.builtin ? "内置" : "第三方"}
+          </span>
         </div>
         <button type="button" className="plugin-window__close" onClick={hide}>
           收起
@@ -261,7 +265,9 @@ export function PluginWindow() {
             </p>
           ) : integrityBlocked ? (
             <p className="plugin-window__empty" role="status">
-              插件文件校验异常，请在插件中心重新安装或升级。
+              {plugin.locked || plugin.trust === "preset"
+                ? "预置插件文件与发行基线不一致，请修复或重新安装应用（无需手动安装插件 zip）。"
+                : "插件文件校验异常，请在插件中心重新安装或升级。"}
             </p>
           ) : isHostPlugin(plugin) ? (
             hostContent ?? <p className="plugin-window__empty">这个内置插件还没有界面。</p>

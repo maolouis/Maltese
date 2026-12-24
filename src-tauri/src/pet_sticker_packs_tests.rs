@@ -789,7 +789,9 @@ fn production_scan_enforces_registry_integrity_and_blocks_preset_fallback() {
 #[test]
 fn official_sticker_pack_example_scans_cleanly() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins");
-    let catalog = scan_packs(&examples, None, &[]);
+    // T-71：官方 sticker-pack 随包以 Preset 身份分发（v2 ui="host"），本地用户目录为空，按预置根扫描。
+    let empty_user_root = std::env::temp_dir().join("maltese-t71-official-sticker-empty-user-root");
+    let catalog = scan_packs(&empty_user_root, Some(&examples), &[]);
     let pack = catalog
         .packs
         .iter()

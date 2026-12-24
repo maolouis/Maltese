@@ -72,7 +72,13 @@
       }
     },
     "resources": {
-      "../assets/pets": "assets/pets"
+      "../assets/pets": "assets/pets",
+      "../examples/plugins/video-automation": "plugins/video-automation/",
+      "../examples/plugins/relation": "plugins/relation/",
+      "../examples/plugins/orca-monitor": "plugins/orca-monitor/",
+      "../examples/plugins/douyin-open-cli": "plugins/douyin-open-cli/",
+      "../examples/plugins/sticker-pack": "plugins/sticker-pack/",
+      "../examples/preset-baseline": "plugins/"
     },
     "icon": [
       "icons/32x32.png",

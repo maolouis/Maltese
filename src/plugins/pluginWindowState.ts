@@ -7,6 +7,8 @@ export type PluginWindowPayload = {
   ui: string | null;
   section?: string | null;
   integrity?: string;
+  locked?: boolean;
+  trust?: string;
 };
 
 export function isPluginBlockedInWindow(
@@ -81,6 +83,8 @@ export function resolveVerifiedPluginWindowState(input: {
     ui: found.ui ?? null,
     section: input.section,
     ...(found.integrity ? { integrity: found.integrity } : {}),
+    ...(found.locked !== undefined ? { locked: found.locked } : {}),
+    ...(found.trust ? { trust: found.trust } : {}),
   };
   const blocked = isPluginBlockedInWindow(plugin, disabledIds);
   const isHost = plugin.builtin || plugin.ui === "host";

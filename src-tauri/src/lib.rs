@@ -8596,6 +8596,15 @@ fn allow_runtime_asset_scope(app: &App) {
             eprintln!("failed to allow asset directory {}: {error}", dir.display());
         }
     }
+    // 预置插件目录中的本地资源（如 sticker-pack 自带示例 wave.gif）也需要能通过 asset: 协议加载。
+    if let Some(preset_root) = plugins::preset_plugins_root(app.handle()) {
+        if let Err(error) = scope.allow_directory(&preset_root, true) {
+            eprintln!(
+                "failed to allow preset plugin asset directory {}: {error}",
+                preset_root.display()
+            );
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -8723,12 +8732,17 @@ pub fn run() {
                 Ok(report)
                     if !report.recovered.is_empty()
                         || report.cleaned_staging > 0
-                        || report.cleaned_backups > 0 =>
+                        || report.cleaned_backups > 0
+                        || !report.migrated.is_empty()
+                        || !report.migration_warnings.is_empty() =>
                 {
                     eprintln!(
-                        "plugin state recovery: recovered={:?} staging_cleaned={} backups_cleaned={}",
-                        report.recovered, report.cleaned_staging, report.cleaned_backups
+                        "plugin state recovery: recovered={:?} staging_cleaned={} backups_cleaned={} migrated={:?}",
+                        report.recovered, report.cleaned_staging, report.cleaned_backups, report.migrated
                     );
+                    for warning in &report.migration_warnings {
+                        eprintln!("plugin official preset migration note: {warning}");
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("plugin state reconcile failed: {error}"),

@@ -6,11 +6,13 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-// Plugins that ship in the plugin centre but are held back from release
-// assets. Item #138: billiards is still broken and hello-world is only the
-// sample plugin, so 2.0.11 must not publish either one. The sources stay in
-// examples/plugins; only the ZIP set uploaded with a release is filtered.
+// Official host plugins ship as bundled presets (`plugins/<id>` + `preset-baseline.json`
+// inside NSIS resources and the portable zip), never as local-install ZIP assets.
+// Item #138: billiards and hello-world stay in examples/plugins for source reference
+// and must never ship in the preset set or release assets (2.1.1 hotfix keeps this rule).
 export const RELEASE_EXCLUDED_PLUGINS = ["billiards", "hello-world"];
+// Retired legacy id (superseded by relation); also excluded from presets.
+export const RELEASE_RETIRED_PLUGINS = ["relationship"];
 
 export function resolveReleaseLayout({ root = process.cwd(), env = process.env } = {}) {
   const cargoTarget = env.CARGO_TARGET_DIR?.trim();

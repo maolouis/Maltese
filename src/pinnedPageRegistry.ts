@@ -171,6 +171,7 @@ export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = nullP
   relation: "关系（邀请制）",
   "orca-monitor": "Orca 监控",
   "douyin-open-cli": "抖音运营",
+  "sticker-pack": "拓展表情包",
 });
 
 /** 旧 relationship 仅保留迁移识别，不能嵌入固定窗（没有 host renderer）。 */

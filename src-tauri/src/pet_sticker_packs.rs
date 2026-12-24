@@ -926,6 +926,23 @@ fn scan_packs_with_roots(
                     continue;
                 }
             }
+            if !root_is_user {
+                let preset_integrity = crate::plugins::preset_integrity_for(root, &dir, &manifest.id);
+                if preset_integrity != crate::plugin_package::PluginIntegrity::Ok {
+                    if has_pack || has_manager || dir.join(PACK_FILE).is_file() {
+                        issues.push(PackIssue::new(
+                            &dir_name,
+                            "plugin-modified",
+                            "error",
+                            format!(
+                                "预置插件文件与发行基线不一致（integrity: {}），已跳过；请修复或重新安装应用",
+                                preset_integrity.as_str()
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+            }
             // 插件目录本身不能是指向根目录外的链接/junction。
             if let (Some(root_canonical), Ok(dir_canonical)) = (&root_canonical, dir.canonicalize()) {
                 if !dir_canonical.starts_with(root_canonical) {
