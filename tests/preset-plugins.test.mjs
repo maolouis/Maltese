@@ -6,8 +6,19 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { isPluginIntegrityBlocked, isPresetPluginEntry, PLUGIN_INTEGRITY_BLOCKED_MESSAGE, PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE } from "../src/pluginIntegrity.ts";
-import { HOST_PINNED_PLUGIN_LABELS, buildHostPinnedPageDescriptor, resolvePinnedPage } from "../src/pinnedPageRegistry.ts";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+  isPresetPluginEntry,
+  PLUGIN_INTEGRITY_BLOCKED_MESSAGE,
+  PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE,
+} from "../src/pluginIntegrity.ts";
+import {
+  HOST_PINNED_PLUGIN_LABELS,
+  buildHostPinnedPageDescriptor,
+  resolvePinnedPage,
+  resolvePinnedPageForWindow,
+} from "../src/pinnedPageRegistry.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (...segments) => readFileSync(join(root, ...segments), "utf8");
@@ -158,8 +169,56 @@ test("前端完整性拦截与固定窗/Tab 解析对 Preset 正确处理：ok �
       const tampered = { ...card, integrity: bad };
       assert.equal(isPluginIntegrityBlocked(tampered), true, `${id} integrity=${bad} 必须拦截`);
       assert.equal(isPresetPluginEntry(tampered), true);
+      assert.equal(
+        getPluginIntegrityBlockedMessage(tampered),
+        PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE,
+        `${id} integrity=${bad} 必须返回预置专属提示`,
+      );
+      const pinnedRes = resolvePinnedPage({ pageId: `plugin:${id}`, plugins: [tampered] });
+      assert.equal(pinnedRes.status, "runtime-error", `${id} 篡改后固定窗应拦截`);
+      assert.ok(
+        pinnedRes.message.includes(PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE),
+        `${id} 固定窗错误文案必须包含预置专属提示: ${pinnedRes.message}`,
+      );
+      assert.equal(
+        pinnedRes.message.includes("请在插件中心重新安装"),
+        false,
+        `${id} 固定窗错误文案不得引导去插件中心重装`,
+      );
+      const windowOutcome = resolvePinnedPageForWindow({ pageId: `plugin:${id}`, plugins: [tampered] });
+      assert.equal(windowOutcome.resolution.status, "runtime-error");
+      assert.ok(windowOutcome.fallback?.message.includes(PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE));
+      assert.equal(windowOutcome.fallback?.message.includes("请在插件中心重新安装"), false);
     }
   }
+
+  // 仅带 trust="preset"（未显式 locked）同样按预置身份返回预置专属提示；本地第三方插件返回重装提示。
+  assert.equal(
+    getPluginIntegrityBlockedMessage({ builtin: false, trust: "preset", integrity: "modified" }),
+    PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE,
+  );
+  assert.equal(
+    getPluginIntegrityBlockedMessage({ builtin: false, trust: "local", locked: false, integrity: "modified" }),
+    PLUGIN_INTEGRITY_BLOCKED_MESSAGE,
+  );
+  const localTamperedRes = resolvePinnedPage({
+    pageId: "plugin:third-party",
+    plugins: [
+      {
+        id: "third-party",
+        name: "第三方测试",
+        builtin: false,
+        locked: false,
+        trust: "local",
+        integrity: "modified",
+        ui: "C:\\plugins\\third-party\\index.html",
+        path: "C:\\plugins\\third-party",
+      },
+    ],
+  });
+  assert.equal(localTamperedRes.status, "runtime-error");
+  assert.ok(localTamperedRes.message.includes(PLUGIN_INTEGRITY_BLOCKED_MESSAGE));
+  assert.equal(localTamperedRes.message.includes("预置插件"), false);
 
   // 预置提示引导修复/重装应用，绝不引导用户手装插件 zip 或去插件中心重装。
   assert.ok(PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE.includes("预置"));
@@ -172,18 +231,34 @@ function manifestName(id) {
   return readJson("examples", "plugins", id, "plugin.json").name;
 }
 
-test("前端面板与宿主组件保持 canToggle/canRemove 分离与预置不可卸载、预置错误文案接线", () => {
+test("前端面板与宿主组件统一收敛到 pluginIntegrity SSOT 且后端 list_plugins 不短路预置降级", () => {
   const panel = read("src", "PluginsPanel.tsx");
   assert.ok(panel.includes("const canToggle = !plugin.builtin;"));
   assert.ok(panel.includes("const canRemove = !plugin.builtin && !plugin.locked;"));
   assert.ok(panel.includes("if (plugin.builtin || plugin.locked) return;"));
   assert.ok(panel.includes("t.plugins.presetIntegrityBlockedHint"));
+  assert.ok(panel.includes("isPluginIntegrityBlocked(plugin)"));
+  assert.ok(panel.includes("isPresetPluginEntry(plugin)"));
 
   const pinnedHost = read("src", "PinnedPluginHost.tsx");
-  assert.ok(pinnedHost.includes("PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE"));
+  assert.ok(pinnedHost.includes("getPluginIntegrityBlockedMessage"));
+  const pinnedRegistry = read("src", "pinnedPageRegistry.ts");
+  assert.ok(pinnedRegistry.includes("getPluginIntegrityBlockedMessage"));
   const tabPage = read("src", "PluginTabPage.tsx");
-  assert.ok(tabPage.includes("PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE"));
+  assert.ok(tabPage.includes("isPluginIntegrityBlocked"));
+  assert.ok(tabPage.includes("getPluginIntegrityBlockedMessage"));
   assert.ok(tabPage.indexOf("if (integrityBlocked)") < tabPage.indexOf("renderHostPlugin(pluginId"));
+  const pluginWindow = read("src", "plugins", "PluginWindow.tsx");
+  assert.ok(pluginWindow.includes("isPluginIntegrityBlocked"));
+  assert.ok(pluginWindow.includes("isPresetPluginEntry"));
+  assert.ok(pluginWindow.includes("getPluginIntegrityBlockedMessage"));
+
+  // Rust IPC list_plugins 直接委托 list_plugins_in_roots，不得提前 read_installed_state 短路预置降级。
+  const rustPlugins = read("src-tauri", "src", "plugins.rs");
+  const listFnMatch = rustPlugins.match(/pub fn list_plugins\([^)]*\)\s*->\s*Result<PluginList,\s*String>\s*\{[\s\S]*?\n\}/);
+  assert.ok(listFnMatch, "未找到 list_plugins 命令定义");
+  assert.equal(listFnMatch[0].includes("read_installed_state"), false, "list_plugins 不得提前 read_installed_state 短路");
+  assert.ok(listFnMatch[0].includes("list_plugins_in_roots(&roots)"));
 
   const registry = read("src", "plugins", "pluginHostRegistry.tsx");
   assert.ok(registry.includes('"sticker-pack":'), "pluginHostRegistry 必须注册 sticker-pack 宿主界面");

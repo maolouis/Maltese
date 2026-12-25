@@ -252,11 +252,11 @@ test("2.1.1 P1 fixes keep source guard first, frozen preflight codes, and integr
   assert.ok(tabPreferences.includes("isPluginIntegrityBlocked"));
   assert.ok(pinnedRegistry.includes("isPluginIntegrityBlocked"));
   assert.match(tabPage, /const integrityBlocked =/);
-  assert.match(tabPage, /PLUGIN_INTEGRITY_BLOCKED_MESSAGE/);
+  assert.match(tabPage, /getPluginIntegrityBlockedMessage/);
   assert.ok(tabPage.indexOf("if (integrityBlocked)") < tabPage.indexOf("renderHostPlugin(pluginId"));
   assert.ok(tabPage.indexOf("if (integrityBlocked)") < tabPage.indexOf("convertFileSrc(pluginUi)"));
   assert.match(pinnedHost, /isPluginIntegrityBlocked\(resolution\.plugin\)/);
-  assert.match(pinnedHost, /PLUGIN_INTEGRITY_BLOCKED_MESSAGE/);
+  assert.match(pinnedHost, /getPluginIntegrityBlockedMessage/);
   assert.ok(
     pinnedHost.indexOf("isPluginIntegrityBlocked(resolution.plugin)") < pinnedHost.indexOf('descriptor.kind === "iframe"'),
     "PinnedPluginHost must block before rendering host or iframe",

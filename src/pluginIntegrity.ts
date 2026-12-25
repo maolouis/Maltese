@@ -23,3 +23,11 @@ export const PLUGIN_INTEGRITY_BLOCKED_MESSAGE =
 
 export const PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE =
   "预置插件文件与发行基线不一致，已阻止加载；请修复或重新安装应用（无需手动安装插件 zip）。";
+
+export function getPluginIntegrityBlockedMessage(
+  plugin: PluginIntegrityEntry | null | undefined,
+): string {
+  return isPresetPluginEntry(plugin)
+    ? PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE
+    : PLUGIN_INTEGRITY_BLOCKED_MESSAGE;
+}

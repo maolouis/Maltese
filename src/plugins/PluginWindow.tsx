@@ -25,6 +25,11 @@ import {
   resolveVerifiedPluginWindowState,
   type PluginWindowPayload,
 } from "./pluginWindowState";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+  isPresetPluginEntry,
+} from "../pluginIntegrity.ts";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./pluginSandbox";
 import "./PluginWindow.css";
 
@@ -234,9 +239,7 @@ export function PluginWindow() {
   };
 
   const blocked = isPluginBlockedInWindow(plugin, disabledIds);
-  const integrityBlocked = Boolean(
-    plugin && !plugin.builtin && plugin.integrity && plugin.integrity !== "ok",
-  );
+  const integrityBlocked = isPluginIntegrityBlocked(plugin);
   const hostContent = plugin && !blocked && !integrityBlocked && isHostPlugin(plugin)
     ? renderHostPlugin(plugin.id, setNotice)
     : null;
@@ -250,7 +253,7 @@ export function PluginWindow() {
         <div className="plugin-window__title">
           <strong>{plugin?.name ?? "插件"}</strong>
           <span className="plugin-window__badge">
-            {plugin?.locked || plugin?.trust === "preset" ? "预置" : plugin?.builtin ? "内置" : "第三方"}
+            {isPresetPluginEntry(plugin) ? "预置" : plugin?.builtin ? "内置" : "第三方"}
           </span>
         </div>
         <button type="button" className="plugin-window__close" onClick={hide}>
@@ -265,9 +268,7 @@ export function PluginWindow() {
             </p>
           ) : integrityBlocked ? (
             <p className="plugin-window__empty" role="status">
-              {plugin.locked || plugin.trust === "preset"
-                ? "预置插件文件与发行基线不一致，请修复或重新安装应用（无需手动安装插件 zip）。"
-                : "插件文件校验异常，请在插件中心重新安装或升级。"}
+              {getPluginIntegrityBlockedMessage(plugin)}
             </p>
           ) : isHostPlugin(plugin) ? (
             hostContent ?? <p className="plugin-window__empty">这个内置插件还没有界面。</p>

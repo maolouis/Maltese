@@ -5,7 +5,10 @@ import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import { usePluginSettingsRequest } from "./plugins/pluginSettingsRequest";
 import { BilliardsTabPage } from "./BilliardsTabPage";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
-import { PLUGIN_INTEGRITY_BLOCKED_MESSAGE, PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+} from "./pluginIntegrity.ts";
 import { usePluginCatalog } from "./pluginCatalog";
 
 /**
@@ -38,7 +41,14 @@ export function PluginTabPage({
   const settingsRequest = usePluginSettingsRequest(pluginId);
   const label = pluginName ?? pluginId;
   const isHtml = Boolean(pluginUi) && pluginUi !== "host";
-  const integrityBlocked = typeof pluginIntegrity === "string" && pluginIntegrity !== "ok";
+  const current = catalog.plugins?.find((item) => item.id === pluginId) ?? null;
+  const integrityEntry = {
+    builtin: current?.builtin,
+    integrity: pluginIntegrity ?? current?.integrity ?? null,
+    locked: current?.locked,
+    trust: current?.trust,
+  };
+  const integrityBlocked = isPluginIntegrityBlocked(integrityEntry);
 
   if (loading) {
     return (
@@ -49,13 +59,11 @@ export function PluginTabPage({
   }
 
   if (integrityBlocked) {
-    const current = catalog.plugins?.find((item) => item.id === pluginId) ?? null;
-    const message = current?.locked || current?.trust === "preset"
-      ? PLUGIN_PRESET_INTEGRITY_BLOCKED_MESSAGE
-      : PLUGIN_INTEGRITY_BLOCKED_MESSAGE;
     return (
       <section className="plugin-tab-page" aria-label={label}>
-        <p className="plugin-tab-page__empty" role="alert">{message}</p>
+        <p className="plugin-tab-page__empty" role="alert">
+          {getPluginIntegrityBlockedMessage(integrityEntry)}
+        </p>
       </section>
     );
   }

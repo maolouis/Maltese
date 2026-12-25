@@ -286,6 +286,27 @@ test("integrity non-ok third-party plugins are blocked before render and fall ba
     assert.equal(outcome.fallback.status, "runtime-error");
     assert.equal(outcome.fallback.unmountView, true);
   }
+  // 篡改的预置插件：返回预置专属提示，不引导去插件中心重装。
+  const presetTampered = resolvePinnedPage({
+    pageId: "plugin:orca-monitor",
+    plugins: [
+      {
+        id: "orca-monitor",
+        name: "Orca 监控",
+        ui: "host",
+        path: "C:\\install\\plugins\\orca-monitor",
+        builtin: false,
+        locked: true,
+        trust: "preset",
+        integrity: "modified",
+      },
+    ],
+  });
+  assert.equal(presetTampered.status, "runtime-error");
+  assert.match(presetTampered.message, /预置插件文件与发行基线不一致/);
+  assert.match(presetTampered.message, /重新安装应用/);
+  assert.doesNotMatch(presetTampered.message, /请在插件中心重新安装/);
+
   // 完整插件与旧快照（没有 integrity 字段）保持可用；内置插件不受此拦截。
   assert.equal(resolvePinnedPage({ pageId: "plugin:hello-world", plugins: [{ ...HELLO_PLUGIN, integrity: "ok" }] }).status, "ready");
   assert.equal(resolvePinnedPage({ pageId: "plugin:hello-world", plugins: [HELLO_PLUGIN] }).status, "ready");

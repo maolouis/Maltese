@@ -38,6 +38,7 @@ import { clearPluginUiSettings } from "./plugins/pluginSettingsStore";
 import { requestPluginSettings } from "./plugins/pluginSettingsRequest";
 import { PluginInstallDialog } from "./plugins/PluginInstallDialog";
 import { describePluginError } from "./plugins/pluginErrors";
+import { isPluginIntegrityBlocked, isPresetPluginEntry } from "./pluginIntegrity.ts";
 import "./PluginsPanel.css";
 
 /**
@@ -527,8 +528,9 @@ export function PluginsPanel() {
           // 预置插件 locked=true：可停用/启用，但不可卸载（后端 remove_plugin 同样拒绝）。
           const canToggle = !plugin.builtin;
           const canRemove = !plugin.builtin && !plugin.locked;
-          const integrityBlocked = !plugin.builtin && typeof plugin.integrity === "string" && plugin.integrity !== "ok";
-          const integrityBlockHint = plugin.locked || plugin.trust === "preset"
+          const isPreset = isPresetPluginEntry(plugin);
+          const integrityBlocked = isPluginIntegrityBlocked(plugin);
+          const integrityBlockHint = isPreset
             ? t.plugins.presetIntegrityBlockedHint
             : t.plugins.integrityBlockedHint;
           const integrityHint =
@@ -536,7 +538,7 @@ export function PluginsPanel() {
               ? t.plugins.integrityModified
               : plugin.integrity === "missing"
                 ? t.plugins.integrityMissing
-                : plugin.locked || plugin.trust === "preset"
+                : isPreset
                   ? t.plugins.integrityModified
                   : t.plugins.integrityUnknown;
           // 只要清单声明了界面（host 或第三方 HTML）就能进主 Tab / 打开设置；
@@ -583,9 +585,9 @@ export function PluginsPanel() {
               <div className="plugin-card__main">
                 <strong className="plugin-card__name">{plugin.name}</strong>
                 <span className="plugin-card__badge">
-                  {plugin.builtin ? t.plugins.builtin : plugin.locked ? "预置" : `v${plugin.version || "0.0.0"}`}
+                  {plugin.builtin ? t.plugins.builtin : isPreset ? "预置" : `v${plugin.version || "0.0.0"}`}
                 </span>
-                {!plugin.builtin && plugin.trust && plugin.trust !== "preset" && (
+                {!plugin.builtin && plugin.trust && !isPreset && (
                   <span
                     className="plugin-card__badge plugin-card__badge--muted plugin-card__badge--trust"
                     title={plugin.trust === "official" ? t.plugins.dialogTrustOfficial : t.plugins.dialogTrustLocal}

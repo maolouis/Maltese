@@ -756,11 +756,11 @@ fn scan_root_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
             .file_name()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
-        // .staging / .backup 等事务目录不是插件。
+        // .staging / .backup 等事务目录以及符号链接/重解析点不是合法插件目录。
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        if path.is_dir() && !crate::plugin_package::is_reparse_entry(&path) {
             dirs.push(path);
         }
     }
@@ -778,8 +778,8 @@ pub fn scan_packs(
     scan_packs_with_roots(plugins_root, preset_root, disabled, None)
 }
 
-/// 生产路径：用户插件目录必须通过 T-49 权威安装登记与完整性校验，
-/// 未登记/被篡改的目录整包跳过且保持 fail-closed（同 id 预置插件不回退复活）。
+/// 生产路径：预置目录优先于用户目录（本地同名残留绝不遮蔽官方预置，预置自身校验异常同样 fail-closed 不回退本地）；
+/// 用户第三方目录必须通过 T-49 权威安装登记与完整性校验，未登记/被篡改的目录整包跳过。
 pub fn scan_packs_in_roots(
     roots: &crate::plugin_store::PluginRoots,
     disabled: &[String],
@@ -802,10 +802,12 @@ fn scan_packs_with_roots(
     let mut issues: Vec<PackIssue> = Vec::new();
     let mut packs: Vec<PetStickerPack> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut roots: Vec<&Path> = vec![plugins_root];
+    // 与 plugins.rs 保持同一信任优先级：Preset 优先于 Local，本地同名残留绝不遮蔽官方预置。
+    let mut roots: Vec<(&Path, bool)> = Vec::new();
     if let Some(preset) = preset_root {
-        roots.push(preset);
+        roots.push((preset, false));
     }
+    roots.push((plugins_root, true));
     let installed = match registry_roots {
         Some(roots) => match crate::plugin_store::read_installed_state(roots) {
             Ok(state) => Some(state.plugins),
@@ -822,9 +824,13 @@ fn scan_packs_with_roots(
         None => None,
     };
 
-    for root in roots {
-        let root_is_user = root == plugins_root;
+    for (root, root_is_user) in roots {
         let root_canonical = root.canonicalize().ok();
+        let preset_baseline = if root_is_user {
+            None
+        } else {
+            crate::plugin_package::load_preset_baseline(root).ok().flatten()
+        };
         let dirs = match scan_root_dirs(root) {
             Ok(dirs) => dirs,
             Err(error) => {
@@ -848,7 +854,8 @@ fn scan_packs_with_roots(
             if !manifest_path.is_file() {
                 continue;
             }
-            // 先按目录名占位：用户目录里的坏插件/未登记/被篡改插件也必须遮蔽同名预置插件。
+            // 先按目录名占位（预置优先于本地）：预置目录先占位后，即使预置自身校验异常也绝不回退到本地同名目录；
+            // 本地同名残留不会遮蔽官方预置。
             if !seen_ids.insert(dir_name.clone()) {
                 continue;
             }
@@ -927,7 +934,11 @@ fn scan_packs_with_roots(
                 }
             }
             if !root_is_user {
-                let preset_integrity = crate::plugins::preset_integrity_for(root, &dir, &manifest.id);
+                let preset_integrity = crate::plugins::preset_integrity_with_baseline(
+                    preset_baseline.as_ref(),
+                    &dir,
+                    &manifest.id,
+                );
                 if preset_integrity != crate::plugin_package::PluginIntegrity::Ok {
                     if has_pack || has_manager || dir.join(PACK_FILE).is_file() {
                         issues.push(PackIssue::new(

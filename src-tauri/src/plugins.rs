@@ -349,17 +349,49 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 预置完整性：预置根带 `preset-baseline.json` 时逐目录核对 manifest + 整树哈希（缺失/损坏/不符一律判 modified）；
-/// 单测临时构造的无基线 `preset_root` 保持 `Ok`（此时仅靠 Preset 清单契约校验）。
+/// 预置完整性（严格 fail-closed）：必须存在合法的 `preset-baseline.json` 并逐目录核对 manifest + 整树哈希；
+/// 基线缺失、损坏、条目缺失或哈希不符一律判 `PluginIntegrity::Modified`。
 pub(crate) fn preset_integrity_for(preset_root: &Path, directory: &Path, id: &str) -> PluginIntegrity {
-    match plugin_package::load_preset_baseline(preset_root) {
-        Ok(Some(baseline)) => match baseline.plugins.get(id) {
-            Some(entry) if plugin_package::verify_preset_entry(directory, entry) => PluginIntegrity::Ok,
-            _ => PluginIntegrity::Modified,
-        },
-        Ok(None) => PluginIntegrity::Ok,
-        Err(_) => PluginIntegrity::Modified,
+    let baseline = plugin_package::load_preset_baseline(preset_root).ok().flatten();
+    preset_integrity_with_baseline(baseline.as_ref(), directory, id)
+}
+
+pub(crate) fn preset_integrity_with_baseline(
+    baseline: Option<&plugin_package::PresetBaseline>,
+    directory: &Path,
+    id: &str,
+) -> PluginIntegrity {
+    match baseline.and_then(|value| value.plugins.get(id)) {
+        Some(entry) if plugin_package::verify_preset_entry(directory, entry) => PluginIntegrity::Ok,
+        _ => PluginIntegrity::Modified,
     }
+}
+
+fn validate_preset_plugin_dir(
+    roots: &PluginRoots,
+    preset_root: &Path,
+    preset_dir: &Path,
+    id: &str,
+) -> Result<plugin_package::ValidatedManifest, PluginError> {
+    if !preset_dir.join(plugin_package::MANIFEST_FILE).is_file() {
+        return Err(plugin_error("manifest_invalid", "预置插件缺少 plugin.json。"));
+    }
+    let validated = plugin_package::validate_manifest_in_dir(preset_dir, PluginTrust::Preset)?;
+    if validated.manifest.id != id {
+        return Err(plugin_error(
+            "manifest_invalid",
+            "预置插件目录名与 plugin.json 的 id 不一致。",
+        ));
+    }
+    let integrity = preset_integrity_for(preset_root, preset_dir, id);
+    if integrity != PluginIntegrity::Ok {
+        audit_tamper_once(roots, id, integrity);
+        return Err(plugin_error(
+            "plugin_modified",
+            "预置插件文件与发行基线不一致或已损坏，请修复或重新安装应用（无需手动安装插件 zip）。",
+        ));
+    }
+    Ok(validated)
 }
 
 /// 批量核验一个预置根目录：每个预置插件都必须通过 Preset v2 校验且与基线哈希一致。
@@ -433,6 +465,7 @@ pub fn list_plugins_in_roots(roots: &PluginRoots) -> PluginList {
     };
 
     if let Some(preset_root) = roots.preset_root.as_ref() {
+        let preset_baseline = plugin_package::load_preset_baseline(preset_root).ok().flatten();
         if let Ok(entries) = fs::read_dir(preset_root) {
             let mut directories: Vec<PathBuf> = entries
                 .flatten()
@@ -466,7 +499,11 @@ pub fn list_plugins_in_roots(roots: &PluginRoots) -> PluginList {
                             ));
                             continue;
                         }
-                        let integrity = preset_integrity_for(preset_root, &directory, &dir_name);
+                        let integrity = preset_integrity_with_baseline(
+                            preset_baseline.as_ref(),
+                            &directory,
+                            &dir_name,
+                        );
                         if integrity != PluginIntegrity::Ok {
                             audit_tamper_once(roots, &dir_name, integrity);
                         }
@@ -575,7 +612,6 @@ pub fn list_plugins_in_roots(roots: &PluginRoots) -> PluginList {
 #[tauri::command]
 pub fn list_plugins(app: AppHandle) -> Result<PluginList, String> {
     let roots = production_roots(&app);
-    plugin_store::read_installed_state(&roots)?;
     Ok(list_plugins_in_roots(&roots))
 }
 
@@ -604,33 +640,19 @@ fn ensure_plugin_usable(
     }
     // 预置优先：只要预置目录存在该插件（且非链接/重解析点），就直接按 Preset 信任 + 基线校验加载，
     // 本地残留同名目录绝不遮蔽预置（即使迁移窗口期尚未完成目录搬移）。
-    if let Some(preset_dir) = roots.preset_plugin_dir(id) {
-        if preset_dir.is_dir()
-            && !plugin_package::is_reparse_entry(&preset_dir)
-            && preset_dir.join(plugin_package::MANIFEST_FILE).is_file()
-        {
-            let validated = plugin_package::validate_manifest_in_dir(&preset_dir, PluginTrust::Preset)?;
-            if validated.manifest.id != id {
-                return Err(plugin_error("manifest_invalid", "预置插件目录名与 plugin.json 的 id 不一致。"));
+    if let Some(preset_root) = roots.preset_root.as_ref() {
+        if let Some(preset_dir) = roots.preset_plugin_dir(id) {
+            if preset_dir.is_dir() && !plugin_package::is_reparse_entry(&preset_dir) {
+                let validated = validate_preset_plugin_dir(roots, preset_root, &preset_dir, id)?;
+                return Ok(UsablePlugin {
+                    id: id.to_string(),
+                    directory: preset_dir,
+                    validated,
+                    trust: PluginTrust::Preset,
+                    integrity: PluginIntegrity::Ok,
+                    preset: true,
+                });
             }
-            if let Some(preset_root) = roots.preset_root.as_ref() {
-                let integrity = preset_integrity_for(preset_root, &preset_dir, id);
-                if integrity != PluginIntegrity::Ok {
-                    audit_tamper_once(roots, id, integrity);
-                    return Err(plugin_error(
-                        "plugin_modified",
-                        "预置插件文件与发行基线不一致或已损坏，请修复或重新安装应用（无需手动安装插件 zip）。",
-                    ));
-                }
-            }
-            return Ok(UsablePlugin {
-                id: id.to_string(),
-                directory: preset_dir,
-                validated,
-                trust: PluginTrust::Preset,
-                integrity: PluginIntegrity::Ok,
-                preset: true,
-            });
         }
     }
     let user_dir = roots.plugin_dir(id);
@@ -1418,20 +1440,17 @@ pub fn run_plugin_action(app: AppHandle, id: String, action_id: String) -> Resul
 // 生命周期钩子（由 pinned_window / 启动恢复调用）
 // ---------------------------------------------------------------------------
 
-pub fn ensure_plugin_enable_allowed(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn ensure_plugin_enable_allowed_in_roots(roots: &PluginRoots, id: &str) -> Result<(), String> {
     if !plugin_package::valid_plugin_id(id) {
         return Err("[manifest_invalid] 插件 id 无效。".to_string());
     }
-    let roots = production_roots(app);
-    // 预置优先时，启用预置插件前同样核对预置基线完整性（用户目录同名残留不影响预置）。
+    // 预置优先：只要预置目录存在（且非链接/重解析点），校验清单契约与预置基线完整性后立即返回，
+    // 绝不穿透到 Local 路径（用户目录同名残留或损坏的 installed.json 不影响合法预置启用）。
     if let Some(preset_root) = roots.preset_root.as_ref() {
         if let Some(preset_dir) = roots.preset_plugin_dir(id) {
             if preset_dir.is_dir() && !plugin_package::is_reparse_entry(&preset_dir) {
-                let integrity = preset_integrity_for(preset_root, &preset_dir, id);
-                if integrity != PluginIntegrity::Ok {
-                    audit_tamper_once(&roots, id, integrity);
-                    return Err("[plugin_modified] 预置插件文件与发行基线不一致或已损坏，请修复或重新安装应用。".to_string());
-                }
+                validate_preset_plugin_dir(roots, preset_root, &preset_dir, id)?;
+                return Ok(());
             }
         }
     }
@@ -1439,16 +1458,21 @@ pub fn ensure_plugin_enable_allowed(app: &AppHandle, id: &str) -> Result<(), Str
     if !target.is_dir() || plugin_package::is_reparse_entry(&target) {
         return Ok(());
     }
-    let state = plugin_store::read_installed_state(&roots)?;
+    let state = plugin_store::read_installed_state(roots)?;
     let Some(record) = state.plugins.get(id) else {
         return Ok(());
     };
-    let integrity = plugin_store::verify_installed_integrity(&roots, id, record);
+    let integrity = plugin_store::verify_installed_integrity(roots, id, record);
     if integrity != PluginIntegrity::Ok {
-        audit_tamper_once(&roots, id, integrity);
+        audit_tamper_once(roots, id, integrity);
         return Err("[plugin_modified] 插件文件已被修改，请重新安装或升级后再启用。".to_string());
     }
     Ok(())
+}
+
+pub fn ensure_plugin_enable_allowed(app: &AppHandle, id: &str) -> Result<(), String> {
+    let roots = production_roots(app);
+    ensure_plugin_enable_allowed_in_roots(&roots, id)
 }
 
 pub fn on_plugin_disabled(app: &AppHandle, id: &str) {
@@ -1625,8 +1649,9 @@ mod tests {
             "plugin_not_installed"
         );
 
-        // 预置插件：trust=preset, locked=true，可使用 ui:host
-        let preset = roots.preset_root.as_ref().unwrap().join("preset-host");
+        // 预置插件：缺少 preset-baseline.json 时严格 fail-closed；写入合法基线后 trust=preset, locked=true，可使用 ui:host
+        let preset_root = roots.preset_root.as_ref().unwrap();
+        let preset = preset_root.join("preset-host");
         write_plugin(
             &preset,
             serde_json::json!({
@@ -1637,6 +1662,20 @@ mod tests {
             }),
             &[],
         );
+        assert_eq!(
+            preset_integrity_for(preset_root, &preset, "preset-host"),
+            PluginIntegrity::Modified
+        );
+        assert_eq!(
+            ensure_plugin_usable(&roots, "preset-host", &[]).unwrap_err().code,
+            "plugin_modified"
+        );
+        let baseline = plugin_package::compute_preset_baseline(preset_root, &["preset-host"]).unwrap();
+        fs::write(
+            preset_root.join(plugin_package::PRESET_BASELINE_FILE),
+            serde_json::to_vec_pretty(&baseline).unwrap(),
+        )
+        .unwrap();
         let usable = ensure_plugin_usable(&roots, "preset-host", &[]).unwrap();
         assert!(usable.preset);
         assert_eq!(usable.trust, PluginTrust::Preset);

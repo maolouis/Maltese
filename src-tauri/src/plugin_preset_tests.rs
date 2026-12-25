@@ -862,14 +862,135 @@ fn migration_skips_symlink_like_or_invalid_state_and_keeps_installed_on_corrupt_
     assert_eq!(fs::read(roots.installed_path()).unwrap(), corrupt_installed);
     assert!(!roots.plugins_root.join(plugin_store::MIGRATED_BACKUP_DIR).exists());
 
-    // 列表接口在损坏 installed.json 下降级不 panic，且预置卡片仍正常列出（不受 user_dir 遮蔽）。
+    // 列表接口在损坏 installed.json 下降级不 panic，写入错误提示且预置卡片仍正常列出（不受 user_dir 遮蔽）。
     let list = list_plugins_in_roots(&roots);
+    assert!(
+        !list.errors.is_empty(),
+        "corrupt installed.json should surface a degraded error message"
+    );
     for id in PRESET_IDS {
         let cards: Vec<&PluginInfo> = list.plugins.iter().filter(|p| p.id == id).collect();
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].trust, "preset");
     }
     assert!(ensure_plugin_usable(&roots, "relation", &[]).is_ok());
+    assert!(ensure_plugin_enable_allowed_in_roots(&roots, "relation").is_ok());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn preset_enable_allowed_ignores_local_shadow_and_corrupt_state_and_blocks_tampered_preset() {
+    let base = temp_dir("enable-allowed");
+    let preset_root = base.join("install/plugins");
+    seed_preset_root(&preset_root, &PRESET_IDS);
+    let roots = make_roots(&base, &preset_root);
+
+    // 1) 合法预置 + 用户目录同名残留 + installed.json 登记哈希不匹配：预置分支直接返回 Ok，绝不穿透 Local 校验。
+    write_legacy_user_plugin(&roots.plugin_dir("relation"), "relation", b"local-shadow");
+    let fake_installed = serde_json::json!({
+        "schemaVersion": 1,
+        "plugins": {
+            "relation": {
+                "id": "relation",
+                "installedVersion": "0.1.0",
+                "installedAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "sourceType": "folder",
+                "sourceHint": "legacy",
+                "trust": "local",
+                "manifestSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "treeSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "manifest": { "id": "relation", "name": "Legacy", "version": "0.1.0" }
+            }
+        }
+    });
+    fs::write(
+        roots.installed_path(),
+        serde_json::to_vec_pretty(&fake_installed).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ensure_plugin_enable_allowed_in_roots(&roots, "relation").is_ok(),
+        "valid preset must pass enable check despite mismatched local shadow"
+    );
+
+    // 2) installed.json 损坏时，合法预置仍允许启用（不穿透读取 Local 状态）。
+    fs::write(roots.installed_path(), b"{ corrupt json").unwrap();
+    assert!(
+        ensure_plugin_enable_allowed_in_roots(&roots, "relation").is_ok(),
+        "valid preset must pass enable check despite corrupt installed.json"
+    );
+
+    // 3) 预置文件被篡改 → 立即拒绝 [plugin_modified]。
+    fs::write(preset_root.join("relation/tamper.txt"), b"evil").unwrap();
+    let tampered_err = ensure_plugin_enable_allowed_in_roots(&roots, "relation")
+        .expect_err("tampered preset must be rejected");
+    assert!(
+        tampered_err.contains("[plugin_modified]"),
+        "expected [plugin_modified], got: {tampered_err}"
+    );
+
+    // 4) 预置目录缺少 plugin.json → 立即拒绝 [manifest_invalid]，不回退 Local。
+    fs::remove_file(preset_root.join("video-automation").join(plugin_package::MANIFEST_FILE)).unwrap();
+    let missing_manifest_err = ensure_plugin_enable_allowed_in_roots(&roots, "video-automation")
+        .expect_err("preset missing plugin.json must be rejected");
+    assert!(
+        missing_manifest_err.contains("[manifest_invalid]"),
+        "expected [manifest_invalid], got: {missing_manifest_err}"
+    );
+
+    // 5) 对照组：本地第三方已安装插件被篡改，启用校验保持原有拦截不放松。
+    fs::remove_file(roots.installed_path()).unwrap();
+    let third_src = base.join("third-enable-src");
+    write_v2_local_plugin(&third_src, "third-enable");
+    plugin_store::install_plugin_from_source(&roots, &third_src.to_string_lossy()).unwrap();
+    assert!(ensure_plugin_enable_allowed_in_roots(&roots, "third-enable").is_ok());
+    fs::write(roots.plugin_dir("third-enable").join("index.html"), b"tampered").unwrap();
+    let local_tampered_err = ensure_plugin_enable_allowed_in_roots(&roots, "third-enable")
+        .expect_err("tampered local plugin must still be blocked");
+    assert!(
+        local_tampered_err.contains("[plugin_modified]"),
+        "expected [plugin_modified], got: {local_tampered_err}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn preset_integrity_and_usability_fail_closed_without_baseline() {
+    let base = temp_dir("missing-baseline");
+    let preset_root = base.join("install/plugins");
+    fs::create_dir_all(&preset_root).unwrap();
+    for id in PRESET_IDS {
+        copy_dir_recursive(&examples_root().join(id), &preset_root.join(id));
+    }
+    // 故意不写入 preset-baseline.json，验证所有预置入口严格 fail-closed。
+    assert!(!preset_root.join(plugin_package::PRESET_BASELINE_FILE).exists());
+    let roots = make_roots(&base, &preset_root);
+
+    assert_eq!(
+        preset_integrity_for(&preset_root, &preset_root.join("relation"), "relation"),
+        PluginIntegrity::Modified
+    );
+    assert_eq!(
+        ensure_plugin_usable(&roots, "relation", &[]).unwrap_err().code,
+        "plugin_modified"
+    );
+    let enable_err = ensure_plugin_enable_allowed_in_roots(&roots, "relation")
+        .expect_err("missing preset baseline must reject enable");
+    assert!(
+        enable_err.contains("[plugin_modified]"),
+        "expected [plugin_modified], got: {enable_err}"
+    );
+    let list = list_plugins_in_roots(&roots);
+    for id in PRESET_IDS {
+        let info = list.plugins.iter().find(|p| p.id == id).expect("preset card present");
+        assert_eq!(
+            info.integrity, "modified",
+            "preset {id} without baseline must be marked modified"
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }
