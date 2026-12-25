@@ -79,7 +79,8 @@ test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保�
 
 test("仓库 preset-baseline.json 与 5 个预置目录的 manifestSha256 / treeSha256 完全一致", () => {
   const gitAttributes = read(".gitattributes");
-  assert.ok(gitAttributes.includes("examples/plugins/** text eol=lf"));
+  assert.ok(gitAttributes.includes("examples/plugins/** text=auto eol=lf"));
+  assert.ok(gitAttributes.includes("examples/plugins/**/*.gif binary -eol"));
   assert.ok(gitAttributes.includes("examples/preset-baseline/*.json text eol=lf"));
 
   const baselineRaw = read("examples", "preset-baseline", "preset-baseline.json");

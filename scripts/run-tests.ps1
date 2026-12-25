@@ -18,9 +18,9 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-tests.ps1 -TargetDir F:\temp\t71-hotfix-cargo-target
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-tests.ps1 -TargetDir F:\temp\t71-hotfix-cargo-target computer_use --nocapture
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "& ./scripts/run-tests.ps1 -TargetDir F:\temp\t71-hotfix-cargo-target -TestArgs @('computer_use','--nocapture')"
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-tests.ps1 -TargetDir F:\temp\t71-hotfix-cargo-target -- --exact plugins::plugin_preset_tests::preset_baseline_matches_committed_repo_baseline --nocapture
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "& ./scripts/run-tests.ps1 -TargetDir F:\temp\t71-hotfix-cargo-target -TestArgs @('--exact','plugins::plugin_preset_tests::preset_baseline_matches_committed_repo_baseline','--nocapture')"
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -171,14 +171,18 @@ try {
         Invoke-EmbedManifest -MtExe $mtExe -Manifest $manifestPath -BinaryPath $helperExe
     }
 
-    # Filter out a standalone '--' separator if forwarded by caller.
-    $forwardedArgs = @($TestArgs | Where-Object { $_ -ne '--' })
+    # Filter out standalone '--' separators or blank entries if forwarded by caller.
+    $forwardedArgs = @($TestArgs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_ -ne '--' })
     Write-Output ("[run-tests] Running: {0} {1}" -f $testExe, ($forwardedArgs -join ' '))
 
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $testExe @forwardedArgs
+        if ($forwardedArgs.Count -gt 0) {
+            & $testExe @forwardedArgs
+        } else {
+            & $testExe
+        }
         $testExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevPref

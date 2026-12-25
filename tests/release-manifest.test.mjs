@@ -57,7 +57,10 @@ function fixture({ msiSignature = true } = {}) {
 }
 
 function runManifest(root, args = []) {
-  return spawnSync(process.execPath, [script, ...args], { cwd: root, encoding: "utf8" });
+  const fixtureEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "CARGO_TARGET_DIR"),
+  );
+  return spawnSync(process.execPath, [script, ...args], { cwd: root, encoding: "utf8", env: fixtureEnv });
 }
 
 test("NSIS and MSI users receive the matching installer format and signature", () => {

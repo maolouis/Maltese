@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -80,10 +80,11 @@ test("插件卸载二次确认锁定在卡片内的 armed 状态", () => {
   assert.match(panelTsx, /removeArmed === plugin\.id \? t\.plugins\.removeConfirm : t\.plugins\.remove/);
   assert.match(read("src/i18n/locales/zh-CN.ts"), /removeConfirm:\s*"再点一次卸载"/);
 
-  const users = sourceFiles(fileURLToPath(new URL("../src", import.meta.url)))
-    .filter((path) => readFileSync(path, "utf8").includes("plugin-card__danger--armed"))
-    .map((path) => path.replace(/\\/g, "/").split("/src/").pop());
-  assert.deepEqual(users, ["PluginsPanel.tsx"], "卸载确认样式不应扩散到其他确认弹窗");
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const users = sourceFiles(join(repoRoot, "src"))
+    .filter((absPath) => readFileSync(absPath, "utf8").includes("plugin-card__danger--armed"))
+    .map((absPath) => relative(repoRoot, absPath).replace(/\\/g, "/"));
+  assert.deepEqual(users, ["src/PluginsPanel.tsx"], "卸载确认样式不应扩散到其他确认弹窗");
 });
 
 test("卸载确认在深色主题保持 ≥4.5:1，并在浅色云朵面板使用显式深红字", () => {
