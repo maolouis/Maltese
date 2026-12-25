@@ -1192,6 +1192,23 @@ mod tests {
     use crate::geometry_authority::ActionBox;
     use crate::pet_characters::{test_support::fixture_library, TestGate};
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn desktop_gui_tests_enabled(test_name: &str) -> bool {
+        if std::env::var("T71_ENABLE_DESKTOP_TESTS").ok().as_deref() == Some("1") {
+            true
+        } else {
+            eprintln!(
+                "[SKIP] native_pet_window::tests::{test_name}: interactive desktop HWND test requires T71_ENABLE_DESKTOP_TESTS=1"
+            );
+            false
+        }
+    }
+
+    fn lock_window_tests() -> std::sync::MutexGuard<'static, ()> {
+        WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     #[test]
     fn cancelled_guard_settles_without_overwriting_newer_geometry() {
         let authority = Arc::new(Authority::new(DogSlot::new(Rect::new(10, 20, 30, 40), "m", 96, "idle").unwrap()));
@@ -1337,7 +1354,10 @@ mod tests {
     }
     #[test]
     fn hwnd_renders_hit_tests_recovers_and_exits() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("hwnd_renders_hit_tests_recovers_and_exits") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
         };
@@ -1453,11 +1473,69 @@ mod tests {
         });
         assert!(result.is_err());
     }
+    /// Creates a hidden message-only window (`HWND_MESSAGE`) owned by a test worker thread
+    /// so `PostMessageW(hwnd, WM_CLOSE)` targets only this private test window and NEVER
+    /// broadcasts `WM_CLOSE` across the desktop session (as invalid sentinel `hwnd: -1` does
+    /// on Windows where `(HWND)-1` aliases `HWND_BROADCAST`).
+    fn spawn_stuck_message_window(
+        release: mpsc::Receiver<()>,
+        expected_close_msgs: usize,
+    ) -> (isize, JoinHandle<()>) {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+            WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
+        let worker = thread::spawn(move || {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("maltese-test-close-only"),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("create private HWND_MESSAGE window")
+            };
+            let _ = hwnd_tx.send(hwnd.0 as isize);
+            let _ = release.recv_timeout(Duration::from_secs(6));
+            if expected_close_msgs > 0 {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut seen = 0usize;
+                let mut msg = MSG::default();
+                while seen < expected_close_msgs && Instant::now() < deadline {
+                    while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() } {
+                        if msg.message == WM_CLOSE {
+                            seen += 1;
+                        }
+                    }
+                    if seen < expected_close_msgs {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let hwnd = hwnd_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("private test hwnd");
+        (hwnd, worker)
+    }
     #[test]
     fn unresponsive_window_thread_close_is_bounded() {
         let (release, wait) = mpsc::channel::<()>();
-        let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(5)); });
-        let window = NativeWindow { hwnd: -1, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
+        let (hwnd, worker) = spawn_stuck_message_window(wait, 0);
+        let window = NativeWindow { hwnd, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
         let started = Instant::now();
         assert!(window.close().is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -1466,8 +1544,10 @@ mod tests {
     #[test]
     fn close_timeout_is_not_success_and_late_stop_is_confirmed() {
         let (release, wait) = mpsc::channel::<()>();
-        let worker = thread::spawn(move || { let _ = wait.recv_timeout(Duration::from_secs(6)); });
-        let window = NativeWindow { hwnd: -1, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
+        // Wait for all 3 WM_CLOSE messages (2 timed-out attempts + 1 confirming attempt)
+        // before destroying the private message-only window so PostMessageW never races DestroyWindow.
+        let (hwnd, worker) = spawn_stuck_message_window(wait, 3);
+        let window = NativeWindow { hwnd, thread: Some(worker), commands: mpsc::channel().0, loader_closed: Arc::new(AtomicBool::new(false)), initial_generation: 0, metrics: Arc::new(WindowMetrics::default()) };
         let started = Instant::now();
         let mut pending = match window.close_or_return() {
             Ok(()) => panic!("stuck thread must not be reported as closed"),
@@ -1496,7 +1576,10 @@ mod tests {
 
     #[test]
     fn hwnd_action_switch_commits_geometry_and_matches_hit_generation() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("hwnd_action_switch_commits_geometry_and_matches_hit_generation") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let (window, authority, events, root) = start_fixture_window("switch", None);
         let metrics = window.metrics.clone();
         let hwnd = HWND(window.hwnd() as *mut _);
@@ -1553,7 +1636,10 @@ mod tests {
 
     #[test]
     fn stale_async_load_cannot_overwrite_newer_selection() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("stale_async_load_cannot_overwrite_newer_selection") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let gate = TestGate::closed();
         let (window, authority, _events, root) = start_fixture_window("stale", Some(gate.clone()));
         let metrics = window.metrics.clone();
@@ -1602,7 +1688,10 @@ mod tests {
 
     #[test]
     fn close_discards_inflight_action_and_never_revives_window_or_geometry() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("close_discards_inflight_action_and_never_revives_window_or_geometry") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let gate = TestGate::closed();
         let (window, authority, _events, root) = start_fixture_window("exit", Some(gate.clone()));
         let metrics = window.metrics.clone();
@@ -1637,7 +1726,10 @@ mod tests {
 
     #[test]
     fn preselected_nondefault_multifile_union_first_display_matches_runtime_switch() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("preselected_nondefault_multifile_union_first_display_matches_runtime_switch") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         // Regression for the T-60 B-8 DEFECT-1: a preselected non-default
         // character/action must take its action-wide union box on first display.
         // Fixture mirror: xiaojimao/sleep a.png opaque (2,2,4,12), b.png opaque
@@ -1719,7 +1811,10 @@ mod tests {
 
     #[test]
     fn matching_initial_action_key_skips_the_action_commit() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("matching_initial_action_key_skips_the_action_commit") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let root = fixture_dir("preselect-match");
         let mut library = fixture_library(&root).expect("fixture library");
         let frame = library
@@ -1760,7 +1855,10 @@ mod tests {
 
     #[test]
     fn failed_initial_action_commit_mirrors_legacy_then_retries_with_correct_hit_box() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("failed_initial_action_commit_mirrors_legacy_then_retries_with_correct_hit_box") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let root = fixture_dir("initial-action-retry");
         let mut library = fixture_library(&root).expect("retry fixture library");
         let frame = library
@@ -1838,7 +1936,10 @@ mod tests {
 
     #[test]
     fn initial_action_epoch_exhaustion_keeps_legacy_geometry() {
-        let _window_guard = WINDOW_TEST_LOCK.lock().unwrap();
+        if !desktop_gui_tests_enabled("initial_action_epoch_exhaustion_keeps_legacy_geometry") {
+            return;
+        }
+        let _window_guard = lock_window_tests();
         let root = fixture_dir("initial-action-epoch-exhausted");
         let mut library = fixture_library(&root).unwrap();
         let frame = library

@@ -190,6 +190,10 @@ fn create_candidate_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn isolated_base(label: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("f988-{label}-{}", std::process::id()));
@@ -266,6 +270,10 @@ mod tests {
                         .args(["/d", "/c", "mklink", "/J"])
                         .arg(path.join("profile"))
                         .arg(&target)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
                         .status()
                         .unwrap();
                     assert!(status.success());
@@ -319,6 +327,8 @@ mod tests {
                 "(Get-Acl -LiteralPath $env:T58_ACL_PATH).Sddl",
             ])
             .env("T58_ACL_PATH", path)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -379,6 +389,10 @@ mod tests {
 $m=@($a.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-11' -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) })
 if ($m.Count -eq 0) { exit 1 }"#])
             .env("T58_ACL_PATH", &base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status().unwrap();
         assert!(
             wide_parent.success(),
@@ -398,6 +412,10 @@ if (-not ($ids -contains $user) -or -not ($ids -contains 'S-1-5-18')) { exit 3 }
             let status = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", script])
                 .env("T58_ACL_PATH", directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .unwrap();
             assert!(status.success(), "directory ACL is not restricted");
@@ -446,6 +464,10 @@ if (-not ($ids -contains $user) -or -not ($ids -contains 'S-1-5-18')) { exit 3 }
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status()
             .unwrap();
         assert!(status.success());

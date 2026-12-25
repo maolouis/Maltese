@@ -338,7 +338,7 @@ mod tests {
         let escaped = marker.to_string_lossy().replace('\'', "''");
         let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-        let script = format!("$p=Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '{escaped}' -Value $p.Id; Wait-Process -Id $p.Id");
+        let script = format!("$psi=New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName=(Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'); $psi.Arguments='-NoProfile -NonInteractive -Command ''Start-Sleep -Seconds 60'''; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true; $psi.WindowStyle=[System.Diagnostics.ProcessWindowStyle]::Hidden; $p=[System.Diagnostics.Process]::Start($psi); Set-Content -LiteralPath '{escaped}' -Value $p.Id; $p.WaitForExit()");
         let command = format!(
             "\"{}\" -NoProfile -NonInteractive -Command \"{}\"",
             exe.display(),

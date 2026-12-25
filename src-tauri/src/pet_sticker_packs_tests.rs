@@ -333,10 +333,18 @@ fn symlinks_and_directory_junctions_cannot_escape_the_plugin_directory() {
 
     // 目录 junction：Windows 下普通用户可建，canonicalize 会解析到插件目录外 → path-escape。
     let junction = dir.join("linked");
-    let created = std::process::Command::new("cmd")
+    let mut mklink = std::process::Command::new("cmd");
+    mklink
         .args(["/C", "mklink", "/J"])
         .arg(&junction)
         .arg(root.join("outside"))
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        mklink.creation_flags(0x0800_0000);
+    }
+    let created = mklink
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false);
