@@ -53,6 +53,10 @@ $KNOWN_LEGACY_ZIPS = @(
     "relation.zip", "relationship.zip", "sticker-pack.zip", "video-automation.zip"
 )
 $V2_ALLOWED_CAPABILITIES = @("process", "ui.html", "stickerPack")
+$PRESET_TEXT_EXTENSIONS = @(
+    ".json", ".md", ".txt", ".js", ".mjs", ".cjs", ".ts", ".py",
+    ".html", ".htm", ".css", ".svg", ".toml", ".yaml", ".yml"
+)
 
 function Get-Sha256Hex([byte[]]$Bytes) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -117,6 +121,34 @@ function Get-PresetTreeSha256([string]$Root) {
     }
 }
 
+function Assert-PresetLfLineEndings([string]$Dir) {
+    $rootFull = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\', '/')
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($rootFull)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        foreach ($child in [System.IO.Directory]::GetFileSystemEntries($current)) {
+            $attr = [System.IO.File]::GetAttributes($child)
+            if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "预置目录中不允许存在符号链接或重解析点：$child"
+            }
+            if (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $stack.Push($child)
+            } else {
+                $ext = [System.IO.Path]::GetExtension($child).ToLowerInvariant()
+                if ($PRESET_TEXT_EXTENSIONS -contains $ext) {
+                    $bytes = [System.IO.File]::ReadAllBytes($child)
+                    for ($i = 0; $i -lt $bytes.Length - 1; $i++) {
+                        if ($bytes[$i] -eq 0x0D -and $bytes[$i + 1] -eq 0x0A) {
+                            throw "预置文本文件包含 CRLF，请先转为 LF 再打包（否则与 .gitattributes eol=lf 导出哈希不一致）：$child"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 function Assert-PresetManifest([string]$Dir, [string]$ExpectedId) {
     $manifestPath = Join-Path $Dir "plugin.json"
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
@@ -168,6 +200,7 @@ function Build-BaselineJson([string]$BaseDir, [string[]]$Ids) {
     for ($i = 0; $i -lt $sortedIds.Count; $i++) {
         $id = $sortedIds[$i]
         $dir = Join-Path $BaseDir $id
+        Assert-PresetLfLineEndings $dir
         $null = Assert-PresetManifest $dir $id
         $manifestSha = Get-Sha256Hex ([System.IO.File]::ReadAllBytes((Join-Path $dir "plugin.json")))
         $treeSha = Get-PresetTreeSha256 $dir
@@ -214,6 +247,7 @@ foreach ($id in $PRESET_PLUGIN_IDS) {
         continue
     }
     $srcDir = Join-Path $sourceRoot $id
+    Assert-PresetLfLineEndings $srcDir
     Assert-PresetManifest $srcDir $id | Out-Null
     Copy-Item -LiteralPath $srcDir -Destination $targetDir -Recurse -Force
     Write-Output "已准备预置插件目录：$targetDir"

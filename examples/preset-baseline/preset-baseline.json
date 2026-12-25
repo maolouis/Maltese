@@ -4,7 +4,7 @@
     "douyin-open-cli": { "manifestSha256": "7308987c25bb31a9ad38214bb3af8dc6a7318c98eef0e4b02799bb558ac52304", "treeSha256": "f3e6c829c9f480adc7010f5ebf58d3344aa5b43543f77c81923f1b540dcc442d" },
     "orca-monitor": { "manifestSha256": "42f5329ac597462ffd0c4b12f45a0e767b9180cfea28bb3ef5fb61b632b9c61e", "treeSha256": "1eb53938291e11bd12ed2d1eab100d1b1b17b74481f228d1123ca15544fa0f0e" },
     "relation": { "manifestSha256": "8cb376966578bcce06b2383cfb324f2167563c81b3ee33c247d0e51d0aebb63f", "treeSha256": "3a15924cdf48458b19fd143a823449fa80da04bae3ffdc581122ff18be0ef183" },
-    "sticker-pack": { "manifestSha256": "319c902b5d91b3714769878d86c5fc3bcb06445df3a8c2318621fa238e7d3a7e", "treeSha256": "85d2d4ec8831ad66aace73b905a27b3be20fcc32ff360c88362691327eb587d9" },
+    "sticker-pack": { "manifestSha256": "319c902b5d91b3714769878d86c5fc3bcb06445df3a8c2318621fa238e7d3a7e", "treeSha256": "948fb421bb69c5c2012fed1529c6efaae7172628e8a7bd110d4a9943fb11ffc8" },
     "video-automation": { "manifestSha256": "61c25b13846442ddfec1bdf81a70746bea35b0a9c5882fa52b7bb5ce63ea1ba0", "treeSha256": "446522e43f72c32cff6fe0fe239a566b3e33d8caada1276e296046541f0cd387" }
   }
 }
