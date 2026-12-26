@@ -1,35 +1,36 @@
 package com.maltese.pet.data
 
-/** 移动端插件/能力描述（MVP 占位；真实清单由桌面端经 /v1/sync/mobile-manifest 同步）。 */
-data class MobilePluginDescriptor(
-    val id: String,
-    val name: String,
-    val description: String,
-)
-
+/**
+ * 移动端插件路由解析（QA D11：插件页只渲染真实 `/v1/sync/mobile-manifest` 的 `manifestEntries`，
+ * 删除旧的 3 个本地假占位开关；点击 `route == "todo"` 跳转真实待办 Tab，其它 route 明确提示不在手机端打开）。
+ */
 object MobilePlugins {
-
     const val BUILTIN_TODO_ID = "todo"
+    const val ROUTE_TODO = "todo"
 
-    /**
-     * 2.1.1 MVP 仅做清单级占位：这些条目开关默认关闭、仅本机保存，
-     * 不会加载任何插件 HTML / 命令 / 凭据（详见 docs/android-todo-sync-protocol.md）。
-     */
-    val PLACEHOLDER_PLUGINS: List<MobilePluginDescriptor> = listOf(
-        MobilePluginDescriptor(
-            id = "video-automation",
-            name = "视频自动化",
-            description = "仅 Windows 桌面端支持；Android 端暂未实现（占位开关，默认关闭）",
-        ),
-        MobilePluginDescriptor(
-            id = "relation",
-            name = "关系",
-            description = "仅 Windows 桌面端支持；Android 端暂未实现（占位开关，默认关闭）",
-        ),
-        MobilePluginDescriptor(
-            id = "orca-monitor",
-            name = "Orca 监工",
-            description = "仅 Windows 桌面端支持；Android 端暂未实现（占位开关，默认关闭）",
-        ),
-    )
+    sealed interface RouteTarget {
+        data object TodoTab : RouteTarget
+        data class UnsupportedRoute(val route: String) : RouteTarget
+    }
+
+    fun resolveRouteTarget(route: String): RouteTarget =
+        if (route.trim().equals(ROUTE_TODO, ignoreCase = true)) {
+            RouteTarget.TodoTab
+        } else {
+            RouteTarget.UnsupportedRoute(route)
+        }
+
+    /** 插件/清单行副文案：展示真实 kind 与路由（不伪造任何本地插件开关状态）。 */
+    fun entrySubtitle(kind: String, route: String): String {
+        val kindLabel = when (kind) {
+            "builtin" -> "内置能力"
+            "plugin" -> "桌面插件"
+            else -> kind.ifBlank { "清单项" }
+        }
+        val routeLabel = when (resolveRouteTarget(route)) {
+            is RouteTarget.TodoTab -> "手机端可用 · 点击打开待办"
+            is RouteTarget.UnsupportedRoute -> "route: $route（该路由仅桌面端提供页面）"
+        }
+        return "$kindLabel · $routeLabel"
+    }
 }

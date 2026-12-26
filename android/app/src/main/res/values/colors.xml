@@ -2,8 +2,13 @@
 <resources>
     <!-- 品牌色：浅绿 / 浅橙 -->
     <color name="maltese_green">#7FB89C</color>
+    <color name="maltese_green_dark">#3E7B5B</color>
     <color name="maltese_green_light">#DDF1E4</color>
     <color name="maltese_orange">#E8A862</color>
     <color name="maltese_text">#1E2A22</color>
     <color name="maltese_muted">#4A5B50</color>
+    <color name="ic_launcher_background">#FFFFFF</color>
+    <color name="widget_bg">#F7FBF8</color>
+    <color name="widget_bg_stroke">#B9DCC8</color>
+    <color name="widget_add_bg">#E2F1E8</color>
 </resources>
