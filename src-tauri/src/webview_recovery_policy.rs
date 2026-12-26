@@ -1,6 +1,7 @@
 //! WebView2 恢复策略与滑动窗口熔断器（纯状态机，无 Win32/Tauri 运行时依赖，便于全量单测）。
 
 use std::collections::VecDeque;
+#[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -23,6 +24,7 @@ pub const DEFAULT_BURST_COOLDOWN_MS: u64 = 1_200;
 const BACKOFF_SCHEDULE_MS: [u64; 3] = [500, 2_000, 5_000];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum RecoveryReason {
     BrowserProcessExited,
     RenderProcessExited,
@@ -50,6 +52,7 @@ impl RecoveryReason {
         }
     }
 
+    #[cfg(windows)]
     pub fn from_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> Self {
         match kind {
             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => Self::BrowserProcessExited,
@@ -65,6 +68,7 @@ impl RecoveryReason {
         }
     }
 
+    #[cfg(windows)]
     pub fn kind_name(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
         match kind {
             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "BROWSER_PROCESS_EXITED",
@@ -393,6 +397,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn process_failed_kind_maps_to_expected_recovery_reason() {
         assert_eq!(

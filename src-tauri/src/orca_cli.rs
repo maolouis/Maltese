@@ -17,14 +17,16 @@ use std::{
     collections::HashMap,
     env, fs,
     io::Read,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{mpsc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) const CMD_TIMEOUT: Duration = Duration::from_secs(9);
 const SNAPSHOT_BUDGET: Duration = Duration::from_secs(30);
@@ -54,7 +56,10 @@ fn usable_exe(path: &Path) -> bool {
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     for directory in env::split_paths(&path) {
+        #[cfg(windows)]
         let candidate = directory.join(format!("{name}.exe"));
+        #[cfg(not(windows))]
+        let candidate = directory.join(name);
         if usable_exe(&candidate) {
             return Some(candidate);
         }
@@ -127,8 +132,9 @@ fn run_cli(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     let mut child = command
         .spawn()
         .map_err(|_| CliError::new("spawn", "无法启动 Orca CLI"))?;

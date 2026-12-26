@@ -20,13 +20,68 @@ static LAST_MIGRATED_FROM: OnceLock<PathBuf> = OnceLock::new();
 pub const APP_DIR_NAME: &str = "com.maolouis.maltese";
 pub const DATA_DIR_NAME: &str = "MalteseData";
 pub const BOOTSTRAP_FILE: &str = "data-dir.txt";
+#[cfg(windows)]
 const MIGRATION_SKIP: [&str; 3] = ["instance.lock", "show-request", "local-model.log"];
 
+#[cfg(windows)]
 fn roaming_base() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
 }
 
+/// macOS 应用支持目录：`~/Library/Application Support/<identifier>`（纯函数，跨平台可测）。
+pub(crate) fn macos_app_support_dir(home: &Path, identifier: &str) -> PathBuf {
+    home.join("Library").join("Application Support").join(identifier)
+}
+
+/// 路径任一路径段是否落在 `.app` bundle 内（防止把数据写进应用包破坏签名或随升级被替换）。
+pub(crate) fn is_path_inside_app_bundle(path: &Path) -> bool {
+    path.components().any(|component| {
+        let text = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        text.ends_with(".app") && text.len() > 4
+    })
+}
+
+/// 判断字符串是否为 macOS 绝对路径（以 `/` 开头；写成纯字符串判断便于 Windows 单测 Unix 路径）。
+fn is_macos_absolute(path: &Path) -> bool {
+    path.as_os_str().to_string_lossy().starts_with('/')
+}
+
+fn valid_macos_override(value: Option<&str>) -> Option<PathBuf> {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty())?;
+    let candidate = PathBuf::from(trimmed);
+    if is_macos_absolute(&candidate) && !is_path_inside_app_bundle(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// macOS 数据根解析（纯函数）：环境变量 > data-dir.txt > `~/Library/Application Support/com.maolouis.maltese`。
+/// 环境变量或引导文件若指向 `.app` 内部或非绝对路径，安全忽略并回退默认用户目录。
+pub(crate) fn resolve_macos_root(
+    env_override: Option<&str>,
+    bootstrap_content: Option<&str>,
+    home: &Path,
+) -> PathBuf {
+    let default_dir = macos_app_support_dir(home, APP_DIR_NAME);
+    if let Some(valid) = valid_macos_override(env_override) {
+        return valid;
+    }
+    if let Some(valid) = valid_macos_override(bootstrap_content) {
+        return valid;
+    }
+    default_dir
+}
+
+/// 供 instance_lock 等模块使用的 macOS 按 identifier 应用支持目录（$HOME/Library/Application Support/<id>）。
+pub(crate) fn macos_application_support_dir_for(identifier: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| macos_app_support_dir(&PathBuf::from(home), identifier))
+}
+
 /// 旧版数据目录（Tauri `app_data_dir` 的等价路径）。
+#[cfg(windows)]
 pub fn legacy_root() -> PathBuf {
     match roaming_base() {
         Some(base) => base.join(APP_DIR_NAME),
@@ -34,6 +89,13 @@ pub fn legacy_root() -> PathBuf {
     }
 }
 
+#[cfg(not(windows))]
+pub fn legacy_root() -> PathBuf {
+    if let Some(dir) = macos_application_support_dir_for(APP_DIR_NAME) {
+        return dir;
+    }
+    std::env::temp_dir().join(APP_DIR_NAME)
+}
 /// 引导文件：固定留在 C 盘（几十字节），内容指向真实数据根。
 pub fn bootstrap_path() -> PathBuf {
     legacy_root().join(BOOTSTRAP_FILE)
@@ -41,6 +103,7 @@ pub fn bootstrap_path() -> PathBuf {
 
 /// 默认根：运行版安装目录下的 data（便携、换机布局一致）。
 /// 若 exe 无有效父目录（极端相对路径场景），回退到 `%LOCALAPPDATA%` 而不是依赖 cwd。
+#[cfg(windows)]
 pub fn default_root(exe: &Path, _legacy: &Path) -> PathBuf {
     exe.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -48,7 +111,15 @@ pub fn default_root(exe: &Path, _legacy: &Path) -> PathBuf {
         .unwrap_or_else(fallback_root)
 }
 
+#[cfg(not(windows))]
+pub fn default_root(_exe: &Path, _legacy: &Path) -> PathBuf {
+    if let Some(dir) = macos_application_support_dir_for(APP_DIR_NAME) {
+        return dir;
+    }
+    fallback_root()
+}
 /// 只读安装（如 Program Files）时的回退根：%LOCALAPPDATA%\com.maolouis.maltese\data。
+#[cfg(windows)]
 pub fn fallback_root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -57,7 +128,18 @@ pub fn fallback_root() -> PathBuf {
         .join("data")
 }
 
+#[cfg(not(windows))]
+pub fn fallback_root() -> PathBuf {
+    if let Some(dir) = macos_application_support_dir_for(APP_DIR_NAME) {
+        if let Some(parent) = dir.parent() {
+            return parent.join(format!("{APP_DIR_NAME}-fallback"));
+        }
+        return dir.with_file_name(format!("{APP_DIR_NAME}-fallback"));
+    }
+    std::env::temp_dir().join(format!("{APP_DIR_NAME}-fallback"))
+}
 /// 纯解析函数（便于单测）：按优先级组装根目录，不创建目录。
+#[cfg(windows)]
 pub fn resolve_root(
     env_override: Option<&str>,
     bootstrap_content: Option<&str>,
@@ -73,6 +155,21 @@ pub fn resolve_root(
     default_root(exe, legacy)
 }
 
+#[cfg(not(windows))]
+pub fn resolve_root(
+    env_override: Option<&str>,
+    bootstrap_content: Option<&str>,
+    _exe: &Path,
+    legacy: &Path,
+) -> PathBuf {
+    // 在 macOS 上使用真实 $HOME；极端缺失时 legacy 就是 Application Support 或 temp 回退目录。
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| legacy.ancestors().nth(3).map(Path::to_path_buf))
+        .unwrap_or_else(|| legacy.to_path_buf());
+    resolve_macos_root(env_override, bootstrap_content, &home)
+}
 fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| std::env::temp_dir().join("maltese-assistant.exe"))
 }
@@ -185,12 +282,14 @@ fn writable(dir: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn dir_has_entries(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<(u64, u64)> {
     let mut files = 0u64;
     let mut bytes = 0u64;
@@ -217,6 +316,7 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<(u64, u64)> {
     Ok((files, bytes))
 }
 
+#[cfg(windows)]
 fn tree_stats(dir: &Path) -> io::Result<(u64, u64)> {
     let mut files = 0u64;
     let mut bytes = 0u64;
@@ -241,6 +341,7 @@ fn tree_stats(dir: &Path) -> io::Result<(u64, u64)> {
 /// 迁移旧目录 → 默认新目录（仅业务数据）。返回 Some(新根) 表示迁移成功。
 ///
 /// 调用时机：进程启动最早阶段（Tauri Builder 之前），确保路径解析按新根走。
+#[cfg(windows)]
 pub fn migrate_if_needed() -> Option<PathBuf> {
     if std::env::var("MALTESE_DATA_DIR").is_ok() {
         return None;
@@ -327,7 +428,14 @@ pub fn migrate_if_needed() -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(windows))]
+pub fn migrate_if_needed() -> Option<PathBuf> {
+    // macOS 首版直接使用 ~/Library/Application Support/com.maolouis.maltese，
+    // 不做 Windows 旧布局目录迁移，也绝不重命名默认目录。
+    None
+}
 /// 上一版默认根：exe 盘符下的 MalteseData（用于迁移）。
+#[cfg(windows)]
 fn previous_default_root(exe: &Path) -> PathBuf {
     let drive = exe
         .components()
@@ -353,6 +461,7 @@ mod tests {
         dir
     }
 
+    #[cfg(windows)]
     #[test]
     fn resolve_root_priorities() {
         let legacy = PathBuf::from("C:\\Users\\me\\AppData\\Roaming\\com.maolouis.maltese");
@@ -381,6 +490,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn fallback_root_uses_local_app_data() {
         let fallback = fallback_root();
@@ -396,6 +506,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn migration_verify_and_rollback() {
         let base = temp_dir("migrate");
@@ -417,12 +528,14 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn previous_default_root_is_drive_maltesedata() {
         let exe = PathBuf::from("E:\\Maltese2\\maltese-assistant.exe");
         assert_eq!(previous_default_root(&exe), PathBuf::from("E:\\MalteseData"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_root_without_parent_uses_local_app_data_instead_of_relative_cwd() {
         let legacy = PathBuf::from(r"C:\Users\me\AppData\Roaming\com.maolouis.maltese");
@@ -437,5 +550,78 @@ mod tests {
         fs::write(&path, "E:\\Maltese2\\data\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap().trim(), "E:\\Maltese2\\data");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_default_root_is_application_support() {
+        let home = Path::new("/Users/tester");
+        let root = macos_app_support_dir(home, APP_DIR_NAME);
+        assert_eq!(
+            root,
+            PathBuf::from("/Users/tester/Library/Application Support/com.maolouis.maltese")
+        );
+        assert!(!is_path_inside_app_bundle(&root));
+    }
+
+    #[test]
+    fn macos_root_priorities_and_app_bundle_safety() {
+        let home = Path::new("/Users/tester");
+        let default_dir = macos_app_support_dir(home, APP_DIR_NAME);
+        // 优先级：env > bootstrap > 默认
+        assert_eq!(
+            resolve_macos_root(Some("/Users/tester/CustomData"), Some("/Users/tester/Boot"), home),
+            PathBuf::from("/Users/tester/CustomData")
+        );
+        assert_eq!(
+            resolve_macos_root(None, Some("/Users/tester/Boot"), home),
+            PathBuf::from("/Users/tester/Boot")
+        );
+        assert_eq!(resolve_macos_root(None, None, home), default_dir);
+
+        // .app 内路径与非绝对路径覆盖被拒绝并回退默认
+        assert!(is_path_inside_app_bundle(Path::new(
+            "/Applications/Maltese.app/Contents/MacOS/data"
+        )));
+        assert!(!is_path_inside_app_bundle(Path::new(
+            "/Users/tester/Maltese.appdata/data"
+        )));
+        assert_eq!(
+            resolve_macos_root(Some("/Applications/Maltese.app/Contents/data"), None, home),
+            default_dir
+        );
+        assert_eq!(
+            resolve_macos_root(Some("relative/data"), None, home),
+            default_dir
+        );
+        assert_eq!(
+            resolve_macos_root(None, Some("~/Library/relative"), home),
+            default_dir
+        );
+        // env 非法但 bootstrap 合法时采用合法 bootstrap
+        assert_eq!(
+            resolve_macos_root(Some("/Applications/Maltese.app/data"), Some("/Volumes/Data/Maltese"), home),
+            PathBuf::from("/Volumes/Data/Maltese")
+        );
+        assert_eq!(
+            resolve_macos_root(Some("   "), Some("  "), home),
+            default_dir
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_roots_never_touch_app_bundle() {
+        let fake_exe = Path::new("/Applications/Maltese.app/Contents/MacOS/maltese-assistant");
+        let legacy = legacy_root();
+        let root = default_root(fake_exe, &legacy);
+        assert_eq!(
+            root,
+            PathBuf::from(legacy_root())
+        );
+        assert!(legacy.ends_with("Library/Application Support/com.maolouis.maltese"));
+        assert!(!is_path_inside_app_bundle(&legacy_root()));
+        assert!(!is_path_inside_app_bundle(&fallback_root()));
+        assert!(!fallback_root().starts_with(std::env::temp_dir()));
+        assert_eq!(migrate_if_needed(), None);
     }
 }

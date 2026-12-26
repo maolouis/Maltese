@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
+import { isPluginSupportedOnPlatform } from "./platformCapabilities.ts";
 import { useTranslation } from "./i18n";
 import {
   refreshPluginCatalog,
@@ -477,7 +478,7 @@ export function PluginsPanel() {
   };
 
   // 旧版 relationship 已由邀请制 relation 取代，插件中心不再暴露，避免双关系入口。
-  const plugins = (catalog.plugins ?? []).filter((plugin) => plugin.id !== "relationship");
+  const plugins = (catalog.plugins ?? []).filter((plugin) => plugin.id !== "relationship" && isPluginSupportedOnPlatform(plugin.id));
   const external = plugins.filter((plugin) => !plugin.builtin);
   const helpPlugin = help
     ? plugins.find((plugin) => plugin.id === help.plugin.id) ?? help.plugin

@@ -1,3 +1,4 @@
+import { supportsMessengerNotifications } from "./platformCapabilities.ts";
 import { useTranslation } from "./i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -153,6 +154,7 @@ export type WeChatRemindersController = ReturnType<typeof useWeChatReminders>;
 export function WeChatReminderControls({ controller, compact = false }: { controller: WeChatRemindersController; compact?: boolean }) {
   const { snapshot, busy, actionError, setEnabled } = controller;
   const t = useTranslation();
+  if (!supportsMessengerNotifications) return null;
   return <div className={`qq-panel__controls${compact ? " qq-panel__controls--compact" : ""}`}>
     {compact ? <>
       <button className="icon-button message-receiver-toggle" type="button" role="switch" aria-checked={snapshot.enabled} aria-label={t.wechat.receive} title={snapshot.enabled ? t.wechat.pause : t.wechat.receive} disabled={busy} onClick={() => void setEnabled(!snapshot.enabled)}><Power size={15} strokeWidth={1.8} /></button>
@@ -171,6 +173,7 @@ export function WeChatReminderControls({ controller, compact = false }: { contro
 export function WeChatReminderPanel({ controller, navigation }: { controller: WeChatRemindersController; navigation: ReactNode }) {
   const { snapshot, busy, actionError, openWeChat } = controller;
   const t = useTranslation();
+  if (!supportsMessengerNotifications) return null;
   const pending = snapshot.enabled && snapshot.status === "listening" && snapshot.pending;
   const label = snapshot.status === "listening" ? pending ? t.messages.newReminder : t.wechat.noReminders : t.wechat.status[snapshot.status];
   const time = formatReminderTime(snapshot.lastAttentionAt, t.localeTag);

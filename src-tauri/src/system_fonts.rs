@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use serde::Serialize;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::LPARAM,
     Graphics::Gdi::{
@@ -48,6 +49,7 @@ const SYMBOL_ONLY_FONTS: &[&str] = &[
     "Segoe Fluent Icons",
 ];
 
+#[cfg(windows)]
 fn utf16_face_name(buf: &[u16]) -> String {
     let len = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len]).trim().to_string()
@@ -67,6 +69,7 @@ fn has_non_ascii(name: &str) -> bool {
 }
 
 /// 读取 Windows 当前非客户区现用字体（消息字体、标题字体、菜单字体）。
+#[cfg(windows)]
 pub fn detect_active_windows_fonts() -> (String, Vec<String>) {
     let mut ncm = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -108,6 +111,7 @@ pub fn detect_active_windows_fonts() -> (String, Vec<String>) {
     (active, variants)
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn enum_font_callback(
     lpelfe: *const LOGFONTW,
     _lpntme: *const TEXTMETRICW,
@@ -126,6 +130,7 @@ unsafe extern "system" fn enum_font_callback(
 }
 
 /// 枚举本机可用字体并按「现用系统字体 → 中文/本地化字体 → 英文字体」排序。
+#[cfg(windows)]
 pub fn collect_system_fonts() -> SystemFontsSnapshot {
     let (active_font, active_variants) = detect_active_windows_fonts();
     let mut raw_set = BTreeSet::<String>::new();
@@ -179,6 +184,78 @@ pub fn collect_system_fonts() -> SystemFontsSnapshot {
     }
 }
 
+#[cfg(not(windows))]
+pub fn collect_system_fonts() -> SystemFontsSnapshot {
+    let active_font = "PingFang SC".to_string();
+    let active_variants = vec!["PingFang SC".to_string(), "Helvetica Neue".to_string()];
+    let mut raw_set = BTreeSet::<String>::new();
+
+    #[cfg(target_os = "macos")]
+    if let Some(families) = query_macos_font_families() {
+        for family in families {
+            if is_usable_font_name(&family) {
+                raw_set.insert(family);
+            }
+        }
+    }
+
+    if raw_set.is_empty() {
+        for fallback in [
+            "PingFang SC", "Hiragino Sans GB", "STHeiti", "Helvetica Neue", "Arial",
+            "Menlo", "Monaco", "Songti SC", "Kaiti SC",
+        ] {
+            raw_set.insert(fallback.to_string());
+        }
+    }
+
+    let mut prioritized = Vec::with_capacity(raw_set.len() + active_variants.len());
+    for variant in &active_variants {
+        if !prioritized.contains(variant) {
+            prioritized.push(variant.clone());
+        }
+    }
+    for name in &raw_set {
+        if has_non_ascii(name) && !prioritized.contains(name) {
+            prioritized.push(name.clone());
+        }
+    }
+    for name in &raw_set {
+        if !prioritized.contains(name) {
+            prioritized.push(name.clone());
+        }
+    }
+
+    SystemFontsSnapshot {
+        active_font,
+        active_variants,
+        fonts: prioritized,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_font_families() -> Option<Vec<String>> {
+    let output = std::process::Command::new("/usr/sbin/system_profiler")
+        .args(["SPFontsDataType", "-json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let items = parsed.get("SPFontsDataType")?.as_array()?;
+    let mut names = Vec::new();
+    for item in items {
+        for key in ["family", "_name"] {
+            if let Some(value) = item.get(key).and_then(|v| v.as_str()) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
 #[tauri::command]
 pub fn list_system_fonts(refresh: Option<bool>) -> SystemFontsSnapshot {
     static CACHE: OnceLock<SystemFontsSnapshot> = OnceLock::new();
@@ -202,6 +279,7 @@ mod tests {
         assert!(is_usable_font_name("霞鹜文楷"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn collects_non_empty_windows_fonts() {
         let snapshot = collect_system_fonts();

@@ -544,6 +544,7 @@ fn retry_start_if_wanted(app: &AppHandle) {
         request_start(app);
     }
 }
+#[cfg(windows)]
 pub fn request_start(app: &AppHandle) {
     if !base_ready(app) || active() {
         START_WANTED.store(false, Ordering::SeqCst);
@@ -588,7 +589,11 @@ pub fn request_start(app: &AppHandle) {
         let _ = PREPARING.compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
-fn run_worker(
+
+#[cfg(not(windows))]
+pub fn request_start(app: &AppHandle) {
+let _ = app;
+} fn run_worker(
     app: &AppHandle,
     generation: u64,
     authority: Arc<geometry_authority::Authority>,

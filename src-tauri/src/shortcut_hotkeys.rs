@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
@@ -24,13 +26,17 @@ use windows::Win32::{
 };
 
 const HOTKEY_ID: i32 = 0x6300;
+#[cfg(windows)]
 const UPDATE_HOTKEY_MESSAGE: u32 = WM_APP + 0x66;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
 static HOTKEY_WINDOW: Mutex<Option<isize>> = Mutex::new(None);
 static ACTIVE: Mutex<Option<ShortcutBinding>> = Mutex::new(None);
+#[cfg(windows)]
 static PENDING: Mutex<Option<(String, mpsc::Sender<Result<String, String>>)>> = Mutex::new(None);
 
+#[cfg(windows)]
 pub fn init(app: &AppHandle) {
     if APP.set(app.clone()).is_ok() {
         thread::spawn(|| {
@@ -41,6 +47,15 @@ pub fn init(app: &AppHandle) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn init(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_hotkey::init(app);
+    }
+}
+#[cfg(windows)]
 #[tauri::command]
 pub fn set_shortcut_panel_hotkey(shortcut: String) -> Result<String, String> {
     // 启动早期热键线程可能还没创建窗口，短暂等待，避免前端首次同步失败。
@@ -76,6 +91,38 @@ pub fn set_shortcut_panel_hotkey(shortcut: String) -> Result<String, String> {
         .map_err(|error| format!("快捷面板热键更新超时：{error}"))?
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn set_shortcut_panel_hotkey(shortcut: String) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = crate::macos_hotkey::set_hotkey(
+            HOTKEY_ID as u32,
+            &shortcut,
+            macos_shortcut_panel_trigger,
+        )?;
+        let active_binding = if label.is_empty() {
+            None
+        } else {
+            Some(parse_shortcut_binding(&label).ok_or_else(|| "快捷键无效，请至少使用一个修饰键。".to_string())?)
+        };
+        *ACTIVE.lock().map_err(|error| error.to_string())? = active_binding;
+        Ok(label)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = shortcut;
+        Err("快捷面板全局快捷键在当前平台暂不支持。".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_shortcut_panel_trigger(app: AppHandle) {
+    if crate::show_island(&app).is_ok() {
+        let _ = app.emit_to("main", "maltese-open-shortcut-panel", serde_json::json!({}));
+    }
+}
+#[cfg(windows)]
 fn run_hotkey_loop() -> Result<(), String> {
     unsafe {
         let class_name = w!("MalteseShortcutPanelHotkey");
@@ -116,6 +163,7 @@ fn run_hotkey_loop() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn register_binding(hwnd: HWND, binding: &ShortcutBinding) -> Result<(), String> {
     unsafe {
         RegisterHotKey(
@@ -128,6 +176,7 @@ fn register_binding(hwnd: HWND, binding: &ShortcutBinding) -> Result<(), String>
     }
 }
 
+#[cfg(windows)]
 fn apply_hotkey(hwnd: HWND, shortcut: String) -> Result<String, String> {
     let shortcut = shortcut.trim().to_string();
     if shortcut.is_empty() {
@@ -180,6 +229,7 @@ fn apply_hotkey(hwnd: HWND, shortcut: String) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn hotkey_window_proc(
     hwnd: HWND,
     message: u32,

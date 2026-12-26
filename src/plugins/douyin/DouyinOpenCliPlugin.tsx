@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { supportsDouyinAutoInstall } from "../../platformCapabilities.ts";
 import { describeDouyinError, douyinApi } from "./douyinApi";
 import { formatCount, formatDateFromSeconds, formatExpiry } from "./douyinFormat";
 import { DouyinAccountStrip } from "./DouyinAccountStrip";
@@ -491,6 +492,7 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
             </ul>
           </div>
           <div className="douyin-install__actions">
+            {supportsDouyinAutoInstall && (
             <button
               type="button"
               className="douyin-button douyin-button--primary"
@@ -499,6 +501,12 @@ export function DouyinOpenCliPanel({ onNotice }: { onNotice: (notice: string) =>
             >
               {busy === "install" ? "正在安装…" : "安装 CLI"}
             </button>
+            )}
+            {!supportsDouyinAutoInstall && (
+              <span className="douyin-muted">
+                macOS 首版请按官方安装指南在终端手动安装 CLI 到 PATH 或 ~/.local/bin/douyin-open-cli，完成后重启或刷新检测；一键安装脚本仅支持 Windows。
+              </span>
+            )}
             <button type="button" className="douyin-button douyin-button--ghost" onClick={openGuide}>
               查看安装指南
             </button>

@@ -15,12 +15,14 @@
 //!    `RegSetValueExW` / `RegDeleteValueW`），零子进程开销，不再阻塞启动主线程。
 
 use std::{
-    ffi::OsStr,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+#[cfg(windows)]
+use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
     System::{
@@ -32,7 +34,9 @@ use windows::Win32::{
     },
 };
 
+#[cfg(windows)]
 pub const STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 pub const STARTUP_REGISTRY_VALUE: &str = "Maltese Desktop Assistant";
 
 #[derive(Clone, Debug)]
@@ -70,6 +74,7 @@ pub fn resolve_exe_dir(exe_path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+#[cfg(windows)]
 fn to_wide_null(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -98,8 +103,11 @@ pub fn init_early_process_env() -> &'static StartupEnvReport {
                     Err(error) => cwd_error = Some(error.to_string()),
                 }
             }
-            let wide_dir = to_wide_null(dir.as_os_str());
-            dll_dir_ok = unsafe { SetDllDirectoryW(PCWSTR(wide_dir.as_ptr())).is_ok() };
+            #[cfg(windows)]
+            {
+                let wide_dir = to_wide_null(dir.as_os_str());
+                dll_dir_ok = unsafe { SetDllDirectoryW(PCWSTR(wide_dir.as_ptr())).is_ok() };
+            }
         }
 
         let cwd_after = std::env::current_dir().ok();
@@ -181,6 +189,7 @@ pub fn startup_command_matches_exe(registered_raw: &str, current_exe: &Path) -> 
 }
 
 /// 直接通过 Win32 Registry API 读取当前自启项原始值。
+#[cfg(windows)]
 pub fn read_startup_registry_value() -> Result<Option<String>, String> {
     let subkey = to_wide_null(OsStr::new(STARTUP_RUN_SUBKEY));
     let value_name = to_wide_null(OsStr::new(STARTUP_REGISTRY_VALUE));
@@ -253,11 +262,13 @@ pub fn read_startup_registry_value() -> Result<Option<String>, String> {
 }
 
 /// 查询是否已开启 Windows 开机自启。
+#[cfg(windows)]
 pub fn get_launch_at_startup() -> Result<bool, String> {
     Ok(read_startup_registry_value()?.is_some())
 }
 
 /// 启用或禁用 Windows 开机自启（直接写 `HKCU\...\Run`，不启动 `reg.exe` 子进程）。
+#[cfg(windows)]
 pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
     let subkey = to_wide_null(OsStr::new(STARTUP_RUN_SUBKEY));
     let value_name = to_wide_null(OsStr::new(STARTUP_REGISTRY_VALUE));
@@ -321,6 +332,7 @@ pub fn should_sync_startup_path(exe_path: &Path, has_data_dir_override: bool) ->
 }
 
 /// 升级/搬移目录后，如已开启自启且路径陈旧，则自动改写为当前 `exe` 路径。
+#[cfg(windows)]
 pub fn sync_startup_path() {
     let Ok(current) = std::env::current_exe() else {
         return;
@@ -347,6 +359,198 @@ pub fn sync_startup_path() {
         ));
     }
 }
+
+
+// ===================== macOS LaunchAgent 开机自启 =====================
+// 使用用户级 `~/Library/LaunchAgents/com.maolouis.maltese.plist`（RunAtLoad=true, KeepAlive=false），
+// 语义与 Windows HKCU\...\Run 一致：下次登录启动一次，用户主动退出后不自动拉起。
+
+#[allow(dead_code)]
+const LAUNCH_AGENT_LABEL: &str = "com.maolouis.maltese";
+
+/// LaunchAgent plist 文件路径（纯函数，跨平台可测）。
+pub(crate) fn launch_agent_plist_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// 渲染 LaunchAgent plist（纯函数）：ProgramArguments = [exe, "--autostart"]。
+pub(crate) fn render_launch_agent_plist(exe: &Path) -> String {
+    let escaped = xml_escape(&exe.to_string_lossy());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+    <key>Label</key>\n\
+    <string>{LAUNCH_AGENT_LABEL}</string>\n\
+    <key>ProgramArguments</key>\n\
+    <array>\n\
+        <string>{escaped}</string>\n\
+        <string>--autostart</string>\n\
+    </array>\n\
+    <key>RunAtLoad</key>\n\
+    <true/>\n\
+    <key>KeepAlive</key>\n\
+    <false/>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+/// 从 LaunchAgent plist 解析 ProgramArguments 首个可执行文件路径（纯函数）。
+pub(crate) fn parse_launch_agent_exe(plist: &str) -> Option<String> {
+    let key_pos = plist.find("<key>ProgramArguments</key>")? + "<key>ProgramArguments</key>".len();
+    let rest = &plist[key_pos..];
+    let array_start = rest.find("<array>")? + "<array>".len();
+    let after_array = &rest[array_start..];
+    let array_end = after_array.find("</array>")?;
+    let array_inner = &after_array[..array_end];
+    let s_start = array_inner.find("<string>")? + "<string>".len();
+    let s_end = array_inner[s_start..].find("</string>")? + s_start;
+    let value = xml_unescape(array_inner[s_start..s_end].trim());
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// 判断 plist 的 RunAtLoad 是否为 true（纯函数）。
+pub(crate) fn plist_run_at_load_enabled(plist: &str) -> bool {
+    let Some(key_pos) = plist.find("<key>RunAtLoad</key>") else {
+        return false;
+    };
+    let after = &plist[key_pos + "<key>RunAtLoad</key>".len()..];
+    let slice = match after.find("<key>") {
+        Some(next_key) => &after[..next_key],
+        None => after,
+    };
+    slice.contains("<true/>") && !slice.contains("<false/>")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_file() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "无法确定 HOME 目录，无法读写 macOS 开机自启配置。".to_string())?;
+    Ok(launch_agent_plist_path(&PathBuf::from(home)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_launch_at_startup() -> Result<bool, String> {
+    let path = macos_launch_agent_file()?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(plist_run_at_load_enabled(&text) && parse_launch_agent_exe(&text).is_some()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("读取 macOS 自启配置 {} 失败：{error}", path.display())),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    let path = macos_launch_agent_file()?;
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("删除 macOS 自启配置 {} 失败：{error}", path.display())),
+        };
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("无法解析当前可执行文件路径：{error}"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "自启 plist 路径无父目录。".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("创建 {} 目录失败：{error}", parent.display()))?;
+    let xml = render_launch_agent_plist(&exe);
+    let tmp = path.with_extension("plist.tmp");
+    std::fs::write(&tmp, xml.as_bytes())
+        .map_err(|error| format!("写入自启临时文件 {} 失败：{error}", tmp.display()))?;
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换自启 plist {} 失败：{error}", path.display()));
+    }
+
+    // 写后回读校验，绝不伪造成功
+    let read_back = std::fs::read_to_string(&path)
+        .map_err(|error| format!("自启 plist 写入后回读失败：{error}"))?;
+    let parsed_exe = parse_launch_agent_exe(&read_back);
+    let expected = exe.to_string_lossy().to_string();
+    if plist_run_at_load_enabled(&read_back) && parsed_exe.as_deref() == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err("macOS 自启 plist 写入后校验未通过。".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn sync_startup_path() {
+    let Ok(current) = std::env::current_exe() else {
+        return;
+    };
+    let has_override = std::env::var_os("MALTESE_DATA_DIR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !should_sync_startup_path(&current, has_override) {
+        return;
+    }
+    let Ok(path) = macos_launch_agent_file() else {
+        return;
+    };
+    // 与 Windows 一致：用户未开启自启时绝不擅自创建自启项。
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(registered) = parse_launch_agent_exe(&text) else {
+        return;
+    };
+    if PathBuf::from(&registered) == current && plist_run_at_load_enabled(&text) {
+        return;
+    }
+    if let Err(error) = set_launch_at_startup(true) {
+        eprintln!("[startup] failed to sync macOS launch agent path: {error}");
+    } else {
+        crate::paths::startup_log(&format!(
+            "STARTUP_LAUNCH_AGENT_SYNCED from={} to={}",
+            registered,
+            current.display()
+        ));
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn get_launch_at_startup() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn set_launch_at_startup(_enabled: bool) -> Result<(), String> {
+    Err("开机自启在当前平台暂不支持。".to_string())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn sync_startup_path() {}
+
 
 #[cfg(test)]
 mod tests {
@@ -440,5 +644,49 @@ mod tests {
             actual_cwd.display(),
             expected_dir.display()
         );
+    }
+
+    #[test]
+    fn launch_agent_plist_roundtrip_with_special_characters() {
+        let exe = Path::new("/Applications/Maltese & Co \"Demo\"/Maltese.app/Contents/MacOS/maltese-assistant");
+        let plist = render_launch_agent_plist(exe);
+        assert!(plist_run_at_load_enabled(&plist));
+        assert!(plist.contains("<string>--autostart</string>"));
+        assert_eq!(
+            parse_launch_agent_exe(&plist).as_deref(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            launch_agent_plist_path(Path::new("/Users/tester")),
+            PathBuf::from("/Users/tester/Library/LaunchAgents/com.maolouis.maltese.plist")
+        );
+    }
+
+    #[test]
+    fn launch_agent_plist_rejects_false_or_missing_program() {
+        let exe = Path::new("/Applications/Maltese.app/Contents/MacOS/maltese-assistant");
+        let disabled = render_launch_agent_plist(exe).replacen("<true/>", "<false/>", 1);
+        assert!(!plist_run_at_load_enabled(&disabled));
+        assert_eq!(
+            parse_launch_agent_exe("<plist><dict><key>ProgramArguments</key><array></array></dict></plist>"),
+            None
+        );
+        assert!(!plist_run_at_load_enabled("<plist/>"));
+    }
+
+    #[test]
+    fn should_sync_startup_path_handles_unix_paths() {
+        assert!(should_sync_startup_path(
+            Path::new("/Applications/Maltese.app/Contents/MacOS/maltese-assistant"),
+            false
+        ));
+        assert!(!should_sync_startup_path(
+            Path::new("/Users/tester/project/target/release/maltese-assistant"),
+            false
+        ));
+        assert!(!should_sync_startup_path(
+            Path::new("/Applications/Maltese.app/Contents/MacOS/maltese-assistant"),
+            true
+        ));
     }
 }

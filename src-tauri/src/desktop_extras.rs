@@ -11,6 +11,7 @@ use std::time::Duration;
 use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, Position,
 };
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::POINT,
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::GetCursorPos},
@@ -291,6 +292,7 @@ fn sync_bongo(app: &AppHandle, config: &DesktopExtrasConfig) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(windows)]
 fn sync_cursor(app: &AppHandle, config: &DesktopExtrasConfig) -> Result<(), String> {
     CURSOR_ENABLED.store(config.follow_mouse, Ordering::SeqCst);
     CURSOR_SIZE.store(config.cursor_pet_size.clamp(30, 180), Ordering::SeqCst);
@@ -354,6 +356,15 @@ fn sync_cursor(app: &AppHandle, config: &DesktopExtrasConfig) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn sync_cursor(app: &AppHandle, config: &DesktopExtrasConfig) -> Result<(), String> {
+CURSOR_ENABLED.store(false, Ordering::SeqCst);
+if let Some(window) = app.get_webview_window(CURSOR_LABEL) {
+    let _ = window.hide();
+}
+let _ = config;
+Ok(())
+}
 #[tauri::command]
 pub async fn sync_desktop_extras(
     app: AppHandle,
@@ -391,6 +402,7 @@ pub async fn sync_desktop_extras(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn get_pressed_keys() -> Vec<String> {
     const KEYS: &[(&str, i32)] = &[
@@ -415,4 +427,10 @@ pub fn get_pressed_keys() -> Vec<String> {
         .filter(|(_, code)| unsafe { GetAsyncKeyState(*code) } < 0)
         .map(|(name, _)| (*name).to_string())
         .collect()
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn get_pressed_keys() -> Vec<String> {
+Vec::new()
 }

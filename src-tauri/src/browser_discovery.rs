@@ -1,9 +1,10 @@
 //! Shared local browser discovery; callers decide ordering and policy.
 use std::{
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 pub fn candidate_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -25,6 +26,16 @@ pub fn candidate_paths() -> Vec<PathBuf> {
         candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
         candidates.push(root.join("Programs/Google/Chrome/Application/chrome.exe"));
         candidates.push(root.join("Microsoft/Edge/Application/msedge.exe"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app_root in [
+            PathBuf::from("/Applications"),
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Applications"),
+        ] {
+            candidates.push(app_root.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            candidates.push(app_root.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+        }
     }
     candidates
 }
@@ -62,6 +73,7 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
 pub fn browser_major_version(path: &Path) -> Option<u32> {
     let escaped = path.to_string_lossy().replace('\'', "''");
     let script = format!("(Get-Item -LiteralPath '{escaped}').VersionInfo.ProductMajorPart");
@@ -74,4 +86,17 @@ pub fn browser_major_version(path: &Path) -> Option<u32> {
         return None;
     }
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+#[cfg(not(windows))]
+pub fn browser_major_version(path: &Path) -> Option<u32> {
+let output = Command::new(path).arg("--version").output().ok()?;
+if !output.status.success() {
+    return None;
+}
+let text = String::from_utf8_lossy(&output.stdout);
+text.split_whitespace()
+    .find(|token| token.contains('.'))
+    .and_then(|token| token.split('.').next())
+    .and_then(|major| major.parse::<u32>().ok())
 }

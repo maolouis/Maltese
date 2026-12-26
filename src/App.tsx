@@ -181,9 +181,7 @@ import {
   type SceneMoodInput,
 } from "./petEmotion";
 import { useVideoCommentIntegration } from "./useVideoCommentIntegration";
-import {
-  loadShortcutPanelHotkey,
-} from "./shortcutPanelHotkey";
+import { loadShortcutPanelHotkey } from "./shortcutPanelHotkey";
 import { MediaWaveform } from "./MediaWaveform";
 import {
   useLocale,
@@ -200,6 +198,7 @@ import { PluginTabPage } from "./PluginTabPage";
 import { PluginsPanel } from "./PluginsPanel";
 import { usePluginCatalog, refreshPluginCatalog } from "./pluginCatalog";
 import { bubbleAvailablePages, showVideoWindowLink } from "./petBubblePages.ts";
+import { isPluginSupportedOnPlatform, supportsAgentStatusHooks, supportsBongoKeyboard, supportsClipboardHistory, supportsFollowCursor, supportsForegroundActivity, supportsMessengerNotifications, supportsMusicSession, supportsVideoBrowser } from "./platformCapabilities";
 import {
   buildTabs,
   initialPageFromPreferences,
@@ -219,10 +218,7 @@ import {
   playPetChirp,
   sleepingFrame,
 } from "./assistantSupport";
-import type {
-  ClipboardHistorySettings,
-  ClipboardHistorySnapshot,
-} from "./clipboardTypes";
+import type { ClipboardHistorySettings, ClipboardHistorySnapshot } from "./clipboardTypes";
 import {
   getPetLinkBus,
   linkActionForPetAction,
@@ -2856,7 +2852,7 @@ function LayoutEditor({
             onChange={(bubbleDurationMs) => onSettingsChange({ ...settings, bubbleDurationMs })}
           />
         )}
-        {settings.bubbleOn && (
+        {supportsClipboardHistory && settings.bubbleOn && (
           <ToggleControl
             label="剪贴板新增内容用气泡提醒"
             checked={settings.clipboardBubble}
@@ -2948,11 +2944,11 @@ function LayoutEditor({
           suffix="只"
           onChange={(petCount) => onSettingsChange({ ...settings, petCount })}
         />
-        <ToggleControl
+        {supportsBongoKeyboard && (<ToggleControl
           label="Bongo 模式（小狗趴在键盘上，跟着按键动）"
           checked={settings.bongoEnabled}
           onChange={(bongoEnabled) => onSettingsChange({ ...settings, bongoEnabled })}
-        />
+        />)}
         {PET_LINK_ENABLED && (
           <>
             <ToggleControl
@@ -2971,7 +2967,7 @@ function LayoutEditor({
             </button>
           </>
         )}
-        {settings.bongoEnabled && (
+        {supportsBongoKeyboard && settings.bongoEnabled && (
           <>
             <SliderControl
               label="Bongo 大小"
@@ -3024,12 +3020,12 @@ function LayoutEditor({
             </div>
           </>
         )}
-        <ToggleControl
+        {supportsFollowCursor && (<ToggleControl
           label="跟随鼠标（在光标旁显示一只小尺寸小狗）"
           checked={settings.followMouse}
           onChange={(followMouse) => onSettingsChange({ ...settings, followMouse })}
-        />
-        {settings.followMouse && (
+        />)}
+        {supportsFollowCursor && settings.followMouse && (
           <SliderControl
             label="跟随宠大小"
             value={settings.cursorPetSize}
@@ -3079,11 +3075,13 @@ function LayoutEditor({
           bongoScreen={settings.bongoScreen}
           onChange={({ islandScreen, bongoScreen }) => onSettingsChange({ ...settings, islandScreen, bongoScreen })}
         />
+        {supportsForegroundActivity && (
         <ToggleControl
           label="偷偷观察你（写代码 / 写文档 / 开会 / 看视频时陪你说一句）"
           checked={settings.observeApps}
           onChange={(observeApps) => onSettingsChange({ ...settings, observeApps })}
         />
+        )}
         <ToggleControl
           label="时间感知（早上 / 中午 / 晚上不同的问候）"
           checked={settings.senseTime}
@@ -3156,7 +3154,7 @@ function LayoutEditor({
       <section className="settings-section settings-section--agent-hooks">
         <div className="settings-section__header">
           <span>{t.settings.agent.title}</span>
-          <button
+          {supportsAgentStatusHooks && (<button
             className={[
               "agent-hooks-button",
               agentHooksInstallState === "installed"
@@ -3181,7 +3179,7 @@ function LayoutEditor({
                   ? t.settings.agent.installed
                   : t.settings.agent.install}
             </span>
-          </button>
+          </button>)}
         </div>
         <div
           className={[
@@ -4521,10 +4519,10 @@ function IslandApp({
     isTauri() && !isOnboardingDone() ? "expanded" : "collapsed",
   );
   const [isTucked, setIsTucked] = useState(false);
-  const qqNotifications = useQQNotifications(mode === "collapsed" && !isTucked);
-  const wechatReminders = useWeChatReminders(mode === "collapsed" && !isTucked);
+  const qqNotifications = useQQNotifications(supportsMessengerNotifications && mode === "collapsed" && !isTucked);
+  const wechatReminders = useWeChatReminders(supportsMessengerNotifications && mode === "collapsed" && !isTucked);
   const qqMail = useQQMail(mode === "collapsed" && !isTucked);
-  const [messageSource, setMessageSource] = useState<MessageView>("qq");
+  const [messageSource, setMessageSource] = useState<MessageView>(supportsMessengerNotifications ? "qq" : "qqMail");
   const [isPositionDetached, setIsPositionDetached] = useState(() => loadIslandPosition() !== null);
   const [reducedMotion, setReducedMotion] = useState(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -4590,7 +4588,7 @@ function IslandApp({
   // Unknown，光靠 PlaybackType 认不出视频，所以这里补一份前台窗口类型。
   const [activeActivityKind, setActiveActivityKind] = useState("");
   useEffect(() => {
-    if (!isTauri()) {
+    if (!isTauri() || !supportsForegroundActivity) {
       return;
     }
     let cancelled = false;
@@ -5109,7 +5107,7 @@ function IslandApp({
   }, []);
 
   const refreshClipboardHistory = useCallback(async () => {
-    try {
+    try { if (!supportsClipboardHistory) return;
       const snapshot = await invoke<ClipboardHistorySnapshot>(
         "get_clipboard_history",
       );
@@ -5585,7 +5583,7 @@ function IslandApp({
   const { videoEmotionOverlay } = useVideoCommentIntegration({
     proactiveCharacter, quietHours: proactivePlan(settings.proactiveLevel).quietHours,
     bubbleOn: settings.bubbleOn, mode, isTucked,
-    pluginEnabled: !pluginCatalog.disabledIds.includes("video-automation") && (!pluginCatalog.loaded || pluginCatalog.plugins.some((plugin) => plugin.id === "video-automation")),
+    pluginEnabled: supportsVideoBrowser && !pluginCatalog.disabledIds.includes("video-automation") && (!pluginCatalog.loaded || pluginCatalog.plugins.some((plugin) => plugin.id === "video-automation")),
     bubbleQueue, showCloudBubble, startPetInteraction,
   });
 
@@ -5678,9 +5676,9 @@ function IslandApp({
       let kind = "other";
       let windowTitle = "";
       try {
-        const activity = await invoke<{ kind: string; process: string; title: string }>(
+        const activity = supportsForegroundActivity ? await invoke<{ kind: string; process: string; title: string }>(
           "get_active_activity",
-        );
+        ) : null;
         kind = activity?.kind || "other";
         windowTitle = cleanActivityTitle(activity?.title ?? "");
       } catch {
@@ -6099,7 +6097,7 @@ function IslandApp({
   // 按前台进程感知「你在做什么」并说一句对应的话（纯本地，默认开启）。
   const lastActivityRef = useRef<{ kind: string; at: number }>({ kind: "", at: 0 });
   useEffect(() => {
-    if (!isTauri() || !settings.observeApps || !settings.bubbleOn || !settings.proactiveBubbles || mode !== "collapsed") {
+    if (!isTauri() || !supportsForegroundActivity || !settings.observeApps || !settings.bubbleOn || !settings.proactiveBubbles || mode !== "collapsed") {
       return;
     }
     let cancelled = false;
@@ -6365,7 +6363,7 @@ function IslandApp({
   // T-15：Orca 关注消息接入气泡队列（实现收在 useOrcaBubbleNotifications）。
   // 纯插件形态没有 Agent 页，缺少会话定位时回退到打开 orca-monitor 插件窗口。
   useOrcaBubbleNotifications(bubbleQueue, () => {
-    void invoke("open_plugin_window", { id: "orca-monitor" }).catch(() => undefined);
+    if (isPluginSupportedOnPlatform("orca-monitor")) void invoke("open_plugin_window", { id: "orca-monitor" }).catch(() => undefined);
   }, orcaBubbleSettings);
 
   // 快捷面板只有一个系统级热键：打开整个快捷方式面板，而不是逐个启动应用。
@@ -6496,7 +6494,7 @@ function IslandApp({
 
   const refreshMediaState = useCallback(async () => {
     // 睡觉（手动/待机打盹）时不读媒体状态。
-    if (vitalsPollingPausedRef.current) return;
+    if (!supportsMusicSession || vitalsPollingPausedRef.current) return;
     if (isRefreshingMediaState.current) {
       return;
     }
@@ -6746,7 +6744,7 @@ function IslandApp({
         return;
       }
       // 睡觉时不读音频电平（媒体轮询的一部分）。
-      if (vitalsPollingPausedRef.current) return;
+      if (!supportsMusicSession || vitalsPollingPausedRef.current) return;
 
       isRefreshingAudioLevel.current = true;
 
@@ -8126,7 +8124,7 @@ function IslandApp({
       // D5：自己采一次前台活动类型喂给独立 streak（与主动聊天是否开启无关）。
       let activityKind = "";
       try {
-        const activity = await invoke<{ kind?: string }>("get_active_activity");
+        const activity = supportsForegroundActivity ? await invoke<{ kind?: string }>("get_active_activity") : null;
         activityKind = activity?.kind ?? "";
       } catch {
         // 拿不到就让 streak 停在上一段，不推进也不误触发。
@@ -8303,7 +8301,7 @@ function IslandApp({
             onPetVitalsAction={(action) => triggerPetAction(action)}
           />
         )}
-        {page === "music" && (
+        {supportsMusicSession && page === "music" && (
           <MusicPlayerPanel
             mediaState={mediaState}
             isTrackChanging={isMediaTrackChanging}
@@ -8323,7 +8321,7 @@ function IslandApp({
             onRemoveSource={removeMusicSource}
           />
         )}
-        {page === "clipboard" && (
+        {supportsClipboardHistory && page === "clipboard" && (
           <ClipboardHistoryPanel
             snapshot={clipboardHistory}
             onCopyItem={copyClipboardHistoryItem}
@@ -8335,7 +8333,7 @@ function IslandApp({
         )}
         {page === "assistant" && <AssistantPanel onOpenSettingsWindow={openStandaloneSettings} />}
         {page === "plugins" && <PluginsPanel />}
-        {page.startsWith(PLUGIN_TAB_PREFIX) && (
+        {page.startsWith(PLUGIN_TAB_PREFIX) && isPluginSupportedOnPlatform(page.slice(PLUGIN_TAB_PREFIX.length)) && (
           <PluginTabPage
             pluginId={page.slice(PLUGIN_TAB_PREFIX.length)}
             pluginName={tabs.find((tab) => tab.id === page)?.label}

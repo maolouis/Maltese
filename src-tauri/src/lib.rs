@@ -1,5 +1,9 @@
 mod activity;
 mod clipboard_history;
+#[cfg(windows)]
+mod netease;
+#[cfg(not(windows))]
+#[path = "platform_stubs/netease.rs"]
 mod netease;
 mod desktop_extras;
 mod island_rect_store;
@@ -9,12 +13,21 @@ mod geometry_authority;
 mod pet_asset_catalog;
 mod pet_animator;
 mod pet_characters;
+#[cfg(windows)]
 mod native_surface;
+#[cfg(windows)]
+mod native_pet_window;
+#[cfg(not(windows))]
+#[path = "platform_stubs/native_pet_window.rs"]
 mod native_pet_window;
 mod native_pet_lifecycle;
 mod panel_placement;
 mod state_store;
 mod mutex_trace;
+#[cfg(windows)]
+mod desktop_icons;
+#[cfg(not(windows))]
+#[path = "platform_stubs/desktop_icons.rs"]
 mod desktop_icons;
 mod web_protocol;
 mod chat_persona;
@@ -40,13 +53,22 @@ mod doubao_stream;
 mod instance_lock;
 mod paths;
 mod system_fonts;
+#[cfg(windows)]
+mod webview_profile_guard;
+#[cfg(not(windows))]
+#[path = "platform_stubs/webview_profile_guard.rs"]
 mod webview_profile_guard;
 mod usage;
 mod orca_monitor;
 mod local_chat;
 mod icons;
 mod lyrics;
+#[cfg(windows)]
 mod media_control;
+#[cfg(not(windows))]
+#[path = "platform_stubs/media_control.rs"]
+mod media_control;
+#[cfg(windows)]
 mod messenger_activation;
 mod notification_diagnostics;
 mod pet_gifs;
@@ -68,21 +90,37 @@ mod douyin_ops_commands;
 mod douyin_ops_proposals;
 mod relay;
 mod relation_proxy;
+#[cfg(windows)]
 mod display_surface_watch;
 mod startup_env;
 mod web_search;
+#[cfg(windows)]
+mod webview_recovery;
+#[cfg(not(windows))]
+#[path = "platform_stubs/webview_recovery.rs"]
 mod webview_recovery;
 mod webview_recovery_policy;
+#[cfg(windows)]
+mod qq_notifications;
+#[cfg(not(windows))]
+#[path = "platform_stubs/qq_notifications.rs"]
 mod qq_notifications;
 
 pub use startup_env::init_early_process_env;
 mod qq_mail;
+#[cfg(windows)]
 mod wechat_reminder_source;
+#[cfg(windows)]
+mod wechat_reminders;
+#[cfg(not(windows))]
+#[path = "platform_stubs/wechat_reminders.rs"]
 mod wechat_reminders;
 mod translation;
 mod wake_shortcut;
 mod shortcut_hotkeys;
 mod collapse_shortcut;
+#[cfg(target_os = "macos")]
+mod macos_hotkey;
 mod custom_sound;
 mod video;
 mod window_factory;
@@ -96,7 +134,6 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::VecDeque,
     env, fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -106,12 +143,15 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     App, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize,
     Position, Size, WebviewWindow, WindowEvent,
 };
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::SetWindowRgn,
@@ -124,7 +164,9 @@ use windows::Win32::{
         WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     },
 };
+#[cfg(windows)]
 use windows::core::{w, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{ShellExecuteW, SHAppBarMessage, ABM_GETTASKBARPOS, APPBARDATA};
 
 const WINDOW_LABEL: &str = "main";
@@ -156,6 +198,7 @@ const DEFAULT_TUCKED_VISIBLE_HEIGHT: f64 = 80.0;
 const MIN_TUCKED_VISIBLE_HEIGHT: f64 = 24.0;
 const MAX_TUCKED_VISIBLE_HEIGHT: f64 = 140.0;
 const POSITION_ANIMATION_DURATION: Duration = Duration::from_millis(320);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const AGENT_STATUS_FILE_NAME: &str = "agent-status.json";
 const CODEX_RUNNING_MARKER_FILE_NAME: &str = "agent-codex-running.flag";
@@ -428,10 +471,25 @@ fn probe_lock<T>(index: usize, mutex: &Mutex<T>) -> String {
     }
 }
 
+#[cfg(windows)]
+fn debug_thread_id() -> u32 {
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn debug_thread_id() -> u32 {
+    use std::sync::atomic::AtomicU32;
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static ID: u32 = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    ID.with(|value| *value)
+}
+
 fn log_lock_probe(tag: &str) {
     eprintln!(
         "MUTEX_TRACE lock=PROBE thread={} phase=probe tag={tag} window_state={} last_settled={} pre_minimize={} last_persisted={} pinned_last_set={} pinned_manual={} frontend_ready={}",
-        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+        debug_thread_id(),
         probe_lock(mutex_trace::WINDOW_STATE, window_state()),
         probe_lock(
             mutex_trace::LAST_SETTLED_ISLAND_RECT,
@@ -979,9 +1037,12 @@ fn default_agent_phase() -> String {
     "idle".to_string()
 }
 
+#[cfg(windows)]
 #[tauri::command]
 fn get_system_idle_seconds() -> u64 {
+    #[cfg(windows)]
     use windows::Win32::System::SystemInformation::GetTickCount;
+    #[cfg(windows)]
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     unsafe {
         let mut info = LASTINPUTINFO {
@@ -996,6 +1057,12 @@ fn get_system_idle_seconds() -> u64 {
     0
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn get_system_idle_seconds() -> u64 {
+// macOS 首版降级：不读取全局 HID 空闲时间，返回 0（恒活跃）。
+0
+}
 #[tauri::command]
 fn set_island_layout(app: AppHandle, layout: IslandLayout) -> Result<(), String> {
     let window = main_window(&app)?;
@@ -2950,6 +3017,7 @@ fn drag_start_allowed(state: IslandWindowState, animating: bool) -> bool {
         && !animating
 }
 
+#[cfg(windows)]
 #[tauri::command]
 fn start_island_drag(app: AppHandle) -> Result<(), String> {
     let window = main_window(&app)?;
@@ -3052,6 +3120,66 @@ fn start_island_drag(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn start_island_drag(app: AppHandle) -> Result<(), String> {
+let window = main_window(&app)?;
+hide_pet_bubble_silent(&app);
+let current_state = read_window_state();
+let animating = POSITION_ANIMATING.load(Ordering::SeqCst);
+if !drag_start_allowed(current_state, animating) {
+    return Ok(());
+}
+let drag_origin = window.outer_position().map_err(|error| error.to_string())?;
+POSITION_ANIMATION_GENERATION.fetch_add(1, Ordering::SeqCst);
+mutate_window_state(|state| {
+    state.custom_position = Some(IslandPosition {
+        x: drag_origin.x,
+        y: drag_origin.y,
+    });
+    state.is_dragging = true;
+    *state
+});
+
+let drag_result = window.start_dragging().map_err(|error| error.to_string());
+let final_position = window.outer_position().ok().map(|position| IslandPosition {
+    x: position.x,
+    y: position.y,
+});
+let overlay_open = overlay_snapshot_active();
+let collapsed = matches!(read_window_state().mode, IslandMode::Collapsed);
+let did_finish_drag = {
+    let mut state = mutex_trace::lock(mutex_trace::WINDOW_STATE, window_state());
+    if !state.is_dragging {
+        false
+    } else {
+        state.is_dragging = false;
+        if overlay_open || !collapsed {
+            eprintln!("dropped a drag result while an overlay/expanded window was open");
+            false
+        } else {
+            if let Some(position) = final_position {
+                state.custom_position = Some(position);
+            }
+            true
+        }
+    }
+};
+
+if did_finish_drag {
+    remember_settled_island_rect(&window);
+    if let Some(position) = final_position {
+        if position != (IslandPosition {
+            x: drag_origin.x,
+            y: drag_origin.y,
+        }) {
+            let _ = window.emit("island-position-changed", position);
+        }
+    }
+    let _ = window.set_always_on_top(true);
+}
+drag_result
+}
 /// 显式复位 / 锁角前清理会拦截或回滚几何的状态：启动 3s 窗口、浮层快照、最小化前快照。
 fn prepare_explicit_position_reset(app: &AppHandle) {
     STARTUP_RESTORED.store(false, Ordering::SeqCst);
@@ -3125,6 +3253,7 @@ fn set_bongo_hidden(app: AppHandle, hidden: bool) {
 
 // 全屏避让：检测前台窗口是否铺满整个显示器（游戏/视频全屏）。
 // 排除自身窗口、桌面与壳层窗口，避免误判。
+#[cfg(windows)]
 #[tauri::command]
 fn is_foreground_fullscreen(app: AppHandle) -> Result<bool, String> {
     let own_hwnd = main_window(&app)
@@ -3134,6 +3263,13 @@ fn is_foreground_fullscreen(app: AppHandle) -> Result<bool, String> {
     Ok(detect_foreground_fullscreen(own_hwnd))
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn is_foreground_fullscreen(app: AppHandle) -> Result<bool, String> {
+let _ = app;
+// 非 Windows 降级：前台全屏检测暂不可用，返回 false（不避让）。
+Ok(false)
+}
 // 主窗口内的桌宠浮层：hover 面板 / 云朵消息 / 右键菜单。
 // 通过临时放大主窗口在旁边留出位置，不再依赖额外的气泡窗口。
 #[derive(Clone, Copy)]
@@ -3294,6 +3430,7 @@ fn compute_overlay_window_rect(
 // 分开调用 set_size / set_position 会先后应用两次几何：中间那一帧窗口已经变大、
 // 位置还没挪（或反过来），小狗会从正确位置闪到另一侧。
 // 同时传 SWP_NOCOPYBITS：防止 Win32 把旧小窗口左上角位图先贴到新窗口左上角造成一帧左上残影。
+#[cfg(windows)]
 fn set_window_rect_atomic(
     window: &tauri::WebviewWindow,
     x: i32,
@@ -3323,7 +3460,30 @@ fn set_window_rect_atomic(
     }
     result
 }
-/// 展开态面板当前是否长在小狗下方。面板在下方时，窗口还要额外容纳
+
+#[cfg(not(windows))]
+fn set_window_rect_atomic(
+    window: &tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    width: f64,
+    height: f64,
+    scale: f64,
+) -> Result<(), String> {
+let phys_w = (width * scale).round().max(1.0) as i32;
+let phys_h = (height * scale).round().max(1.0) as i32;
+note_programmatic_phys(window, phys_w as u32, phys_h as u32);
+let result = match window.set_size(Size::Physical(PhysicalSize::new(phys_w as u32, phys_h as u32))) {
+    Ok(()) => window
+        .set_position(Position::Physical(PhysicalPosition::new(x, y)))
+        .map_err(|error| error.to_string()),
+    Err(error) => Err(error.to_string()),
+};
+if result.is_err() && window.label() == WINDOW_LABEL {
+    clear_expected_programmatic_phys();
+}
+result
+}/// 展开态面板当前是否长在小狗下方。面板在下方时，窗口还要额外容纳
 /// 小狗槽 + 间隙，否则面板会被窗口底边裁掉，表现为“向下展开比向上展开矮”。
 static PANEL_BELOW: AtomicBool = AtomicBool::new(false);
 
@@ -4493,6 +4653,7 @@ fn work_rect_of_monitor(monitor: &Monitor) -> ScreenRect {
 }
 
 /// 当前所有任务栏矩形：主任务栏走 SHAppBarMessage，副屏任务栏枚举 Shell_SecondaryTrayWnd。
+#[cfg(windows)]
 fn taskbar_rects() -> Vec<ScreenRect> {
     let mut rects = Vec::new();
     unsafe {
@@ -4525,6 +4686,11 @@ fn taskbar_rects() -> Vec<ScreenRect> {
     rects
 }
 
+#[cfg(not(windows))]
+fn taskbar_rects() -> Vec<ScreenRect> {
+    // macOS Dock 与菜单栏已由 monitor.work_area() 扣除，无需额外排除任务栏矩形。
+    Vec::new()
+}
 fn safe_rect_for_monitor(monitor: &Monitor) -> ScreenRect {
     bubble_safe_rect(
         screen_rect_of_monitor(monitor),
@@ -4760,10 +4926,13 @@ fn hide_pet_bubble_silent(app: &AppHandle) {
     let _ = app.emit("maltese-bubble-closed", ());
 }
 
+#[cfg(windows)]
 fn detect_foreground_fullscreen(own_hwnd: Option<isize>) -> bool {
+    #[cfg(windows)]
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    #[cfg(windows)]
     use windows::Win32::UI::WindowsAndMessaging::{
         GetDesktopWindow, GetForegroundWindow, GetShellWindow, IsWindowVisible,
     };
@@ -4803,6 +4972,11 @@ fn detect_foreground_fullscreen(own_hwnd: Option<isize>) -> bool {
     }
 }
 
+#[cfg(not(windows))]
+fn detect_foreground_fullscreen(own_hwnd: Option<isize>) -> bool {
+let _ = own_hwnd;
+false
+}
 
 #[tauri::command]
 fn show_ready_island(app: AppHandle) -> Result<(), String> {
@@ -4868,6 +5042,37 @@ fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
     startup_env::set_launch_at_startup(enabled)
 }
 
+#[cfg(not(windows))]
+fn split_command_words(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    out.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(current);
+    }
+    out
+}
+
+#[cfg(windows)]
 fn spawn_detached(mut command: Command) -> Result<(), String> {
     command
         .creation_flags(CREATE_NO_WINDOW)
@@ -4876,6 +5081,16 @@ fn spawn_detached(mut command: Command) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(not(windows))]
+fn spawn_detached(mut command: Command) -> Result<(), String> {
+command
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
 /// 启动用户脚本：开一个新的控制台窗口，和资源管理器里双击一致。
 ///
 /// 之前脚本走 `spawn_detached`（`CREATE_NO_WINDOW` + 继承父进程 stdio），
@@ -4889,6 +5104,7 @@ fn spawn_detached(mut command: Command) -> Result<(), String> {
 /// 立即 EOF，用户看到的就是「点了没反应」。
 /// ShellExecuteW 由系统负责给控制台程序创建带正确句柄的新窗口，这里实测：
 /// 脚本内 `[Console]::WindowWidth` 能读到 120，`IsOutputRedirected=False`。
+#[cfg(windows)]
 fn shell_execute_program(
     program: &str,
     parameters: &str,
@@ -4923,6 +5139,30 @@ fn shell_execute_program(
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn shell_execute_program(
+    program: &str,
+    parameters: &str,
+    directory: Option<&Path>,
+) -> Result<(), String> {
+let mut command = Command::new(program);
+if !parameters.trim().is_empty() {
+    for arg in split_command_words(parameters) {
+        command.arg(arg);
+    }
+}
+if let Some(dir) = directory {
+    command.current_dir(dir);
+}
+command
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+command
+    .spawn()
+    .map(|_| ())
+    .map_err(|error| format!("无法启动 {program}：{error}"))
+}
 // 「和小狗打台球」：开一个覆盖桌面工作区的透明窗口（不移动真实图标）。
 // async：台球窗口是懒创建的（原因见 `open_settings_window` 的注释）。
 //
@@ -5071,6 +5311,7 @@ fn pinned_target_monitor(app: &AppHandle) -> Option<(Monitor, (i32, i32, u32, u3
 
 /// 把 pinned 窗口从任务栏 / Alt+Tab 里摘掉：`WS_EX_TOOLWINDOW` 打开、`WS_EX_APPWINDOW` 关掉。
 /// 幂等；失败只记日志（窗口样式不影响窗口本身可用）。
+#[cfg(windows)]
 fn apply_pinned_taskbar_style(window: &WebviewWindow) {
     let Ok(hwnd) = window.hwnd() else {
         return;
@@ -5091,6 +5332,11 @@ fn apply_pinned_taskbar_style(window: &WebviewWindow) {
     }
 }
 
+#[cfg(not(windows))]
+fn apply_pinned_taskbar_style(window: &WebviewWindow) {
+let _ = window.set_skip_taskbar(true);
+let _ = window.set_always_on_top(true);
+}
 /// 把 pinned 窗口摆到「小狗所在屏」：右下角 24px，或沿用用户拖动过的位置（夹进该屏）。
 /// 尺寸按**目标屏自己的 scale_factor** 从逻辑尺寸换算，150% 副屏也不会错位。
 pub(crate) fn place_pinned_window(app: &AppHandle) -> Result<(), String> {
@@ -5269,10 +5515,15 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 }
 
 /// 当前用户主目录：只认标准环境变量 `USERPROFILE`。
+#[cfg(windows)]
 fn user_profile_dir() -> Option<PathBuf> {
     env_dir("USERPROFILE")
 }
 
+#[cfg(not(windows))]
+fn user_profile_dir() -> Option<PathBuf> {
+    env_dir("HOME")
+}
 fn app_roots_from(
     user_profile: Option<PathBuf>,
     app_data: Option<PathBuf>,
@@ -5517,6 +5768,7 @@ async fn discover_start_apps(query: Option<String>) -> Result<Vec<StartApp>, Str
 }
 
 /// 真正去读 Get-StartApps（带缓存的 discover_start_apps 只在 miss 时调用）。
+#[cfg(windows)]
 fn load_start_apps() -> Result<Vec<StartApp>, String> {
     let mut command = Command::new("powershell.exe");
     command
@@ -5569,7 +5821,13 @@ fn load_start_apps() -> Result<Vec<StartApp>, String> {
     Ok(apps)
 }
 
+#[cfg(not(windows))]
+fn load_start_apps() -> Result<Vec<StartApp>, String> {
+    // Get-StartApps 是 Windows PowerShell 专有命令，macOS 首版返回空列表（前端隐藏入口）。
+    Ok(Vec::new())
+}
 /// 启动 shell:AppsFolder 里的应用（Store / MSIX 应用都走这里）。
+#[cfg(windows)]
 #[tauri::command]
 async fn launch_start_app(app_id: String) -> Result<(), String> {
     let app_id = app_id.trim();
@@ -5581,10 +5839,17 @@ async fn launch_start_app(app_id: String) -> Result<(), String> {
     spawn_detached(command)
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+async fn launch_start_app(app_id: String) -> Result<(), String> {
+let _ = app_id;
+Err("开始菜单商店应用（MSIX）仅支持 Windows，macOS 首版不支持。".to_string())
+}
 /// 找到桌面图标所在的 SysListView32。
 ///
 /// Win10/11 有两种挂载方式：直接挂在 Progman 下，或者挂在某个 WorkerW 下，
 /// 两种都要试一遍，否则切换桌面图标会“成功”但没有任何变化。
+#[cfg(windows)]
 fn desktop_icon_view() -> Option<HWND> {
     unsafe {
         let mut view = HWND::default();
@@ -5614,6 +5879,7 @@ fn desktop_icon_view() -> Option<HWND> {
     }
 }
 
+#[cfg(windows)]
 #[tauri::command]
 fn get_desktop_icons_visible() -> Result<bool, String> {
     match desktop_icon_view() {
@@ -5622,6 +5888,13 @@ fn get_desktop_icons_visible() -> Result<bool, String> {
     }
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn get_desktop_icons_visible() -> Result<bool, String> {
+// macOS 不干预系统桌面图标显隐，面板入口隐藏。
+Ok(true)
+}
+#[cfg(windows)]
 #[tauri::command]
 fn set_desktop_icons_visible(visible: bool) -> Result<bool, String> {
     let list = desktop_icon_view().ok_or("找不到桌面图标视图。")?;
@@ -5631,11 +5904,18 @@ fn set_desktop_icons_visible(visible: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn set_desktop_icons_visible(visible: bool) -> Result<bool, String> {
+let _ = visible;
+Err("macOS 首版不支持切换系统桌面图标显隐。".to_string())
+}
 /// 用 ShellExecute 直接打开文件。
 ///
 /// 之前走 `cmd.exe /C start`：每次点击都要先拉起一个 cmd 控制台，再转给
 /// shell 打开目标，多出来的进程启动是点击到窗口出现之间最明显的那段延迟，
 /// 而且会闪一下黑框。ShellExecute 本身就是资源管理器双击的入口，快得多。
+#[cfg(windows)]
 fn shell_execute(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let normalized_path = normalize_shell_execute_path(path);
@@ -5661,6 +5941,37 @@ fn shell_execute(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn shell_execute(path: &Path) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+{
+    let status = Command::new("/usr/bin/open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("无法打开 {}：{error}", path.display()))?;
+    if !status.success() {
+        return Err(format!("无法打开：{}", path.display()));
+    }
+    Ok(())
+}
+#[cfg(all(not(windows), not(target_os = "macos")))]
+{
+    let status = Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("无法打开 {}：{error}", path.display()))?;
+    if !status.success() {
+        return Err(format!("无法打开：{}", path.display()));
+    }
+    Ok(())
+}
+}
 /// ShellExecuteW 对 Win32 扩展路径前缀（`\\?\`）兼容性很差：
 /// canonicalize() 在 Windows 上经常返回这种前缀，资源管理器却要求普通路径。
 /// UNC 路径要保留双反斜杠，盘符路径则直接去掉前缀。
@@ -5908,6 +6219,7 @@ async fn launch_tool(tool: String) -> Result<(), String> {
 const INTERNET_SETTINGS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
+#[cfg(windows)]
 fn registry_value(key: &str, value: &str) -> Option<String> {
     let output = Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
@@ -5926,6 +6238,11 @@ fn registry_value(key: &str, value: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(not(windows))]
+fn registry_value(key: &str, value: &str) -> Option<String> {
+    let _ = (key, value);
+    None
+}
 fn normalize_proxy(raw: &str) -> String {
     let entries: Vec<&str> = raw.split(';').map(str::trim).filter(|entry| !entry.is_empty()).collect();
     let server = ["https=", "http="]
@@ -6118,6 +6435,7 @@ fn clear_agent_status(app: AppHandle, provider: String) -> Result<AgentStatusSna
     ))
 }
 
+#[cfg(windows)]
 #[tauri::command]
 fn install_agent_status_hooks(app: AppHandle) -> Result<AgentHooksInstallResult, String> {
     let app_dir = crate::paths::data_root();
@@ -6155,6 +6473,12 @@ fn install_agent_status_hooks(app: AppHandle) -> Result<AgentHooksInstallResult,
     })
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+fn install_agent_status_hooks(app: AppHandle) -> Result<AgentHooksInstallResult, String> {
+let _ = app;
+Err("Agent 状态钩子首版仅支持 Windows（生成 .cmd/.ps1 钩子脚本），macOS 首版未开放以免写入不兼容配置。".to_string())
+}
 #[tauri::command]
 async fn get_media_state(
     target: Option<String>,
@@ -6695,6 +7019,7 @@ fn normalize_windows_line_endings(content: &str) -> String {
     content.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+#[cfg(windows)]
 fn windows_home_dir() -> Result<PathBuf, String> {
     if let Ok(user_profile) = env::var("USERPROFILE") {
         let user_profile = user_profile.trim();
@@ -6711,6 +7036,16 @@ fn windows_home_dir() -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(not(windows))]
+fn windows_home_dir() -> Result<PathBuf, String> {
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Err("Failed to resolve the user home directory.".to_string())
+}
 fn file_modified_unix_millis(path: &Path) -> Option<i64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     system_time_to_unix_millis(modified)
@@ -6872,6 +7207,7 @@ fn parse_hex_color(value: &str) -> Option<(u8, u8, u8)> {
     ))
 }
 
+#[cfg(windows)]
 fn clear_window_glass_region(window: &WebviewWindow) -> Result<(), String> {
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     if unsafe { SetWindowRgn(hwnd, None, true) } == 0 {
@@ -6880,6 +7216,12 @@ fn clear_window_glass_region(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn clear_window_glass_region(window: &WebviewWindow) -> Result<(), String> {
+let _ = window;
+// SetWindowRgn 是 Win32 API；macOS WKWebView 使用 CSS / NSVisualEffect 层，无需裁剪窗口 Region。
+Ok(())
+}
 fn apply_glass_material(
     window: &WebviewWindow,
     state: IslandWindowState,
@@ -8447,6 +8789,7 @@ fn tray_settings_error_message(error: &str) -> String {
     )
 }
 
+#[cfg(windows)]
 fn show_tray_settings_error(message: &str) {
     let caption: Vec<u16> = "Maltese 设置窗口"
         .encode_utf16()
@@ -8466,6 +8809,10 @@ fn show_tray_settings_error(message: &str) {
     }
 }
 
+#[cfg(not(windows))]
+fn show_tray_settings_error(message: &str) {
+    eprintln!("[Maltese 设置窗口] {message}");
+}
 static PENDING_DIARY_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
@@ -8652,6 +8999,7 @@ pub fn run() {
     let exit_instance_dir = instance_data_dir.clone();
     // P1-B：主窗口建窗前先探测 WebView2 用户数据目录（退避等待旧进程退出，仍占用则切备用目录），
     // 防止默认 EBWebView 被占时 wry 报 0x800700AA 只留下无句柄死壳。
+    #[cfg(windows)]
     let _active_wv2_dir =
         webview_profile_guard::ensure_main_webview2_profile(&identifier, &paths::data_root());
     tauri::Builder::default()
@@ -8676,6 +9024,15 @@ pub fn run() {
                     let _ = window.hide();
                 }
                 return;
+            }
+            #[cfg(not(windows))]
+            if window.label() == WINDOW_LABEL {
+                // macOS 上 Cmd+W / 关闭按钮只收起桌宠主窗到托盘/后台，不销毁唯一窗口导致进程退出。
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
             }
             // 冷启动卡死治本项 3：**窗口事件回调只置脏标记**。
             // 这里既不取任何 Mutex，也不调任何窗口 API（`is_minimized` / `set_*` /
@@ -8702,8 +9059,13 @@ pub fn run() {
                 WindowEvent::Resized(_) => {
                     // 这里只读一个全局键状态，不碰窗口 API、不取业务锁。
                     // 用户拖边框时左键按住；几何代码自己 set_size 的回声通常左键未按下。
+                    #[cfg(windows)]
                     if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
                         USER_RESIZE_INTENT.store(true, Ordering::SeqCst);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        USER_RESIZE_INTENT.store(false, Ordering::SeqCst);
                     }
                     mark_island_geometry_dirty(
                         window.app_handle(),
@@ -8785,7 +9147,10 @@ pub fn run() {
             startup_mark("setup:begin");
             load_user_island_size();
             if let Ok(window) = main_window(app.handle()) {
+                #[cfg(windows)]
                 let handle_ok = window.hwnd().is_ok();
+                #[cfg(not(windows))]
+                let handle_ok = window.is_visible().is_ok();
                 eprintln!("MAIN_WINDOW_MATERIALIZED ok={handle_ok}");
                 let _ = window.set_resizable(true);
                 startup_mark("setup:island_window");

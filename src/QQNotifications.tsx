@@ -1,3 +1,4 @@
+import { supportsMessengerNotifications } from "./platformCapabilities.ts";
 import { useTranslation } from "./i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -178,6 +179,7 @@ export type QQNotificationsController = ReturnType<typeof useQQNotifications>;
 export function QQNotificationControls({ controller, compact = false }: { controller: QQNotificationsController; compact?: boolean }) {
   const { snapshot, busy, actionError, setEnabled, requestAccess, openSettings } = controller;
   const t = useTranslation();
+  if (!supportsMessengerNotifications) return null;
   const needsAccess = snapshot.status === "permissionRequired" || snapshot.status === "permissionDenied";
   return <div className={`qq-panel__controls${compact ? " qq-panel__controls--compact" : ""}`}>
     <div className="qq-panel__control-row">
@@ -200,6 +202,7 @@ export function QQNotificationControls({ controller, compact = false }: { contro
 export function QQNotificationPanel({ controller, navigation }: { controller: QQNotificationsController; navigation: ReactNode }) {
   const { snapshot, busy, actionError, refresh, clear, openQQ } = controller;
   const t = useTranslation();
+  if (!supportsMessengerNotifications) return null;
   const error = actionError || snapshot.error || (snapshot.status === "permissionRequired" || snapshot.status === "permissionDenied" ? t.qq.status[snapshot.status] : null);
   return (
     <section className="qq-panel" aria-label={t.qq.recent}>

@@ -23,12 +23,13 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, Once, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use tauri::{AppHandle, Emitter, Manager};
 
 const PLUGINS_DIRECTORY: &str = "plugins";
@@ -39,6 +40,7 @@ const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_ZIP_FILE_BYTES: u64 = MAX_ZIP_UNCOMPRESSED_BYTES;
 const ZIP_EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const ZIP_CENTRAL_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PLUGIN_WINDOW_LABEL: &str = "plugin";
 const QA_HOLD_PLUGIN_ENV: &str = "MALTESE_QA_HOLD_PLUGIN";
@@ -1035,6 +1037,7 @@ pub fn plugin_data_size(app: AppHandle, id: String) -> Result<u64, String> {
     Ok(plugin_store::plugin_data_size(&roots, &id))
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
     let root = plugins_root(&app)?;
@@ -1046,6 +1049,27 @@ pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("[io_failed] 无法打开插件目录：{error}"))
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn open_plugins_directory(app: AppHandle) -> Result<(), String> {
+let root = plugins_root(&app)?;
+#[cfg(target_os = "macos")]
+{
+    Command::new("/usr/bin/open")
+        .arg(&root)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("[io_failed] 无法打开插件目录：{error}"))
+}
+#[cfg(all(not(windows), not(target_os = "macos")))]
+{
+    Command::new("xdg-open")
+        .arg(&root)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("[io_failed] 无法打开插件目录：{error}"))
+}
+}
 /// 把某个插件放到独立的插件窗口里显示。内置插件由宿主页面渲染，
 /// 第三方插件则加载它自己目录里的 html（清单里的 ui 字段）。
 /// async：插件窗口是懒创建的，Windows 下建窗口必须在非主线程发起
@@ -1172,8 +1196,18 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "LC_ALL",
 ];
 
+#[cfg(not(windows))]
+const NON_WINDOWS_ALLOWED_ENV_KEYS: &[&str] = &["HOME", "TMPDIR", "USER"];
+
 fn build_plugin_environment(id: &str, directory: &Path, data_dir: &Path) -> Vec<(OsString, OsString)> {
+    #[cfg(windows)]
     let allowed: HashSet<String> = ALLOWED_ENV_KEYS.iter().map(|key| key.to_string()).collect();
+    #[cfg(not(windows))]
+    let allowed: HashSet<String> = ALLOWED_ENV_KEYS
+        .iter()
+        .chain(NON_WINDOWS_ALLOWED_ENV_KEYS.iter())
+        .map(|key| key.to_string())
+        .collect();
     let mut environment: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| {
             let key_text = key.to_string_lossy().to_ascii_uppercase();
@@ -1229,7 +1263,14 @@ fn create_job_for_child(child: &std::process::Child) -> Option<usize> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn create_job_for_child(child: &std::process::Child) -> Option<usize> {
+    // Unix 下 spawn 时通过 process_group(0) 把子进程放进以自身 pid 为 pgid 的独立进程组；
+    // 用 pgid 充当 job handle 标识，终止时杀整个进程组，语义对齐 Windows Job Object。
+    Some(child.id() as usize)
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn create_job_for_child(_child: &std::process::Child) -> Option<usize> {
     None
 }
@@ -1251,7 +1292,18 @@ fn close_job_handle(raw: usize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn terminate_job_handle(raw: usize) {
+    if raw == 0 || raw == std::process::id() as usize {
+        return;
+    }
+    // 杀整个插件进程组（raw 是 pgid），避免子进程残留成孤儿；绝不传正 pid 误伤其它进程。
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", &format!("-{}", raw)])
+        .status();
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn terminate_job_handle(_raw: usize) {}
 
 #[cfg(not(windows))]
@@ -1358,13 +1410,22 @@ pub fn run_plugin_action_in_roots(
         return Err(fail_action(roots, id, action_id, error, Some(&action.args)));
     }
     let environment = build_plugin_environment(id, &usable.directory, &data_dir);
-    let child = Command::new(&resolved_command)
-        .args(&resolved_args)
-        .current_dir(&usable.directory)
-        .env_clear()
-        .envs(environment)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let child = {
+        let mut command = Command::new(&resolved_command);
+        command
+            .args(&resolved_args)
+            .current_dir(&usable.directory)
+            .env_clear()
+            .envs(environment);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command.spawn()
+    };
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {

@@ -3,20 +3,29 @@
 //! 这些纯逻辑不是操作系统级网络隔离，也不会启动浏览器或开放执行入口。
 //! 在强制出站边界被实现并验证之前，生产能力始终关闭。
 
+#[cfg_attr(not(windows), allow(dead_code))]
 mod network;
+#[cfg(windows)]
 mod browser_identity;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod browser_launch;
 #[cfg(test)]
 mod proxy_observer;
 #[cfg(test)]
 mod cdp_observer;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod policy;
+#[cfg(windows)]
 mod process_job;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod proxy;
+#[cfg(windows)]
 mod safe_dir;
+#[cfg(windows)]
 mod secure_directory;
+#[cfg(windows)]
 mod session_lifecycle;
+#[cfg(windows)]
 mod session_watch;
 #[cfg(test)]
 mod proxy_test;
@@ -81,7 +90,7 @@ pub struct ComputerUseAvailability {
 
 /// Serializes T-58 tests that start a SessionWatch or mutate the global
 /// permission epoch so parallel test threads cannot revoke each other.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn epoch_test_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::agent_permission::epoch_test_lock()
 }

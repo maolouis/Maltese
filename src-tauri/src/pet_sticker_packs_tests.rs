@@ -353,8 +353,15 @@ fn symlinks_and_directory_junctions_cannot_escape_the_plugin_directory() {
     }
     // 文件符号链接：无权限创建时跳过该断言。
     let link = dir.join("secret-link.gif");
+    #[cfg(windows)]
     let symlink_created =
         std::os::windows::fs::symlink_file(root.join("outside").join("secret.gif"), &link).is_ok();
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(
+        root.join("outside").join("secret.gif"),
+        &link,
+    )
+    .is_ok();
     if symlink_created {
         entries.push(json!({"file": "secret-link.gif", "state": "happy"}));
     }

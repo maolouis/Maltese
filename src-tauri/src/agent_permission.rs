@@ -579,7 +579,17 @@ fn window_handle(window: &tauri::WebviewWindow) -> Result<isize, String> {
     Ok(hwnd)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn window_handle(window: &tauri::WebviewWindow) -> Result<isize, String> {
+    // macOS 用 NSView 指针作为不透明窗口身份令牌（仅做同一性比较，不当 Win32 HWND 使用）。
+    let ptr = window.ns_view().map_err(|error| error.to_string())?;
+    if ptr.is_null() {
+        return Err("Invalid settings window".into());
+    }
+    Ok(ptr as isize)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn window_handle(_window: &tauri::WebviewWindow) -> Result<isize, String> {
     Err("Settings window identity is unavailable".into())
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { supportsOrcaMonitor } from "./platformCapabilities.ts";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { PetBubbleQueue } from "./petBubbleQueue";
@@ -37,7 +38,7 @@ export function useOrcaBubbleNotifications(
   useEffect(() => {
     // 只有主窗口负责轮询和入队：设置/插件等子窗口也会加载同一份 App，
     // 若它们一起轮询，会先写共享 localStorage 的 seen，导致桌宠窗口不再弹。
-    if (!isTauri() || getCurrentWindow().label !== "main") return;
+    if (!isTauri() || !supportsOrcaMonitor || getCurrentWindow().label !== "main") return;
     const watcher = createOrcaBubbleWatcher({
       fetch: async () => {
         const raw = await invoke("orca_notifications");
@@ -78,7 +79,7 @@ export function useOrcaBubbleNotifications(
   }, [bubbleQueue]);
 
   useEffect(() => {
-    if (!isTauri() || getCurrentWindow().label !== "main") return;
+    if (!isTauri() || !supportsOrcaMonitor || getCurrentWindow().label !== "main") return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen<OrcaBubbleClickPayload>("maltese-orca-bubble-click", (event) => {

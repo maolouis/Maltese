@@ -5,6 +5,7 @@
 // 事件、跨窗口用 localStorage 的 storage 事件同步。
 import { useSyncExternalStore } from "react";
 import { isPluginIntegrityBlocked } from "./pluginIntegrity.ts";
+import { isBuiltinTabSupportedOnPlatform, isPluginSupportedOnPlatform, isMac } from "./platformCapabilities.ts";
 
 export const TAB_PREFERENCES_KEY = "maltese-island-tabs-v1";
 export const TAB_PREFERENCES_EVENT = "maltese-tab-preferences-updated";
@@ -221,6 +222,7 @@ export function isTabVisible(
 export function selectUiTabPlugins(
   plugins: readonly PluginCatalogEntry[],
   disabledIds: readonly string[] = [],
+  mac: boolean = isMac,
 ): TabPluginEntry[] {
   const disabled = new Set(disabledIds);
   const seen = new Set<string>();
@@ -228,6 +230,7 @@ export function selectUiTabPlugins(
   for (const plugin of plugins) {
     const id = plugin.id.trim();
     if (!id || seen.has(id) || disabled.has(id) || LEGACY_PLUGIN_TAB_IDS.has(id)) continue;
+    if (!isPluginSupportedOnPlatform(id, mac)) continue;
     if (isPluginIntegrityBlocked(plugin)) continue;
     const ui = typeof plugin.ui === "string" ? plugin.ui.trim() : "";
     if (!ui) continue;
@@ -244,6 +247,8 @@ export type BuildTabsOptions = {
   /** 停用插件：只过滤页签，不删除偏好。 */
   disabledIds?: readonly string[];
   preferences: TabPreferences;
+  /** 平台能力过滤（默认运行时平台，单测可显式注入）。 */
+  mac?: boolean;
 };
 
 export function buildTabs({
@@ -251,9 +256,11 @@ export function buildTabs({
   plugins,
   disabledIds = [],
   preferences,
+  mac = isMac,
 }: BuildTabsOptions): TabDescriptor[] {
   const tabs: TabDescriptor[] = [];
   for (const id of BUILTIN_TAB_IDS) {
+    if (!isBuiltinTabSupportedOnPlatform(id, mac)) continue;
     if (!isTabVisible(preferences, id, "builtin")) continue;
     tabs.push({
       id,
@@ -262,7 +269,7 @@ export function buildTabs({
       fixed: (FIXED_TAB_IDS as readonly string[]).includes(id),
     });
   }
-  for (const plugin of selectUiTabPlugins(plugins, disabledIds)) {
+  for (const plugin of selectUiTabPlugins(plugins, disabledIds, mac)) {
     const id = pluginTabId(plugin.id);
     if (!isTabVisible(preferences, id, "plugin")) continue;
     tabs.push({
@@ -299,12 +306,17 @@ export function shouldResetPage(
 }
 
 /** 上次所在页只在它仍可见时恢复；否则交给调用方回退。 */
-export function initialPageFromPreferences(preferences: TabPreferences): TabId | null {
+export function initialPageFromPreferences(
+  preferences: TabPreferences,
+  mac: boolean = isMac,
+): TabId | null {
   const page = preferences.lastPage;
   if (!page || !isPersistablePage(page)) return null;
   if (isBuiltinTabId(page)) {
+    if (!isBuiltinTabSupportedOnPlatform(page, mac)) return null;
     return isTabVisible(preferences, page, "builtin") ? page : null;
   }
+  if (isPluginTabId(page) && !isPluginSupportedOnPlatform(page.slice(PLUGIN_TAB_PREFIX.length), mac)) return null;
   return isTabVisible(preferences, page, "plugin") ? page : null;
 }
 
