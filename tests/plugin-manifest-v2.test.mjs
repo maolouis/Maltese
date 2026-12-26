@@ -205,9 +205,9 @@ test("official v1 plugins keep compatibility while S8–S10 stay explicitly out 
   assert.match(rustPlugins, /action_already_running/);
   assert.match(rustPlugins, /action_spawn_failed/);
   // hotfix 在 2.1.1 上原地修复，不升版本号。
-  assert.match(read("package.json"), /"version": "2\.1\.1"/);
-  assert.match(read("src-tauri/tauri.conf.json"), /"version": "2\.1\.1"/);
-  assert.match(read("src-tauri/Cargo.toml"), /^version = "2\.1\.1"/m);
+  assert.match(read("package.json"), /"version": "2\.1\.2"/);
+  assert.match(read("src-tauri/tauri.conf.json"), /"version": "2\.1\.2"/);
+  assert.match(read("src-tauri/Cargo.toml"), /^version = "2\.1\.2"/m);
 });
 
 test("2.1.1 P1 fixes keep source guard first, frozen preflight codes, and integrity blockers", () => {

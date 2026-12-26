@@ -65,7 +65,7 @@ test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保�
   const tauriConf = readJson("src-tauri", "tauri.conf.json");
   assert.equal(tauriConf.version, "2.1.2");
   assert.equal(readJson("package.json").version, "2.1.2");
-  assert.match(read("src-tauri", "Cargo.toml"), /^version = "2\.1\.1"/m);
+  assert.match(read("src-tauri", "Cargo.toml"), /^version = "2\.1\.2"/m);
 
   const resources = tauriConf.bundle.resources;
   assert.equal(typeof resources, "object");
