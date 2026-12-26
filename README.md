@@ -9,7 +9,7 @@
   <p>固定到桌面的台球页提供打开全屏窗口的原生入口；停用（或第三方卸载）的插件页会回到快捷页。</p>
 
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-2.1.1-orange">
+    <img alt="Version" src="https://img.shields.io/badge/version-2.1.2-orange">
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4">
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -103,7 +103,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 | 想看什么 | 去哪里 |
 | --- | --- |
 | 设置项、模型、隐私、插件与常见错误 | [docs/user-manual.md](docs/user-manual.md) |
-| 安装、升级、校验 SHA-256 | [docs/releases/v2.1.1.md](docs/releases/v2.1.1.md) |
+| 安装、升级、校验 SHA-256 | [docs/releases/v2.1.2.md](docs/releases/v2.1.1.md) |
 | macOS Apple Silicon 内部演示版手动 CI 构建、Gatekeeper 解除与模块边界 | [docs/macos-build.md](docs/macos-build.md) |
 | 聊天、记忆、自我状态 | [docs/pet-chat.md](docs/pet-chat.md) · [docs/pet-vitals-usage.md](docs/pet-vitals-usage.md) |
 | 刷视频、评论与每日小结 | [docs/video-plugin-usage.md](docs/video-plugin-usage.md) · [docs/video-automation.md](docs/video-automation.md) |

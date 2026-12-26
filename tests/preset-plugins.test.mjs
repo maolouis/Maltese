@@ -61,10 +61,10 @@ function computeTreeSha256(pluginDir) {
   return sha256Hex(Buffer.concat(chunks));
 }
 
-test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保留宠物素材，版本仍为 2.1.1", () => {
+test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保留宠物素材，版本仍为 2.1.2", () => {
   const tauriConf = readJson("src-tauri", "tauri.conf.json");
-  assert.equal(tauriConf.version, "2.1.1");
-  assert.equal(readJson("package.json").version, "2.1.1");
+  assert.equal(tauriConf.version, "2.1.2");
+  assert.equal(readJson("package.json").version, "2.1.2");
   assert.match(read("src-tauri", "Cargo.toml"), /^version = "2\.1\.1"/m);
 
   const resources = tauriConf.bundle.resources;
