@@ -1316,3 +1316,57 @@ mod usage_merge_tests {
         assert_eq!(merge_stream_usage(None, None), None);
     }
 }
+
+/// T-70 路线 A 桌面聊天桥专用：非流式调用本地模型生成回复。
+/// 安全边界：返回错误仅为静态码（`&'static str`），绝不拼接 URL、API Key 或正文；
+/// 不写 usage 统计、不落盘、不打日志（避免聊天正文或请求 URL 泄入日志文件）。
+pub(crate) async fn generate_chat_relay_reply(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    prompt: &str,
+    character: &str,
+) -> Result<String, &'static str> {
+    let trimmed_model = model.trim();
+    if base_url.trim().is_empty() || trimmed_model.is_empty() {
+        return Err("CHAT_CONFIG_MISSING");
+    }
+    let endpoint = chat_endpoint(base_url).map_err(|_| "CHAT_ENDPOINT_INVALID")?;
+    let messages = build_messages(prompt, None, character, None, false, None);
+    let settings = LocalChatGenerationSettings {
+        max_tokens: Some(256),
+        temperature: Some(0.7),
+        top_p: Some(0.9),
+        enable_thinking: Some(false),
+        reasoning_effort: Some("none".to_string()),
+        reasoning_budget_tokens: Some(0),
+    };
+    let client = build_http_client(
+        endpoint.as_str(),
+        Duration::from_secs(10),
+        Duration::from_secs(45),
+    )
+    .map_err(|_| "CHAT_CLIENT_INIT")?;
+
+    let mut request = client
+        .post(endpoint)
+        .json(&generation_payload(trimmed_model, messages, &settings, false));
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "CHAT_TIMEOUT"
+        } else {
+            "CHAT_CONNECT"
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err("CHAT_HTTP_STATUS");
+    }
+    let value: Value = response.json().await.map_err(|_| "CHAT_RESPONSE_JSON")?;
+    extract_content(&value)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .ok_or("CHAT_EMPTY_REPLY")
+}

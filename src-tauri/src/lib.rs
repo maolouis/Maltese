@@ -90,6 +90,8 @@ mod douyin_ops_commands;
 mod douyin_ops_proposals;
 mod relay;
 mod relation_proxy;
+mod todo_sync;
+mod chat_relay;
 #[cfg(windows)]
 mod display_surface_watch;
 mod startup_env;
@@ -9173,6 +9175,9 @@ pub fn run() {
             // 几何线程按需懒启动；这里先显式拉起一次，避免第一条窗口事件才 spawn。
             ensure_island_geometry_worker(app.handle());
             spawn_startup_watchdog(app.handle().clone());
+            // T-70：待办双向同步定时心跳与路线 A 纯内存聊天桥（默认关闭，仅内存处理聊天正文）。
+            todo_sync::start_background_tasks(app.handle().clone());
+            chat_relay::init(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -9401,6 +9406,20 @@ pub fn run() {
             relation_proxy::relation_admin_set_endpoint,
             relation_proxy::relation_admin_reset,
             relation_proxy::relation_admin_lock,
+            todo_sync::todo_sync_status,
+            todo_sync::todo_sync_set_enabled,
+            todo_sync::todo_sync_login,
+            todo_sync::todo_sync_logout,
+            todo_sync::todo_sync_confirm_cloud_clear,
+            todo_sync::todo_sync_clear_cloud_data,
+            todo_sync::todo_sync_set_mobile_manifest,
+            todo_sync::todo_sync_note_explicit_delete,
+            todo_sync::todo_sync_clear_quarantine,
+            todo_sync::todo_sync_sync_now,
+            todo_sync::todo_sync_commit_local_write,
+            chat_relay::chat_relay_status,
+            chat_relay::chat_relay_set_enabled,
+            chat_relay::chat_relay_configure_model,
         web_search::web_search,
             pet_gifs::add_pet_gif,
             custom_sound::add_custom_sound,

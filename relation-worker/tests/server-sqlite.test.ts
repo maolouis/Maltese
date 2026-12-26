@@ -26,22 +26,22 @@ test("assertion failures close the database before directory cleanup and remain 
   }), /original failure/);
 });
 
-test("迁移幂等：新库 23 表 + user_version=4 + WAL；重启后数据保留", () => {
+test("迁移幂等：新库 26 表 + user_version=5 + WAL；重启后数据保留", () => {
   withTempDb((dbPath) => {
     const db = new SqliteD1(dbPath);
     try {
     const first = db.migrate(migrationsDir);
     assert.equal(first.applied, true);
-    assert.equal(first.to, 4);
-    assert.equal(db.userVersion(), 4);
-    assert.equal(db.countTables(), 23);
+    assert.equal(first.to, 5);
+    assert.equal(db.userVersion(), 5);
+    assert.equal(db.countTables(), 26);
     assert.equal(db.journalMode, "wal");
     assert.equal(db.readyProbe().ok, true);
 
     const second = db.migrate(migrationsDir);
     assert.equal(second.applied, false);
-    assert.equal(second.from, 4);
-    assert.equal(db.countTables(), 23);
+    assert.equal(second.from, 5);
+    assert.equal(db.countTables(), 26);
 
     db.prepare(
       `INSERT INTO accounts (account_id, display_name, invite_code_hash, recovery_code_hash, status, created_at, revoked_at)
@@ -53,8 +53,8 @@ test("迁移幂等：新库 23 表 + user_version=4 + WAL；重启后数据保�
 
     const reopened = new SqliteD1(dbPath);
     try {
-    assert.equal(reopened.userVersion(), 4);
-    assert.equal(reopened.countTables(), 23);
+    assert.equal(reopened.userVersion(), 5);
+    assert.equal(reopened.countTables(), 26);
     assert.equal(reopened.scalar<number>("SELECT COUNT(*) FROM accounts"), 1);
     assert.equal(reopened.hasTable("accounts"), true);
     } finally { reopened.close(); }
@@ -71,17 +71,17 @@ test("旧库已有 accounts 但 user_version=0：保留旧表并迁移到 v2", (
     const result = db.migrate(migrationsDir);
     assert.equal(result.applied, true);
     assert.equal(result.stampedExisting, true);
-    assert.equal(db.userVersion(), 4);
-    assert.equal(db.countTables(), 23);
+    assert.equal(db.userVersion(), 5);
+    assert.equal(db.countTables(), 26);
     } finally { db.close(); }
   });
 });
 
-test("拒绝 user_version > 4、缺 accounts 的伪 v1 库", () => {
+test("拒绝 user_version > 5、缺 accounts 的伪 v1 库", () => {
   withTempDb((dbPath) => {
     const future = new SqliteD1(dbPath);
     try {
-    future.db.exec("PRAGMA user_version = 5;");
+    future.db.exec("PRAGMA user_version = 6;");
     assert.throws(() => future.migrate(migrationsDir), /高于/);
     } finally { future.close(); }
   });

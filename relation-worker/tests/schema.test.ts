@@ -124,7 +124,7 @@ for (const statement of statements) {
 
 test("迁移文件包含足球邀请且 v2 只增不改", () => {
   const files = readdirSync(path.join(root, "migrations")).filter((file) => file.endsWith(".sql"));
-  assert.deepEqual(files.sort(), ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql", "0004_soccer_invitations.sql"]);
+  assert.deepEqual(files.sort(), ["0001_init.sql", "0002_pairing.sql", "0003_soccer.sql", "0004_soccer_invitations.sql", "0005_sync.sql"]);
   const v2 = readFileSync(path.join(root, "migrations", "0002_pairing.sql"), "utf8");
   assert.equal(/\b(DROP\s+TABLE|DROP\s+COLUMN|ALTER\s+TABLE\s+\w+\s+RENAME)\b/i.test(v2), false, "v2 迁移不允许删表/删列/改名");
   assert.equal(/\bDELETE\s+FROM\s+(relations|accounts|devices)\b/i.test(v2), false, "v2 迁移不允许清业务数据");
@@ -286,6 +286,50 @@ test("索引齐全（10 个具名索引）", () => {
     "idx_reminder_configs_account",
   ];
   assert.deepEqual([...indexes].sort(), [...expected].sort());
+});
+
+test("0005_sync.sql：严格三表、精确列白名单与三重红线零豁免", async () => {
+  const { isSensitiveFieldName } = await import("../src/core.ts");
+  const raw0005 = readFileSync(path.join(root, "migrations", "0005_sync.sql"), "utf8");
+  const clean = raw0005.replace(/--.*$/gm, "");
+  assert.equal(/\b(CREATE\s+TRIGGER|CREATE\s+VIEW|DROP\s+TABLE|ALTER\s+TABLE)\b/i.test(clean), false, "0005 禁止触发器/视图/删表/改表");
+
+  const stmts = clean.split(";").map((s) => s.trim()).filter(Boolean);
+  const parsed = new Map<string, string[]>();
+  for (const stmt of stmts) {
+    const m = /CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z0-9_]+)\s*\(/i.exec(stmt);
+    if (!m || !m[1]) continue;
+    const bodyText = stmt.slice(stmt.indexOf("(") + 1, stmt.lastIndexOf(")"));
+    const cols = splitTopLevel(bodyText)
+      .filter((def) => !/^(CHECK|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CONSTRAINT)\b/i.test(def))
+      .map((def) => def.split(/\s+/)[0]?.replace(/[`"]/g, "").toLowerCase() ?? "");
+    parsed.set(m[1].toLowerCase(), cols);
+  }
+
+  assert.deepEqual([...parsed.keys()].sort(), ["sync_items", "sync_ops", "sync_state"]);
+  assert.deepEqual([...parsed.get("sync_items")!].sort(), [
+    "account_id", "item_id", "summary", "completed", "created_at_ms", "completed_at_ms",
+    "started_at_ms", "active_since_ms", "elapsed_ms", "updated_at_ms", "server_seq",
+    "last_op_id", "deleted", "purge_after_ms", "updated_by_device_id",
+  ].sort());
+  assert.deepEqual([...parsed.get("sync_ops")!].sort(), ["account_id", "op_id", "item_id", "created_at_ms"].sort());
+  assert.deepEqual([...parsed.get("sync_state")!].sort(), [
+    "account_id", "sync_seq", "tombstone_floor_seq", "manifest_seq",
+    "manifest_updated_at_ms", "manifest_json", "last_cleanup_ms",
+  ].sort());
+
+  for (const table of FORBIDDEN_TABLES) {
+    assert.equal(parsed.has(table), false, `0005 禁止表 ${table}`);
+  }
+  for (const [tableName, cols] of parsed) {
+    assert.equal(FORBIDDEN_TABLES.includes(tableName), false, `表名命中 FORBIDDEN_TABLES: ${tableName}`);
+    assert.equal(isSensitiveFieldName(tableName), false, `表名命中 isSensitiveFieldName: ${tableName}`);
+    for (const col of cols) {
+      assert.equal(FORBIDDEN_COLUMNS.includes(col), false, `列名命中 FORBIDDEN_COLUMNS: ${tableName}.${col}`);
+      assert.equal(isSensitiveFieldName(col), false, `列名命中 isSensitiveFieldName: ${tableName}.${col}`);
+    }
+  }
+  assert.match(clean, /CHECK\s*\(\s*deleted\s*=\s*0\s+OR\s+summary\s*=\s*''\s*\)/i, "墓碑强制 summary 为空串的 CHECK 必须存在");
 });
 
 test("每张业务表都带 created_at 或 updated_at 时间戳", () => {

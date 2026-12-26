@@ -389,3 +389,157 @@ fn soccer_routes_are_strictly_scoped() {
         assert!(validate_route(method, &path, None, "rid").is_err(), "{method} {path}");
     }
 }
+
+#[test]
+fn t70_sync_and_chat_relay_routes_are_allowed_with_strict_queries() {
+    let chat_id = "22222222-2222-4222-8222-222222222222";
+    let ok_cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("POST", "/v1/sync/push".to_string(), Some("{}")),
+        ("POST", "/v1/sync/todos/push".to_string(), Some("{}")),
+        ("GET", "/v1/sync/pull".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=0".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=42&limit=50".to_string(), None),
+        ("GET", "/v1/sync/pull?limit=100&since_seq=7".to_string(), None),
+        ("GET", "/v1/sync/todos".to_string(), None),
+        ("GET", "/v1/sync/todos?limit=200&since_seq=12".to_string(), None),
+        ("GET", "/v1/sync/snapshot?todo_seq=0&manifest_seq=0".to_string(), None),
+        ("GET", "/v1/sync/snapshot?manifest_seq=3&todo_seq=9".to_string(), None),
+        ("GET", "/v1/sync/snapshot".to_string(), None),
+        ("GET", "/v1/sync/mobile-manifest".to_string(), None),
+        ("PUT", "/v1/sync/mobile-manifest".to_string(), Some("{\"entries\":[{\"id\":\"todo\"}]}")),
+        ("GET", "/v1/sync/manifest".to_string(), None),
+        ("PUT", "/v1/sync/manifest".to_string(), Some("{}")),
+        ("DELETE", "/v1/sync/data".to_string(), None),
+        ("DELETE", "/v1/sync/data?confirm=DELETE_CLOUD_SYNC_DATA".to_string(), None),
+        ("POST", "/v1/chat-relay/messages".to_string(), Some("{\"text\":\"hi\"}")),
+        ("GET", format!("/v1/chat-relay/messages/{chat_id}"), None),
+        ("DELETE", format!("/v1/chat-relay/messages/{chat_id}"), None),
+        ("POST", format!("/v1/chat-relay/messages/{chat_id}/ack"), None),
+        ("POST", format!("/v1/chat-relay/messages/{chat_id}/ack"), Some("{}")),
+        ("POST", "/v1/chat-relay/poll".to_string(), Some("{\"limit\":5}")),
+        ("POST", "/v1/chat-relay/poll".to_string(), None),
+        ("POST", "/v1/chat-relay/replies".to_string(), Some("{}")),
+    ];
+    for (method, path, body) in ok_cases {
+        let route = validate_route(method, &path, body, "rid")
+            .unwrap_or_else(|error| panic!("{method} {path} rejected: {}", error.code));
+        assert_eq!(route.method.as_str(), method);
+        assert!(route.label.starts_with(method));
+    }
+
+    let bad_cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("GET", "/v1/sync/push".to_string(), None),
+        ("POST", "/v1/sync/pull".to_string(), None),
+        ("PUT", "/v1/sync/push".to_string(), Some("{}")),
+        ("DELETE", "/v1/sync/todos".to_string(), None),
+        ("GET", "/v1/sync/todos/push".to_string(), None),
+        ("POST", "/v1/sync/push?since_seq=1".to_string(), Some("{}")),
+        ("POST", "/v1/sync/push?foo=bar".to_string(), Some("{}")),
+        ("GET", "/v1/sync/pull?foo=1".to_string(), None),
+        ("GET", "/v1/sync/pull?limit=5&limit=10".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=1&since_seq=2".to_string(), None),
+        ("GET", "/v1/sync/pull?limit=0".to_string(), None),
+        ("GET", "/v1/sync/pull?limit=201".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=-1".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=abc".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=1&".to_string(), None),
+        ("GET", "/v1/sync/pull?url=http://evil.example".to_string(), None),
+        ("GET", "/v1/sync/pull?next=https%3A%2F%2Fevil.example".to_string(), None),
+        ("GET", "/v1/sync/pull?since_seq=1&&limit=2".to_string(), None),
+        ("GET", "/v1/sync/snapshot?foo=1".to_string(), None),
+        ("GET", "/v1/sync/snapshot?todo_seq=1&todo_seq=2".to_string(), None),
+        ("PUT", "/v1/sync/mobile-manifest?x=1".to_string(), Some("{}")),
+        ("DELETE", "/v1/sync/data?confirm=yes".to_string(), None),
+        ("DELETE", "/v1/sync/data?confirm=DELETE_CLOUD_SYNC_DATA&extra=1".to_string(), None),
+        ("DELETE", "/v1/sync/data".to_string(), Some("{}")),
+        ("GET", "/v1/sync/pull".to_string(), Some("{}")),
+        ("GET", "/v1/chat-relay/poll".to_string(), None),
+        ("GET", "/v1/chat-relay/replies".to_string(), None),
+        ("GET", "/v1/chat-relay/messages/not-a-uuid".to_string(), None),
+        ("POST", "/v1/chat-relay/messages/not-a-uuid/ack".to_string(), Some("{}")),
+        ("PUT", format!("/v1/chat-relay/messages/{chat_id}/ack"), Some("{}")),
+    ];
+    for (method, path, body) in bad_cases {
+        assert_code(validate_route(method, &path, body, "rid"), "BAD-REQ");
+    }
+    assert_code(
+        validate_route("POST", "/v1/chat-relay/messages?x=1", Some("{}"), "rid"),
+        "BAD-REQ",
+    );
+    // SSRF 与跨路由拼接一律拦截
+    for path in [
+        "/v1/sync/../chat-relay/poll",
+        "/v1/sync//pull",
+        "/v1/chat-relay",
+        "/v1/chat-relay/",
+        "//evil.example/v1/sync/pull",
+        "/v1/sync/pull#frag",
+    ] {
+        assert_code(validate_route("GET", path, None, "rid"), "BAD-REQ");
+    }
+    let oversized = "x".repeat(BODY_LIMIT_BYTES + 1);
+    assert_code(
+        validate_route("POST", "/v1/chat-relay/replies", Some(&oversized), "rid"),
+        "PAYLOAD-TOO-LARGE",
+    );
+}
+
+#[test]
+fn query_parser_rejects_duplicates_encoding_and_unsafe_chars() {
+    assert!(parse_query_pairs("").is_none());
+    assert!(parse_query_pairs("a").is_none());
+    assert!(parse_query_pairs("=b").is_none());
+    assert!(parse_query_pairs("a=").is_none());
+    assert!(parse_query_pairs("a=1&a=2").is_none());
+    assert!(parse_query_pairs("a=b%20c").is_none());
+    assert!(parse_query_pairs("a=http://evil").is_none());
+    assert!(parse_query_pairs("a=b@evil").is_none());
+    assert!(parse_query_pairs("a=b?c").is_none());
+    assert_eq!(
+        parse_query_pairs("limit=50&since_seq=0").unwrap(),
+        vec![("limit", "50"), ("since_seq", "0")]
+    );
+}
+
+#[test]
+fn beta_cleartext_endpoint_is_exact_origin_only_and_switchable() {
+    for good in ["http://119.91.31.134:8787", "http://119.91.31.134:8787/", " http://119.91.31.134:8787 "] {
+        assert_eq!(
+            normalize_endpoint_with_policy(good, false, true).unwrap(),
+            "http://119.91.31.134:8787"
+        );
+    }
+    for bad in [
+        "http://119.91.31.134",
+        "http://119.91.31.134:80",
+        "http://119.91.31.134:8788",
+        "http://119.91.31.134:8787/v1",
+        "http://119.91.31.134:8787?x=1",
+        "http://119.91.31.134:8787#frag",
+        "http://user:pass@119.91.31.134:8787",
+        "http://user@119.91.31.134:8787",
+        "http://119.91.31.135:8787",
+        "http://119.91.31.134.:8787",
+        "https://119.91.31.134:8787.evil.example",
+    ] {
+        assert!(
+            normalize_endpoint_with_policy(bad, false, true).is_err(),
+            "{bad} must be rejected even with beta switch on"
+        );
+    }
+    // 关闭内测开关后必须立即拒绝；旧 2 参数接口与只开回环开关也不放行公网明文。
+    assert!(normalize_endpoint_with_policy("http://119.91.31.134:8787", true, false).is_err());
+    assert!(normalize_endpoint_with("http://119.91.31.134:8787", true).is_err());
+
+    // effective_endpoint 在三参数策略下同样只在开内测开关时采纳精确内测地址。
+    let cfg = RelationConfigFile {
+        endpoint: Some("http://119.91.31.134:8787".to_string()),
+        ..RelationConfigFile::default()
+    };
+    assert!(effective_endpoint_with_policy(&cfg, false, false).is_err());
+    assert_eq!(
+        effective_endpoint_with_policy(&cfg, false, true).unwrap(),
+        "http://119.91.31.134:8787"
+    );
+}

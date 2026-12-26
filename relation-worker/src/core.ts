@@ -197,6 +197,9 @@ export interface ErrorEnvelope {
     issues?: ValidationIssue[];
     stage?: string;
     retry_after_seconds?: number;
+    /** 与 retry_after_seconds 同值的兼容别名（Android 客户端读取 retry_after）。 */
+    retry_after?: number;
+    request_id?: string;
     /** 配对类错误回显当前候选状态，便于客户端同步 UI。 */
     state?: string;
   };

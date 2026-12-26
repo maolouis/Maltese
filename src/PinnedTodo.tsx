@@ -10,8 +10,12 @@ type Todo = {
   title: string;
   completed: boolean;
   createdAt?: number;
+  completedAt?: number | null;
   startedAt?: number | null;
   activeSince?: number | null;
+  elapsedMs?: number;
+  updatedAtMs?: number;
+  [key: string]: unknown;
 };
 
 const TODOS_STORAGE_KEY = "focusd-island-todos";
@@ -29,12 +33,15 @@ function readTodos(): Todo[] {
         const todo = item as Partial<Todo>;
         if (typeof todo.id !== "string" || typeof todo.title !== "string") return null;
         return {
+          ...(item as Record<string, unknown>),
           id: todo.id,
           title: todo.title,
           completed: Boolean(todo.completed),
           createdAt: todo.createdAt,
+          completedAt: todo.completedAt ?? null,
           startedAt: todo.startedAt ?? null,
           activeSince: todo.activeSince ?? null,
+          elapsedMs: typeof todo.elapsedMs === "number" ? todo.elapsedMs : 0,
         };
       })
       .filter((todo): todo is Todo => Boolean(todo));
@@ -46,6 +53,7 @@ function readTodos(): Todo[] {
 function writeTodos(todos: Todo[]) {
   try {
     window.localStorage.setItem(TODOS_STORAGE_KEY, JSON.stringify(todos));
+    window.dispatchEvent(new CustomEvent("maltese-todos-updated"));
   } catch {
     // 忽略写入失败
   }
@@ -78,9 +86,11 @@ export function PinnedTodo() {
       }
     };
     window.addEventListener("storage", onStorage);
+    window.addEventListener("maltese-todos-updated", reload);
     const timer = window.setInterval(reload, 3000);
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener("maltese-todos-updated", reload);
       window.clearInterval(timer);
     };
   }, [reload]);

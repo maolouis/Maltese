@@ -12,7 +12,7 @@ test("v2 to v4 retains existing accounts and relationships and is repeatable", (
     db.db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
     db.db.exec(readFileSync(new URL("../migrations/0002_pairing.sql", import.meta.url), "utf8"));
     db.db.exec("INSERT INTO accounts(account_id,display_name,invite_code_hash,created_at) VALUES ('a','a','a',1),('b','b','b',1); INSERT INTO relations VALUES ('r','a','b','a','active',1,1); PRAGMA user_version = 2;");
-    assert.deepEqual(db.migrate(migrations), { from: 2, to: 4, applied: true, stampedExisting: false });
+    assert.deepEqual(db.migrate(migrations), { from: 2, to: 5, applied: true, stampedExisting: false });
     assert.equal(db.scalar("SELECT count(*) FROM relations WHERE relation_id='r' AND status='active'"), 1);
     assert.equal(db.scalar("SELECT count(*) FROM active_partners"), 2);
     assert.equal(db.migrate(migrations).applied, false);
@@ -28,7 +28,7 @@ test("v2 upgrade preserves legacy conflicts and tracks occupancy until the last 
       db.db.prepare("INSERT INTO accounts(account_id,display_name,invite_code_hash,created_at) VALUES (?, ?, ?, 1)").run(id, id, id);
     }
     db.db.exec("INSERT INTO relations VALUES ('r1','a','b','a','active',1,1),('r2','a','c','a','active',1,1),('r3','b','d','b','revoked',1,1); PRAGMA user_version = 1;");
-    assert.equal(db.migrate(migrations).to, 4);
+    assert.equal(db.migrate(migrations).to, 5);
     assert.equal(db.migrate(migrations).applied, false);
     db.db.exec(readFileSync(new URL("../migrations/0002_pairing.sql", import.meta.url), "utf8"));
     assert.equal(db.scalar("SELECT count(*) FROM relations"), 3);
@@ -46,9 +46,9 @@ test("v2 upgrade preserves legacy conflicts and tracks occupancy until the last 
 test("v2 empty database migration is repeatable and refuses future schema", () => {
   const db = new SqliteD1(":memory:");
   try {
-    assert.equal(db.migrate(migrations).to, 4);
+    assert.equal(db.migrate(migrations).to, 5);
     assert.equal(db.migrate(migrations).applied, false);
-    db.db.exec("PRAGMA user_version = 5");
+    db.db.exec("PRAGMA user_version = 6");
     assert.throws(() => db.migrate(migrations), /高于/);
   } finally { db.close(); }
 });
@@ -58,7 +58,7 @@ test("v3 soccer records survive the invitation migration", () => {
   try {
     for (const file of ["0001_init.sql","0002_pairing.sql","0003_soccer.sql"]) db.db.exec(readFileSync(new URL(`../migrations/${file}`,import.meta.url),"utf8"));
     db.db.exec("INSERT INTO accounts(account_id,display_name,invite_code_hash,created_at) VALUES ('a','a','a',1),('b','b','b',1); INSERT INTO relations VALUES ('r','a','b','a','active',1,1); INSERT INTO soccer_matches(match_id,relation_id,first_attacker,status,deadline_at,last_seen_lo,last_seen_hi,created_at,updated_at) VALUES('m','r','a','playing',100,1,1,1,1); PRAGMA user_version=3;");
-    assert.deepEqual(db.migrate(migrations),{from:3,to:4,applied:true,stampedExisting:false});
+    assert.deepEqual(db.migrate(migrations),{from:3,to:5,applied:true,stampedExisting:false});
     assert.equal(db.scalar("SELECT COUNT(*) FROM soccer_matches WHERE match_id='m' AND status='playing'"),1);
     assert.equal(db.scalar("SELECT COUNT(*) FROM soccer_invitations"),0);
   } finally { db.close(); }

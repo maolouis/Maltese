@@ -61,6 +61,9 @@ export async function accountRoute(ctx:RouteContext):Promise<Response> {
   if(!db) return errorResponse(503,"database_unavailable","Database unavailable.");
   const action=ctx.params.action;
   if(action==="attach") return attachLegacyAccount(ctx,db);
+  // T-70：开放密码注册与登录/恢复拆分。默认（未设置或非 "1"）拒绝公网免邀请抢注；
+  // 内测预置账号由管理员受控脚本开户，客户端仅开放 /v2/auth/login。
+  if(action==="register" && ctx.env.ACCOUNT_V2_REGISTER_ENABLED !== "1") return errorResponse(403,"registration_disabled","Public registration is disabled.");
   if(ctx.env.DISABLE_RATE_LIMIT !== "1") {
     const global=await consumeRateLimit(db,`account:${action}:global`,1000,600);
     if(!global.ok) return rateLimited(global.retryAfter);

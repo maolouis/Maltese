@@ -150,5 +150,5 @@ test("真实并发：5 路注册 + 5 路 /readyz 不撕裂、不出现 500", asy
   assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM devices"), 5);
   assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM account_credentials"), 5);
   assert.equal(server.db.scalar<number>("SELECT COUNT(*) FROM relations"), 0);
-  assert.equal(server.db.countTables(), 23);
+  assert.equal(server.db.countTables(), 26);
 });
