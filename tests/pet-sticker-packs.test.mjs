@@ -527,7 +527,7 @@ test("S0 contract docs, command registration and fallback wiring exist", () => {
   assert.match(lib, /^mod pet_sticker_packs;$/m);
   assert.ok(lib.includes("pet_sticker_packs::list_pet_sticker_packs,"));
   const rust = readRoot("src-tauri/src/pet_sticker_packs.rs");
-  assert.match(rust, /#\[tauri::command\]\npub fn list_pet_sticker_packs\(app: AppHandle\) -> PetStickerPackCatalog/);
+  assert.match(rust, /#\[tauri::command\]\r?\npub fn list_pet_sticker_packs\(app: AppHandle\) -> PetStickerPackCatalog/);
   assert.ok(rust.includes("\"invalid-json\"") && rust.includes("\"unsafe-path\"") && rust.includes("\"symlink-rejected\""));
   assert.ok(rust.includes("\"unsupported-capability\"") && rust.includes("\"invalid-gif-dimensions\""));
   const plugins = readRoot("src-tauri/src/plugins.rs");

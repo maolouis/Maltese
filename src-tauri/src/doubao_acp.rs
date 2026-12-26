@@ -1618,12 +1618,17 @@ mod tests {
     #[test]
     fn drop_kills_only_direct_child_and_spares_grandchild() {
         use std::fs;
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         fn process_alive(pid: u32) -> bool {
             let output = Command::new("tasklist")
                 .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .stdin(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .ok();
             output
@@ -1646,8 +1651,10 @@ mod tests {
         fn cleanup(pid: u32) {
             let _ = Command::new("taskkill")
                 .args(["/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
 
@@ -1662,15 +1669,23 @@ mod tests {
         let _ = fs::create_dir_all(&root);
         let pid_file = root.join("grandchild.pid");
         let script = root.join("spawn-grandchild.ps1");
+        let escaped_pid_file = pid_file.to_string_lossy().replace('\'', "''");
         // 父进程（= 直接子进程）自己 sleep，再拉一个"旁路/共享守护进程"替身当孙进程。
+        // 使用 ProcessStartInfo(UseShellExecute=$false, CreateNoWindow=$true) 彻底避免 Win11 Windows Terminal 弹窗。
         fs::write(
             &script,
             format!(
                 "Start-Sleep -Milliseconds 800\r\n\
-                 $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120' -PassThru\r\n\
+                 $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+                 $psi.FileName = (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe')\r\n\
+                 $psi.Arguments = '-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 120\"'\r\n\
+                 $psi.UseShellExecute = $false\r\n\
+                 $psi.CreateNoWindow = $true\r\n\
+                 $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden\r\n\
+                 $p = [System.Diagnostics.Process]::Start($psi)\r\n\
                  Set-Content -LiteralPath '{}' -Value $p.Id\r\n\
                  Start-Sleep -Seconds 120\r\n",
-                pid_file.display()
+                escaped_pid_file
             ),
         )
         .expect("write test script");

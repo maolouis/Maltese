@@ -65,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
     必须先在 `Maltese总群` 发一条发版同步，至少包含：
     - 版本号与目标提交（commit / 分支）
     - 本版改动范围与已知风险
-    - 产物清单（setup exe / sig / latest.json / 便携 zip / 插件 zip）与 SHA-256
+    - 产物清单（setup exe / sig / latest.json / 便携 zip / 便携 exe；官方插件已随包预置在 `plugins/` 内，无独立插件 zip）与 SHA-256
     - `tsc`、`cargo check`、单测/冒烟、Defender 扫描与私有路径扫描结论
     - 回滚方式
 
@@ -97,11 +97,15 @@ powershell -ExecutionPolicy Bypass -File scripts/verify-release-artifacts.ps1 `
     另外确认 `https://github.com/maolouis/Maltese/releases/latest/download/latest.json` 发布后返回 200；
     2.0.8–2.0.10 需手动桥接一次，对外说明见 `local-build-deploy-sop.md` 第 8.2 节。
 
-14. **插件发版范围**（Item #138）：`billiards` 与 `hello-world` 不跟随上线，
-    `release/v<ver>/plugins/` 里出现 `billiards.zip` 或 `hello-world.zip` 就是错，
-    上传清单里的插件 zip 应为 6 个（`douyin-open-cli` / `orca-monitor` / `relation` /
-    `relationship` / `sticker-pack` / `video-automation`）。`pack-plugins.ps1` 默认排除这两个，
-    `release.mjs` 打包后还会再断言一次；源码保留在 `examples/plugins/`，不进资产。
+14. **插件发版范围与随包预置**（Item #138 + T-71 hotfix）：官方预置改为随包 Preset 预置分发，
+    **GitHub Release 资产里不应再出现任何插件 zip**（出现 `billiards.zip`、`hello-world.zip`、`sticker-pack.zip` 或任何插件 zip 都是错）。
+    `billiards` 与 `hello-world`（以及退役的 `relationship`）**不进入预置输出、不跟随预置上线**：源码保留在 `examples/plugins/`，
+    但 `pack-plugins.ps1` 固定只准备 5 个预置目录（`video-automation` / `relation` / `orca-monitor` / `douyin-open-cli` / `sticker-pack`）
+    和 `preset-baseline.json`，传入旧参数 `-IncludeExcluded` 会直接报错退出。
+    逐项核对：
+    - NSIS 安装包内预置目录：由 `tauri.conf.json` `bundle.resources` 释放到 `<安装目录>/plugins/<id>/`，且 `<安装目录>/plugins/preset-baseline.json` 存在、不含 `billiards`/`hello-world`/`relationship` 子目录；
+    - 便携 zip（`maltese-assistant-v<ver>-win64.zip`）内预置目录：`resources/plugins/` 下有且仅有 5 个预置目录 + `preset-baseline.json`，无任何 `.zip`（`release.mjs` 压缩前已自动跑 `pack-plugins.ps1 -OutputDir <stage>/resources/plugins -SkipRepoBaseline` 并断言，手动核验仍必做）；
+    - 哈希基线一致性：`examples/preset-baseline/preset-baseline.json` 与当前 `examples/plugins/<id>` 内容一致（换行符 LF；若改了预置源文件须重跑 `pack-plugins.ps1` 同步基线后再构建）。
 
 ## 关于误报与 SmartScreen
 

@@ -1,1 +1,14 @@
-{"id":"orca-monitor","name":"Orca 监控","version":"0.1.0","ui":"host","capabilities":["readOnly"]}
+{
+  "schemaVersion": 2,
+  "id": "orca-monitor",
+  "name": "Orca 监控",
+  "version": "0.1.0",
+  "description": "Orca 多智能体运行状态监控面板",
+  "author": "Maltese",
+  "homepage": "https://github.com/maolouis/Maltese",
+  "license": "MIT",
+  "minHostVersion": "2.1.1",
+  "ui": "host",
+  "capabilities": [],
+  "actions": []
+}

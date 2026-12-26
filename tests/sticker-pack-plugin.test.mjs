@@ -351,8 +351,12 @@ test("example plugin is a host-rendered sticker pack manager with a valid CC0 de
   assert.equal(plugin.id, "sticker-pack");
   assert.equal(plugin.ui, "host");
   assert.equal(plugin.name.trim().length > 0, true);
-  assert.ok(plugin.capabilities.includes("stickerPack"));
-  assert.ok(plugin.capabilities.includes("stickerPackManager"));
+  // T-71：sticker-pack 作为 v2 Preset 随包分发，能力仅声明数据型 stickerPack；
+  // 管理器身份按 id === "sticker-pack" 识别，不再声明 v2 不支持的 stickerPackManager。
+  assert.equal(plugin.schemaVersion, 2);
+  assert.equal(typeof plugin.license, "string");
+  assert.ok(plugin.license.trim().length > 0);
+  assert.deepEqual(plugin.capabilities, ["stickerPack"]);
   assert.equal(plugin.capabilities.includes("process"), false);
   assert.deepEqual(plugin.actions ?? [], []);
 

@@ -3,7 +3,10 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import type { PinnedPageDescriptor, PinnedPageResolution } from "./pinnedPageRegistry";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
-import { isPluginIntegrityBlocked, PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+} from "./pluginIntegrity.ts";
 
 type BoundaryProps = { children: ReactNode; onError: (message: string) => void };
 type BoundaryState = { error: string | null };
@@ -87,7 +90,7 @@ export function PinnedPluginHost({ resolution, onRuntimeError }: PinnedPluginHos
   if (isPluginIntegrityBlocked(resolution.plugin)) {
     return (
       <div className="pinned-plugin__empty" role="alert">
-        {PLUGIN_INTEGRITY_BLOCKED_MESSAGE}
+        {getPluginIntegrityBlockedMessage(resolution.plugin)}
       </div>
     );
   }

@@ -38,6 +38,7 @@ import { clearPluginUiSettings } from "./plugins/pluginSettingsStore";
 import { requestPluginSettings } from "./plugins/pluginSettingsRequest";
 import { PluginInstallDialog } from "./plugins/PluginInstallDialog";
 import { describePluginError } from "./plugins/pluginErrors";
+import { isPluginIntegrityBlocked, isPresetPluginEntry } from "./pluginIntegrity.ts";
 import "./PluginsPanel.css";
 
 /**
@@ -276,7 +277,7 @@ export function PluginsPanel() {
   };
 
   const remove = async (plugin: PluginInfo) => {
-    if (plugin.builtin) return;
+    if (plugin.builtin || plugin.locked) return;
     if (removeArmed !== plugin.id) {
       setRemoveArmed(plugin.id);
       setRemoveDataDelete(true);
@@ -524,14 +525,22 @@ export function PluginsPanel() {
       <div className="plugins-panel__list">
         {plugins.map((plugin) => {
           const isDisabled = !plugin.builtin && catalog.disabledIds.includes(plugin.id);
-          const canManage = !plugin.builtin && !plugin.locked;
-          const integrityBlocked = !plugin.builtin && typeof plugin.integrity === "string" && plugin.integrity !== "ok";
+          // 预置插件 locked=true：可停用/启用，但不可卸载（后端 remove_plugin 同样拒绝）。
+          const canToggle = !plugin.builtin;
+          const canRemove = !plugin.builtin && !plugin.locked;
+          const isPreset = isPresetPluginEntry(plugin);
+          const integrityBlocked = isPluginIntegrityBlocked(plugin);
+          const integrityBlockHint = isPreset
+            ? t.plugins.presetIntegrityBlockedHint
+            : t.plugins.integrityBlockedHint;
           const integrityHint =
             plugin.integrity === "modified"
               ? t.plugins.integrityModified
               : plugin.integrity === "missing"
                 ? t.plugins.integrityMissing
-                : t.plugins.integrityUnknown;
+                : isPreset
+                  ? t.plugins.integrityModified
+                  : t.plugins.integrityUnknown;
           // 只要清单声明了界面（host 或第三方 HTML）就能进主 Tab / 打开设置；
           // 纯 CLI/动作插件两个快捷动作都禁用并给出原因。
           const hasUi = typeof plugin.ui === "string" && plugin.ui.trim().length > 0;
@@ -556,7 +565,7 @@ export function PluginsPanel() {
                   className={`plugin-card__quick-tab${tabVisible ? " plugin-card__quick-tab--active" : ""}`}
                   aria-pressed={tabVisible}
                   aria-label={`${plugin.name}：${tabVisible ? t.plugins.removeFromTabs : t.plugins.addToTabs}`}
-                  title={!hasUi ? t.plugins.tabNoUi : integrityBlocked ? t.plugins.integrityBlockedHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
+                  title={!hasUi ? t.plugins.tabNoUi : integrityBlocked ? integrityBlockHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.tabToggleHint}
                   disabled={tabActionDisabled}
                   onClick={() => toggleTab(plugin, !tabVisible)}
                 >
@@ -566,7 +575,7 @@ export function PluginsPanel() {
                   type="button"
                   className="plugin-card__quick-settings"
                   aria-label={`${plugin.name}：${t.plugins.openSettings}`}
-                  title={!hasUi ? t.plugins.settingsNoUi : integrityBlocked ? t.plugins.integrityBlockedHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
+                  title={!hasUi ? t.plugins.settingsNoUi : integrityBlocked ? integrityBlockHint : isDisabled ? t.plugins.settingsDisabled : t.plugins.openSettings}
                   disabled={settingsDisabled}
                   onClick={() => openSettings(plugin, tabVisible, isDisabled)}
                 >
@@ -576,9 +585,9 @@ export function PluginsPanel() {
               <div className="plugin-card__main">
                 <strong className="plugin-card__name">{plugin.name}</strong>
                 <span className="plugin-card__badge">
-                  {plugin.builtin ? t.plugins.builtin : plugin.locked ? "预置" : `v${plugin.version || "0.0.0"}`}
+                  {plugin.builtin ? t.plugins.builtin : isPreset ? "预置" : `v${plugin.version || "0.0.0"}`}
                 </span>
-                {!plugin.builtin && plugin.trust && plugin.trust !== "preset" && (
+                {!plugin.builtin && plugin.trust && !isPreset && (
                   <span
                     className="plugin-card__badge plugin-card__badge--muted plugin-card__badge--trust"
                     title={plugin.trust === "official" ? t.plugins.dialogTrustOfficial : t.plugins.dialogTrustLocal}
@@ -590,7 +599,7 @@ export function PluginsPanel() {
                 {integrityBlocked && (
                   <span
                     className="plugin-card__badge plugin-card__badge--danger"
-                    title={t.plugins.integrityBlockedHint}
+                    title={integrityBlockHint}
                   >
                     {integrityHint}
                   </span>
@@ -619,7 +628,7 @@ export function PluginsPanel() {
                     type="button"
                     className="plugin-card__primary"
                     disabled
-                    title={t.plugins.integrityBlockedHint}
+                    title={integrityBlockHint}
                     onClick={() => void openPlugin(plugin)}
                   >
                     {t.plugins.open}
@@ -642,7 +651,7 @@ export function PluginsPanel() {
                     !hasUi
                       ? "插件没有可嵌入界面"
                       : integrityBlocked
-                        ? t.plugins.integrityBlockedHint
+                        ? integrityBlockHint
                         : isDisabled
                           ? "插件已停用"
                           : "固定到桌面"
@@ -657,7 +666,7 @@ export function PluginsPanel() {
                     key={action.id}
                     title={
                       integrityBlocked
-                        ? t.plugins.integrityBlockedHint
+                        ? integrityBlockHint
                         : action.description || action.command
                     }
                     disabled={isDisabled || integrityBlocked || Boolean(busyAction)}
@@ -666,12 +675,12 @@ export function PluginsPanel() {
                     {busyAction === `${plugin.id}:${action.id}` ? t.plugins.running : action.label}
                   </button>
                 ))}
-                {canManage && (
-                    <button type="button" onClick={() => void toggle(plugin)}>
+                {canToggle && (
+                  <button type="button" disabled={Boolean(busyAction)} onClick={() => void toggle(plugin)}>
                     {isDisabled ? t.plugins.enable : t.plugins.disable}
                   </button>
                 )}
-                {canManage && (
+                {canRemove && (
                   <button
                     type="button"
                     className={removeArmed === plugin.id ? "plugin-card__danger plugin-card__danger--armed" : "plugin-card__danger"}
@@ -680,7 +689,7 @@ export function PluginsPanel() {
                     {removeArmed === plugin.id ? t.plugins.removeConfirm : t.plugins.remove}
                   </button>
                 )}
-                {canManage && removeArmed === plugin.id && (
+                {canRemove && removeArmed === plugin.id && (
                   <label
                     className="plugin-card__delete-data"
                     title={t.plugins.removeDataHint}

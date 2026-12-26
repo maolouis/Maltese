@@ -514,6 +514,12 @@ pub(crate) fn bump_epoch_for_test() {
     bump_epoch();
 }
 
+#[cfg(test)]
+pub(crate) fn epoch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 进程内“全部档已在本轮运行中确认”。重启后归零，必须再次确认。
 static ALL_CONFIRMED_THIS_RUN: AtomicBool = AtomicBool::new(false);
 

@@ -511,8 +511,20 @@ fn all_gate_denies_unknown_and_normalizes_both_move_endpoints() {
     let protected = root.join("agent-audit");
     fs::create_dir_all(&protected).unwrap();
     let alias = ws.join("audit-link");
-    let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
-        .arg(&alias).arg(&protected).status().unwrap();
+    let mut mklink = std::process::Command::new("cmd");
+    mklink
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias)
+        .arg(&protected)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        mklink.creation_flags(0x0800_0000);
+    }
+    let status = mklink.status().unwrap();
     assert!(status.success());
     let source = ws.join("source.txt").to_string_lossy().to_string();
     let target = alias.join("audit.jsonl").to_string_lossy().to_string();

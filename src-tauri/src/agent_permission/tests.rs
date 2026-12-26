@@ -1,8 +1,14 @@
 use super::*;
 use serde_json::json;
-use std::sync::Mutex;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
-static CONFIRM_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
+    epoch_test_lock()
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -130,7 +136,7 @@ fn resolve_policy_falls_back_to_strict_on_every_bad_input() {
 
 #[test]
 fn apply_tier_persists_and_gate_is_enforced() {
-    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let _guard = serial_lock();
     let root = temp_dir("apply");
     let policy = apply_tier_at("doubao", AgentTier::ReadWrite, false, None, &root).unwrap();
     assert_eq!(policy.tier, AgentTier::ReadWrite);
@@ -157,7 +163,7 @@ fn apply_tier_persists_and_gate_is_enforced() {
 
 #[test]
 fn confirm_token_is_single_use_and_expires() {
-    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let _guard = serial_lock();
     let (token, _) = issue_all_confirm_with_ttl(Duration::from_secs(30));
     assert!(consume_all_confirm(&token));
     assert!(!consume_all_confirm(&token), "同一 token 不能用两次");
@@ -170,7 +176,7 @@ fn confirm_token_is_single_use_and_expires() {
 
 #[test]
 fn runtime_all_tier_requires_confirmation_each_run() {
-    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let _guard = serial_lock();
     ALL_CONFIRMED_THIS_RUN.store(false, Ordering::SeqCst);
     let policy = ResolvedPolicy {
         cli_id: "doubao".to_string(),
@@ -193,7 +199,7 @@ fn runtime_all_tier_requires_confirmation_each_run() {
 
 #[test]
 fn failed_all_save_revokes_confirmation() {
-    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let _guard = serial_lock();
     let root = temp_dir("failed-save");
     let blocked = root.join("not-a-directory");
     fs::write(&blocked, "x").unwrap();
@@ -208,7 +214,7 @@ fn failed_all_save_revokes_confirmation() {
 
 #[test]
 fn confirmation_requires_session_consent_phrase_and_elapsed_time() {
-    let _guard = CONFIRM_LOCK.lock().unwrap();
+    let _guard = serial_lock();
     let id = start_confirm_for(None).unwrap();
     assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
     {
@@ -278,6 +284,10 @@ fn junction_escape_is_resolved_before_containment_check() {
         .args(["/C", "mklink", "/J"])
         .arg(&link)
         .arg(&outside)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .status();
     let Ok(status) = status else { return };
     if !status.success() || !link.exists() {
@@ -425,6 +435,7 @@ fn protected_paths_cover_audit_and_policy_files() {
 
 #[test]
 fn tier_epoch_bumps_on_write() {
+    let _serial = serial_lock();
     let root = temp_dir("epoch");
     let before = tier_epoch();
     apply_tier_at("doubao", AgentTier::Strict, false, None, &root).unwrap();
@@ -433,6 +444,7 @@ fn tier_epoch_bumps_on_write() {
 
 #[test]
 fn read_roots_accept_existing_folders_and_reject_traversal() {
+    let _serial = serial_lock();
     let root = temp_dir("roots");
     workspace(&root);
     let allowed = std::env::temp_dir().join(format!(
@@ -534,6 +546,8 @@ fn dangling_junction_is_rejected_but_missing_child_under_real_parent_is_allowed(
         .args(["/C", "mklink", "/J"])
         .arg(&link)
         .arg(&target)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .expect("run mklink");
     assert!(
@@ -664,6 +678,7 @@ fn forced_strict_overrides_read_write_for_video_comments() {
 
 #[test]
 fn downgrade_invalidates_original_epoch_before_action() {
+    let _serial = serial_lock();
     let root = temp_dir("snapshot-revoke");
     let epoch = { let _guard = POLICY_LOCK.lock().unwrap(); tier_epoch() };
     let thread = std::thread::spawn(move || apply_tier_at("doubao", AgentTier::Strict, true, None, &root).unwrap());
@@ -675,7 +690,7 @@ fn downgrade_invalidates_original_epoch_before_action() {
 
 #[test]
 fn settings_confirmation_is_bound_to_window_instance_and_all_target() {
-    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let _serial = serial_lock();
     for label in ["main", "plugin", "panel", "translation", "settings-evil"] {
         assert!(!is_authorized_settings_label(label));
     }
@@ -708,7 +723,7 @@ fn settings_confirmation_is_bound_to_window_instance_and_all_target() {
 
 #[test]
 fn audit_failure_does_not_publish_elevation_or_block_downgrade() {
-    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let _serial = serial_lock();
     let root = temp_dir("tier-audit-failure");
     let (token, _) = issue_all_confirm();
     let result = apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_, old, new, hash| {
@@ -740,6 +755,7 @@ fn audit_failure_does_not_publish_elevation_or_block_downgrade() {
 
 #[test]
 fn slow_downgrade_audit_does_not_hold_policy_lock() {
+    let _serial = serial_lock();
     let root = temp_dir("slow-downgrade-audit");
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -777,7 +793,7 @@ fn unidentified_capabilities_are_denied_even_with_raw_input() {
 }
 #[test]
 fn roots_require_current_settings_and_audit_before_expansion() {
-    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let _serial = serial_lock();
     let base = temp_dir("roots-authority");
     let root = base.join("data");
     let permitted = base.join("permitted");
@@ -801,7 +817,7 @@ fn roots_require_current_settings_and_audit_before_expansion() {
 
 #[test]
 fn unconfirmed_all_to_read_write_requires_settings_and_successful_audit() {
-    let _serial = CONFIRM_LOCK.lock().unwrap();
+    let _serial = serial_lock();
     let root = temp_dir("restart-all-audit");
     let (token, _) = issue_all_confirm();
     apply_tier_inner("doubao", AgentTier::All, true, Some(&token), &root, None, |_,_,_,_| Ok(())).unwrap();
@@ -834,6 +850,7 @@ fn effective_kind_requires_unambiguous_declaration() {
 
 #[test]
 fn root_expansion_interleaves_with_tier_and_tool_audits() {
+    let _serial = serial_lock();
     use std::cell::RefCell;
     let root = temp_dir("roots-chain");
     workspace(&root);
@@ -864,6 +881,7 @@ fn root_expansion_interleaves_with_tier_and_tool_audits() {
 
 #[test]
 fn audit_failure_blocks_root_expansion_but_not_narrowing() {
+    let _serial = serial_lock();
     let root = temp_dir("roots-audit-failure");
     workspace(&root);
     let allowed = std::env::temp_dir().join(format!("maltese-narrow-{}", std::process::id()));

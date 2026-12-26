@@ -325,9 +325,17 @@ mod tests {
 
     /// 真实 Windows 进程：cmd /C + CREATE_NEW_CONSOLE 必须把 stub 的 exit 4 透传回来。
     /// 这条用例专门防止退回 `start "" /WAIT`（外层 cmd 恒返回 0，5 秒早退永远触发不了）。
+    /// 注意：该用例会以 CREATE_NEW_CONSOLE 弹出真实可见的控制台/Windows Terminal 窗口，
+    /// 默认在无交互测试运行下跳过；需在专用桌面环境设置 `T71_ENABLE_DESKTOP_TESTS=1` 运行。
     #[test]
     #[cfg(windows)]
     fn cmd_console_propagates_real_cli_exit_code_and_triggers_early_exit() {
+        if std::env::var("T71_ENABLE_DESKTOP_TESTS").ok().as_deref() != Some("1") {
+            eprintln!(
+                "[SKIP] doubao_auth_diag::tests::cmd_console_propagates_real_cli_exit_code_and_triggers_early_exit: interactive console window test (CREATE_NEW_CONSOLE) requires T71_ENABLE_DESKTOP_TESTS=1"
+            );
+            return;
+        }
         use std::fs;
         use std::time::{Duration, Instant};
 

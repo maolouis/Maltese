@@ -22,7 +22,13 @@ import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { loadSigningEnvironment } from "./release-signing.mjs";
-import { readAppVersion, readOverlay, resolveReleaseLayout, RELEASE_EXCLUDED_PLUGINS } from "./release-layout.mjs";
+import {
+  readAppVersion,
+  readOverlay,
+  resolveReleaseLayout,
+  RELEASE_EXCLUDED_PLUGINS,
+  RELEASE_RETIRED_PLUGINS,
+} from "./release-layout.mjs";
 import { decodePublicKey, DEFAULT_EXPECTED_FINGERPRINT } from "./verify-updater-signature.mjs";
 
 const REPO = "maolouis/Maltese";
@@ -218,7 +224,7 @@ const assets = [
   join(layout.nsisDir, "latest.json"),
 ];
 
-step("5/7 Portable zip, portable exe and plugin zips");
+step("5/7 Portable zip, portable exe and preset plugins");
 const portableExe = join(stageDir, "Maltese-assistant.exe");
 copyFileSync(layout.appExe, portableExe);
 assets.push(portableExe);
@@ -229,13 +235,12 @@ copyFileSync(layout.appExe, join(portableStage, "Maltese-assistant.exe"));
 // target\release\resources is an empty shell on some builds; the pets always
 // come from the repository assets or the portable zip ships an empty pet.
 cpSync(join(layout.root, "assets", "pets"), join(portableStage, "resources", "assets", "pets"), { recursive: true });
-const portableZip = join(stageDir, `maltese-assistant-${tag}-win64.zip`);
-createZip(portableStage, portableZip);
-assets.push(portableZip);
 
-const pluginDir = join(stageDir, "plugins");
-mkdirSync(pluginDir, { recursive: true });
-// Item #138: billiards and hello-world stay in the repo but never ship.
+// Official host plugins are rendered by the host React shell (`ui: "host"`) and only work
+// with Preset trust. Ship them inside the portable `resources/plugins/` preset root
+// (never as local-install ZIPs, which Local trust rejects with host_ui_reserved /
+// reserved_plugin_id). NSIS gets the same preset directories via tauri.conf.json bundle.resources.
+const portablePresetDir = join(portableStage, "resources", "plugins");
 run("powershell", [
   "-NoProfile",
   "-ExecutionPolicy",
@@ -243,21 +248,34 @@ run("powershell", [
   "-File",
   "scripts/pack-plugins.ps1",
   "-OutputDir",
-  pluginDir,
-  "-Exclude",
-  RELEASE_EXCLUDED_PLUGINS.join(","),
+  portablePresetDir,
+  "-SkipRepoBaseline",
 ]);
-const pluginZips = readdirSync(pluginDir).filter((entry) => entry.endsWith(".zip")).sort();
-for (const excluded of RELEASE_EXCLUDED_PLUGINS) {
-  const blocked = `${excluded}.zip`.toLowerCase();
-  if (pluginZips.some((name) => name.toLowerCase() === blocked)) {
-    fail(`${excluded}.zip must not ship with ${tag} (Item #138); delete it before packaging.`);
+const presetManifestFile = "preset-baseline.json";
+if (!existsSync(join(portablePresetDir, presetManifestFile))) {
+  fail("Missing preset-baseline.json in portable preset root.");
+}
+for (const expected of ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack"]) {
+  if (!existsSync(join(portablePresetDir, expected, "plugin.json"))) {
+    fail(`Missing preset plugin ${expected} in portable resources/plugins.`);
   }
 }
-if (pluginZips.length === 0) fail("No plugin zips were produced; the plugin centre would ship empty.");
-for (const name of pluginZips) {
-  assets.push(join(pluginDir, name));
+for (const blockedId of [...RELEASE_EXCLUDED_PLUGINS, ...RELEASE_RETIRED_PLUGINS]) {
+  const lower = blockedId.toLowerCase();
+  const leaked = readdirSync(portablePresetDir).some(
+    (name) => name.toLowerCase() === lower || name.toLowerCase() === `${lower}.zip`,
+  );
+  if (leaked) {
+    fail(`${blockedId} must not ship with ${tag} (Item #138); preset plugin directory must contain presets only.`);
+  }
 }
+if (readdirSync(portablePresetDir).some((name) => name.toLowerCase().endsWith(".zip"))) {
+  fail("Preset plugin root must not contain local-install plugin .zip packages; official presets ship unpacked.");
+}
+
+const portableZip = join(stageDir, `maltese-assistant-${tag}-win64.zip`);
+createZip(portableStage, portableZip);
+assets.push(portableZip);
 rmSync(portableStage, { recursive: true, force: true });
 
 step("6/7 Checksums and Defender scan");

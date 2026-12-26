@@ -661,8 +661,11 @@ pub fn validate_manifest_bytes(
         });
     }
 
-    // schemaVersion == 2：严格契约
-    if is_reserved_plugin_id(&manifest.id) {
+    // schemaVersion == 2：严格契约。
+    // 保留 id 只拦截 Local：plugin_store 的 preview/install/upgrade 一律以 Local 调用本函数，
+    // Preset 仅来自随安装包分发的只读资源目录（preset_plugins_root 且不进 Local 安装链）。
+    // RESERVED_PLUGIN_IDS 列表保持完整，第三方 zip/文件夹不能冒用官方 id。
+    if trust == PluginTrust::Local && is_reserved_plugin_id(&manifest.id) {
         return Err(plugin_error(
             "reserved_plugin_id",
             format!("插件 id「{}」使用了保留命名空间，第三方插件不能使用。", manifest.id),
@@ -693,6 +696,12 @@ pub fn validate_manifest_bytes(
         return Err(plugin_error(
             "manifest_invalid",
             format!("插件 author 超过 {MAX_AUTHOR_CHARS} 字符。"),
+        ));
+    }
+    if manifest.license.trim().is_empty() {
+        return Err(plugin_error(
+            "manifest_invalid",
+            "v2 插件必须提供非空 license。",
         ));
     }
     if manifest.license.chars().count() > MAX_LICENSE_CHARS {
@@ -887,6 +896,99 @@ fn is_hidden_metadata(relative: &str) -> bool {
     relative.split('/').any(|segment| segment.starts_with(".maltese-"))
 }
 
+/// 预置插件目录内的发行基线文件名（位于 `<preset_root>/preset-baseline.json`）。
+pub const PRESET_BASELINE_FILE: &str = "preset-baseline.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetBaselineEntry {
+    pub manifest_sha256: String,
+    pub tree_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetBaseline {
+    pub version: u32,
+    pub plugins: std::collections::BTreeMap<String, PresetBaselineEntry>,
+}
+
+/// 读取预置根下的发行基线：文件不存在返回 `Ok(None)`；存在但损坏/版本不符返回 `Err`（fail-closed）。
+pub fn load_preset_baseline(preset_root: &Path) -> Result<Option<PresetBaseline>, PluginError> {
+    let path = preset_root.join(PRESET_BASELINE_FILE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(plugin_error(
+                "io_failed",
+                format!("无法读取预置插件发行基线：{error}"),
+            ))
+        }
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() || is_reparse_or_symlink(&metadata) {
+        return Err(plugin_error(
+            "manifest_invalid",
+            "预置插件发行基线不是普通文件。",
+        ));
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| plugin_error("io_failed", format!("读取预置插件发行基线失败：{error}")))?;
+    let baseline: PresetBaseline = serde_json::from_slice(&bytes).map_err(|error| {
+        plugin_error(
+            "manifest_invalid",
+            format!("预置插件发行基线格式无效：{error}"),
+        )
+    })?;
+    if baseline.version != 1 {
+        return Err(plugin_error(
+            "manifest_invalid",
+            format!("不支持的预置插件发行基线版本：{}", baseline.version),
+        ));
+    }
+    Ok(Some(baseline))
+}
+
+/// 为指定预置 id 列表计算发行基线（用于打包脚本自检与测试基线生成）。
+pub fn compute_preset_baseline(
+    preset_root: &Path,
+    plugin_ids: &[&str],
+) -> Result<PresetBaseline, PluginError> {
+    let mut plugins = std::collections::BTreeMap::new();
+    for id in plugin_ids {
+        let dir = preset_root.join(id);
+        if !dir.is_dir() {
+            return Err(plugin_error(
+                "package_layout_invalid",
+                format!("预置插件目录不存在：{id}"),
+            ));
+        }
+        let manifest_sha256 = hash_file_sha256(&dir.join(MANIFEST_FILE))?;
+        let tree_sha256 = compute_tree_sha256(&dir)?;
+        plugins.insert(
+            (*id).to_string(),
+            PresetBaselineEntry {
+                manifest_sha256,
+                tree_sha256,
+            },
+        );
+    }
+    Ok(PresetBaseline { version: 1, plugins })
+}
+
+/// 校验单个预置插件目录是否与发行基线记录一致（manifest 哈希 + 整树哈希）。
+pub fn verify_preset_entry(dir: &Path, entry: &PresetBaselineEntry) -> bool {
+    let Ok(manifest_sha256) = hash_file_sha256(&dir.join(MANIFEST_FILE)) else {
+        return false;
+    };
+    if !manifest_sha256.eq_ignore_ascii_case(entry.manifest_sha256.trim()) {
+        return false;
+    }
+    compute_tree_sha256(dir)
+        .map(|tree_sha256| tree_sha256.eq_ignore_ascii_case(entry.tree_sha256.trim()))
+        .unwrap_or(false)
+}
+
 /// 插件目录树哈希：按相对路径排序，逐文件写入 `路径 \0 长度 \0 sha256(内容)` 再整体 SHA-256。
 /// 跳过 `.maltese-*` 元数据；发现符号链接/重解析点直接拒绝。
 pub fn compute_tree_sha256(root: &Path) -> Result<String, PluginError> {
@@ -940,15 +1042,22 @@ fn collect_tree_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 }
 
 #[cfg(windows)]
-fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
+}
+
+/// 判断路径本身是否为符号链接或重解析点（不跟随目标，用于防 user_dir 挂接劫持）。
+pub fn is_reparse_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink() || is_reparse_or_symlink(&metadata))
+        .unwrap_or(false)
 }
 
 fn check_single_file_limit(size: u64) -> Result<(), PluginError> {

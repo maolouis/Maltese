@@ -333,10 +333,18 @@ fn symlinks_and_directory_junctions_cannot_escape_the_plugin_directory() {
 
     // 目录 junction：Windows 下普通用户可建，canonicalize 会解析到插件目录外 → path-escape。
     let junction = dir.join("linked");
-    let created = std::process::Command::new("cmd")
+    let mut mklink = std::process::Command::new("cmd");
+    mklink
         .args(["/C", "mklink", "/J"])
         .arg(&junction)
         .arg(root.join("outside"))
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        mklink.creation_flags(0x0800_0000);
+    }
+    let created = mklink
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false);
@@ -738,6 +746,29 @@ fn hidden_dirs_and_manifest_id_mismatch_are_rejected() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn write_preset_baseline(preset_root: &Path, ids: &[&str]) {
+    let baseline = crate::plugin_package::compute_preset_baseline(preset_root, ids).unwrap();
+    fs::write(
+        preset_root.join(crate::plugin_package::PRESET_BASELINE_FILE),
+        serde_json::to_vec_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn production_scan_enforces_registry_integrity_and_blocks_preset_fallback() {
     let root = temp_root("registry");
@@ -763,16 +794,35 @@ fn production_scan_enforces_registry_integrity_and_blocks_preset_fallback() {
     )
     .unwrap();
 
-    // 同名用户目录未登记时必须遮蔽预置目录，绝不回退复活预置表情包。
-    let _preset_pack = make_pack_dir(&preset, "pack-fallback");
-    let _user_fallback = make_pack_dir(&roots.plugins_root, "pack-fallback");
+    // 预置优先于本地：合法预置（带基线）不被用户目录同名未登记残留遮蔽。
+    let preset_ok = make_pack_dir(&preset, "pack-preset-ok");
+    let _user_shadow = make_pack_dir(&roots.plugins_root, "pack-preset-ok");
+
+    // 预置自身被篡改时 fail-closed，绝不回退到同名已登记本地目录。
+    let preset_tampered = make_pack_dir(&preset, "pack-preset-tampered");
+    let local_fallback_src = make_pack_dir(&root.join("sources"), "pack-preset-tampered");
+    crate::plugin_store::install_plugin_from_source_with_id(&roots, &local_fallback_src.to_string_lossy()).unwrap();
+
+    write_preset_baseline(&preset, &["pack-preset-ok", "pack-preset-tampered"]);
+    fs::write(preset_tampered.join("a.gif"), &minimal_gif(32, 32)).unwrap();
 
     // .staging 内的陈旧目录不可被扫描（T-49 事务目录）。
     let _hidden = make_pack_dir(&roots.plugins_root.join(".staging"), "pack-hidden");
 
     let catalog = scan_packs_in_roots(&roots, &[]);
     let pack_ids: Vec<&str> = catalog.packs.iter().map(|pack| pack.plugin_id.as_str()).collect();
-    assert_eq!(pack_ids, vec!["pack-good"]);
+    assert_eq!(pack_ids, vec!["pack-good", "pack-preset-ok"]);
+    let loaded_preset = catalog
+        .packs
+        .iter()
+        .find(|pack| pack.plugin_id == "pack-preset-ok")
+        .expect("valid preset pack must not be shadowed by local leftover");
+    assert!(
+        Path::new(&loaded_preset.plugin_path).ends_with(&preset_ok),
+        "expected preset path {}, got {}",
+        preset_ok.display(),
+        loaded_preset.plugin_path
+    );
     assert!(catalog.issues.iter().any(|issue| {
         issue.code == "plugin-not-installed" && issue.plugin_id == "pack-rogue" && issue.severity == "error"
     }));
@@ -780,16 +830,44 @@ fn production_scan_enforces_registry_integrity_and_blocks_preset_fallback() {
         issue.code == "plugin-modified" && issue.plugin_id == "pack-tampered" && issue.severity == "error"
     }));
     assert!(catalog.issues.iter().any(|issue| {
-        issue.code == "plugin-not-installed" && issue.plugin_id == "pack-fallback"
+        issue.code == "plugin-modified" && issue.plugin_id == "pack-preset-tampered" && issue.severity == "error"
     }));
+    assert!(!catalog.issues.iter().any(|issue| issue.plugin_id == "pack-preset-ok"));
     assert!(!catalog.issues.iter().any(|issue| issue.plugin_id == "pack-hidden"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preset_pack_without_baseline_is_blocked_fail_closed() {
+    let root = temp_root("preset-no-baseline");
+    let empty_user_root = root.join("user-plugins");
+    let preset_root = root.join("preset");
+    fs::create_dir_all(&empty_user_root).unwrap();
+    let _pack = make_pack_dir(&preset_root, "pack-no-baseline");
+
+    // 缺少 preset-baseline.json 时必须 fail-closed 拦截，绝不能放行预置目录。
+    let catalog = scan_packs(&empty_user_root, Some(&preset_root), &[]);
+    assert!(catalog.packs.is_empty(), "missing baseline must block preset pack");
+    assert!(catalog.issues.iter().any(|issue| {
+        issue.code == "plugin-modified"
+            && issue.plugin_id == "pack-no-baseline"
+            && issue.severity == "error"
+    }));
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn official_sticker_pack_example_scans_cleanly() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins");
-    let catalog = scan_packs(&examples, None, &[]);
+    // T-71：官方 sticker-pack 随包以 Preset 身份分发（v2 ui="host"），测试夹具生成匹配的 preset-baseline.json。
+    let root = temp_root("official-sticker-preset");
+    let empty_user_root = root.join("user-plugins");
+    let preset_root = root.join("preset");
+    fs::create_dir_all(&empty_user_root).unwrap();
+    copy_dir_recursive(&examples.join(MANAGER_PLUGIN_ID), &preset_root.join(MANAGER_PLUGIN_ID));
+    write_preset_baseline(&preset_root, &[MANAGER_PLUGIN_ID]);
+
+    let catalog = scan_packs(&empty_user_root, Some(&preset_root), &[]);
     let pack = catalog
         .packs
         .iter()
@@ -810,4 +888,5 @@ fn official_sticker_pack_example_scans_cleanly() {
     assert_eq!(wave.states, vec!["happy"]);
     assert!((MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&wave.width));
     assert!((MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&wave.height));
+    let _ = fs::remove_dir_all(&root);
 }

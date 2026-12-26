@@ -1,12 +1,17 @@
 {
+  "schemaVersion": 2,
   "id": "hello-world",
   "name": "Hello World",
   "version": "0.1.0",
   "description": "Maltese 最小插件示例：自带一个页面，也能用 PowerShell 弹问候窗口。",
   "author": "Maltese",
   "homepage": "https://github.com/maolouis/Maltese",
-  "capabilities": ["process"],
+  "license": "MIT",
+  "minHostVersion": "2.1.1",
   "ui": "index.html",
+  "capabilities": [
+    "process"
+  ],
   "actions": [
     {
       "id": "say-hello",

@@ -14,7 +14,10 @@
 // - 台球是 special 且 embeddable=false：固定窗只提示原因并提供打开全屏窗口
 //   的动作，不把全屏桌面图标游戏塞进 420×560。
 
-import { isPluginIntegrityBlocked } from "./pluginIntegrity.ts";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+} from "./pluginIntegrity.ts";
 
 export const BUILTIN_PINNED_PAGE_KEYS = ["chat", "todo", "music", "assistant"] as const;
 export type BuiltinPinnedPageKey = (typeof BUILTIN_PINNED_PAGE_KEYS)[number];
@@ -171,6 +174,7 @@ export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = nullP
   relation: "关系（邀请制）",
   "orca-monitor": "Orca 监控",
   "douyin-open-cli": "抖音运营",
+  "sticker-pack": "拓展表情包",
 });
 
 /** 旧 relationship 仅保留迁移识别，不能嵌入固定窗（没有 host renderer）。 */
@@ -291,6 +295,8 @@ export type PinnedPluginSnapshot = {
   builtin?: boolean;
   ui?: string | null;
   integrity?: string | null;
+  locked?: boolean;
+  trust?: string | null;
   /** 插件目录（PluginInfo.path）；第三方插件用于校验 ui 文件不越界。 */
   path?: string | null;
 };
@@ -471,7 +477,7 @@ export function resolvePinnedPage(input: PinnedPageResolveInput): PinnedPageReso
       "runtime-error",
       pageId,
       pluginId,
-      `插件「${safeText(plugin.name, pluginId)}」文件校验异常，已阻止加载；请在插件中心重新安装或升级。`,
+      `插件「${safeText(plugin.name, pluginId)}」：${getPluginIntegrityBlockedMessage(plugin)}`,
       buildHostPinnedPageDescriptor(pluginId),
     );
   }

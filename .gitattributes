@@ -1,0 +1,10 @@
+# Keep preset plugin text files and preset-baseline.json on LF so SHA-256 stays identical under core.autocrlf,
+# while preserving binary assets byte-for-byte.
+examples/plugins/** text=auto eol=lf
+examples/plugins/**/*.gif binary -eol
+examples/plugins/**/*.png binary -eol
+examples/plugins/**/*.ico binary -eol
+examples/plugins/**/*.jpg binary -eol
+examples/plugins/**/*.jpeg binary -eol
+examples/plugins/**/*.webp binary -eol
+examples/preset-baseline/*.json text eol=lf

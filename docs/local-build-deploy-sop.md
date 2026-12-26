@@ -138,19 +138,19 @@ node scripts\release.mjs --dry-run --output-dir E:\temp\maltese-xxx-dist-check
 ```
 
 `--dry-run` 会完整跑：版本一致性 → 覆盖层生成与校验 → 带 `--config` 的签名构建 → 签名门禁 →
-`latest.json`（并校验）→ 便携 exe / 便携 zip（从 `assets\pets` 打包资源）/ 插件 zip →
+`latest.json`（并校验）→ 便携 exe / 便携 zip（从 `assets\pets` 打包素材，并放入 `resources/plugins` 官方预置）→
 `SHA256SUMS-v<ver>.txt` → Defender 扫描 → 再跑一次带清单的门禁。**只有上传被跳过**，
 所以本地就能验完整链路。`--output-dir` 把整组资产复制到指定目录，产物不落在仓库里。
 
 上传资产固定为：`Maltese-<ver>-x64-setup.exe` + `.sig`、`latest.json`、
-`maltese-assistant-v<ver>-win64.zip`、`Maltese-assistant.exe`、插件 zip、
-`SHA256SUMS-v<ver>.txt`。
+`maltese-assistant-v<ver>-win64.zip`、`Maltese-assistant.exe`、
+`SHA256SUMS-v<ver>.txt`（**不再上传任何插件 zip**，官方插件随包预置在 `plugins/` 目录内）。
 
-**插件发版范围（Item #138）**：`billiards` 与 `hello-world` 不跟随上线，`pack-plugins.ps1`
-默认就把这两个排除，`release.mjs` 还会在打包后再断言一次（残留即 fail-closed 中止）。
-源码仍留在 `examples/plugins/`，本机想打全量自用 zip 时加 `-IncludeExcluded`。
-当前默认产出 6 个：`douyin-open-cli` / `orca-monitor` / `relation` / `relationship` /
-`sticker-pack`（T-67 拓展表情包）/ `video-automation`（`2.0.11` 正式资产当时为 5 个，未含 `sticker-pack`）。
+**插件发版范围（Item #138）与随包预置（T-71 hotfix）**：官方插件统一走随包 Preset 预置，共 5 个：
+`video-automation` / `relation` / `orca-monitor` / `douyin-open-cli` / `sticker-pack`（拓展表情包）。
+`billiards` 与 `hello-world` 不进入预置（源码仍留在 `examples/plugins/`），退役的 `relationship` 也不进预置。
+`pack-plugins.ps1` 只输出预置展开目录与 `preset-baseline.json`，不产出 zip；传 `-IncludeExcluded` 会直接报错退出。
+`release.mjs` 在打便携 zip 前自动把 5 个预置放进 `resources/plugins/` 并在压缩后核对无排除项、无 `.zip`（残留即 fail-closed 中止）。
 
 ### 4.2 手工兜底
 
@@ -173,6 +173,8 @@ $stage='.tmp-build\portable'; Remove-Item $stage -Recurse -Force -ErrorAction Si
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item 'src-tauri\target\release\maltese-assistant.exe' "$stage\Maltese-assistant.exe"
 robocopy assets\pets "$stage\resources\assets\pets" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+# T-71：手工打便携 zip 也必须放入 5 个预置目录与 preset-baseline.json（不碰仓库基线）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\pack-plugins.ps1 -OutputDir "$stage\resources\plugins" -SkipRepoBaseline
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $stage).Path,
   (Join-Path (Resolve-Path 'release').Path 'maltese-assistant-v2.0.6-win64.zip'),
@@ -206,13 +208,22 @@ Start-Sleep -Seconds 3
 # 2) 备份旧 exe（保留历史，便于回滚）
 Copy-Item 'E:\Maltese2\maltese-assistant.exe' "E:\Maltese2\maltese-assistant.exe.bak-$(Get-Date -Format yyyyMMdd-HHmm)" -Force
 
-# 3) 覆盖 exe 与素材
+# 3) 覆盖 exe、素材与「预置插件目录」（T-71 必须同步预置目录与 preset-baseline.json，否则只有新 exe 找不到预置！）
 Copy-Item 'E:\Maltese\src-tauri\target\release\maltese-assistant.exe' 'E:\Maltese2\maltese-assistant.exe' -Force
 robocopy 'E:\Maltese\assets\pets' 'E:\Maltese2\resources\assets\pets' /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+powershell -NoProfile -ExecutionPolicy Bypass -File 'E:\Maltese\scripts\pack-plugins.ps1' -OutputDir 'E:\Maltese2\resources\plugins' -SkipRepoBaseline
 
-# 4) 清运行态残留
+# 4) 清运行态残留（只清 instance.lock，绝不删 data\plugins 或 plugin-data——旧官方目录会由新 exe 首次启动自动无损迁移到 .migrated-backup）
 Remove-Item 'E:\Maltese2\data\instance.lock' -Force -ErrorAction SilentlyContinue
 ```
+
+> **T-71 替换 exe 升级预置说明**：宿主 `preset_plugins_root` 优先识别 `<exe所在目录>/resources/plugins`
+> （必须含 `preset-baseline.json` 与至少一个预置子目录，才会与旧散装 `plugins` 区分）；若使用 NSIS 安装包，则预置直接释放到
+> `<安装目录>/plugins/`（两种布局都会被自动解析，`resources/plugins` 优先于平铺 `plugins`）。
+> 上面第 3 步用 `pack-plugins.ps1 -SkipRepoBaseline` 只刷新目标安装目录的 `resources\plugins`，**不会触碰 `E:\Maltese2\data`**。
+> 首次启动时旧 `data\plugins` 下未登记的官方旧目录会被自动移到 `data\plugins\.migrated-backup\<id>-<时间戳>\`（原文件与自定义内容无损保留，
+> `installed.json` 原子更新、`plugin-audit` 记 `migrate` 事件），`plugin-data` 完全不动；`billiards` 旧目录也会备份但原生台球窗口仍可用。
+> **本次 T-71 hotfix 开发未对 `E:\Maltese2` 做任何写入**，是否切换正式实例由老板/QA 在验收后决定；验收请先用隔离数据根（`MALTESE_DATA_DIR` 指向 `data` 副本）测试。
 
 ### 5.2 方式 B：安装器
 
@@ -340,7 +351,7 @@ Copy-Item 'E:\Maltese2\maltese-assistant.exe.bak-<时间戳>' 'E:\Maltese2\malte
 2. 只 `git add` 这些文件（`docs\{architecture,plugins*,video-plugin-usage}.md`、`scripts\{build-pet-manifest,verify-architecture,verify-parity}.mjs` 是长期残留，等 owner 决定，不顺手提交）。
 3. `git tag -a vX.Y.Z -m "Maltese X.Y.Z"`，push 分支 + `HEAD:main` + tag。
 4. GitHub Release：`pnpm release` 已串好「构建 → 签名 → 校验 → 出 `latest.json` → 上传 → 逐件核对 digest → 转正」，
-   资产为 setup exe / `.sig` / `latest.json` / 便携 zip / 便携 exe / 插件 zip / `SHA256SUMS-vX.Y.Z.txt`；
+   资产为 setup exe / `.sig` / `latest.json` / 便携 zip / 便携 exe / `SHA256SUMS-vX.Y.Z.txt`（无插件 zip，预置随安装包与便携 zip 自带）；
    需要手工补传时先建 draft，核对 `size` / `digest` 与本地一致再公开。
 5. `make_latest: true`，校验 `/releases/latest` 返回新版本，并 `HEAD .../releases/latest/download/latest.json` 为 200。
 

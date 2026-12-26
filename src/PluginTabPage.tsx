@@ -5,7 +5,11 @@ import { renderHostPlugin } from "./plugins/pluginHostRegistry";
 import { usePluginSettingsRequest } from "./plugins/pluginSettingsRequest";
 import { BilliardsTabPage } from "./BilliardsTabPage";
 import { PLUGIN_IFRAME_CSP, PLUGIN_IFRAME_SANDBOX } from "./plugins/pluginSandbox";
-import { PLUGIN_INTEGRITY_BLOCKED_MESSAGE } from "./pluginIntegrity.ts";
+import {
+  getPluginIntegrityBlockedMessage,
+  isPluginIntegrityBlocked,
+} from "./pluginIntegrity.ts";
+import { usePluginCatalog } from "./pluginCatalog";
 
 /**
  * 主面板内的动态插件页，按插件类型三分支：
@@ -31,12 +35,20 @@ export function PluginTabPage({
   loading?: boolean;
 }) {
   const t = useTranslation();
+  const catalog = usePluginCatalog();
   const [notice, setNotice] = useState("");
   const [reloadNonce, setReloadNonce] = useState(0);
   const settingsRequest = usePluginSettingsRequest(pluginId);
   const label = pluginName ?? pluginId;
   const isHtml = Boolean(pluginUi) && pluginUi !== "host";
-  const integrityBlocked = typeof pluginIntegrity === "string" && pluginIntegrity !== "ok";
+  const current = catalog.plugins?.find((item) => item.id === pluginId) ?? null;
+  const integrityEntry = {
+    builtin: current?.builtin,
+    integrity: pluginIntegrity ?? current?.integrity ?? null,
+    locked: current?.locked,
+    trust: current?.trust,
+  };
+  const integrityBlocked = isPluginIntegrityBlocked(integrityEntry);
 
   if (loading) {
     return (
@@ -49,7 +61,9 @@ export function PluginTabPage({
   if (integrityBlocked) {
     return (
       <section className="plugin-tab-page" aria-label={label}>
-        <p className="plugin-tab-page__empty" role="alert">{PLUGIN_INTEGRITY_BLOCKED_MESSAGE}</p>
+        <p className="plugin-tab-page__empty" role="alert">
+          {getPluginIntegrityBlockedMessage(integrityEntry)}
+        </p>
       </section>
     );
   }

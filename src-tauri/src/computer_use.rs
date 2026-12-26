@@ -83,9 +83,7 @@ pub struct ComputerUseAvailability {
 /// permission epoch so parallel test threads cannot revoke each other.
 #[cfg(test)]
 pub(super) fn epoch_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::agent_permission::epoch_test_lock()
 }
 
 /// Never infer OS isolation from firewall configuration or a proxy setting.

@@ -1060,6 +1060,14 @@ fn remove_plugin_inner(roots: &PluginRoots, id: &str, delete_data: bool) -> Resu
         return Err(plugin_error("manifest_invalid", "插件 id 无效。"));
     }
     roots.ensure_layout()?;
+    if roots
+        .preset_plugin_dir(id)
+        .map(|path| path.is_dir())
+        .unwrap_or(false)
+    {
+        // 预置插件随包只读分发：任何情况下不可卸载，也不删除 plugin-data 或清理记录。
+        return Err(plugin_error("plugin_locked", "预置插件随应用分发，不可卸载。"));
+    }
     let mut state = read_installed_state(roots)?;
     let target = roots.plugin_dir(id);
     let preset_exists = roots
@@ -1153,6 +1161,358 @@ fn remove_plugin_inner(roots: &PluginRoots, id: &str, delete_data: bool) -> Resu
 // 启动恢复
 // ---------------------------------------------------------------------------
 
+pub const MIGRATED_BACKUP_DIR: &str = ".migrated-backup";
+
+/// 官方退役 / 不随包分发的历史目录：即使预置目录不提供同名项，也移出用户插件根避免「未登记/缺失」死卡。
+/// relationship 已被邀请制 relation 取代；billiards 与 hello-world 遵循 Item #138 不进正式分发。
+pub const RETIRED_USER_PLUGIN_IDS: &[&str] = &["relationship", "billiards", "hello-world"];
+
+#[derive(Clone, Debug, Default)]
+pub struct MigrationSummary {
+    pub migrated: Vec<String>,
+    pub warnings: Vec<String>,
+    pub migrated_billiards: bool,
+    pub migrated_relationship: bool,
+}
+
+/// 预置目录是否以合法 Preset v2 清单提供该官方 id。
+pub fn preset_provides_id(roots: &PluginRoots, id: &str) -> bool {
+    let Some(preset_root) = roots.preset_root.as_ref() else {
+        return false;
+    };
+    let dir = preset_root.join(id);
+    let Ok(metadata) = fs::symlink_metadata(&dir) else {
+        return false;
+    };
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || plugin_package::is_reparse_or_symlink(&metadata)
+        || !dir.join(MANIFEST_FILE).is_file()
+    {
+        return false;
+    }
+    plugin_package::validate_manifest_in_dir(&dir, PluginTrust::Preset)
+        .map(|validated| validated.manifest.id == id)
+        .unwrap_or(false)
+}
+
+fn is_reserved_official_id(id: &str) -> bool {
+    plugin_package::RESERVED_PLUGIN_IDS.iter().any(|reserved| *reserved == id)
+}
+
+fn should_migrate_user_id(roots: &PluginRoots, id: &str) -> bool {
+    if RETIRED_USER_PLUGIN_IDS.contains(&id) {
+        return true;
+    }
+    // 只有官方保留 ID 且已被预置目录覆盖时才迁移；普通第三方插件目录一律不动。
+    is_reserved_official_id(id) && preset_provides_id(roots, id)
+}
+
+struct MovedOfficialDir {
+    id: String,
+    src: PathBuf,
+    dst: PathBuf,
+    reason_kind: &'static str,
+    preset_covered: bool,
+}
+
+fn audit_official_migration(
+    roots: &PluginRoots,
+    id: &str,
+    outcome: &str,
+    trust: Option<&str>,
+    error_code: Option<&str>,
+    reason: &str,
+) {
+    append_audit(
+        roots,
+        &PluginAuditEvent {
+            ts: now_secs(),
+            event: "migrate".to_string(),
+            outcome: Some(outcome.to_string()),
+            id: Some(id.to_string()),
+            trust: trust.map(str::to_string),
+            error_code: error_code.map(str::to_string),
+            reason: Some(reason.to_string()),
+            ..Default::default()
+        },
+    );
+}
+
+/// 无锁内部实现：调用方必须已持有 `lifecycle_guard()`。
+/// 顺序：先原子 rename 目录到 `.migrated-backup/<id>-<ts>`，再原子写 `installed.json`；
+/// 状态写入失败时回滚目录，绝不清空或部分覆盖 `installed.json`，绝不触碰 `plugin-data`。
+fn migrate_official_user_plugins_inner(roots: &PluginRoots) -> Result<MigrationSummary, PluginError> {
+    let mut summary = MigrationSummary::default();
+    let mut candidate_ids: Vec<&'static str> = Vec::new();
+    for id in plugin_package::RESERVED_PLUGIN_IDS {
+        candidate_ids.push(id);
+    }
+    for id in RETIRED_USER_PLUGIN_IDS {
+        if !candidate_ids.contains(id) {
+            candidate_ids.push(id);
+        }
+    }
+    candidate_ids.sort_unstable();
+    candidate_ids.dedup();
+
+    let mut move_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut unsafe_skipped: Vec<(String, &'static str)> = Vec::new();
+    let mut eligible_ids: Vec<String> = Vec::new();
+    for id in candidate_ids {
+        if !should_migrate_user_id(roots, id) {
+            continue;
+        }
+        eligible_ids.push(id.to_string());
+        let src = roots.plugin_dir(id);
+        match fs::symlink_metadata(&src) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    || plugin_package::is_reparse_or_symlink(&metadata)
+                {
+                    unsafe_skipped.push((id.to_string(), "reparse-or-symlink-skipped"));
+                } else if metadata.is_dir() {
+                    move_dirs.push((id.to_string(), src));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unsafe_skipped.push((id.to_string(), "metadata-unreadable-skipped")),
+        }
+    }
+
+    if move_dirs.is_empty() {
+        // 没有目录要移动时，仅当存在「预置已覆盖 / 官方退役」且本地目录已不存在的孤立登记记录才清理状态。
+        let has_orphan_state = {
+            let state = match read_installed_state(roots) {
+                Ok(state) => state,
+                Err(error) => {
+                    summary.warnings.push(format!(
+                        "插件登记状态读取失败，跳过官方旧目录清理：{}",
+                        error.user_message()
+                    ));
+                    return Ok(summary);
+                }
+            };
+            eligible_ids.iter().any(|id| {
+                is_reserved_official_id(id) && state.plugins.contains_key(id.as_str())
+            })
+        };
+        if !has_orphan_state {
+            return Ok(summary);
+        }
+    }
+
+    // 在动任何目录之前先完整读取 installed.json；损坏时直接失败返回，不做任何文件搬移。
+    let state = read_installed_state(roots)?;
+
+    let mut moved: Vec<MovedOfficialDir> = Vec::new();
+    if !move_dirs.is_empty() {
+        let backup_root = roots.plugins_root.join(MIGRATED_BACKUP_DIR);
+        if let Err(error) = fs::create_dir_all(&backup_root) {
+            for (id, _) in &move_dirs {
+                summary.warnings.push(format!(
+                    "官方旧插件目录 {id} 备份目录创建失败，已保留原目录：{error}"
+                ));
+                audit_official_migration(
+                    roots,
+                    id,
+                    "failed",
+                    Some("local"),
+                    Some("io_failed"),
+                    "create-migrated-backup-dir-failed",
+                );
+            }
+            return Ok(summary);
+        }
+        for (id, src) in move_dirs {
+            let timestamp = now_secs();
+            let mut name = format!("{id}-{timestamp}");
+            let mut suffix = 1usize;
+            while backup_root.join(&name).symlink_metadata().is_ok() {
+                name = format!("{id}-{timestamp}-{suffix}");
+                suffix += 1;
+            }
+            let dst = backup_root.join(&name);
+            match fs::rename(&src, &dst) {
+                Ok(()) => {
+                    let preset_covered = preset_provides_id(roots, &id);
+                    let reason_kind: &'static str = if preset_covered {
+                        "preset-authoritative"
+                    } else {
+                        "retired-official"
+                    };
+                    let meta = serde_json::json!({
+                        "pluginId": id,
+                        "migratedFrom": format!("plugins/{id}"),
+                        "reason": reason_kind,
+                        "migratedAtUnix": timestamp,
+                        "pluginDataPolicy": "preserved-in-place-no-delete",
+                        "note": if id == "relationship" {
+                            "已由 relation 取代；plugin-data/relationship 原样保留，因数据模型不同未合并到 plugin-data/relation"
+                        } else if id == "billiards" {
+                            "Item #138 不随包分发插件卡；台球宿主窗口 open_billiards_window 与既有 plugin:billiards 固定卡仍由宿主提供"
+                        } else {
+                            "本地残留目录已无损备份，权威预置插件生效"
+                        },
+                    });
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                        let _ = fs::write(dst.join(".maltese-migration.json"), bytes);
+                    }
+                    moved.push(MovedOfficialDir {
+                        id,
+                        src,
+                        dst,
+                        reason_kind,
+                        preset_covered,
+                    });
+                }
+                Err(error) => {
+                    summary.warnings.push(format!(
+                        "官方旧插件目录 {id} 迁移备份失败（文件可能被占用），已保留原目录并优先使用预置：{error}"
+                    ));
+                    audit_official_migration(
+                        roots,
+                        &id,
+                        "failed",
+                        Some("local"),
+                        Some("io_failed"),
+                        "rename-to-migrated-backup-failed",
+                    );
+                }
+            }
+        }
+    }
+
+    let mut next_state = state.clone();
+    for entry in &moved {
+        next_state.plugins.remove(&entry.id);
+    }
+    // 预置覆盖或官方退役的保留 ID 若本地目录本来就不存在，清理孤立登记记录，避免误报「文件缺失」篡改。
+    for id in &eligible_ids {
+        if !is_reserved_official_id(id) {
+            continue;
+        }
+        if matches!(fs::symlink_metadata(roots.plugin_dir(id)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            next_state.plugins.remove(id.as_str());
+        }
+    }
+
+    let state_changed = next_state.plugins != state.plugins;
+    if state_changed {
+        if let Err(error) = write_installed_state(roots, &next_state) {
+            // 原子写失败说明原 installed.json 未被替换：尽力把已移动的目录原样搬回，保持现场一致。
+            let mut rollback_failed = Vec::new();
+            for entry in moved.iter().rev() {
+                let _ = fs::remove_file(entry.dst.join(".maltese-migration.json"));
+                if let Err(rb_error) = fs::rename(&entry.dst, &entry.src) {
+                    rollback_failed.push(format!("{}({rb_error})", entry.id));
+                }
+            }
+            for entry in &moved {
+                audit_official_migration(
+                    roots,
+                    &entry.id,
+                    "failed",
+                    Some("local"),
+                    Some(error.code),
+                    if rollback_failed.is_empty() {
+                        "state-write-failed-rolled-back"
+                    } else {
+                        "state-write-failed-rollback-incomplete-kept-backup"
+                    },
+                );
+            }
+            summary.warnings.push(format!(
+                "更新插件登记失败，已回滚官方目录迁移（原目录内容未删除）：{}",
+                error.user_message()
+            ));
+            if !rollback_failed.is_empty() {
+                summary.warnings.push(format!(
+                    "部分目录回滚未完成，原目录完整保留在 .migrated-backup 中：{}",
+                    rollback_failed.join(",")
+                ));
+            }
+            return Ok(summary);
+        }
+    }
+    for (id, code) in unsafe_skipped {
+        summary.warnings.push(format!(
+            "目录 {id} 为链接/重解析点或不可读项，已跳过移动且不会覆盖预置插件。"
+        ));
+        audit_official_migration(
+            roots,
+            &id,
+            "failed",
+            Some("local"),
+            Some("package_unsafe_path"),
+            code,
+        );
+    }
+
+    for entry in &moved {
+        summary.migrated.push(entry.id.clone());
+        if entry.id == "billiards" {
+            summary.migrated_billiards = true;
+        }
+        if entry.id == "relationship" {
+            summary.migrated_relationship = true;
+        }
+        let backup_name = entry
+            .dst
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        audit_official_migration(
+            roots,
+            &entry.id,
+            "ok",
+            Some(if entry.preset_covered { "preset" } else { "local" }),
+            None,
+            &format!(
+                "{};backup={MIGRATED_BACKUP_DIR}/{backup_name};pluginData=preserved-in-place",
+                entry.reason_kind
+            ),
+        );
+    }
+    if summary.migrated_relationship {
+        summary.warnings.push(
+            "旧版 relationship 本地目录已移入备份（未删除）；plugin-data/relationship 与 relation 数据格式不同，已原样保留未合并。"
+                .to_string(),
+        );
+    }
+    if summary.migrated_billiards {
+        summary.warnings.push(
+            "桌面图标台球（billiards）旧本地目录已无损移入备份（未删除），不再显示为未登记插件卡；台球本体窗口与既有固定卡片仍可直接使用。"
+                .to_string(),
+        );
+    }
+    Ok(summary)
+}
+
+/// 独立调用入口（自带生命周期锁）：供测试或按需 reconcile 调用。
+pub fn migrate_official_user_plugins(roots: &PluginRoots) -> Result<MigrationSummary, PluginError> {
+    let _guard = lifecycle_guard();
+    roots.ensure_layout()?;
+    migrate_official_user_plugins_inner(roots)
+}
+
+/// 列表拉取前的轻量幂等 reconcile：保证前端读到列表前旧目录已让位于预置；
+/// 失败只返回告警字符串，不阻断预置插件展示，也不破坏 `installed.json`。
+pub fn reconcile_official_user_plugins_for_listing(roots: &PluginRoots) -> Vec<String> {
+    let _guard = lifecycle_guard();
+    if let Err(error) = roots.ensure_layout() {
+        return vec![format!("插件目录初始化暂缓：{}", error.user_message())];
+    }
+    match migrate_official_user_plugins_inner(roots) {
+        Ok(summary) => summary.warnings,
+        Err(error) => vec![format!(
+            "官方旧插件目录迁移暂缓（已保留原目录，预置插件照常优先）：{}",
+            error.user_message()
+        )],
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileReport {
@@ -1160,6 +1520,8 @@ pub struct ReconcileReport {
     pub cleaned_staging: usize,
     pub cleaned_backups: usize,
     pub tampered: Vec<String>,
+    pub migrated: Vec<String>,
+    pub migration_warnings: Vec<String>,
 }
 
 pub fn reconcile_plugin_state(roots: &PluginRoots) -> Result<ReconcileReport, PluginError> {
@@ -1198,6 +1560,26 @@ pub fn reconcile_plugin_state(roots: &PluginRoots) -> Result<ReconcileReport, Pl
             event.ts = now_secs();
         }
         append_audit(roots, &event);
+    }
+    match migrate_official_user_plugins_inner(roots) {
+        Ok(summary) => {
+            report.migrated = summary.migrated;
+            report.migration_warnings = summary.warnings;
+        }
+        Err(error) => {
+            report.migration_warnings.push(format!(
+                "官方旧插件目录迁移未完成，已保留原目录与 installed.json：{}",
+                error.user_message()
+            ));
+            audit_official_migration(
+                roots,
+                "official-plugins",
+                "failed",
+                None,
+                Some(error.code),
+                "migration-aborted-before-dir-change",
+            );
+        }
     }
     Ok(report)
 }
