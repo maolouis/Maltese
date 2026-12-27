@@ -12,4 +12,18 @@
     <string name="widget_status_local">仅保存在本机</string>
     <string name="widget_logo_desc">Maltese 线条小狗</string>
     <string name="widget_add_desc">打开待办页新增待办</string>
+
+    <string name="pet_label">Maltese 桌宠</string>
+    <string name="pet_description">点小狗换表情，点名字换角色，查看待办与最近同步时间</string>
+    <string name="pet_touch">%1$s · %2$s，点按换表情</string>
+    <string name="pet_switch">切换小白和小鸡毛</string>
+    <string name="pet_refresh">刷新本地待办和网络状态</string>
+    <string name="pet_login">请打开应用登录</string>
+    <string name="pet_no_cache">未同步 · 打开 App 登录</string>
+    <string name="pet_chat">聊天</string>
+    <string name="pet_add">＋新建</string>
+    <string name="pet_preview_name">小白</string>
+    <string name="pet_preview_mood">开心</string>
+    <string name="pet_preview_todo">查看待办</string>
+    <string name="pet_preview_status">同步状态</string>
 </resources>

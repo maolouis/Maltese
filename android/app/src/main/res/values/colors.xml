@@ -2,7 +2,7 @@
 <resources>
     <!-- 品牌色：浅绿 / 浅橙 -->
     <color name="maltese_green">#7FB89C</color>
-    <color name="maltese_green_dark">#3E7B5B</color>
+    <color name="maltese_green_dark">#296143</color>
     <color name="maltese_green_light">#DDF1E4</color>
     <color name="maltese_orange">#E8A862</color>
     <color name="maltese_text">#1E2A22</color>
