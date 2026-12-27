@@ -175,6 +175,7 @@ export const HOST_PINNED_PLUGIN_LABELS: Readonly<Record<string, string>> = nullP
   "orca-monitor": "Orca 监控",
   "douyin-open-cli": "抖音运营",
   "sticker-pack": "拓展表情包",
+  "douyin-minigames": "抖音小站小游戏合集",
 });
 
 /** 旧 relationship 仅保留迁移识别，不能嵌入固定窗（没有 host renderer）。 */

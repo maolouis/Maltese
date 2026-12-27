@@ -44,6 +44,7 @@ pub const RESERVED_PLUGIN_IDS: &[&str] = &[
     "douyin-open-cli",
     "billiards",
     "sticker-pack",
+    "douyin-minigames",
 ];
 
 /// v2 actions[].command 允许的系统解释器 basename（大小写不敏感，必须不带路径）。
@@ -1496,6 +1497,7 @@ mod tests {
             "billiards",
             "relationship",
             "sticker-pack",
+            "douyin-minigames",
             "STICKER-PACK",
             "maltese.core",
             "Maltese-tools",

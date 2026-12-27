@@ -24,7 +24,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (...segments) => readFileSync(join(root, ...segments), "utf8");
 const readJson = (...segments) => JSON.parse(read(...segments));
 
-const PRESET_IDS = ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack"];
+const PRESET_IDS = ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack", "douyin-minigames"];
 
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -61,7 +61,7 @@ function computeTreeSha256(pluginDir) {
   return sha256Hex(Buffer.concat(chunks));
 }
 
-test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保留宠物素材，版本仍为 2.1.2", () => {
+test("tauri.conf.json bundle.resources 映射 6 个预置与预置基线且保留宠物素材，版本仍为 2.1.2", () => {
   const tauriConf = readJson("src-tauri", "tauri.conf.json");
   assert.equal(tauriConf.version, "2.1.2");
   assert.equal(readJson("package.json").version, "2.1.2");
@@ -88,7 +88,7 @@ test("tauri.conf.json bundle.resources 映射 5 个预置与预置基线且保�
   assert.deepEqual(readdirSync(join(root, "examples", "preset-baseline")), ["preset-baseline.json"]);
 });
 
-test("仓库 preset-baseline.json 与 5 个预置目录的 manifestSha256 / treeSha256 完全一致", () => {
+test("仓库 preset-baseline.json 与 6 个预置目录的 manifestSha256 / treeSha256 完全一致", () => {
   const gitAttributes = read(".gitattributes");
   assert.ok(gitAttributes.includes("examples/plugins/** text=auto eol=lf"));
   assert.ok(gitAttributes.includes("examples/plugins/**/*.gif binary -eol"));
@@ -110,7 +110,7 @@ test("仓库 preset-baseline.json 与 5 个预置目录的 manifestSha256 / tree
   }
 });
 
-test("5 个预置 manifest 符合 v2 Preset 契约，sticker-pack 为纯数据包且排除/退役项不入预置基线", () => {
+test("6 个预置 manifest 符合 v2 Preset 契约，sticker-pack 为纯数据包且排除/退役项不入预置基线", () => {
   const baseline = readJson("examples", "preset-baseline", "preset-baseline.json");
   for (const excluded of ["billiards", "hello-world", "relationship"]) {
     assert.equal(baseline.plugins[excluded], undefined);

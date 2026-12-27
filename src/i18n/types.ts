@@ -6,6 +6,7 @@ export type DuoScene = {
 };
 
 export type Translations = {
+  minigames: { name: string, back: string, landscape: string, portrait: string, play: string, error: string },
   panelDraft: { title: string; placeholder: string; save: string; saving: string; failed: string; loading: string; error: string };
   /** Native language name shown in the locale picker. */
   localeLabel: string;

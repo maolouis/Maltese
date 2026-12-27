@@ -114,6 +114,7 @@ test("host plugins resolve through the shared registry mapping", () => {
     "orca-monitor",
     "douyin-open-cli",
     "sticker-pack",
+    "douyin-minigames",
   ];
   assert.deepEqual(Object.keys(HOST_PINNED_PLUGIN_LABELS).sort(), [...expected].sort());
 

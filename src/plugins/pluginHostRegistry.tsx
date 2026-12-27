@@ -4,6 +4,7 @@
 // 一套 renderBuiltin。这里只收录由宿主 React 渲染的插件（视频 / Orca /
 // 关系 / 抖音 / 拓展表情包）；台球由 `PluginTabPage` 单独渲染轻量
 // `BilliardsTabPage`，第三方 HTML 走 iframe。
+import { DouyinMinigamesPlugin } from "./douyin/DouyinMinigamesPlugin";
 import type { ReactNode } from "react";
 import { VideoPage } from "../VideoPage";
 import { OrcaMonitor } from "./orca-monitor/OrcaMonitor";
@@ -20,6 +21,7 @@ const HOST_PLUGIN_RENDERERS: Record<string, (onNotice: NoticeSink) => ReactNode>
     "orca-monitor": (onNotice) => <OrcaMonitor onNotice={onNotice} />,
     relation: () => <RelationPlugin />,
     "douyin-open-cli": (onNotice) => <DouyinOpenCliPanel onNotice={onNotice} />,
+    "douyin-minigames": () => <DouyinMinigamesPlugin />,
     "sticker-pack": (onNotice) => <StickerPackPlugin onNotice={onNotice} />,
   } satisfies Record<string, (onNotice: NoticeSink) => ReactNode>,
 );

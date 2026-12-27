@@ -79,6 +79,7 @@
       "../examples/plugins/orca-monitor": "plugins/orca-monitor/",
       "../examples/plugins/douyin-open-cli": "plugins/douyin-open-cli/",
       "../examples/plugins/sticker-pack": "plugins/sticker-pack/",
+      "../examples/plugins/douyin-minigames": "plugins/douyin-minigames/",
       "../examples/preset-baseline": "plugins/"
     },
     "icon": [

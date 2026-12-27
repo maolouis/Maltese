@@ -1,6 +1,7 @@
 import type { Translations } from "../types";
 
 const zhCN: Translations = {
+  minigames: { name: "小站游戏厅", back: "返回大厅", landscape: "横屏", portrait: "竖屏", play: "游玩", error: "游戏资源加载失败" },
   panelDraft: { title: "草稿", placeholder: "写下草稿…", save: "保存", saving: "正在保存…", failed: "保存失败，草稿仍在这里，请重试。", loading: "正在加载…", error: "面板连接失败" },
   localeLabel: "简体中文",
   localeTag: "zh-CN",

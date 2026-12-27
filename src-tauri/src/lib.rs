@@ -75,6 +75,7 @@ mod pet_gifs;
 mod pet_sticker_packs;
 mod plugin_package;
 mod plugin_store;
+mod minigames;
 mod plugins;
 mod pinned_window;
 mod orca_cli;
@@ -9300,6 +9301,7 @@ pub fn run() {
             open_local_path,
             check_local_path,
             get_pet_asset_base,
+            minigames::read_minigame,
             launch_tool,
             discover_shortcuts,
             discover_installed_apps,

@@ -1,0 +1,43 @@
+.douyin-minigames {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  overflow: auto;
+}
+.douyin-minigames h2 { margin: 0; font-size: 18px; }
+.douyin-minigames header, .douyin-minigames button, .mg-grid b {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.douyin-minigames button {
+  cursor: pointer;
+  border: 1px solid #d3e8db;
+  background: #fffefa;
+  border-radius: 14px;
+  color: #274737;
+  padding: 9px;
+  font: inherit;
+  text-align: left;
+}
+.douyin-minigames button:hover { border-color: #53a57f; }
+.mg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(144px, 1fr)); gap: 10px; }
+.mg-grid button { flex-direction: column; align-items: stretch; }
+.mg-grid small { flex: 1; color: #586d62; }
+.mg-grid span { display: flex; justify-content: space-between; font-size: 12px; }
+.mg-grid .mg-cover {
+  background: linear-gradient(145deg, #e1f8ee, #b9e4c3);
+  justify-content: center;
+  padding: 10px;
+  border-radius: 9px;
+  font-size: 32px;
+}
+.mg-grid button:nth-child(3n+2) .mg-cover { background: linear-gradient(145deg, #fff3cd, #ffc498); }
+.mg-grid button:nth-child(3n) .mg-cover { background: linear-gradient(145deg, #def5ff, #cdd6fb); }
+.mg-stage { flex: 1; container-type: size; display: grid; place-items: center; }
+.mg-stage iframe { border: 0; width: min(100cqw, 60cqh); height: min(100cqh, 166cqw); }
+.mg-stage.landscape iframe { width: min(100cqw, 178cqh); height: min(100cqh, 56.25cqw); }

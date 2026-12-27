@@ -1,6 +1,7 @@
 {
   "version": 1,
   "plugins": {
+    "douyin-minigames": { "manifestSha256": "9499a35d92591445a7e550d186623af1220430fdbe05b861b41c836a123eb375", "treeSha256": "fba42d581002457d9fb86efb440d72ce7b23a58c9e28d866f533ce0a6530ec60" },
     "douyin-open-cli": { "manifestSha256": "7308987c25bb31a9ad38214bb3af8dc6a7318c98eef0e4b02799bb558ac52304", "treeSha256": "f3e6c829c9f480adc7010f5ebf58d3344aa5b43543f77c81923f1b540dcc442d" },
     "orca-monitor": { "manifestSha256": "42f5329ac597462ffd0c4b12f45a0e767b9180cfea28bb3ef5fb61b632b9c61e", "treeSha256": "1eb53938291e11bd12ed2d1eab100d1b1b17b74481f228d1123ca15544fa0f0e" },
     "relation": { "manifestSha256": "8cb376966578bcce06b2383cfb324f2167563c81b3ee33c247d0e51d0aebb63f", "treeSha256": "3a15924cdf48458b19fd143a823449fa80da04bae3ffdc581122ff18be0ef183" },
