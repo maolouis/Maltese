@@ -1,1 +1,20 @@
-﻿.three-d-pet-preview{width:260px;padding:8px;border-radius:14px;background:rgba(255,255,255,.9);color:#334047;font:13px system-ui;box-shadow:0 4px 18px #2332}.three-d-pet-preview header{display:flex;align-items:center;justify-content:space-between}.three-d-pet-preview button{border:1px solid #9ad8c4;border-radius:8px;background:#effcf7;padding:4px 8px}.three-d-pet-preview canvas{display:block;margin:5px auto;touch-action:none;background:transparent}.three-d-controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px}.three-d-controls select{min-width:0;border:1px solid #ccd8d5;border-radius:6px;background:#fff;padding:3px}
+﻿.v13 button, .v13 select {
+  color: inherit;
+  border: 1px solid #91c8ad;
+  border-radius: 8px;
+  background: #a2edbc30;
+  padding: 6px 9px;
+  cursor: pointer;
+  max-width: 100%;
+}
+.v13-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.v13 canvas {
+  display: block;
+  width: min(100%, 280px);
+  height: auto;
+  margin: auto;
+  touch-action: none;
+  cursor: grab;
+}
+.v13 canvas:active { cursor: grabbing; }
+.v13 small { display: block; text-align: center; opacity: .8; }

@@ -550,6 +550,14 @@ const en: Translations = {
     panelHotkeyModifierRequired: "Hold Ctrl, Alt, Shift, or Win, then press a letter, number, or function key.",
   },
 
+  v13: {
+    open: "Preview V13 pet in 3D", close: "Close preview and return to 2D",
+    error: "Could not load the model. Check WebGL2 support and model files.",
+    hint: "Drag to rotate and scroll to zoom. The desktop pet stays in 2D.",
+    role: "Character", pose: "Pose", face: "Expression", white: "Xiaobai", gold: "Xiaojimao",
+    actions: ["Stand","Wave","Run","Jump","Curl up","Dream kick","Startle","Roll","Sit"],
+    faces: ["Smile","Puzzled","Tearful","Angry","Surprised","Asleep","Smirk","Blush"],
+  },
   petGifs: {
     title: "GIF carousel",
     subtitle: "Play in order; drag to reorder.",

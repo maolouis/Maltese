@@ -1,0 +1,277 @@
+{
+  "sourceSha256": "594d79398074a8d4f44b41f89e385620de3fef27bf98fdbaa28673a76e1e930f",
+  "assets": [
+    {
+      "file": "xiaobai-A00.glb",
+      "bytes": 257960,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "979895b23910707280e79d40a8444a7bb9ab3afce6a3ffe77f3bc8c3c655f7ef"
+    },
+    {
+      "file": "xiaobai-A01.glb",
+      "bytes": 258148,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "f774e33ad51cfc24daae9a86788236be4799364a09a32e466303eaad26a5ab19"
+    },
+    {
+      "file": "xiaobai-A02.glb",
+      "bytes": 258144,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "fbc3a3f5e09c77cd6075b90f0ea9efe3b6b14075087dc269243c7fdc0db1f353"
+    },
+    {
+      "file": "xiaobai-A03.glb",
+      "bytes": 258144,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "17f7c0d80b7d1f39aa78e7e5635f4bb0f05977b0cc4f2746f86d99ad3c27cddd"
+    },
+    {
+      "file": "xiaobai-A04.glb",
+      "bytes": 258140,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "c483eafaf4a80c65d90d4439f1e9d6b2ba3107ee7ae013de193ee5669e12f2d3"
+    },
+    {
+      "file": "xiaobai-A05.glb",
+      "bytes": 258140,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "767dfcc63184949fbc3382d4e80bbe7b84ef9533f968a8383a118110306e9c41"
+    },
+    {
+      "file": "xiaobai-A06.glb",
+      "bytes": 258136,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "a49ef179cea56dc2635d3d558336d0bd28c6cc4fb15ad876e332715aef6c9e51"
+    },
+    {
+      "file": "xiaobai-A07.glb",
+      "bytes": 258136,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "ef6f2ab8f7d29ffde8925c5f67f1840355741dbcc964f029e32bc7d19a47224a"
+    },
+    {
+      "file": "xiaobai-A08.glb",
+      "bytes": 258148,
+      "vertices": 7121,
+      "triangles": 14054,
+      "materials": 3,
+      "sha256": "d6e9a8b5194ac62d5ac77f0f117ec7153eb66ac82cdb41d583e534aea598915e"
+    },
+    {
+      "file": "xiaobai-E01.glb",
+      "bytes": 108872,
+      "vertices": 3059,
+      "triangles": 5477,
+      "materials": 3,
+      "sha256": "e84904b0e44e295a9b14cf5062df27bb5bccae2e6545b705e6b12c1e12c83702"
+    },
+    {
+      "file": "xiaobai-E02.glb",
+      "bytes": 63160,
+      "vertices": 1752,
+      "triangles": 3224,
+      "materials": 2,
+      "sha256": "8ac7a9c6354b3ad371470d7b1677fb737a6c910cab1f7555620ebcdb0b82dd14"
+    },
+    {
+      "file": "xiaobai-E03.glb",
+      "bytes": 114576,
+      "vertices": 3167,
+      "triangles": 5864,
+      "materials": 4,
+      "sha256": "1fc154f6fd0281e1a7cf77bb36de5fbb37b52755e6916039039215afe3505f64"
+    },
+    {
+      "file": "xiaobai-E04.glb",
+      "bytes": 112796,
+      "vertices": 3157,
+      "triangles": 5740,
+      "materials": 3,
+      "sha256": "b59889202465ac9637f4ee9916144597e93a30936cf0c466c3e14cc363a01703"
+    },
+    {
+      "file": "xiaobai-E05.glb",
+      "bytes": 76092,
+      "vertices": 2059,
+      "triangles": 3743,
+      "materials": 5,
+      "sha256": "b2e9c39a47db1d150abd16ff2a98a16758d72d7857664f4738c22e4c2a124002"
+    },
+    {
+      "file": "xiaobai-E06.glb",
+      "bytes": 66416,
+      "vertices": 1875,
+      "triangles": 3410,
+      "materials": 1,
+      "sha256": "d63064c315db377acd67bd7908ddd0568b2ebcfca80bb4788485f795f5fc64a1"
+    },
+    {
+      "file": "xiaobai-E07.glb",
+      "bytes": 84832,
+      "vertices": 2376,
+      "triangles": 4340,
+      "materials": 2,
+      "sha256": "6abc02f465fe75d6b141a40ad41b85d2c87625f8c31b734a6de61b4a33ec3076"
+    },
+    {
+      "file": "xiaobai-E08.glb",
+      "bytes": 160948,
+      "vertices": 4550,
+      "triangles": 8206,
+      "materials": 3,
+      "sha256": "87b4d85844427881a71e140d9ece63cc74b8206179a1386df4619e452f04efc8"
+    },
+    {
+      "file": "xiaojimao-A00.glb",
+      "bytes": 262784,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "9301df3e23e51a5cb462274cbc1ac556b9c7578d770f2a742ac40493bb2932db"
+    },
+    {
+      "file": "xiaojimao-A01.glb",
+      "bytes": 262968,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "c13055055ba3d74940ca57e580c8afbf6d6b85eb508e037012d3ad79ec8a2684"
+    },
+    {
+      "file": "xiaojimao-A02.glb",
+      "bytes": 262960,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "d0a31acb88d6b5c8b6407b4dd8db1d05e655adba7c993c6c95c02127e082622e"
+    },
+    {
+      "file": "xiaojimao-A03.glb",
+      "bytes": 262968,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "5ae0b53fec6d070390a169ff082846576c34ebe9fd402a79557cae557ed47274"
+    },
+    {
+      "file": "xiaojimao-A04.glb",
+      "bytes": 262968,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "f2c66e64e8d1325b395ce4e13f3e30a8519b3606bb53b0a1b7b824a64f0d4413"
+    },
+    {
+      "file": "xiaojimao-A05.glb",
+      "bytes": 262972,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "39fdb81199cee3d1924a3cab971ff38b35b054bf7c0bfc13df70ec7605d72336"
+    },
+    {
+      "file": "xiaojimao-A06.glb",
+      "bytes": 262964,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "c9e7ed8e80db57e95182544a5cb901499e9720a638be2b6647229a06e0495d74"
+    },
+    {
+      "file": "xiaojimao-A07.glb",
+      "bytes": 262960,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "49b6bb4c8f1a2256e8fc03a40f76bf8beab20c02c498cafd97254dc468cc086c"
+    },
+    {
+      "file": "xiaojimao-A08.glb",
+      "bytes": 262980,
+      "vertices": 7191,
+      "triangles": 14304,
+      "materials": 5,
+      "sha256": "1453eecbcf206d4d8c7a989a5a6ad706b7b9578905f9e9bc6578a7689ff41c5d"
+    },
+    {
+      "file": "xiaojimao-E01.glb",
+      "bytes": 108808,
+      "vertices": 3056,
+      "triangles": 5478,
+      "materials": 3,
+      "sha256": "759ca61171aadfc7fc5fea28aeaf5d707604f8e26a744ea633f9ac9bd904426b"
+    },
+    {
+      "file": "xiaojimao-E02.glb",
+      "bytes": 63152,
+      "vertices": 1752,
+      "triangles": 3224,
+      "materials": 2,
+      "sha256": "16e366a77b64cd0e062d2040036bc3967326e15c6616e8239a1ec413b51debf2"
+    },
+    {
+      "file": "xiaojimao-E03.glb",
+      "bytes": 114584,
+      "vertices": 3167,
+      "triangles": 5864,
+      "materials": 4,
+      "sha256": "ef4a7e78e8cdabc2c754907b3a638d0b494797b7fd46c79dd998ad13d836ffcc"
+    },
+    {
+      "file": "xiaojimao-E04.glb",
+      "bytes": 112732,
+      "vertices": 3155,
+      "triangles": 5738,
+      "materials": 3,
+      "sha256": "9bd333c998e2258bafa2b7f9a31dce651d0acd2ba4a44c29359896314c992189"
+    },
+    {
+      "file": "xiaojimao-E05.glb",
+      "bytes": 76068,
+      "vertices": 2059,
+      "triangles": 3741,
+      "materials": 5,
+      "sha256": "ac2e20dff41d950046583ebac25aa6bcf697bc7cf8429a7f8091c5f16ff9395b"
+    },
+    {
+      "file": "xiaojimao-E06.glb",
+      "bytes": 66416,
+      "vertices": 1875,
+      "triangles": 3410,
+      "materials": 1,
+      "sha256": "a19c0fab247df532d0847cc8f13c6a6229afc44b42e465d253fc135003e4e5fb"
+    },
+    {
+      "file": "xiaojimao-E07.glb",
+      "bytes": 84832,
+      "vertices": 2376,
+      "triangles": 4340,
+      "materials": 2,
+      "sha256": "6f71567a5f753d97037871d3cdba7050c969257708e33015c54b9cae8de8b04c"
+    },
+    {
+      "file": "xiaojimao-E08.glb",
+      "bytes": 160880,
+      "vertices": 4548,
+      "triangles": 8204,
+      "materials": 3,
+      "sha256": "3e54b59572e1b00b79940f7b2c25a649e8a12ea2dfb7e9a669e87762623f85d9"
+    }
+  ]
+}

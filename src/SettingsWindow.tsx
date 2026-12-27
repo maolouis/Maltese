@@ -8,6 +8,7 @@ import { loadCollapseShortcut, saveCollapseShortcut } from "./collapseShortcut";
 import { describeProactivePlan, proactivePlan, saveProactiveLevel } from "./proactiveChat";
 import { normalizeProactiveChatLogSettings } from "./proactiveChatRecord";
 import { isLocaleCode, LOCALE_CODES, LOCALE_STORAGE_KEY, loadLocale, saveLocale } from "./i18n";
+import { ThreeDPetPreview } from "./ThreeDPetPreview";
 import { PetGifRotationSettings } from "./PetGifRotationSettings";
 import { LocalChatSettings } from "./LocalChatSettings";
 import { AgentPermissionSettings } from "./AgentPermissionSettings";
@@ -555,6 +556,7 @@ export default function SettingsWindow() {
         />
       </section>
 
+      <ThreeDPetPreview />
       <PetGifRotationSettings />
 
       <section className="sw-card">
