@@ -1,7 +1,7 @@
 //! 小狗只跟随物理屏幕和 DPI。面板、气泡仍独立读取实时任务栏边界。
 use super::{
-    dpi_from_scale, monitor_fingerprint_of, work_rect_of_monitor,
-    IslandPosition, Monitor, ScreenRect,
+    dpi_from_scale, monitor_fingerprint_of, work_rect_of_monitor, IslandPosition, Monitor,
+    ScreenRect,
 };
 use std::sync::Mutex;
 
@@ -47,7 +47,7 @@ pub(super) fn place_slot(
     h: i32,
     screen: ScreenRect,
     bounds: ScreenRect,
-    constrain: bool,
+    keep_on_target: bool,
 ) -> IslandPosition {
     // 自由拖拽允许部分出屏。拔屏或分辨率缩小时，完全离屏的旧坐标必须收回。
     let slot = ScreenRect::new(
@@ -56,14 +56,15 @@ pub(super) fn place_slot(
         pos.x.saturating_add(w),
         pos.y.saturating_add(h),
     );
-    if !constrain && slot.intersect(screen).is_some() {
-        return pos;
-    }
+    let limit = match slot.intersect(screen) {
+        // 指定屏幕只约束物理边界，任务栏收起后露出的区域也可拖入。
+        Some(_) if keep_on_target => screen,
+        Some(_) => return pos,
+        None => bounds,
+    };
     IslandPosition {
-        x: pos
-            .x
-            .clamp(bounds.left, (bounds.right - w).max(bounds.left)),
-        y: pos.y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top)),
+        x: pos.x.clamp(limit.left, (limit.right - w).max(limit.left)),
+        y: pos.y.clamp(limit.top, (limit.bottom - h).max(limit.top)),
     }
 }
 
@@ -87,6 +88,32 @@ mod tests {
                 assert_eq!(bounds.bottom - h, pos.y);
                 assert_eq!(bounds.top, -100);
                 assert_eq!(place_slot(pos, h, h, screen, bounds, true).y, pos.y);
+            }
+        }
+    }
+
+    #[test]
+    fn taskbar_preferred_monitor_allows_drag_into_revealed_edges() {
+        let screen = ScreenRect::new(-1920, -100, 0, 980);
+        for dpi in [96, 120, 144] {
+            let h = (144 * dpi / 96) as i32;
+            for (initial, y) in [
+                (ScreenRect::new(-1920, -100, 0, 920), screen.bottom - h),
+                (ScreenRect::new(-1920, -40, 0, 980), screen.top),
+            ] {
+                let mut anchor = Anchor::default();
+                anchor.bounds("secondary".into(), dpi, initial);
+                let dragged = IslandPosition { x: -400, y };
+                for work in [screen, initial, screen] {
+                    let bounds = anchor.bounds("secondary".into(), dpi, work);
+                    assert_eq!(place_slot(dragged, h, h, screen, bounds, true), dragged);
+                }
+                let offscreen = IslandPosition { x: 500, y: 1200 };
+                let restored = place_slot(offscreen, h, h, screen, initial, true);
+                assert_eq!(
+                    (restored.x, restored.y),
+                    (initial.right - h, initial.bottom - h)
+                );
             }
         }
     }

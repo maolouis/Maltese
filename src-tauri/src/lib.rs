@@ -4270,8 +4270,6 @@ async fn show_pet_bubble(
 ) -> Result<(), String> {
     let main = main_window(&app)?;
     let bubble = window_factory::ensure(&app, BUBBLE_WINDOW_LABEL)?;
-    // 任务栏（自动隐藏浮出 / 换边）变化时重新夹取气泡位置。
-    start_taskbar_watch(app.clone());
 
     // 小狗被隐藏/最小化时，先让它在桌面上出现（不抢焦点），再浮出气泡。
     if !main.is_visible().unwrap_or(true) {
@@ -4777,7 +4775,7 @@ fn clamp_island_rect_to_taskbar(
     clamp_rect_to_safe(x, y, width, height, safe)
 }
 
-/// 任务栏会因「自动隐藏浮出 / 换位置」变化：每 500ms 检查气泡与固定页，
+/// 任务栏会因「自动隐藏浮出 / 换位置」变化：每 500ms 检查气泡、固定页与展开的主岛，
 /// 只在越界需要上移时动窗口；任务栏收起后不主动回落（避免来回跳）。
 fn start_taskbar_watch(app: AppHandle) {
     if TASKBAR_WATCH_STARTED.swap(true, Ordering::SeqCst) {
@@ -9066,6 +9064,8 @@ pub fn run() {
             }
             // 多屏热插拔：30s 轮询显示器指纹集合，变化时按偏好重排主岛/Bongo。
             start_monitor_watch(app.handle().clone());
+            // 首次展开面板可能早于首个气泡，启动时就开始监听任务栏。
+            start_taskbar_watch(app.handle().clone());
             // 重启后 Bongo 回主屏：启动瞬间显示器枚举 / 前端恢复主岛位置 / 屏幕偏好
             // 都还没就绪，extras 可能先按主屏落位。历史上这里在 setup 里直接起
             // 1s / 3s / 6s 三拍重同步，正好撞上主线程启动几何窗口（冷启动卡死握手期）。

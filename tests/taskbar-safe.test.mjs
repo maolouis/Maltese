@@ -1,6 +1,7 @@
 // 任务栏避让单测：四边任务栏、自动隐藏细条、负坐标副屏、极小屏、margin、夹取。
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -14,6 +15,15 @@ import {
 const primary = monitorRect({ x: 0, y: 0, width: 2560, height: 1440 });
 // 本机副屏在左：1920×1080，x = -1920
 const secondary = monitorRect({ x: -1920, y: 0, width: 1920, height: 1080 });
+
+test("冷启动无需先创建气泡，任务栏监视器只启动一次并检查展开的主岛", () => {
+  const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  const setup = lib.match(/\.setup\(move \|app\| \{[\s\S]*?\n *\}\)\s*\.invoke_handler/)?.[0] ?? "";
+  assert.match(setup, /start_taskbar_watch\(app\.handle\(\)\.clone\(\)\);/);
+  const watch = lib.match(/fn start_taskbar_watch\([\s\S]*?\n\}/)?.[0] ?? "";
+  assert.match(watch, /if TASKBAR_WATCH_STARTED\.swap\(true, Ordering::SeqCst\) \{\s*return;\s*\}\s*thread::spawn/);
+  assert.match(watch, /ISLAND_EXPANDED\.load[\s\S]*clamp_window_above_taskbar\(&island\)/);
+});
 
 test("任务栏贴边判定：下 / 上 / 左 / 右，自动隐藏的 2px 细条不算占用", () => {
   assert.equal(taskbarEdgeOnMonitor({ left: 0, top: 1392, right: 2560, bottom: 1440 }, primary), "bottom");
