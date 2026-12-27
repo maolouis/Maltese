@@ -10,10 +10,8 @@
     canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   </style>
   <!-- Three.js 固定 r160（three@0.160.1），文件放在工程的 vendor/three 里，不引用外链 -->
-  <script type="importmap">
-    { "imports": { "three": "./vendor/three/build/three.module.js" } }
-  </script>
-  <script src="douyin-interact-bridge-sdk.js"></script>
+
+  <script src="../../dy-desktop-shim.js" data-game="ep08-dogcs"></script>
 </head>
 <body>
   <canvas id="game" aria-label="小狗CS"></canvas>

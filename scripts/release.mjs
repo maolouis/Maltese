@@ -28,6 +28,7 @@ import {
   resolveReleaseLayout,
   RELEASE_EXCLUDED_PLUGINS,
   RELEASE_RETIRED_PLUGINS,
+  RELEASE_PRESET_PLUGINS,
 } from "./release-layout.mjs";
 import { decodePublicKey, DEFAULT_EXPECTED_FINGERPRINT } from "./verify-updater-signature.mjs";
 
@@ -255,7 +256,7 @@ const presetManifestFile = "preset-baseline.json";
 if (!existsSync(join(portablePresetDir, presetManifestFile))) {
   fail("Missing preset-baseline.json in portable preset root.");
 }
-for (const expected of ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack"]) {
+for (const expected of RELEASE_PRESET_PLUGINS) {
   if (!existsSync(join(portablePresetDir, expected, "plugin.json"))) {
     fail(`Missing preset plugin ${expected} in portable resources/plugins.`);
   }

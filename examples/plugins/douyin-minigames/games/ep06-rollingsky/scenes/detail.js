@@ -6,8 +6,8 @@ import {
 } from '../rs-profile.js';
 import { audio } from '../rs-audio.js';
 import {
-  createFx, clearFx, updateFx, drawWorld, drawDog, drawBackground, drawLevelBadge, 
-  drawCrownIcon, drawStar4,  drawSpeakerIcon, drawPauseIcon, 
+  createFx, clearFx, updateFx, drawWorld, drawDog, drawBackground, drawLevelBadge,
+  drawCrownIcon, drawStar4,  drawSpeakerIcon, drawPauseIcon,
   emitGem, emitPad, emitHit, emitWin, emitLand, emitCrumble,
   dogScreenPos, rr,
 } from '../rs-draw.js';
@@ -299,14 +299,14 @@ export function createScene() {
       ctl.choose(0);
       audio.stopBgm();
       app = null;
-      down = null; tap = null; drag = null; 
+      down = null; tap = null; drag = null;
     },
     onLayout() { down = null; tap = null; drag = null;  },
     cancelPress() {
-      down = null; tap = null; drag = null; 
+      down = null; tap = null; drag = null;
     },
     onHide() {
-      down = null; tap = null; drag = null; 
+      down = null; tap = null; drag = null;
       if (phase === 'playing' && run && run.state === 'running') pauseGame();
     },
     onShow() {},
@@ -346,7 +346,7 @@ export function createScene() {
       const box = boxOf();
       if (type === 'pointerdown') audio.unlock();
       if (type === 'pointercancel') {
-        down = null; tap = null; drag = null; 
+        down = null; tap = null; drag = null;
         return;
       }
       if (phase === 'lobby') {

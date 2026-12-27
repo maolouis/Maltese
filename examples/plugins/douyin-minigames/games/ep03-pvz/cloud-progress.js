@@ -89,4 +89,3 @@ export function createBestScore(onRestore) {
     },
   };
 }
-

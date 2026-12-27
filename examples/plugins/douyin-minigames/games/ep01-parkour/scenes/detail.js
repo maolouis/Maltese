@@ -835,4 +835,3 @@ export function createScene() {
     },
   };
 }
-

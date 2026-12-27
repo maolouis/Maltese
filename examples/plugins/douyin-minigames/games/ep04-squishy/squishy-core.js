@@ -155,4 +155,3 @@ export const Squish={
   if(!vibChanged)S.vibration=r.vibration!==false
  }
 }
-

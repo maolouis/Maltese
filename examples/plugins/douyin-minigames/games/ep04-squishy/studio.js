@@ -164,4 +164,3 @@ export function createScene(feed=false){
  }
  return {mount(a){app=a;layout()},onLayout:layout,cancelPress(){pending=null;pointer=second=null;release(true)},unmount(){this.cancelPress()},onPointer:input,update(dt){step(dt,buzz);return S.flip>0||S.notice>0||Math.abs(S.speed)+Math.abs(S.pull)>.0001||S.relax>0||S.animating||S.down||S.pressure>.002||S.fresh>0||S.damage<S.goal||flowing()||S.popAt.some(t=>S.time-t<.22)},render}
 }
-

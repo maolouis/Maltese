@@ -629,6 +629,15 @@ struct UsablePlugin {
 
 /// 所有「打开 / 运行」入口共用的强制校验：
 /// 存在 → 停用名单 → 安装登记 → 完整性（manifest + 整树）→ 清单契约。
+pub(crate) fn verified_minigames_dir(roots: &PluginRoots) -> Result<PathBuf, String> {
+    let disabled = crate::pinned_window::disabled_plugins();
+    let usable = ensure_plugin_usable_audited(roots, "douyin-minigames", &disabled, None, false)?;
+    if !usable.preset {
+        return Err("preset required".into());
+    }
+    Ok(usable.directory)
+}
+
 fn ensure_plugin_usable(
     roots: &PluginRoots,
     id: &str,

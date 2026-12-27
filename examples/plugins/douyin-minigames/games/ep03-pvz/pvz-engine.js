@@ -194,4 +194,3 @@ export function step(s,dt){
  s.wave++;s.sky=zone(s)===2?12:6;s.spawn=0;s.next=2;s.sun+=75;s.ttl=2;s.tip='守住了！奖励 75 阳光'
  }
 }
-

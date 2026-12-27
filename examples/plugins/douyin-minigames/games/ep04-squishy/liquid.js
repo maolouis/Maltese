@@ -440,4 +440,3 @@ export function filling(c,S,makeCanvas=()=>document.createElement('canvas'),atla
  c.drawImage(surface.canvas,-450,-450,900,900)
  for(const q of pockets)flakes(c,q,S,atlas,photos,pockets.length)
 }
-

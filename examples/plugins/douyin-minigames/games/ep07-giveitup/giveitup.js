@@ -583,4 +583,3 @@ export const game = {
     return record.clearedLevels.length;
   },
 };
-

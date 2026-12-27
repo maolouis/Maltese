@@ -91,7 +91,7 @@ export function room(detail){
   c.restore()
   if(S.skin===1){for(const k of [-1,1])oval(200+k*24,232,24,19,green);oval(200,232,13,13,'#7dd8ae')}
   if(laugh){for(const k of [-1,1]){c.save();c.translate(200+k*106,289+k*7*sin(u*13));c.rotate(-k*.23);c.beginPath();c.ellipse(0,0,65,31,0,0,Math.PI*2);c.clip();c.drawImage(dog,176,485,230,106,-66,-33,132,66);c.restore()}}
-  
+
   c.restore()
   if(i===0||i===3)for(let j=0;j<6;j++)heart(130+j*84,388-((u*130+j*60)%156),.75+.27*sin(t*7+j))
   if(i===5||i===6){prop(i-5,340,588-44*Math.abs(sin(u*6)),2);if(i===5)for(let j=0;j<12;j++)oval(340+sin(j*13)*90,549+(u*260+j*61)%164,6,5,'#c87631')}

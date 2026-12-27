@@ -1,6 +1,7 @@
 import type { Translations } from "../types";
 
 const en: Translations = {
+  minigames: { name: "Game room", back: "Back", landscape: "Landscape", portrait: "Portrait", play: "Play", error: "Could not load game assets" },
   panelDraft: { title: "Draft", placeholder: "Write a draft...", save: "Save", saving: "Saving...", failed: "Save failed. Your draft remains here; retry to save it.", loading: "Loading...", error: "Panel connection failed" },
   localeLabel: "English",
   localeTag: "en",

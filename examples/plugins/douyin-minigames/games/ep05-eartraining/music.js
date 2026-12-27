@@ -52,4 +52,3 @@ export function drawQuestion(level,id){
  shuffle(choices);
  return {choices,answer:choices.indexOf(correct),sound:{file,totalMs:lengths[file]},prompt};
 }
-

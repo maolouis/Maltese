@@ -212,4 +212,3 @@ export function animate(s,dt){
  step(s,dt)
  for(let r=0;r<5;r++)if(!s.foes.some(e=>e.r===r))spawn(s,(r+Math.floor(s.time))%5,r,1080)
 }
-

@@ -520,7 +520,7 @@ function loadFonts() {
     if (families[1]) fontBold = JSON.stringify(families[1]) + ', "Microsoft YaHei", sans-serif';
     if (families[0] || families[1]) {
       fontsReady = true;
-      
+
       invalidate();
     }
   }).catch(function (err) {

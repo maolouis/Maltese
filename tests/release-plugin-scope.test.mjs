@@ -16,7 +16,7 @@ const read = (...segments) => readFileSync(join(root, ...segments), "utf8");
 const packScript = read("scripts", "pack-plugins.ps1");
 const releaseScript = read("scripts", "release.mjs");
 
-const EXPECTED_PRESET_IDS = ["douyin-open-cli", "orca-monitor", "relation", "sticker-pack", "video-automation"];
+const EXPECTED_PRESET_IDS = ["douyin-minigames", "douyin-open-cli", "orca-monitor", "relation", "sticker-pack", "video-automation"];
 
 test("Item #138 排除清单与退役清单固定，示例源码仍保留在仓库中", () => {
   assert.deepEqual(RELEASE_EXCLUDED_PLUGINS, ["billiards", "hello-world"]);
@@ -33,7 +33,7 @@ test("pack-plugins.ps1 只准备预置目录与基线，不打 zip，-IncludeExc
   assert.doesNotMatch(packScript, /Compress-Archive/);
   assert.match(
     packScript,
-    /\$PRESET_PLUGIN_IDS\s*=\s*@\("video-automation",\s*"relation",\s*"orca-monitor",\s*"douyin-open-cli",\s*"sticker-pack"\)/,
+    /\$PRESET_PLUGIN_IDS\s*=\s*@\("video-automation",\s*"relation",\s*"orca-monitor",\s*"douyin-open-cli",\s*"sticker-pack",\s*"douyin-minigames"\)/,
   );
   assert.match(packScript, /\[string\[\]\]\$Exclude\s*=\s*@\(\)/);
   assert.match(packScript, /\[switch\]\$SkipRepoBaseline/);
@@ -81,7 +81,7 @@ test("发版文档写清插件范围边界（Item #138 与预置分发）", () =
 });
 
 test(
-  "pack-plugins.ps1 实跑：输出 5 个预置目录与基线、清理旧 zip、拒绝排除破坏与安全护栏",
+  "pack-plugins.ps1 实跑：输出 6 个预置目录与基线、清理旧 zip、拒绝排除破坏与安全护栏",
   { skip: process.platform !== "win32" ? "PowerShell 只在 Windows 上可跑" : false },
   () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "maltese-t71-preset-scope-"));

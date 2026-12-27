@@ -21,8 +21,8 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 这里是**第三方本地（Local）插件**的用户目录，每个本地插件是其中一个子文件夹，根目录必须有
 `plugin.json`。点击「安装插件」，粘贴本地插件文件夹或 zip 路径，Maltese 会复制/解压到插件目录。
-官方 5 个预置宿主插件（`video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、
-`sticker-pack`）不放在这里，而是随安装包预置在只读的预置根目录（见下文「分发、安装、停用和卸载」）。
+官方 6 个预置宿主插件（`video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、
+`sticker-pack`、`douyin-minigames`）不放在这里，而是随安装包预置在只读的预置根目录（见下文「分发、安装、停用和卸载」）。
 
 > 安装入口支持**文件夹或 zip**：zip 会解压后只取含 `plugin.json` 的那一层目录；
 > 手动解压后再选文件夹也可以（文件夹里应直接看到 `plugin.json`）。
@@ -142,9 +142,9 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   UNC（`\\server\...`）、以 `/` 或 `\` 开头的写法一律拒绝，解析后的真实路径还必须
   落在插件目录内（符号链接也逃不出去）。
 - 写 `"ui": "host"` 表示界面由宿主前端（`src/plugins/` 下的 `pluginHostRegistry.tsx`）渲染，仅限 `preset` / `official` 信任。
-  **自动刷视频、关系（邀请制）、Orca 监控、抖音运营、拓展表情包这 5 个官方宿主插件随应用以 Preset 预置分发**：
+  **自动刷视频、关系（邀请制）、Orca 监控、抖音运营、拓展表情包、[抖音小站小游戏合集](douyin-minigames.md)这 6 个官方宿主插件随应用以 Preset 预置分发**：
   分发清单在 `examples/plugins/video-automation`、`examples/plugins/relation`、
-  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`、`examples/plugins/sticker-pack`（均为 `"schemaVersion": 2`、`license: "MIT"`、`"ui": "host"`），
+  `examples/plugins/orca-monitor`、`examples/plugins/douyin-open-cli`、`examples/plugins/sticker-pack`、`examples/plugins/douyin-minigames`（均为 `"schemaVersion": 2`、`license: "MIT"`、`"ui": "host"`），
   随 NSIS 安装包（`<安装目录>/plugins`）与便携 zip（`<安装目录>/resources/plugins`）直接落盘，装好即用，**不再打 zip 让用户手装**。
 - **`examples/plugins/orca-monitor` 与 `src/plugins/orca-monitor` 的分工**：前者是随包预置的 v2 分发清单目录
   （`capabilities: []`、`license: "MIT"`、`"ui": "host"`）；后者是宿主 React 界面组件源码目录，里面的
@@ -178,15 +178,15 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 ## 分发、安装、停用和卸载
 
-- **官方预置随包自带（T-71 hotfix）**：`video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、`sticker-pack`
-  共 5 个官方插件以 `Preset` 信任随包预置，全新安装无需任何手装即可在插件中心看到。卡片字段为
+- **官方预置随包自带（T-71 hotfix）**：`video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、`sticker-pack`、`douyin-minigames`
+  共 6 个官方插件以 `Preset` 信任随包预置，全新安装无需任何手装即可在插件中心看到。卡片字段为
   `builtin: false`（因此可停用/启用、可加入 Tab 与固定窗，走 host 渲染路径）、`locked: true`（不可卸载）、
   `trust: "preset"`、`integrity: "ok"`（与 `preset-baseline.json` 核对一致时）。前端 `isPluginIntegrityBlocked`
   只在非内置且 `integrity` 非 `"ok"` 时拦截，预置 `integrity: "ok"` 直接放行；被篡改时显示「预置」及预置专属修复提示，
   提示「修复或重新安装应用（无需手动安装插件 zip）」，绝不引导用户手装 zip。历史文案里的 `sticker-pack.zip`
   仅作旧分发方式对照：本版起不再产出 `sticker-pack.zip` 等官方插件 zip（旧的官方 zip 如 `relationship.zip` 只会被
   `pack-plugins.ps1` 在输出目录中清理，不再进入发版资产）。
-- **`pack-plugins.ps1` 职责与护栏**：运行 `powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>` 只把 5 个
+- **`pack-plugins.ps1` 职责与护栏**：运行 `powershell -File scripts/pack-plugins.ps1 -OutputDir <目录>` 只把 6 个
   预置源目录复制为**展开的预置目录**并在输出根目录生成 `preset-baseline.json`（含 `manifestSha256` 与整树 `treeSha256`），
   **不再使用 `Compress-Archive`、不生成任何 zip**。默认同时刷新仓库 `examples/preset-baseline/preset-baseline.json`；
   传 `-SkipRepoBaseline` 则只写输出目录、不动仓库基线。`-Exclude` 可额外排除指定预置 id（用于诊断，输出基线同步只含实际选中的预置）；
@@ -202,10 +202,10 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
   候选必须通过 `is_valid_preset_root`：普通目录非重解析点、**根目录含 `preset-baseline.json`**、至少一个非 `.` 开头且含
   `plugin.json` 的子目录，且与 `data_root/plugins` 不重叠。因此旧版遗留的散装 `<安装目录>/plugins`（只有几个 `.zip` 或
   没有基线文件）**不会**被误认成预置根。
-- **安装包与发版资产中的预置**：NSIS 安装包由 `tauri.conf.json` `bundle.resources` 把 5 个 `examples/plugins/<id>` 映射到
+- **安装包与发版资产中的预置**：NSIS 安装包由 `tauri.conf.json` `bundle.resources` 把 6 个 `examples/plugins/<id>` 映射到
   `plugins/<id>/`、把 `examples/preset-baseline` 映射到 `plugins/`（其中只有 `preset-baseline.json`）。
   `release.mjs` 在压缩便携 zip 前调用 `pack-plugins.ps1 -OutputDir <stage>/resources/plugins -SkipRepoBaseline` 并把
-  `<stage>/resources/plugins` 打进便携包，且打包后断言基线与 5 个预置目录存在、无排除/退役项、无任何 `.zip`；
+  `<stage>/resources/plugins` 打进便携包，且打包后断言基线与 6 个预置目录存在、无排除/退役项、无任何 `.zip`；
   GitHub Release 上传资产只有 setup exe / `.sig` / `latest.json` / 便携 zip / 便携 exe / `SHA256SUMS`，**不再上传插件 zip**。
 - **安装（仅第三方本地 Local 插件）**：把第三方插件 zip 或文件夹路径粘进插件中心点「安装插件」（官方预置不需要也不应走这里）。2.1.1 起先调用
   `preview_plugin_package` 在隔离 staging 目录完成安全校验，弹出能力确认框（列出能力、信任级别、
@@ -266,7 +266,7 @@ Maltese 的「插件」页同时管理内置功能和第三方插件。当前的
 
 仓库里的 `examples/plugins/hello-world/` 是最小 v2 第三方插件示例（`schemaVersion: 2`、`license: "MIT"`、
 `ui: "index.html"`、`capabilities: ["process"]`，动作 `command: "powershell.exe"`，`args` 中用 `${pluginDir}\hello.ps1`）。
-它**不随包预置、也不进入预置输出**（Item #138：示例插件不跟随发版；`pack-plugins.ps1` 只产出 5 个预置目录与基线，
+它**不随包预置、也不进入预置输出**（Item #138：示例插件不跟随发版；`pack-plugins.ps1` 只产出 6 个预置目录与基线，
 不再产出任何 zip，`-IncludeExcluded` 已退役并会直接报错）。它专门用于测试**本地文件夹安装 Local 插件**的完整链路：
 
 1. 复制 `examples/plugins/hello-world/` 到一个临时测试文件夹（避免污染仓库源目录）；
@@ -351,7 +351,7 @@ v2 字段与限制（宿主版本取 `Cargo.toml` 的 `CARGO_PKG_VERSION`，本�
 
 | 字段 | 规则 |
 | --- | --- |
-| `id` | ASCII 字母/数字/`.`/`_`/`-`，1–64 字符，不以 `.` 开头、不含 `..`；Local（`trust == Local`）的保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`、`sticker-pack` 以及 `maltese.*` / `maltese-*` 命名空间（大小写不敏感）拒绝：`reserved_plugin_id`。该拦截只针对 Local 本地安装链（预览/安装/升级一律以 Local 调用校验），Preset / Official 信任不触发 `reserved_plugin_id` |
+| `id` | ASCII 字母/数字/`.`/`_`/`-`，1–64 字符，不以 `.` 开头、不含 `..`；Local（`trust == Local`）的保留名 `video-automation`、`relation`、`relationship`、`orca-monitor`、`douyin-open-cli`、`billiards`、`sticker-pack`、`douyin-minigames` 以及 `maltese.*` / `maltese-*` 命名空间（大小写不敏感）拒绝：`reserved_plugin_id`。该拦截只针对 Local 本地安装链（预览/安装/升级一律以 Local 调用校验），Preset / Official 信任不触发 `reserved_plugin_id` |
 | `name` | 1–80 字符，必填 |
 | `version` | 必填合法 semver（`version_invalid`）；未写按无效处理 |
 | `minHostVersion` | 可选合法 semver；若高于当前宿主版本返回 `host_too_old`；非法返回 `version_invalid` |
@@ -443,7 +443,7 @@ homepage/license/ui/actions/capabilities）、`sourceKind`（`zip` / `folder`）
   `removing` 日志补完删除；损坏日志直接清理；清理超过 24h 的 `.staging` / `.backup`；写 `recovery` 审计。
   启动时在 `lib.rs` setup 阶段经 `reconcile_plugin_state_at_startup` 执行并打印恢复日志。
 - **官方旧用户目录无损迁移（T-71，在 `reconcile_plugin_state` 持锁内与 `list_plugins` 前置 best-effort 两处触发，幂等）**：
-  - **迁移对象**：用户目录 `data/plugins/<id>` 下的普通非重解析目录，且 id 属于：预置根已提供的预置 ID（5 个预置中对应存在的目录）
+  - **迁移对象**：用户目录 `data/plugins/<id>` 下的普通非重解析目录，且 id 属于：预置根已提供的预置 ID（6 个预置中对应存在的目录）
     或退役官方 ID `relationship`、`billiards`、`hello-world`。**普通第三方目录绝不迁移**；符号链接/重解析点跳过并记 warning 与 `failed` 审计。
   - **前置读登记**：迁移前先读 `installed.json`；若文件存在但读取/解析失败，**立即中止，不搬任何目录、不改 `installed.json`**，
     由外层降级处理（列表仍能显示预置）。
@@ -543,7 +543,7 @@ Rust `plugin_package::ERROR_CODES`、`src/plugins/pluginErrors.ts` 与下表三�
 
 | 插件 | schemaVersion | trust | ui | 2.1.1（含 T-71 hotfix）行为 |
 | --- | --- | --- | --- | --- |
-| `video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、`sticker-pack`（5 个随包预置） | v2 | preset（随包预置，`locked: true`） | `host` | 预置根（`<install>/plugins` 或 `<install>/resources/plugins`）优先加载，无需 `installed.json`；`integrity` 核对 `preset-baseline.json`，`ok` 可正常打开、进 Tab、固定到桌面（`embeddable: true`）与启停，不可卸载（`plugin_locked`）；篡改后显示 `modified` 并拦截。旧的 `data/plugins/<id>` 残留目录被无损迁移到 `.migrated-backup/` |
+| `video-automation`、`relation`、`orca-monitor`、`douyin-open-cli`、`sticker-pack`（6 个随包预置） | v2 | preset（随包预置，`locked: true`） | `host` | 预置根（`<install>/plugins` 或 `<install>/resources/plugins`）优先加载，无需 `installed.json`；`integrity` 核对 `preset-baseline.json`，`ok` 可正常打开、进 Tab、固定到桌面（`embeddable: true`）与启停，不可卸载（`plugin_locked`）；篡改后显示 `modified` 并拦截。旧的 `data/plugins/<id>` 残留目录被无损迁移到 `.migrated-backup/` |
 | `relationship`（退役旧关系 id，仍在保留名列表中） | 旧目录 v1 / 新包 v2 | 旧目录曾 local（已退役不随包） | `host` | 不预置、不生成卡片（列表跳过 `RETIRED_USER_PLUGIN_IDS`）；本地旧目录若存在会一次性无损迁到 `.migrated-backup/`；`plugin-data/relationship` **原样保留不合并**；若用户手工伪造该 id 本地安装仍按 `reserved_plugin_id` 拒绝 |
 | `billiards`（Item #138 排除项，保留名之一） | 源码 v2，但不随包预置 | 原生功能不经插件 Local 安装链 | `host`（仅原生窗） | 不随包预置、不出预置卡片（列表同样跳过 `RETIRED_USER_PLUGIN_IDS`）；旧 `data/plugins/billiards` 无损备份到 `.migrated-backup/`；**原生台球窗口 `open_billiards_window` 与既有 `plugin:billiards` 固定卡仍可用**；若拿源码本地安装仍被 `reserved_plugin_id` / `host_ui_reserved` 拒绝 |
 | `hello-world` 示例 | v2（`license: "MIT"`） | local（仅本地文件夹安装） | `index.html` | 不预置、不进预置输出；通过本地文件夹预览+确认安装到 `data/plugins/hello-world` 并登记；`powershell.exe` 动作通过命令白名单，`args` 中 `${pluginDir}` 正常展开，iframe 走共享 sandbox + CSP |
@@ -553,7 +553,7 @@ v1 旧插件兼容规则本身未改（v1 省略 `schemaVersion` 时宽容忽略
 Local 保留 id 限制只在 v2 严格生效），v1 官方清单兼容由 Rust 单测 `origin_compat_v1_official_manifests_install_without_actions`、
 `v1_*` 系列与 `list_plugins_reports_v2_violations_and_v1_official_compatibility` 覆盖。
 注意：v1 插件若含白名单之外的动作命令，同样会被 `command_not_allowed` 拒绝（这是 2.1.1 对旧动作的
-硬化边界）；当前 5 个官方预置已全部升级为 v2 `manifest`，其中 4 个能力数组为 `[]`、`sticker-pack` 为 `["stickerPack"]`，`actions` 均为 `[]`。
+硬化边界）；当前 6 个官方预置已全部升级为 v2 `manifest`，其中 5 个能力数组为 `[]`、`sticker-pack` 为 `["stickerPack"]`，`actions` 均为 `[]`。
 
 ### 未实现边界（S8–S10，延至 2.1.2+）
 

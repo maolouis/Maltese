@@ -1,14 +1,637 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="openplay-orientation" content="portrait">
-<title>小鸡毛陪你过平安夜</title>
-<style>html,body{margin:0;height:100%;background:#101218;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}canvas{display:block;width:100%;height:100%}</style>
-<script src="douyin-interact-bridge-sdk.js"></script>
+<script src="../../dy-desktop-shim.js" data-game="ep02-xmas"></script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#162542">
+<title>平安夜小狗陪伴计划</title>
+<style>
+:root{
+  --night-0:#101b33; --night-1:#182847; --night-2:#263b63;
+  --cream:#FFF7E6; --cream-2:#FCEBCB; --paper:#FFF9EB; --ink:#30221B;
+  --gold:#FFC94D; --gold-soft:#FFE49A; --red:#E54438; --red-dark:#B93229;
+  --green:#3E9B6D; --muted:#7A5A44; --line:#E7CFA8;
+}
+*{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--night-0);
+  font-family:Xmas,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;color:var(--cream);
+  -webkit-user-select:none;user-select:none;touch-action:manipulation;}
+button,a{font-family:inherit;-webkit-tap-highlight-color:transparent;touch-action:manipulation;}
+button{border:none;cursor:pointer;outline:none;}
+button:focus-visible,a:focus-visible{outline:3px solid var(--gold);outline-offset:2px;}
+#bgOuter{position:fixed;inset:0;background:
+  radial-gradient(900px 600px at 20% 15%,rgba(85,124,190,.22),transparent 65%),
+  radial-gradient(700px 700px at 85% 85%,rgba(229,116,72,.14),transparent 65%),
+  linear-gradient(160deg,#0F1A31 0%,#182A4C 55%,#111C35 100%);}
+#bgStars{position:fixed;inset:0;pointer-events:none;overflow:hidden;}
+.bokeh{position:absolute;border-radius:50%;filter:blur(1px);opacity:.28;}
+#app{position:relative;width:100%;height:100vh;height:100dvh;margin:0 auto;overflow:hidden;
+  background:linear-gradient(180deg,#1A2C50 0%,#223961 48%,#2E3E5E 78%,#473B4C 100%);
+  display:flex;flex-direction:column;isolation:isolate;}
+@media (min-width:600px){
+  body{display:flex;align-items:center;justify-content:center;}
+  #app{width:412px;height:min(calc(100dvh - 28px),860px);border-radius:30px;
+    border:3px solid rgba(255,220,150,.35);box-shadow:0 28px 80px rgba(0,0,0,.55),0 0 0 8px rgba(255,255,255,.03);}
+}
+/* Room backdrop */
+#roomBackdrop{position:absolute;inset:0;z-index:0;pointer-events:none;overflow:hidden;}
+#roomBackdrop svg{position:absolute;inset:0;width:100%;height:100%;}
+#bgSnow{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;}
+#fxCanvas{position:absolute;inset:0;width:100%;height:100%;z-index:45;pointer-events:none;}
+#topBar{position:relative;z-index:10;flex:0 0 50px;height:50px;display:flex;align-items:center;justify-content:space-between;
+  padding:4px 12px 2px 14px;background:linear-gradient(180deg,rgba(12,22,43,.62),rgba(12,22,43,.12));}
+.brand{display:flex;align-items:center;gap:7px;font-size:13.5px;font-weight:700;letter-spacing:.5px;color:#FFE7B0;}
+.brand svg{width:20px;height:20px;flex:0 0 20px;}
+.icon-btn{width:44px;height:44px;border-radius:13px;background:rgba(255,248,230,.12);border:1.5px solid rgba(255,231,176,.28);
+  display:flex;align-items:center;justify-content:center;color:#FFE7B0;padding:0;}
+.icon-btn svg{width:22px;height:22px;}
+.icon-btn.muted{color:#9BAECB;background:rgba(255,255,255,.06);}
+#progressBar{position:relative;z-index:10;flex:0 0 32px;height:32px;display:flex;align-items:center;justify-content:center;gap:5px;padding:0 10px 3px;}
+.step-pill{display:flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;
+  color:#B9C8E0;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.08);white-space:nowrap;line-height:1.2;}
+.step-pill .num{display:inline-flex;width:16px;height:16px;border-radius:50%;align-items:center;justify-content:center;font-size:10px;background:rgba(255,255,255,.12);}
+.step-pill.active{color:var(--ink);background:var(--gold);border-color:#FFE29A;box-shadow:0 2px 10px rgba(255,201,77,.32);}
+.step-pill.active .num{background:var(--red);color:#fff;}
+.step-pill.done{color:#FFE4A3;background:rgba(255,201,77,.14);border-color:rgba(255,201,77,.28);}
+#main{position:relative;z-index:5;flex:1 1 auto;min-height:0;overflow:hidden;}
+.screen{position:absolute;inset:0;display:none;flex-direction:column;padding:2px 13px 0;min-height:0;}
+.screen.active{display:flex;}
+.title-block{flex:0 0 auto;text-align:center;margin-bottom:7px;}
+.kicker{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:1px;color:#FFD978;background:rgba(255,201,77,.13);
+  border:1px solid rgba(255,217,120,.3);border-radius:999px;padding:2px 10px;margin-bottom:4px;}
+h1,h2{margin:0;color:#FFF4DA;font-weight:800;letter-spacing:.5px;text-shadow:0 2px 12px rgba(0,0,0,.25);}
+h1{font-size:24px;line-height:1.24;}
+h2{font-size:20.5px;line-height:1.25;}
+.sub{margin:4px 0 0;font-size:12px;line-height:1.35;color:#D3DDF0;}
+
+/* Dog select */
+#dogCards{flex:0 0 auto;min-height:0;display:flex;gap:10px;margin:3px 0 8px;}
+.dog-card{flex:1 1 0;min-width:0;position:relative;border-radius:22px;padding:11px 8px 11px;
+  background:linear-gradient(180deg,#FFF8E9 0%,#FBE9C8 100%);color:var(--ink);border:3px solid rgba(255,255,255,.35);
+  box-shadow:0 10px 24px rgba(6,14,30,.28);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  transition:transform .18s ease, border-color .18s ease, box-shadow .18s ease;}
+.dog-card.selected{border-color:var(--gold);transform:translateY(-3px);
+  box-shadow:0 0 0 3px rgba(255,201,77,.34),0 16px 32px rgba(6,14,30,.36);}
+.dog-card .tag{font-size:10.5px;font-weight:700;padding:3px 8px;border-radius:999px;white-space:nowrap;}
+.dog-card.bai .tag{background:#E8F0FA;color:#36527A;}
+.dog-card.jin .tag{background:#FFE0B5;color:#7B441B;}
+.dog-img-box{width:100%;height:clamp(96px,17.5vh,158px);display:flex;align-items:center;justify-content:center;margin:5px 0 3px;}
+.cozy-preview{flex:1 1 auto;min-height:70px;margin:0 0 7px;border-radius:20px;overflow:hidden;position:relative;
+  border:1.5px solid rgba(255,214,130,.28);background:linear-gradient(180deg,rgba(18,29,54,.55),rgba(48,38,52,.65));display:flex;align-items:center;justify-content:center;}
+.cozy-preview svg{width:100%;height:100%;max-height:100%;}
+@media (max-height:660px){ .cozy-preview{display:none;} #dogCards{flex:1 1 auto;} .dog-card{justify-content:space-between;} }
+.dog-img-box img{height:100%;width:auto;max-width:100%;object-fit:contain;pointer-events:none;}
+.dog-name{font-size:22px;font-weight:800;line-height:1.2;color:var(--ink);}
+.dog-trait{font-size:10.5px;font-weight:700;color:#8B6041;margin-top:3px;line-height:1.3;}
+.dog-quote{margin-top:8px;width:100%;background:rgba(255,255,255,.78);border-radius:13px;padding:7px 6px;
+  font-size:12px;line-height:1.42;color:#4A3426;font-weight:600;min-height:48px;display:flex;align-items:center;justify-content:center;}
+.check-badge{position:absolute;top:8px;right:8px;width:24px;height:24px;border-radius:50%;background:var(--red);color:#fff;
+  display:none;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.2);}
+.dog-card.selected .check-badge{display:flex;}
+.check-badge svg{width:14px;height:14px;}
+.bottom-dock{flex:0 0 auto;padding:4px 1px calc(9px + env(safe-area-inset-bottom,0px));z-index:12;}
+.primary-btn{width:100%;min-height:50px;height:50px;border-radius:16px;background:var(--gold);color:var(--ink);
+  font-size:16px;font-weight:800;border:2.5px solid var(--ink);box-shadow:0 4px 0 var(--ink);
+  display:flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;padding:0 12px;line-height:1.2;}
+.primary-btn:active{transform:translateY(2px);box-shadow:0 2px 0 var(--ink);}
+.primary-btn[disabled]{background:#B7C1D3;color:#58657C;border-color:#4D5B75;box-shadow:0 4px 0 #4D5B75;cursor:not-allowed;}
+.primary-btn svg{width:20px;height:20px;flex:0 0 20px;}
+.secondary-btn{min-height:44px;height:44px;border-radius:14px;background:#FFF6E3;color:var(--ink);font-size:13.5px;font-weight:800;
+  border:2px solid var(--ink);box-shadow:0 3px 0 var(--ink);display:flex;align-items:center;justify-content:center;padding:0 8px;}
+.key-hint{margin-top:8px;text-align:center;font-size:10.5px;color:#C4D2E8;line-height:1.25;}
+
+/* Lights screen */
+.tree-stage{flex:1 1 auto;min-height:140px;display:flex;align-items:stretch;gap:6px;margin:0 -2px 6px;position:relative;}
+.tree-box{flex:1 1 auto;min-width:0;position:relative;min-height:0;display:flex;align-items:center;justify-content:center;}
+.tree-inner{position:relative;flex:0 0 auto;}
+#treeSvg{width:100%;height:100%;max-height:100%;object-fit:contain;overflow:visible;}
+#garlandOverlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;}
+.garland-cord{fill:none;stroke:#3A4B67;stroke-width:2.4;stroke-linecap:round;}
+.garland-g.on .garland-cord{stroke:#B88A48;}
+.garland-layer{position:absolute;inset:0;pointer-events:none;z-index:4;}
+.lamp-strand{position:absolute;width:44px;height:44px;transform:translateY(-50%);padding:0;margin:0;
+  pointer-events:auto;border-radius:50%;background:#26385C;border:2px solid rgba(255,214,130,.55);
+  box-shadow:0 4px 12px rgba(0,0,0,.3);display:flex;align-items:center;justify-content:center;color:#FFE6A8;}
+.lamp-strand svg{width:34px;height:34px;overflow:visible;}
+.lamp-strand .b-bulb{fill:#677B9B;stroke:#1E2A40;stroke-width:1.5;}
+.lamp-strand .b-num{font-size:10px;font-weight:800;fill:#E8F0FF;font-family:"Microsoft YaHei",sans-serif;}
+.lamp-strand.on{background:#FFE7AE;border-color:#FFC94D;box-shadow:0 0 16px rgba(255,201,77,.65),0 4px 10px rgba(0,0,0,.25);}
+.lamp-strand.on .b-num{fill:#7A2E1E;}
+.lamp-strand.lit-pop svg{transform:scale(1.12);transform-origin:center;}
+.side-col{flex:0 0 33%;width:33%;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:6px;position:relative;}
+.light-count-pill{position:absolute;top:2px;left:0;right:0;margin:0 auto;width:max-content;max-width:100%;
+  font-size:11px;font-weight:800;color:#FFE39A;background:rgba(16,27,51,.62);border:1px solid rgba(255,201,77,.35);
+  border-radius:999px;padding:3px 8px;text-align:center;white-space:nowrap;}
+.bubble{position:relative;background:#FFF9EB;color:var(--ink);border-radius:15px;padding:8px 9px;font-size:12px;line-height:1.42;
+  font-weight:600;box-shadow:0 6px 18px rgba(0,0,0,.2);border:2px solid #E9CFA4;width:100%;margin-top:30px;}
+.bubble:after{content:"";position:absolute;bottom:-9px;left:50%;margin-left:-8px;border:8px solid transparent;
+  border-top-color:#E9CFA4;border-bottom:0;}
+.light-dog-box{height:clamp(92px,19vh,178px);width:100%;display:flex;align-items:flex-end;justify-content:center;margin-top:8px;position:relative;}
+.light-dog-box:before{content:"";position:absolute;bottom:2px;width:96%;height:18px;border-radius:50%;background:rgba(255,190,90,.18);}
+.light-dog-box img{height:100%;width:auto;max-width:100%;object-fit:contain;position:relative;z-index:1;}
+.mood-box{flex:0 0 auto;background:rgba(255,248,232,.97);border-radius:18px;padding:9px 10px;border:2px solid #F2D6A2;
+  box-shadow:0 8px 22px rgba(6,14,30,.22);color:var(--ink);margin-bottom:7px;}
+.mood-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:7px;}
+.mood-title{font-size:12.5px;font-weight:800;color:#5C3A25;}
+.mood-req{font-size:10.5px;font-weight:700;color:#A8623A;}
+.mood-row{display:flex;gap:8px;}
+.mood-btn{flex:1;min-height:50px;border-radius:13px;background:#FFFDF8;border:2px solid #E4C9A0;padding:6px 4px;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--ink);}
+.mood-btn .m-t{font-size:14px;font-weight:800;line-height:1.2;}
+.mood-btn .m-s{font-size:10.5px;color:#8A6347;margin-top:2px;line-height:1.2;}
+.mood-btn.selected{background:#FFE7B8;border-color:var(--red);box-shadow:0 0 0 2px rgba(229,68,56,.18);}
+.mood-btn.selected .m-t{color:#B53127;}
+
+/* Worry screen */
+.worry-scene{flex:1 1 auto;min-height:175px;position:relative;margin:0 0 6px;border-radius:20px;
+  background:linear-gradient(180deg,rgba(14,26,50,.55),rgba(26,40,70,.34));border:1.5px solid rgba(255,224,160,.18);overflow:hidden;}
+.rope-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;}
+.worry-grid{position:relative;z-index:2;display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:1fr 1fr;
+  height:100%;padding:clamp(22px,3.6vh,34px) 7px 10px;gap:8px 4px;}
+.worry-slot{position:relative;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;}
+.worry-slot:nth-child(1){grid-column:1 / span 2;grid-row:1;}
+.worry-slot:nth-child(2){grid-column:3 / span 2;grid-row:1;}
+.worry-slot:nth-child(3){grid-column:5 / span 2;grid-row:1;}
+.worry-slot:nth-child(4){grid-column:2 / span 2;grid-row:2;}
+.worry-slot:nth-child(5){grid-column:4 / span 2;grid-row:2;}
+.worry-item{position:relative;width:100%;height:100%;max-height:128px;min-height:88px;border-radius:20px 20px 24px 24px;
+  background:linear-gradient(180deg,#F7E3BF 0%,#EBC98E 100%);border:2.5px solid #5A3B25;color:#3E281A;
+  box-shadow:0 8px 16px rgba(0,0,0,.25);padding:26px 5px 13px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  transform-origin:50% -20px;}
+.worry-item:before{content:"";position:absolute;top:-11px;left:50%;margin-left:-22px;width:44px;height:14px;border-radius:12px 12px 4px 4px;
+  background:#D6483C;border:2px solid #5A3B25;}
+.worry-item .w-tag{position:absolute;top:7px;font-size:9.5px;font-weight:800;color:#8B4A2B;letter-spacing:.5px;}
+.worry-item .w-title{font-size:13px;font-weight:800;line-height:1.28;color:#3B2518;max-width:100%;word-break:break-word;}
+.worry-item .w-sub{font-size:10px;color:#7B5438;margin-top:4px;line-height:1.2;}
+.worry-item .hold-bar{position:absolute;left:12%;right:12%;bottom:6px;height:4px;border-radius:4px;background:rgba(90,59,37,.14);overflow:hidden;}
+.worry-item .hold-fill{display:block;height:100%;width:0%;background:var(--red);}
+.worry-slot.cleared::before{content:"";position:absolute;top:-10px;width:2px;height:24px;background:rgba(255,232,180,.35);}
+.snow-gone{display:none;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#DCEBFF;
+  background:rgba(255,255,255,.08);border:1.5px dashed rgba(220,235,255,.36);border-radius:18px;width:92%;height:82%;min-height:72px;padding:4px;text-align:center;}
+.snow-gone svg{width:26px;height:26px;}
+.snow-gone span{font-size:10.5px;font-weight:700;color:#D6E6FC;}
+.worry-slot.cleared .worry-item{display:none;}
+.worry-slot.cleared .snow-gone{display:flex;}
+.worry-support{flex:0 0 auto;display:flex;align-items:center;gap:8px;background:rgba(255,248,232,.96);border-radius:17px;
+  padding:5px 9px;border:2px solid #F0D29E;margin-bottom:6px;color:var(--ink);min-height:62px;}
+.worry-dog-sm{width:56px;height:56px;flex:0 0 56px;object-fit:contain;}
+#worryBubble{flex:1 1 auto;min-width:0;font-size:12px;line-height:1.36;font-weight:700;color:#4B3122;}
+.bin-wrap{flex:0 0 54px;width:54px;display:flex;flex-direction:column;align-items:center;position:relative;}
+.bin-wrap svg{width:40px;height:44px;}
+.bin-count{font-size:10px;font-weight:800;color:#8B442B;margin-top:-4px;}
+
+/* Letter screen */
+.letter-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;padding:2px 2px 8px;scrollbar-width:thin;scrollbar-color:#D7B77E transparent;}
+.letter-paper{position:relative;background:
+  repeating-linear-gradient(180deg,transparent 0,transparent 27px,rgba(210,170,115,.12) 27px,rgba(210,170,115,.12) 28px),
+  linear-gradient(180deg,#FFFAEF,#FFF4DC);
+  border-radius:18px;border:2px solid #E6C795;padding:16px 14px 14px;color:var(--ink);
+  box-shadow:0 12px 28px rgba(5,12,28,.28);}
+.washi{position:absolute;top:-1px;left:50%;transform:translateX(-50%) rotate(-2deg);background:rgba(229,68,56,.9);color:#FFF7E6;
+  font-size:10.5px;font-weight:800;letter-spacing:2px;padding:3px 16px;border-radius:0 0 8px 8px;}
+.letter-head{display:flex;align-items:center;justify-content:space-between;margin-top:10px;padding-bottom:8px;border-bottom:1.5px dashed #E3C392;}
+.letter-to{font-family:"KaiTi","STKaiti","Microsoft YaHei",serif;font-size:20px;font-weight:800;color:#8A3528;}
+.stamp{width:42px;height:46px;border:2px solid #D66856;border-radius:6px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  color:#C04B3B;font-size:10px;font-weight:800;line-height:1.1;transform:rotate(6deg);background:rgba(255,255,255,.6);}
+.stamp svg{width:20px;height:20px;margin-bottom:1px;}
+.letter-p{font-family:"KaiTi","STKaiti","Microsoft YaHei",serif;font-size:15.5px;line-height:1.64;color:#3D2B21;margin:8px 0 0;font-weight:600;}
+.fortune-box{margin-top:13px;background:linear-gradient(135deg,#FFE8AC,#FFD982);border:2px solid #D9A347;border-radius:14px;padding:10px 11px;position:relative;}
+.fortune-label{font-size:11px;font-weight:800;color:#8B4425;letter-spacing:1px;}
+#fortuneText{font-family:"KaiTi","STKaiti","Microsoft YaHei",serif;font-size:18px;line-height:1.45;font-weight:800;color:#7A2B20;margin-top:4px;}
+.letter-sign{margin-top:12px;display:flex;align-items:center;justify-content:flex-end;gap:6px;font-family:"KaiTi","Microsoft YaHei",serif;
+  font-size:15.5px;font-weight:800;color:#7C3528;}
+.letter-sign svg{width:20px;height:20px;}
+.letter-btns{display:flex;flex-direction:column;gap:7px;}
+.letter-row2{display:flex;gap:8px;}
+.letter-row2 .secondary-btn{flex:1;}
+/* Envelope overlay */
+#envelopeIntro{position:absolute;inset:0;z-index:30;background:radial-gradient(circle at 50% 45%,rgba(64,48,46,.82),rgba(12,22,42,.95));
+  display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;}
+#envelopeIntro.hidden{display:none;}
+.envelope-art{width:min(82%,290px);position:relative;}
+.envelope-art svg{width:100%;height:auto;display:block;overflow:visible;}
+.env-btn-hint{margin-top:18px;color:#FFE3A1;font-size:14px;font-weight:700;}
+.env-sub{margin-top:7px;color:#CFD9EC;font-size:12px;}
+
+/* Card modal */
+#cardModal{position:absolute;inset:0;z-index:60;background:rgba(8,15,30,.84);display:none;align-items:center;justify-content:center;padding:12px;}
+#cardModal.show{display:flex;}
+.modal-panel{width:100%;max-width:370px;height:calc(100% - 6px);max-height:740px;background:linear-gradient(180deg,#FFF8E9,#FBE8C8);border-radius:22px;
+  border:3px solid var(--ink);box-shadow:0 24px 60px rgba(0,0,0,.5);padding:11px 12px 12px;display:flex;flex-direction:column;min-height:0;color:var(--ink);}
+.modal-head{display:flex;align-items:center;justify-content:space-between;flex:0 0 44px;margin-bottom:6px;}
+.modal-title{font-size:16px;font-weight:800;color:#5B2D20;}
+.modal-close{width:44px;height:44px;border-radius:12px;background:#F4DFC0;color:var(--ink);display:flex;align-items:center;justify-content:center;border:2px solid #D8B27C;}
+.modal-close svg{width:20px;height:20px;}
+.card-preview-box{flex:1 1 auto;min-height:120px;background:#162542;border-radius:15px;display:flex;align-items:center;justify-content:center;padding:8px;overflow:hidden;}
+#cardImg{display:block;object-fit:contain;border-radius:9px;box-shadow:0 8px 22px rgba(0,0,0,.4);}
+.card-tip{font-size:11px;color:#7A543A;text-align:center;line-height:1.4;margin:8px 2px;}
+.modal-btns{display:flex;gap:8px;flex:0 0 auto;}
+.modal-btns .primary-btn{flex:1.2;min-height:46px;height:46px;font-size:14.5px;}
+.modal-btns .secondary-btn{flex:1;font-size:13.5px;}
+
+/* Toast */
+#toast{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:80;background:rgba(24,34,56,.94);color:#FFE6A8;
+  border:1.5px solid rgba(255,201,77,.5);border-radius:999px;padding:8px 15px;font-size:12px;font-weight:700;white-space:nowrap;
+  opacity:0;pointer-events:none;transition:opacity .2s;}
+#toast.show{opacity:1;}
+
+/* Transition glow overlay (JS-driven, also CSS fallback) */
+#lightVeil{position:absolute;inset:0;z-index:55;pointer-events:none;opacity:0;
+  background:radial-gradient(circle at 50% 45%,rgba(255,224,150,.85),rgba(255,174,82,.42) 45%,rgba(24,36,68,0) 78%);}
+
+body.manual *{transition:none !important;animation:none !important;}
+
+/* Compact heights: 568 / 640 / 680 */
+@media (max-height:700px){
+  #topBar{flex-basis:44px;height:44px;}
+  #progressBar{flex-basis:28px;height:28px;padding-bottom:2px;}
+  .step-pill{font-size:10px;padding:2px 6px;}
+  .screen{padding:0 10px;}
+  .title-block{margin-bottom:5px;}
+  .kicker{display:none;}
+  h1{font-size:20px;} h2{font-size:17.5px;}
+  .sub{font-size:11px;margin-top:2px;}
+  .dog-card{padding:7px 6px;border-radius:18px;border-width:2.5px;}
+  .dog-card .tag{font-size:9.5px;padding:2px 6px;}
+  .dog-img-box{height:clamp(70px,17vh,105px);margin:2px 0;}
+  .dog-name{font-size:18px;}
+  .dog-trait{font-size:9.5px;margin-top:2px;}
+  .dog-quote{font-size:11px;line-height:1.32;padding:5px 4px;margin-top:5px;min-height:40px;}
+  .primary-btn{min-height:46px;height:46px;font-size:14.5px;box-shadow:0 3px 0 var(--ink);}
+  .key-hint{margin-top:5px;font-size:9.5px;}
+  .bottom-dock{padding-bottom:calc(7px + env(safe-area-inset-bottom,0px));}
+  .bubble{font-size:11px;padding:6px 7px;margin-top:28px;line-height:1.35;}
+  .light-dog-box{height:clamp(72px,17vh,104px);margin-top:4px;}
+  .mood-box{padding:7px 8px;margin-bottom:5px;}
+  .mood-head{margin-bottom:5px;} .mood-title{font-size:11.5px;}
+  .mood-btn{min-height:46px;padding:4px;} .mood-btn .m-t{font-size:13px;} .mood-btn .m-s{font-size:9.5px;}
+  .worry-grid{padding-top:22px;gap:5px 3px;}
+  .worry-item{min-height:74px;padding:22px 3px 11px;border-radius:15px;}
+  .worry-item .w-title{font-size:11.5px;} .worry-item .w-sub{font-size:9px;margin-top:2px;}
+  .worry-item .w-tag{font-size:8.5px;top:6px;}
+  .worry-support{min-height:52px;padding:3px 7px;margin-bottom:5px;}
+  .worry-dog-sm{width:44px;height:44px;flex-basis:44px;}
+  #worryBubble{font-size:11px;}
+  .bin-wrap svg{width:34px;height:36px;}
+  .letter-paper{padding:14px 11px 10px;}
+  .letter-to{font-size:17px;} .letter-p{font-size:13.5px;line-height:1.6;margin-top:7px;}
+  #fortuneText{font-size:15.5px;}
+  .letter-btns{gap:5px;} .letter-row2 .secondary-btn{height:44px;min-height:44px;font-size:12.5px;}
+  .letter .primary-btn{height:46px;min-height:46px;font-size:14px;}
+}
+@media (max-width:340px){
+  #progressBar{gap:3px;padding-left:4px;padding-right:4px;}
+  .step-pill{padding:2px 5px;font-size:9.5px;gap:2px;}
+  .step-pill .num{width:13px;height:13px;font-size:9px;}
+  .dog-card{padding-left:5px;padding-right:5px;}
+  .dog-trait{font-size:9px;letter-spacing:-.2px;}
+  .dog-quote{font-size:10.5px;}
+  .key-hint{font-size:9px;}
+}
+</style>
 </head>
 <body>
+<div id="bgOuter"></div>
+<div id="bgStars"></div>
+
+<div id="app">
+  <!-- Cozy room SVG backdrop (pure vector, no external refs) -->
+  <div id="roomBackdrop" aria-hidden="true">
+    <svg viewBox="0 0 412 860" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#132242"/><stop offset="1" stop-color="#2B4473"/>
+        </linearGradient>
+        <radialGradient id="warmGlow" cx="50%" cy="60%" r="60%">
+          <stop offset="0" stop-color="#FFBE5C" stop-opacity=".2"/><stop offset="1" stop-color="#FFBE5C" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <rect x="0" y="0" width="412" height="860" fill="url(#warmGlow)"/>
+      <!-- arched snowy window left -->
+      <g opacity=".42">
+        <rect x="18" y="92" width="112" height="164" rx="54" fill="#0F1B34" stroke="#8FA6CB" stroke-width="6"/>
+        <rect x="24" y="98" width="100" height="152" rx="48" fill="url(#skyGrad)"/>
+        <circle cx="52" cy="128" r="14" fill="#FFE6A3"/>
+        <circle cx="58" cy="123" r="13" fill="#17284A"/>
+        <path d="M24 224 L54 198 L82 220 L104 202 L124 222 L124 250 L24 250 Z" fill="#DCE8FA" opacity=".85"/>
+        <line x1="74" y1="98" x2="74" y2="250" stroke="#8FA6CB" stroke-width="4"/>
+        <line x1="24" y1="172" x2="124" y2="172" stroke="#8FA6CB" stroke-width="4"/>
+      </g>
+      <!-- floor & rug -->
+      <rect x="0" y="772" width="412" height="88" fill="#3B2F38" opacity=".36"/>
+    </svg>
+  </div>
+  <canvas id="bgSnow" aria-hidden="true"></canvas>
+
+  <header id="topBar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l2.7 5.6 6.1.8-4.4 4.3 1.1 6.1L12 16.4l-5.5 2.9 1.1-6.1-4.4-4.3 6.1-.8z" fill="#FFC94D" stroke="#30221B" stroke-width="1.5" stroke-linejoin="round"/></svg>
+      <span>平安夜 · 小狗陪伴计划</span>
+    </div>
+    <button id="muteBtn" class="icon-btn" type="button" aria-label="静音开关" title="静音开关（M 键）">
+      <svg id="iconSoundOn" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16 8c2 2 2 6 0 8M18.5 5.5c3.5 3.5 3.5 9.5 0 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <svg id="iconSoundOff" viewBox="0 0 24 24" aria-hidden="true" style="display:none"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/><path d="M16.5 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    </button>
+  </header>
+
+  <nav id="progressBar" aria-label="流程进度">
+    <div class="step-pill active" data-step="select"><span class="num">1</span><span>选小狗</span></div>
+    <div class="step-pill" data-step="lights"><span class="num">2</span><span>亮彩灯</span></div>
+    <div class="step-pill" data-step="worry"><span class="num">3</span><span>拆烦恼</span></div>
+    <div class="step-pill" data-step="letter"><span class="num">4</span><span>祝福信</span></div>
+  </nav>
+
+  <main id="main">
+    <!-- ============ Screen 1: Select ============ -->
+    <section id="screen-select" class="screen active" aria-label="选择小狗">
+      <div class="title-block">
+        <div class="kicker">12.24 · 平安夜特别陪伴</div>
+        <h1>今晚，让小狗陪你过</h1>
+        <p class="sub">挑一只今晚合眼缘的小狗，把今年的累先放一放</p>
+      </div>
+      <div id="dogCards">
+        <button type="button" class="dog-card bai" id="pickBai" data-dog="bai" aria-label="选择小白">
+          <span class="check-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="tag">乖软 · 安静倾听</span>
+          <div class="dog-img-box"><img id="selImgBai" alt="小白：白色圆耳小狗" draggable="false"></div>
+          <div class="dog-name">小白</div>
+          <div class="dog-trait">白色圆耳 · 无项圈</div>
+          <div class="dog-quote">「你可以不说话，我陪你坐一会儿。」</div>
+        </button>
+        <button type="button" class="dog-card jin" id="pickJin" data-dog="jin" aria-label="选择小金毛">
+          <span class="check-badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span class="tag">活泼 · 暖暖打气</span>
+          <div class="dog-img-box"><img id="selImgJin" alt="小金毛：奶油浅金垂耳红项圈小狗" draggable="false"></div>
+          <div class="dog-name">小金毛</div>
+          <div class="dog-trait">奶油浅金 · 垂耳红项圈</div>
+          <div class="dog-quote">「我把圣诞树点亮，今晚一起暖暖！」</div>
+        </button>
+      </div>
+      <div class="cozy-preview" aria-hidden="true">
+        <svg viewBox="0 0 360 150" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <radialGradient id="fireGlow" cx="50%" cy="55%" r="55%">
+              <stop offset="0" stop-color="#FFB84D" stop-opacity=".55"/><stop offset="1" stop-color="#FFB84D" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <rect x="8" y="8" width="344" height="134" rx="16" fill="#1B2C4D" opacity=".72"/>
+          <circle cx="90" cy="88" r="62" fill="url(#fireGlow)"/>
+          <!-- fireplace -->
+          <rect x="42" y="48" width="98" height="86" rx="10" fill="#6E4A3A" stroke="#30221B" stroke-width="3"/>
+          <path d="M60 134 V84 Q91 64 122 84 V134 Z" fill="#2B1D19" stroke="#30221B" stroke-width="3"/>
+          <path d="M72 128 C66 108 80 102 84 88 C92 98 96 104 100 94 C112 108 110 122 106 128 Z" fill="#FF9F43"/>
+          <path d="M82 128 C80 114 88 110 91 104 C97 112 100 118 98 128 Z" fill="#FFE07A"/>
+          <rect x="34" y="40" width="114" height="11" rx="4" fill="#9A6848" stroke="#30221B" stroke-width="2.5"/>
+          <!-- stockings -->
+          <path d="M58 51 V72 Q58 82 70 82 Q80 82 80 74 L76 68 V51 Z" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+          <rect x="55" y="49" width="24" height="7" rx="3" fill="#FFF6E4" stroke="#30221B" stroke-width="2"/>
+          <path d="M102 51 V72 Q102 82 114 82 Q124 82 124 74 L120 68 V51 Z" fill="#3E9B6D" stroke="#30221B" stroke-width="2.5"/>
+          <rect x="99" y="49" width="24" height="7" rx="3" fill="#FFF6E4" stroke="#30221B" stroke-width="2"/>
+          <!-- string lights -->
+          <path d="M150 24 Q250 54 348 22" fill="none" stroke="#C8A675" stroke-width="2.2"/>
+          <circle cx="172" cy="31" r="4.5" fill="#FFD35C"/><circle cx="204" cy="37" r="4.5" fill="#FF7E67"/><circle cx="238" cy="40" r="4.5" fill="#8AE3B8"/>
+          <circle cx="272" cy="39" r="4.5" fill="#FFD35C"/><circle cx="308" cy="32" r="4.5" fill="#FF7E67"/>
+          <!-- little tree on right -->
+          <rect x="305" y="112" width="10" height="18" fill="#8B5A36"/>
+          <polygon points="310,44 284,86 336,86" fill="#2F8A5D" stroke="#30221B" stroke-width="2.5" stroke-linejoin="round"/>
+          <polygon points="310,68 276,118 344,118" fill="#25764E" stroke="#30221B" stroke-width="2.5" stroke-linejoin="round"/>
+          <circle cx="310" cy="74" r="3.5" fill="#FFD24D"/><circle cx="298" cy="100" r="3.5" fill="#E54438"/><circle cx="322" cy="102" r="3.5" fill="#FFD24D"/>
+          <!-- table with two hot cocoas -->
+          <rect x="166" y="114" width="118" height="10" rx="4" fill="#B07B4F" stroke="#30221B" stroke-width="2.5"/>
+          <rect x="178" y="122" width="8" height="16" fill="#8A5B38"/><rect x="264" y="122" width="8" height="16" fill="#8A5B38"/>
+          <g>
+            <path d="M210 88 C222 88 222 106 210 106" fill="none" stroke="#30221B" stroke-width="5"/>
+            <rect x="184" y="86" width="28" height="28" rx="6" fill="#FFF6E5" stroke="#30221B" stroke-width="2.5"/>
+            <path d="M188 99 H208" stroke="#E54438" stroke-width="3.5" stroke-linecap="round"/>
+            <path d="M193 80 C190 74 196 72 194 67 M202 80 C199 74 205 72 203 67" fill="none" stroke="#FFE9B8" stroke-width="2.2" stroke-linecap="round"/>
+          </g>
+          <g>
+            <path d="M256 88 C268 88 268 106 256 106" fill="none" stroke="#30221B" stroke-width="5"/>
+            <rect x="230" y="86" width="28" height="28" rx="6" fill="#FFF6E5" stroke="#30221B" stroke-width="2.5"/>
+            <path d="M234 99 H254" stroke="#3E9B6D" stroke-width="3.5" stroke-linecap="round"/>
+            <path d="M239 80 C236 74 242 72 240 67 M248 80 C245 74 251 72 249 67" fill="none" stroke="#FFE9B8" stroke-width="2.2" stroke-linecap="round"/>
+          </g>
+          <!-- gift boxes -->
+          <rect x="150" y="102" width="24" height="28" rx="4" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+          <path d="M162 102 V130 M150 111 H174" stroke="#FFD24D" stroke-width="3"/>
+          <rect x="274" y="108" width="22" height="22" rx="4" fill="#FFD24D" stroke="#30221B" stroke-width="2.5"/>
+          <path d="M285 108 V130 M274 117 H296" stroke="#E54438" stroke-width="3"/>
+        </svg>
+      </div>
+      <div class="bottom-dock">
+        <button type="button" class="primary-btn" id="startBtn" disabled>先挑一只小狗吧</button>
+        <div class="key-hint">点卡片选择 · 键盘 1 选小白 / 2 选小金毛 · Enter 开始</div>
+      </div>
+    </section>
+
+    <!-- ============ Screen 2: Lights ============ -->
+    <section id="screen-lights" class="screen" aria-label="点亮圣诞灯">
+      <div class="title-block">
+        <div class="kicker">互动一 · 点亮圣诞灯</div>
+        <h2>轻点彩灯，把今晚暖起来</h2>
+        <p class="sub" id="lightSub">点亮 5 段灯串，也选一句今晚的心情</p>
+      </div>
+      <div class="tree-stage">
+        <div class="tree-box" id="treeBox">
+          <div class="tree-inner" id="treeInner">
+          <svg id="treeSvg" viewBox="0 0 250 340" aria-hidden="true">
+            <defs>
+              <radialGradient id="treeAura" cx="50%" cy="48%" r="50%">
+                <stop offset="0" stop-color="#FFD56B" stop-opacity=".32"/><stop offset="1" stop-color="#FFD56B" stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <ellipse id="treeGlowAura" cx="125" cy="170" rx="120" ry="160" fill="url(#treeAura)" opacity=".25"/>
+            <ellipse cx="125" cy="322" rx="106" ry="15" fill="#151F38" opacity=".45"/>
+            <rect x="110" y="282" width="30" height="38" rx="5" fill="#8B5A36" stroke="#30221B" stroke-width="4"/>
+            <path d="M78 308 Q125 298 172 308 L184 324 Q125 335 66 324 Z" fill="#D94136" stroke="#30221B" stroke-width="3.5"/>
+            <path d="M125 32 L54 132 Q76 124 90 130 Q112 120 125 128 Q138 120 160 130 Q174 124 196 132 Z" fill="#2F8A5D" stroke="#30221B" stroke-width="4.5" stroke-linejoin="round"/>
+            <path d="M125 86 L38 206 Q62 196 82 204 Q106 192 125 202 Q144 192 168 204 Q188 196 212 206 Z" fill="#267A50" stroke="#30221B" stroke-width="4.5" stroke-linejoin="round"/>
+            <path d="M125 152 L24 284 Q52 272 78 282 Q104 270 125 280 Q146 270 172 282 Q198 272 226 284 Z" fill="#1F6D47" stroke="#30221B" stroke-width="4.5" stroke-linejoin="round"/>
+            <g id="treeOrnaments">
+              <circle cx="110" cy="106" r="7" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="146" cy="114" r="6.5" fill="#FFD24D" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="76" cy="176" r="7.5" fill="#FFD24D" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="126" cy="166" r="7" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="174" cy="182" r="7.5" fill="#FFF5DE" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="60" cy="252" r="8" fill="#FFF5DE" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="112" cy="240" r="8" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="162" cy="252" r="8" fill="#FFD24D" stroke="#30221B" stroke-width="2.5"/>
+              <circle cx="192" cy="258" r="6.5" fill="#E54438" stroke="#30221B" stroke-width="2.5"/>
+            </g>
+            <g id="treeStar">
+              <path d="M125 6 L132 21 L148 23 L136 34 L139 50 L125 42 L111 50 L114 34 L102 23 L118 21 Z" fill="#FFD24D" stroke="#30221B" stroke-width="3.5" stroke-linejoin="round"/>
+            </g>
+          </svg>
+          <svg id="garlandOverlay" viewBox="0 0 250 340" aria-hidden="true"><g id="garlandGroups"></g></svg>
+          </div>
+          <div class="garland-layer" id="lampLayer">
+            <!-- 5 non-overlapping 44x44 lamp buttons flanking the tree -->
+            <button type="button" class="lamp-strand" id="lamp0" data-lamp="0" style="top:14%;left:0" aria-label="点亮第 1 段灯串">
+              <svg viewBox="0 0 36 36"><ellipse class="b-bulb" cx="18" cy="13" rx="6.5" ry="8" data-c="#FFD35C"/><rect x="15" y="3" width="6" height="4" rx="1" fill="#6E5235"/><text class="b-num" x="18" y="32" text-anchor="middle">1</text></svg>
+            </button>
+            <button type="button" class="lamp-strand" id="lamp1" data-lamp="1" style="top:33%;right:0" aria-label="点亮第 2 段灯串">
+              <svg viewBox="0 0 36 36"><ellipse class="b-bulb" cx="18" cy="13" rx="6.5" ry="8" data-c="#FF7E67"/><rect x="15" y="3" width="6" height="4" rx="1" fill="#6E5235"/><text class="b-num" x="18" y="32" text-anchor="middle">2</text></svg>
+            </button>
+            <button type="button" class="lamp-strand" id="lamp2" data-lamp="2" style="top:52%;left:0" aria-label="点亮第 3 段灯串">
+              <svg viewBox="0 0 36 36"><ellipse class="b-bulb" cx="18" cy="13" rx="6.5" ry="8" data-c="#8AE3B8"/><rect x="15" y="3" width="6" height="4" rx="1" fill="#6E5235"/><text class="b-num" x="18" y="32" text-anchor="middle">3</text></svg>
+            </button>
+            <button type="button" class="lamp-strand" id="lamp3" data-lamp="3" style="top:71%;right:0" aria-label="点亮第 4 段灯串">
+              <svg viewBox="0 0 36 36"><ellipse class="b-bulb" cx="18" cy="13" rx="6.5" ry="8" data-c="#FFE797"/><rect x="15" y="3" width="6" height="4" rx="1" fill="#6E5235"/><text class="b-num" x="18" y="32" text-anchor="middle">4</text></svg>
+            </button>
+            <button type="button" class="lamp-strand" id="lamp4" data-lamp="4" style="top:88%;left:0" aria-label="点亮第 5 段灯串">
+              <svg viewBox="0 0 36 36"><ellipse class="b-bulb" cx="18" cy="13" rx="6.5" ry="8" data-c="#FFB968"/><rect x="15" y="3" width="6" height="4" rx="1" fill="#6E5235"/><text class="b-num" x="18" y="32" text-anchor="middle">5</text></svg>
+            </button>
+          </div>
+        </div>
+        <div class="side-col">
+          <div class="light-count-pill" id="lightCount">暖光 0 / 5</div>
+          <div class="bubble" id="lightBubble" aria-live="polite">点树上的小灯串，一盏一盏亮起来就好。</div>
+          <div class="light-dog-box"><img id="lightDogImg" alt="陪你点灯的小狗" draggable="false"></div>
+        </div>
+      </div>
+      <div class="mood-box">
+        <div class="mood-head">
+          <span class="mood-title">今晚的你，更想要哪种陪伴？</span>
+          <span class="mood-req" id="moodReq">选一项</span>
+        </div>
+        <div class="mood-row">
+          <button type="button" class="mood-btn" id="moodLonely" data-mood="lonely" aria-label="选择有点孤独">
+            <span class="m-t">有点孤独</span><span class="m-s">想有人陪着说说话</span>
+          </button>
+          <button type="button" class="mood-btn" id="moodTired" data-mood="tired" aria-label="选择累坏了">
+            <span class="m-t">累坏了</span><span class="m-s">想好好松一口气</span>
+          </button>
+        </div>
+      </div>
+      <div class="bottom-dock">
+        <button type="button" class="primary-btn" id="toWorryBtn" disabled>点亮 5 段灯串并选心情</button>
+        <div class="key-hint">键盘 1-5 点灯 · Space 下一盏 · 方向键左右选心情 · Enter 继续</div>
+      </div>
+    </section>
+
+    <!-- ============ Screen 3: Worry ============ -->
+    <section id="screen-worry" class="screen" aria-label="拆掉小烦恼">
+      <div class="title-block">
+        <div class="kicker">互动二 · 拆下小烦恼</div>
+        <h2>把压着你的小包袱交给雪夜</h2>
+        <p class="sub">点一下或按住 0.4 秒拆开 · 拆满 3 个就能收信</p>
+      </div>
+      <div class="worry-scene" id="worryScene">
+        <svg class="rope-svg" viewBox="0 0 380 300" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M-8 20 Q190 52 388 18" fill="none" stroke="#C8A675" stroke-width="3" stroke-linecap="round"/>
+          <g stroke="#C8A675" stroke-width="1.8" opacity=".65" stroke-linecap="round">
+            <line x1="62" y1="28" x2="62" y2="68"/><line x1="190" y1="36" x2="190" y2="68"/><line x1="318" y1="28" x2="318" y2="68"/>
+            <path d="M130 34 Q130 108 124 168"/><path d="M254 34 Q254 108 254 168"/>
+          </g>
+          <g fill="#FFE8B5" opacity=".5">
+            <circle cx="34" cy="92" r="1.8"/><circle cx="340" cy="116" r="2.2"/><circle cx="102" cy="150" r="1.6"/><circle cx="286" cy="144" r="1.5"/>
+          </g>
+        </svg>
+        <div class="worry-grid" id="worryGrid"></div>
+      </div>
+      <div class="worry-support">
+        <img class="worry-dog-sm" id="worryDogImg" alt="为你加油的小狗" draggable="false">
+        <div id="worryBubble" aria-live="polite">我在旁边给你打气，想拆几个就拆几个。</div>
+        <div class="bin-wrap">
+          <svg viewBox="0 0 48 52" aria-hidden="true">
+            <path d="M10 16 H38 L35 46 Q24 50 13 46 Z" fill="#8FB3D4" stroke="#30221B" stroke-width="3" stroke-linejoin="round"/>
+            <path d="M7 16 Q14 9 22 13 Q30 7 41 16 Z" fill="#FFF9EC" stroke="#30221B" stroke-width="2.5" stroke-linejoin="round"/>
+            <rect x="6" y="14" width="36" height="6" rx="3" fill="#D94136" stroke="#30221B" stroke-width="2.5"/>
+            <path d="M19 25 L24 30 L29 25 M24 30 V39" fill="none" stroke="#FFF9EC" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="bin-count" id="binCount">已拆 0</span>
+        </div>
+      </div>
+      <div class="bottom-dock">
+        <button type="button" class="primary-btn" id="toLetterBtn" disabled>再拆 3 个就能收信</button>
+        <div class="key-hint">键盘 1-5 拆对应烦恼 · Space 拆下一个 · Enter 收下祝福信</div>
+      </div>
+    </section>
+
+    <!-- ============ Screen 4: Letter ============ -->
+    <section id="screen-letter" class="screen letter" aria-label="小狗手写祝福信">
+      <div class="letter-scroll" id="letterScroll">
+        <article class="letter-paper">
+          <div class="washi">平安夜 · 小狗来信</div>
+          <div class="letter-head">
+            <div class="letter-to" id="letterTitle">写给今晚的你：</div>
+            <div class="stamp" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 3L5 13h3l-4 6h16l-4-6h3z" fill="#C95040"/></svg>
+              <span>12.24</span>
+            </div>
+          </div>
+          <p class="letter-p" id="letterP1"></p>
+          <p class="letter-p" id="letterP2"></p>
+          <p class="letter-p" id="letterP3"></p>
+          <p class="letter-p" id="letterP4"></p>
+          <div class="fortune-box">
+            <div class="fortune-label">今晚可以带走的平安夜签</div>
+            <div id="fortuneText"></div>
+          </div>
+          <div class="letter-sign">
+            <span id="letterSign"></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="#D95346"><ellipse cx="7" cy="8" rx="2.3" ry="3"/><ellipse cx="12" cy="6.5" rx="2.3" ry="3"/><ellipse cx="17" cy="8" rx="2.3" ry="3"/><path d="M12 12c-3.5 0-6 2.8-6 5.2 0 1.6 1.2 2.6 2.7 2.6 1.3 0 2.2-.6 3.3-.6s2 .6 3.3.6c1.5 0 2.7-1 2.7-2.6 0-2.4-2.5-5.2-6-5.2z"/></g></svg>
+          </div>
+        </article>
+      </div>
+      <div class="bottom-dock letter-btns">
+        <button type="button" class="primary-btn" id="openCardBtn">生成我的平安祝福卡</button>
+        <div class="letter-row2">
+          <button type="button" class="secondary-btn" id="replayBtn">同一只再陪一晚</button>
+          <button type="button" class="secondary-btn" id="switchDogBtn">换只小狗重玩</button>
+        </div>
+      </div>
+
+      <!-- Envelope opening layer -->
+      <div id="envelopeIntro" role="button" tabindex="0" aria-label="拆开小狗的信">
+        <div class="envelope-art">
+          <svg viewBox="0 0 300 210" aria-hidden="true">
+            <defs><linearGradient id="envG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFF5DE"/><stop offset="1" stop-color="#F6DDAF"/></linearGradient></defs>
+            <g id="envFlap">
+              <path d="M14 30 L150 122 L286 30 Z" fill="#F2D39B" stroke="#30221B" stroke-width="4" stroke-linejoin="round"/>
+            </g>
+            <rect x="12" y="28" width="276" height="166" rx="16" fill="url(#envG)" stroke="#30221B" stroke-width="4"/>
+            <path d="M14 32 L128 118 Q150 132 172 118 L286 32" fill="none" stroke="#C89C62" stroke-width="3"/>
+            <path d="M14 192 L112 112 M286 192 L188 112" fill="none" stroke="#D3AE78" stroke-width="3"/>
+            <g transform="translate(150 122)">
+              <circle r="28" fill="#D93E33" stroke="#30221B" stroke-width="3.5"/>
+              <g fill="#FFE8C2"><circle cx="-8" cy="-7" r="3.2"/><circle cx="0" cy="-10" r="3.2"/><circle cx="8" cy="-7" r="3.2"/><path d="M0 -2c-6 0-9 5-9 8 0 3 4 4 9 4s9-1 9-4c0-3-3-8-9-8z"/></g>
+            </g>
+          </svg>
+        </div>
+        <div class="env-btn-hint" id="envHint">小狗把信写好了，轻点拆开</div>
+        <div class="env-sub">这封信只写给今晚努力走到这里的你</div>
+      </div>
+    </section>
+  </main>
+
+  <canvas id="fxCanvas" aria-hidden="true"></canvas>
+  <div id="lightVeil" aria-hidden="true"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <!-- Blessing card modal -->
+  <div id="cardModal" role="dialog" aria-modal="true" aria-label="平安夜祝福卡">
+    <div class="modal-panel" id="modalPanel">
+      <div class="modal-head">
+        <div class="modal-title">今晚的小狗祝福卡</div>
+        <button type="button" class="modal-close" id="closeCardBtn" aria-label="关闭祝福卡">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="card-preview-box" id="cardPreviewBox">
+        <img id="cardImg" alt="小狗平安祝福卡">
+      </div>
+      <div class="card-tip" id="cardTip">可长按图片保存；若当前内置浏览器不支持下载，截图也能留住这份祝福。</div>
+      <div class="modal-btns">
+        <button hidden id="downloadCardBtn"></button>
+        <button type="button" class="secondary-btn" id="backLetterBtn">返回信件</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script type="module" src="main.js"></script>
 </body>
 </html>

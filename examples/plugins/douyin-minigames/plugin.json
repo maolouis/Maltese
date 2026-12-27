@@ -1,11 +1,10 @@
 {
   "schemaVersion": 2,
   "id": "douyin-minigames",
-  "name": "Douyin Minigames",
+  "name": "抖音小站小游戏合集",
   "version": "1.0.0",
-  "description": "Offline minigame collection in isolated frames",
+  "description": "十款小狗小游戏，离线游玩，独立存档。",
   "author": "Maltese",
-  "homepage": "https://github.com/maolouis/Maltese",
   "license": "MIT",
   "minHostVersion": "2.1.2",
   "ui": "host",

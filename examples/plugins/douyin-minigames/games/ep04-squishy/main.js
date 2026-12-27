@@ -421,4 +421,3 @@ dy.onLifecycleChange(function (state) {
   if (readyCalled && state.type === 'show') setTimeout(prefetchDetailIfFeed, 0);
   scheduleFrame();
 });
-

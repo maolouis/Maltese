@@ -8,12 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const PRESET_IDS: [&str; 5] = [
+const PRESET_IDS: [&str; 6] = [
     "video-automation",
     "relation",
     "orca-monitor",
     "douyin-open-cli",
     "sticker-pack",
+    "douyin-minigames",
 ];
 
 fn examples_root() -> PathBuf {
@@ -361,7 +362,7 @@ fn boss_site_old_dirs_migrate_losslessly_idempotently_and_presets_win() {
         assert!(!reason.contains("--"), "audit reason must not contain raw args: {reason}");
     }
 
-    // 3. 列表与可用性：5 个预置各恰好一张卡，Preset/locked/integrity=ok，可打开运行、不可卸载。
+    // 3. 列表与可用性：6 个预置各恰好一张卡，Preset/locked/integrity=ok，可打开运行、不可卸载。
     for _ in 0..2 {
         let list = list_plugins_in_roots(&roots);
         assert!(
@@ -466,7 +467,7 @@ fn boss_site_old_dirs_migrate_losslessly_idempotently_and_presets_win() {
 }
 
 #[test]
-fn fresh_install_lists_five_presets_without_installed_json() {
+fn fresh_install_lists_six_presets_without_installed_json() {
     let base = temp_dir("fresh-install");
     let preset_root = base.join("install/resources/plugins");
     seed_preset_root(&preset_root, &PRESET_IDS);
@@ -696,6 +697,7 @@ fn local_v2_security_red_lines_and_official_preset_install_rejection_hold() {
         "douyin-open-cli",
         "billiards",
         "sticker-pack",
+        "douyin-minigames",
         "maltese.custom",
         "maltese-evil",
     ] {

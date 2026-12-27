@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 // inside NSIS resources and the portable zip), never as local-install ZIP assets.
 // Item #138: billiards and hello-world stay in examples/plugins for source reference
 // and must never ship in the preset set or release assets (2.1.1 hotfix keeps this rule).
+export const RELEASE_PRESET_PLUGINS = ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack", "douyin-minigames"];
 export const RELEASE_EXCLUDED_PLUGINS = ["billiards", "hello-world"];
 // Retired legacy id (superseded by relation); also excluded from presets.
 export const RELEASE_RETIRED_PLUGINS = ["relationship"];

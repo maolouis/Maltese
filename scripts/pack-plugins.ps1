@@ -259,7 +259,7 @@ Write-Utf8NoBom (Join-Path $out "preset-baseline.json") $stagedBaseline
 Write-Output "已生成预置完整性基线：$(Join-Path $out 'preset-baseline.json')（$($selectedIds.Count) 个预置插件）"
 
 if (-not $SkipRepoBaseline) {
-    # 打包进应用的基线始终对应仓库完整 5 个预置源目录（不受本次 -Exclude 影响）。
+    # 打包进应用的基线始终对应仓库完整 6 个预置源目录（不受本次 -Exclude 影响）。
     $baselineDir = Join-Path $repo "examples\preset-baseline"
     if (Test-Path -LiteralPath $baselineDir) {
         foreach ($extra in Get-ChildItem -LiteralPath $baselineDir -Force) {

@@ -206,4 +206,3 @@ function drawSunflowerBackdrop(g, cx, cy, r, t) {
 }
 
 export {circle,poly,rr,drawBoneIcon,renderEnemyArt,drawSunflowerBackdrop}
-

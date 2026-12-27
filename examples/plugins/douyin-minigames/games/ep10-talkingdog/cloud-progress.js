@@ -68,4 +68,3 @@ export function createCloudProgress(snapshot, restore) {
 
   return { start, changed };
 }
-

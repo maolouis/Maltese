@@ -40,4 +40,3 @@ export function preloadSprites(done,front=false){
   img.src="assets/"+id+(id==="oak"?".jpg":".png")
  }
 }
-

@@ -1,1 +1,43 @@
-﻿.douyin-minigames{display:flex;flex-direction:column;gap:12px;height:100%;padding:16px;color:var(--text-primary,#222)}.douyin-minigames header{display:flex;align-items:center;gap:12px}.douyin-minigames header span{margin-left:auto;opacity:.7}.douyin-minigames button{border:1px solid #d6e8dc;border-radius:10px;background:#f7fff9;padding:9px 12px;cursor:pointer}.douyin-game-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.game-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-height:76px;text-align:left}.game-card small{opacity:.65}.hint{opacity:.75}.douyin-game-frame{flex:1;min-height:0;display:flex;justify-content:center}.douyin-game-frame iframe{width:100%;height:100%;border:0;border-radius:12px;background:#111}.douyin-game-frame.portrait iframe{max-width:430px}
+.douyin-minigames {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  overflow: auto;
+}
+.douyin-minigames h2 { margin: 0; font-size: 18px; }
+.douyin-minigames header, .douyin-minigames button, .mg-grid b {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.douyin-minigames button {
+  cursor: pointer;
+  border: 1px solid #d3e8db;
+  background: #fffefa;
+  border-radius: 14px;
+  color: #274737;
+  padding: 9px;
+  font: inherit;
+  text-align: left;
+}
+.douyin-minigames button:hover { border-color: #53a57f; }
+.mg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(144px, 1fr)); gap: 10px; }
+.mg-grid button { flex-direction: column; align-items: stretch; }
+.mg-grid small { flex: 1; color: #586d62; }
+.mg-grid span { display: flex; justify-content: space-between; font-size: 12px; }
+.mg-grid .mg-cover {
+  background: linear-gradient(145deg, #e1f8ee, #b9e4c3);
+  justify-content: center;
+  padding: 10px;
+  border-radius: 9px;
+  font-size: 32px;
+}
+.mg-grid button:nth-child(3n+2) .mg-cover { background: linear-gradient(145deg, #fff3cd, #ffc498); }
+.mg-grid button:nth-child(3n) .mg-cover { background: linear-gradient(145deg, #def5ff, #cdd6fb); }
+.mg-stage { flex: 1; container-type: size; display: grid; place-items: center; }
+.mg-stage iframe { border: 0; width: min(100cqw, 60cqh); height: min(100cqh, 166cqw); }
+.mg-stage.landscape iframe { width: min(100cqw, 178cqh); height: min(100cqh, 56.25cqw); }
