@@ -82,6 +82,7 @@ pnpm tauri build --bundles nsis  # 打 NSIS 安装包
 
 **消息提醒**
 
+- 开启 Agent「全部」权限时，阅读风险警告并在 5 秒后点击「确认启用」即可，无需输字。重启后需重新确认。[权限与审计](docs/agent-permissions.md)
 - 微信看任务栏闪烁、QQ 看通知条数，只提示「有新消息」，不读取发送人或正文。
 - 隐私边界与验证结论见 [docs/research-wechat-qq-message-source.md](docs/research-wechat-qq-message-source.md)。
 

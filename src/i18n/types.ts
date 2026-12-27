@@ -492,9 +492,6 @@ export type Translations = {
     allRisk2: string;
     allRisk3: string;
     allRisk4: string;
-    allConfirmCheck: string;
-    allConfirmPhrase: (phrase: string) => string;
-    allConfirmPhrasePlaceholder: string;
     allConfirmCountdown: (seconds: number) => string;
     allConfirmTokenTtl: (minutes: number) => string;
     allConfirmSubmit: string;

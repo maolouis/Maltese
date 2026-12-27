@@ -26,7 +26,6 @@ use crate::agent_tools::{normalize_kind, placeholder_path, ToolKind};
 
 pub const PERMISSIONS_FILE: &str = "agent-permissions.json";
 pub const AUDIT_DIR_NAME: &str = "agent-audit";
-pub const CONFIRM_PHRASE: &str = "全部权限";
 pub const CONFIRM_TTL: Duration = Duration::from_secs(60);
 pub const PERMISSIONS_EVENT: &str = "maltese-agent-permissions";
 pub const EFFECTIVE_MODE_EVENT: &str = "maltese-agent-effective-mode";
@@ -553,7 +552,7 @@ pub fn runtime_tier(policy: &ResolvedPolicy) -> Result<AgentTier, String> {
     match policy.tier {
         AgentTier::All if !all_tier_enabled() => Ok(AgentTier::Strict),
         AgentTier::All if !all_confirmed_this_run() => Err(
-            "「全部」权限在应用重启后需要重新确认：请到设置 → Agent 权限重新勾选并输入确认短语，\
+            "「全部」权限在应用重启后需要重新确认：请到设置 → Agent 权限阅读警告并重新确认，\
 或先一键降级到读写 / 严格。"
                 .to_string(),
         ),
@@ -682,11 +681,11 @@ fn start_confirm_for(owner: Option<&SettingsIdentity>) -> Result<String, String>
     Ok(id)
 }
 
-fn finish_confirm_for(id: &str, agreed: bool, phrase: &str, owner: Option<&SettingsIdentity>) -> Result<(String, u64), String> {
+fn finish_confirm_for(id: &str, agreed: bool, owner: Option<&SettingsIdentity>) -> Result<(String, u64), String> {
     let mut session = session_store().lock().map_err(|_| "确认会话不可用")?;
     let entry = session.as_ref().ok_or("确认会话不存在，请重新开始")?;
-    if entry.id != id || entry.owner.as_ref() != owner || entry.target != AgentTier::All || !agreed || phrase.trim() != CONFIRM_PHRASE {
-        return Err("请确认风险并输入确认短语".into());
+    if entry.id != id || entry.owner.as_ref() != owner || entry.target != AgentTier::All || !agreed {
+        return Err("请阅读并确认风险".into());
     }
     let elapsed = entry.started.elapsed();
     if elapsed < Duration::from_secs(5) { return Err("请等待倒计时结束".into()); }
@@ -1090,13 +1089,12 @@ pub fn status_from_policy(
 pub struct AllConfirmView {
     pub token: String,
     pub expires_at: u64,
-    pub phrase: String,
     pub ttl_seconds: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AllConfirmSessionView { pub session_id: String, pub phrase: String }
+pub struct AllConfirmSessionView { pub session_id: String }
 
 #[tauri::command]
 pub fn agent_permission_start_all_confirm(window: tauri::WebviewWindow) -> Result<AllConfirmSessionView, String> {
@@ -1104,7 +1102,7 @@ pub fn agent_permission_start_all_confirm(window: tauri::WebviewWindow) -> Resul
     let owner = settings_caller(&window)?;
     let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable")?;
     ensure_owner_current(&owner)?;
-    Ok(AllConfirmSessionView { session_id: start_confirm_for(Some(&owner))?, phrase: CONFIRM_PHRASE.into() })
+    Ok(AllConfirmSessionView { session_id: start_confirm_for(Some(&owner))? })
 }
 
 #[tauri::command]
@@ -1113,18 +1111,17 @@ pub fn agent_permission_status(cli_id: Option<String>) -> AgentPermissionStatus 
 }
 
 #[tauri::command]
-pub fn agent_permission_request_all_confirm(window: tauri::WebviewWindow, session_id: String, agreed: bool, phrase: String) -> Result<AllConfirmView, String> {
+pub fn agent_permission_request_all_confirm(window: tauri::WebviewWindow, session_id: String, agreed: bool) -> Result<AllConfirmView, String> {
     if !all_tier_enabled() {
         return Err("「全部」档位当前不可用。".to_string());
     }
     let owner = settings_caller(&window)?;
     let _guard = POLICY_LOCK.lock().map_err(|_| "Permission state unavailable")?;
     ensure_owner_current(&owner)?;
-    let (token, expires_at) = finish_confirm_for(&session_id, agreed, &phrase, Some(&owner))?;
+    let (token, expires_at) = finish_confirm_for(&session_id, agreed, Some(&owner))?;
     Ok(AllConfirmView {
         token,
         expires_at,
-        phrase: CONFIRM_PHRASE.to_string(),
         ttl_seconds: CONFIRM_TTL.as_secs(),
     })
 }

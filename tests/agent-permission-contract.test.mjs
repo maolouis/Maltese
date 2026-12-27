@@ -87,7 +87,7 @@ test("T-46 决策矩阵：只读/读写/全部各自边界，未知一律拒绝"
 });
 
 test("T-46 全部档：二次确认 token + 重启后必须重新确认", () => {
-  assert.match(perm, /CONFIRM_PHRASE: &str = "全部权限"/);
+  assert.doesNotMatch(perm, /CONFIRM_PHRASE|phrase:/);
   assert.match(perm, /CONFIRM_TTL: Duration = Duration::from_secs\(60\)/);
   assert.match(perm, /pub fn issue_all_confirm/);
   assert.match(perm, /pub fn consume_all_confirm/);
@@ -170,7 +170,8 @@ test("T-46 设置页：全部档置灰锁定、四档、审计面板、导出与
   assert.match(settings, /allTierEnabled/);
   assert.match(settings, /disabled/);
   assert.match(settings, /allConfirm/);
-  assert.match(settings, /confirm\.phrase/);
+  assert.match(settings, /copy\.allRisk4/);
+  assert.doesNotMatch(settings, /confirm\.phrase|allConfirmPhrase|setChecked/);
   assert.match(settings, /AgentAuditLog/);
   assert.match(auditUi, /verifyAgentAudit/);
   assert.match(auditUi, /exportAgentAudit/);

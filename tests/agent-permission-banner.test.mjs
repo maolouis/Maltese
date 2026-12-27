@@ -232,7 +232,7 @@ test("重启后 configuredTier='all' 但 effectiveTier!='all'：明确「已保�
 
   const settings = read("src/AgentPermissionSettings.tsx");
   assert.match(settings, /startAllTierConfirm\(\)/);
-  assert.match(settings, /requestAllTierConfirm\(confirm\.sessionId, checked, phrase\)/);
+  assert.match(settings, /requestAllTierConfirm\(confirm\.sessionId, true\)/);
   assert.match(settings, /status\?\.needsReconfirmation &&/);
   assert.match(read("src/SettingsWindow.tsx"), /<AgentPermissionSettings \/>/);
 
