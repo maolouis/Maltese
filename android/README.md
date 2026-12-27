@@ -66,7 +66,7 @@ android/
     ├── build.gradle.kts                   # versionCode=1 / versionName=0.1.0-mvp、BuildConfig、NSC 配置
     └── src/
         ├── main/
-        │   ├── AndroidManifest.xml        # allowBackup=false、usesCleartextTraffic=false、小组件 receiver exported=true
+        │   ├── AndroidManifest.xml        # allowBackup=false、usesCleartextTraffic=false、待办 receiver exported=true，桌宠 receiver exported=false
         │   ├── res/                       # 官方双狗图标、duo 小狗头像、widget_preview、小组件 RemoteViews 布局与 xml 配置
         │   └── java/com/maltese/pet/
         │       ├── MalteseApplication.kt  # 应用单例、惰性聊天会话仓库（不在未读盘前盲目启动 Worker）
@@ -97,3 +97,12 @@ android/
 2. **未做真机/AVD 运行验收**：当前环境无连接 Android 设备与可用模拟器。JVM 单测（65 例）和 APK 二进制清单/资源/签名校验均已通过，但小组件在厂商桌面上的 Pin 弹窗与摆放交互、Compose UI 实际渲染和点击、硬件 Keystore 仍需在真机上验收。
 3. **内测明文 HTTP 风险**：`http://119.91.31.134:8787` 是内测期明文链路，请勿在公共 Wi-Fi 下登录敏感主密码账号或发送私密内容；后续正式服应切 `https://` 域名并收紧 NSC。
 4. **debug 自签**：交付 APK 为 debug 签名，仅供内测安装测试；正式发布需单独配置 release keystore 与混淆签名流水线（本期未涉及）。
+
+## Maltese 桌宠
+
+长按 Android 桌面，在小组件列表选择「Maltese 桌宠」。原「Maltese 待办小组件」继续提供多行列表，应用内添加按钮仍添加待办小组件。
+
+- 点小狗在开心、好奇和困困间循环，点名字切换小白和小鸡毛。各实例分别保存选择，移除实例时清除偏好。
+- 点待办打开首条未完成事项。把卡片拉宽至 210 dp 可看到完整台词、聊天与新建入口。
+- 实心点表示上次重绘时系统已验证网络，空心点表示未验证。时间为最近成功同步的本地时间。网络可用不保证同步服务可达。
+- ↻ 只刷新本机缓存和网络指示，连续点击间隔至少 1.5 秒。应用写入待办缓存时自动重绘，系统更新周期为 30 分钟。没有新增联网任务。

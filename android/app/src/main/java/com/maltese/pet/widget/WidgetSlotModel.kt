@@ -21,6 +21,7 @@ data class WidgetCache(
     val activeCount: Int = 0,
     val statusText: String = "",
     val lastSuccessAtMs: Long? = null,
+    val needsLogin: Boolean = false,
 )
 
 /** 5 个静态插槽的渲染计划（纯 Kotlin 计算，与 RemoteViews 渲染分离，便于 JVM 单测）。 */

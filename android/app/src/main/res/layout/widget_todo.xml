@@ -48,7 +48,7 @@
             android:layout_height="24dp"
             android:layout_marginStart="4dp"
             android:background="@drawable/widget_add_background"
-            android:contentDescription="刷新桌面小组件"
+            android:contentDescription="@string/pet_refresh"
             android:gravity="center"
             android:minWidth="24dp"
             android:text="↻"

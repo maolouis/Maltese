@@ -8,13 +8,14 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Paint
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
-import java.util.concurrent.atomic.AtomicLong
 import androidx.core.content.ContextCompat
 import com.maltese.pet.MainActivity
 import com.maltese.pet.R
 import com.maltese.pet.sync.SyncJson
+import com.maltese.pet.sync.SyncStatus
 import com.maltese.pet.sync.TodoItem
 
 /**
@@ -33,15 +34,12 @@ class TodoWidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             AppWidgetManager.ACTION_APPWIDGET_UPDATE,
             AppWidgetManager.ACTION_APPWIDGET_ENABLED,
+            AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED,
             AppWidgetManager.ACTION_APPWIDGET_DISABLED,
             AppWidgetManager.ACTION_APPWIDGET_DELETED,
             -> super.onReceive(context, intent)
             ACTION_WIDGET_REFRESH -> {
-                val now = System.currentTimeMillis()
-                val previous = lastRefreshAtMs.get()
-                if (now - previous >= REFRESH_THROTTLE_MS && lastRefreshAtMs.compareAndSet(previous, now)) {
-                    updateAll(context)
-                }
+                if (refreshGate.accept(SystemClock.elapsedRealtime())) updateAll(context)
             }
             else -> Unit
         }
@@ -69,8 +67,7 @@ class TodoWidgetProvider : AppWidgetProvider() {
     companion object {
         const val PREFS_WIDGET = "maltese_widget_cache"
         const val ACTION_WIDGET_REFRESH = "com.maltese.pet.action.WIDGET_REFRESH"
-        private const val REFRESH_THROTTLE_MS = 1_500L
-        private val lastRefreshAtMs = AtomicLong(0L)
+        private val refreshGate = RefreshGate()
         private const val KEY_WIDGET_CACHE_JSON = "widget_cache_json"
 
         private val ROW_IDS = intArrayOf(
@@ -102,7 +99,7 @@ class TodoWidgetProvider : AppWidgetProvider() {
         fun publish(
             context: Context,
             visibleTodos: List<TodoItem>,
-            status: com.maltese.pet.sync.SyncStatus,
+            status: SyncStatus,
             lastSyncAtMs: Long? = null,
         ) {
             val activeTodos = visibleTodos.filter { !it.deleted && !it.completed }
@@ -112,7 +109,8 @@ class TodoWidgetProvider : AppWidgetProvider() {
                     .map { WidgetItemSnapshot(it.id, it.title, it.completed) },
                 activeCount = activeCount,
                 statusText = WidgetSlotModel.statusText(status, lastSyncAtMs),
-                lastSuccessAtMs = lastSyncAtMs,
+                lastSuccessAtMs = (status as? SyncStatus.Synced)?.syncedAtMs ?: lastSyncAtMs,
+                needsLogin = status == SyncStatus.NeedsLogin,
             )
             writeCache(context, cache)
         }
@@ -120,14 +118,12 @@ class TodoWidgetProvider : AppWidgetProvider() {
         fun writeCache(context: Context, cache: WidgetCache) {
             val json = SyncJson.encodeToString(WidgetCache.serializer(), cache)
             prefs(context).edit().putString(KEY_WIDGET_CACHE_JSON, json).apply()
+            PetWidgetProvider.updateAll(context)
             updateAll(context)
         }
 
-        private fun readCache(context: Context): WidgetCache {
-            val raw = prefs(context).getString(KEY_WIDGET_CACHE_JSON, null) ?: return WidgetCache(statusText = "仅保存在本机")
-            return runCatching { SyncJson.decodeFromString(WidgetCache.serializer(), raw) }
-                .getOrDefault(WidgetCache(statusText = "仅保存在本机"))
-        }
+        internal fun readCache(context: Context): WidgetCache? =
+            PetWidgetState.decodeCache(prefs(context).getString(KEY_WIDGET_CACHE_JSON, null))
 
         /** 当前桌面已绑定的小组件实例数（UI 在 ON_RESUME 时查询显示）。 */
         fun boundInstanceCount(context: Context): Int {
@@ -146,7 +142,7 @@ class TodoWidgetProvider : AppWidgetProvider() {
         }
 
         private fun updateWidgets(context: Context, manager: AppWidgetManager, ids: IntArray) {
-            val cache = readCache(context)
+            val cache = readCache(context) ?: WidgetCache(statusText = "仅保存在本机")
             for (id in ids) {
                 val views = buildRemoteViews(context, id, cache, visibleRowCountFor(manager, id))
                 manager.updateAppWidget(id, views)

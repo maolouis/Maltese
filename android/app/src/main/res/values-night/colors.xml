@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="maltese_text">#F1FAF4</color>
+    <color name="maltese_muted">#C0D4C8</color>
+    <color name="maltese_green_dark">#AAF0C3</color>
+    <color name="widget_bg">#192820</color>
+    <color name="widget_bg_stroke">#466952</color>
+    <color name="widget_add_bg">#2B4938</color>
+</resources>
