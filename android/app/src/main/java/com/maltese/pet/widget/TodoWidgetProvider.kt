@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
+import java.util.concurrent.atomic.AtomicLong
 import androidx.core.content.ContextCompat
 import com.maltese.pet.MainActivity
 import com.maltese.pet.R
@@ -35,7 +36,13 @@ class TodoWidgetProvider : AppWidgetProvider() {
             AppWidgetManager.ACTION_APPWIDGET_DISABLED,
             AppWidgetManager.ACTION_APPWIDGET_DELETED,
             -> super.onReceive(context, intent)
-            ACTION_WIDGET_REFRESH -> updateAll(context)
+            ACTION_WIDGET_REFRESH -> {
+                val now = System.currentTimeMillis()
+                val previous = lastRefreshAtMs.get()
+                if (now - previous >= REFRESH_THROTTLE_MS && lastRefreshAtMs.compareAndSet(previous, now)) {
+                    updateAll(context)
+                }
+            }
             else -> Unit
         }
     }
@@ -62,6 +69,8 @@ class TodoWidgetProvider : AppWidgetProvider() {
     companion object {
         const val PREFS_WIDGET = "maltese_widget_cache"
         const val ACTION_WIDGET_REFRESH = "com.maltese.pet.action.WIDGET_REFRESH"
+        private const val REFRESH_THROTTLE_MS = 1_500L
+        private val lastRefreshAtMs = AtomicLong(0L)
         private const val KEY_WIDGET_CACHE_JSON = "widget_cache_json"
 
         private val ROW_IDS = intArrayOf(
@@ -248,8 +257,19 @@ class TodoWidgetProvider : AppWidgetProvider() {
                     focusAdd = true,
                 ),
             )
+            views.setOnClickPendingIntent(R.id.widget_refresh, buildRefreshPendingIntent(context, appWidgetId))
 
             return views
+        }
+
+        private fun buildRefreshPendingIntent(context: Context, appWidgetId: Int): PendingIntent {
+            val intent = Intent(context, TodoWidgetProvider::class.java).setAction(ACTION_WIDGET_REFRESH)
+            return PendingIntent.getBroadcast(
+                context,
+                WidgetSlotModel.requestCodeFor(appWidgetId, WidgetSlotModel.PURPOSE_REFRESH),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         }
 
         private fun buildOpenAppPendingIntent(

@@ -63,6 +63,7 @@ object WidgetSlotModel {
     const val PURPOSE_ROOT = 0
     const val PURPOSE_ADD = 1
     const val PURPOSE_MORE = 7
+    const val PURPOSE_REFRESH = 8
     const val PURPOSE_ROW_BASE = 2
 
     /**
