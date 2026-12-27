@@ -7,6 +7,7 @@ mod netease;
 mod netease;
 mod desktop_extras;
 mod island_rect_store;
+mod pet_bounds;
 mod island_size_store;
 mod geometry_invariant;
 mod geometry_authority;
@@ -188,7 +189,6 @@ const EXPANDED_ISLAND_HEIGHT_RANGE: f64 = 240.0;
 const MAX_EXPANDED_ISLAND_HEIGHT: f64 = 960.0;
 const EXPANDED_RADIUS: f64 = 30.0;
 const STAGE_WINDOW_PADDING_Y: f64 = 24.0;
-const TUCKED_VISIBLE_EDGE_HEIGHT: f64 = 10.0;
 // 展开态（云朵面板）固定尺寸：小狗槽 + 8px 间隙 + 面板。
 const EXPANDED_PANEL_WIDTH: f64 = 460.0;
 /// 展开态面板的默认高度；实际高度由前端按页面传入（聊天框可在设置里调）。
@@ -743,7 +743,7 @@ fn preferred_island_monitor(window: &WebviewWindow) -> Option<Monitor> {
 fn monitor_signature(app: &AppHandle) -> String {
     monitor_infos(app)
         .iter()
-        .map(|info| format!("{}@{}x{}+{}", info.name, info.width, info.height, info.x))
+        .map(|info| format!("{}@{}", info.key, info.scale))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -2982,15 +2982,15 @@ fn ensure_island_on_screen(window: &WebviewWindow) {
     let Ok(Some(monitor)) = window.current_monitor() else {
         return;
     };
-    let work = monitor.work_area();
     let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
         return;
     };
-    let intersects = position.x < work.position.x + work.size.width as i32
-        && position.x + size.width as i32 > work.position.x
-        && position.y < work.position.y + work.size.height as i32
-        && position.y + size.height as i32 > work.position.y;
-    if intersects {
+    // 只有完全离开物理屏幕才复位，任务栏覆盖不代表丢窗。
+    let rect = ScreenRect::new(
+        position.x, position.y,
+        position.x + size.width as i32, position.y + size.height as i32,
+    );
+    if rect.intersect(screen_rect_of_monitor(&monitor)).is_some() {
         return;
     }
     let state = mutate_window_state(|state| {
@@ -7308,15 +7308,14 @@ fn apply_stage_geometry(
             let mut new_x = pos.x;
             let mut new_y = pos.y + (old_size.height as i32 - expected_phys.height as i32);
             if let Ok(Some(mon)) = window.current_monitor() {
-                let work = mon.work_area();
-                let right_gap =
-                    (work.position.x + work.size.width as i32) - (pos.x + old_size.width as i32);
+                let work = pet_bounds::for_monitor(&mon);
+                let right_gap = work.right - (pos.x + old_size.width as i32);
                 if right_gap.abs() <= 24 {
                     new_x = pos.x + (old_size.width as i32 - expected_phys.width as i32);
                 }
                 (new_x, new_y) = island_rect_store::clamp_to_work_area(
                     (new_x, new_y, expected_phys.width, expected_phys.height),
-                    (work.position.x, work.position.y, work.size.width, work.size.height),
+                    (work.left, work.top, work.width() as u32, work.height() as u32),
                 );
             }
             let _ = set_window_rect_atomic(
@@ -7417,12 +7416,7 @@ fn apply_stage_geometry(
     let scale = monitor.scale_factor();
     let monitor_position = monitor.position();
     let monitor_size = monitor.size();
-    let physical_width = (stage_width * scale).round() as i32;
     let physical_top_offset = (state.margin_y * scale).round() as i32;
-    let tucked_top_offset =
-        -((COLLAPSED_ISLAND_HEIGHT * state.collapsed_scale - TUCKED_VISIBLE_EDGE_HEIGHT).max(0.0)
-            * scale)
-            .round() as i32;
     // 收起态小狗贴在屏幕底部，缩边时应该从底边往下缩，只露出头顶一小截。
     // 小狗画面在窗口内的起点：槽位高 - 底部留白 - 图片高 + 下移量 + GIF 顶部透明留白。
     let dog_top_in_window = ((128.0 * state.collapsed_scale + 16.0)
@@ -7430,72 +7424,36 @@ fn apply_stage_geometry(
         - 112.0 * state.collapsed_scale
         + 9.7 * state.collapsed_scale)
         * scale;
-    let top_inset = work_area_top_inset(monitor_position.y, monitor.work_area().position.y);
-    let centered_x = monitor_position.x + ((monitor_size.width as i32 - physical_width) / 2);
-    let physical_height = (stage_height * scale).round() as i32;
     let tucked_visible_height = state
         .tucked_visible_height
         .clamp(MIN_TUCKED_VISIBLE_HEIGHT, MAX_TUCKED_VISIBLE_HEIGHT);
-    // 收起时默认趴在工作区底部（任务栏上方），像趴在桌面边缘；展开面板保持在顶部。
-    let normal_y = if matches!(state.mode, IslandMode::Collapsed) {
-        let work_area = monitor.work_area();
-        work_area.position.y + work_area.size.height as i32 - physical_height - physical_top_offset
-    } else {
-        monitor_position.y + top_inset + physical_top_offset
-    };
-    let tucked_y = if matches!(state.mode, IslandMode::Collapsed) {
-        let work_area = monitor.work_area();
-        let bottom = work_area.position.y + work_area.size.height as i32;
-        bottom
-            - (tucked_visible_height * scale).round() as i32
-            - dog_top_in_window.round() as i32
-    } else {
-        monitor_position.y + top_inset + tucked_top_offset
-    };
-    let mut positioned_state = state;
-    // 指定了屏幕时，旧坐标可能属于旧屏：同样夹进目标屏工作区（否则切屏后狗还留在原屏）。
-    if !has_custom_monitor || has_preferred_monitor {
-        // 多屏切换或 DPI 变化时，按旧坐标找显示器可能失败。过去这里直接
-        // 丢弃 custom_position，结果固定在右下角的小狗会突然回到屏幕中央
-        // （看起来像往左上方漂）。现在保留用户位置，并夹到当前显示器工作区。
-        if let Some(position) = state.custom_position {
-            let slot_w = (slot_width_css(state.collapsed_scale) * scale).round() as i32;
-            let slot_h = (slot_height_css(state.collapsed_scale) * scale).round() as i32;
-            let work = monitor.work_area();
-            let max_x = work.position.x + work.size.width as i32 - slot_w;
-            let max_y = work.position.y + work.size.height as i32 - slot_h;
-            positioned_state.custom_position = Some(IslandPosition {
-                x: position.x.clamp(work.position.x, max_x.max(work.position.x)),
-                y: position.y.clamp(work.position.y, max_y.max(work.position.y)),
-            });
-        }
-    }
-    // 小狗在收起态几何下的锚点（展开窗口时小狗保持不动，面板朝空闲的一侧长）。
+    let bounds = pet_bounds::for_monitor(&monitor);
     let slot_w_phys = (slot_width_css(state.collapsed_scale) * scale).round() as i32;
     let slot_h_phys = (slot_height_css(state.collapsed_scale) * scale).round() as i32;
-    // 任务栏避让：展开/浮层用的边界是「显示器 - 任务栏」的 safe rect。
-    let safe = safe_rect_for_monitor(&monitor);
-    let work_left = safe.left;
-    let work_top = safe.top;
-    let work_right = safe.right;
-    let work_bottom = safe.bottom;
+    let mut positioned_state = state;
+    if let Some(position) = state.custom_position {
+        positioned_state.custom_position = Some(pet_bounds::place_slot(
+            position, slot_w_phys, slot_h_phys, screen_rect_of_monitor(&monitor), bounds,
+            !has_custom_monitor || has_preferred_monitor,
+        ));
+    }
     let dog_centered_x = monitor_position.x + ((monitor_size.width as i32 - slot_w_phys) / 2);
-    let dog_normal_y = work_bottom - slot_h_phys - physical_top_offset;
+    let dog_normal_y = bounds.bottom - slot_h_phys - physical_top_offset;
     // 缩边方向：按小狗实际所在位置选最近的上/下边缘。
     // 不能只看默认的 dog_normal_y，否则手动放在屏幕顶部的小狗睡觉时
     // 会突然跳到屏幕底部缩边。
     let visible_head_phys = (tucked_visible_height * scale).round() as i32;
-    let dog_anchor_y = state
+    let dog_anchor_y = positioned_state
         .custom_position
         .map(|position| position.y)
         .unwrap_or(dog_normal_y);
     let tuck_top =
-        (dog_anchor_y - work_top) < (work_bottom - (dog_anchor_y + slot_h_phys));
+        (dog_anchor_y - bounds.top) < (bounds.bottom - (dog_anchor_y + slot_h_phys));
     let dog_tucked_y = if tuck_top {
         // 顶部缩边时露出的窗口底部高度同样可调；多留一点窗口，避免翻转后的头被裁掉。
-        work_top - slot_h_phys + (visible_head_phys + (6.0 * scale).round() as i32)
+        bounds.top - slot_h_phys + (visible_head_phys + (6.0 * scale).round() as i32)
     } else {
-        work_bottom - visible_head_phys - dog_top_in_window.round() as i32
+        bounds.bottom - visible_head_phys - dog_top_in_window.round() as i32
     };
     let _ = window.emit("maltese-tuck-edge", if tuck_top { "top" } else { "bottom" });
     let (dog_x, dog_y) = resolve_stage_position(
@@ -7506,6 +7464,9 @@ fn apply_stage_geometry(
     );
     let (mut x, mut y, mut target_w, mut target_h) = match state.mode {
         IslandMode::Expanded => {
+            let safe = safe_rect_for_monitor(&monitor);
+            let (work_left, work_top) = (safe.left, safe.top);
+            let (work_right, work_bottom) = (safe.right, safe.bottom);
             let gap_css = EXPANDED_PANEL_GAP;
             let slot_w_css = slot_width_css(state.collapsed_scale);
             let slot_h_css = slot_height_css(state.collapsed_scale);
@@ -7572,7 +7533,6 @@ fn apply_stage_geometry(
         }
         _ => (dog_x, dog_y, stage_width, stage_height),
     };
-    let _ = (centered_x, normal_y, tucked_y);
     ISLAND_EXPANDED.store(matches!(state.mode, IslandMode::Expanded), Ordering::SeqCst);
     // 展开态 / 浮层打开时，任务栏浮出会把窗口底部盖住：整体上移（高度不够才缩）。
     // 这里必须按「目标尺寸」夹取，不能读 window.inner_size()：此时窗口还是收起尺寸，
@@ -7845,12 +7805,6 @@ fn island_slot_center_within_monitor(
         && island_center_y < monitor_bottom
 }
 
-// A top-docked taskbar shrinks the monitor work area instead of the monitor itself,
-// so the island has to be anchored below it or the taskbar covers the island.
-fn work_area_top_inset(monitor_top: i32, work_area_top: i32) -> i32 {
-    (work_area_top - monitor_top).max(0)
-}
-
 fn resolve_stage_position(
     state: IslandWindowState,
     centered_x: i32,
@@ -8116,14 +8070,6 @@ mod tests {
         assert!(!should_accept_user_resize(
             false, false, false, false, false, true, actual, None
         ));
-    }
-
-    #[test]
-    fn top_docked_taskbar_pushes_island_below_the_work_area() {
-        assert_eq!(work_area_top_inset(0, 48), 48);
-        assert_eq!(work_area_top_inset(0, 0), 0);
-        assert_eq!(work_area_top_inset(-1080, -1080), 0);
-        assert_eq!(work_area_top_inset(0, -10), 0);
     }
 
     #[test]
