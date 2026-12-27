@@ -46,7 +46,7 @@ if ($out.StartsWith("E:\Maltese2", [System.StringComparison]::OrdinalIgnoreCase)
     throw "安全保护：禁止向正式版安装目录 E:\Maltese2 自动写入；请复制目录到隔离目录操作，或在离线维护窗口人工执行。"
 }
 
-$PRESET_PLUGIN_IDS = @("video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack")
+$PRESET_PLUGIN_IDS = @("video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack", "douyin-minigames")
 $RETIRED_OR_EXCLUDED_IDS = @("billiards", "hello-world", "relationship")
 $KNOWN_LEGACY_ZIPS = @(
     "billiards.zip", "douyin-open-cli.zip", "hello-world.zip", "orca-monitor.zip",

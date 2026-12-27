@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "games": [
+    {
+      "id": "ep01-parkour",
+      "title": "Parkour",
+      "orientation": "landscape",
+      "entry": "games/ep01-parkour/index.html",
+      "source": "ep01_parkour_v2"
+    },
+    {
+      "id": "ep02-xmas",
+      "title": "Xmas",
+      "orientation": "portrait",
+      "entry": "games/ep02-xmas/index.html",
+      "source": "ep02_xmas_douyin"
+    },
+    {
+      "id": "ep03-pvz",
+      "title": "PVZ",
+      "orientation": "landscape",
+      "entry": "games/ep03-pvz/index.html",
+      "source": "ep03_pvz_v2"
+    },
+    {
+      "id": "ep04-squishy",
+      "title": "Squishy",
+      "orientation": "portrait",
+      "entry": "games/ep04-squishy/index.html",
+      "source": "ep04_squishy"
+    },
+    {
+      "id": "ep05-eartraining",
+      "title": "Ear Training",
+      "orientation": "landscape",
+      "entry": "games/ep05-eartraining/index.html",
+      "source": "ep05_eartraining"
+    },
+    {
+      "id": "ep06-rollingsky",
+      "title": "Rolling Sky",
+      "orientation": "landscape",
+      "entry": "games/ep06-rollingsky/index.html",
+      "source": "ep06_rollingsky"
+    },
+    {
+      "id": "ep07-giveitup",
+      "title": "Give It Up",
+      "orientation": "portrait",
+      "entry": "games/ep07-giveitup/index.html",
+      "source": "ep07_giveitup"
+    },
+    {
+      "id": "ep08-dogcs",
+      "title": "Dog CS",
+      "orientation": "landscape",
+      "entry": "games/ep08-dogcs/index.html",
+      "source": "ep08_dogcs"
+    },
+    {
+      "id": "ep10-talkingdog",
+      "title": "Talking Dog",
+      "orientation": "portrait",
+      "entry": "games/ep10-talkingdog/index.html",
+      "source": "ep10_talkingdog"
+    }
+  ],
+  "deferred": [
+    {
+      "id": "ep09-openworld",
+      "source": "ep09_openworld_v007",
+      "reason": "~897 MB, deferred. v008 in development and excluded."
+    }
+  ]
+}

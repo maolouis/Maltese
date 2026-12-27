@@ -1,15 +1,16 @@
-// 第一方 host 插件的宿主界面注册表。
+﻿// 绗竴鏂?host 鎻掍欢鐨勫涓荤晫闈㈡敞鍐岃〃銆?
 //
-// 插件窗口和主面板里的 `plugin:<id>` 页签共用这份映射，避免两处各维护
-// 一套 renderBuiltin。这里只收录由宿主 React 渲染的插件（视频 / Orca /
-// 关系 / 抖音 / 拓展表情包）；台球由 `PluginTabPage` 单独渲染轻量
-// `BilliardsTabPage`，第三方 HTML 走 iframe。
+// 鎻掍欢绐楀彛鍜屼富闈㈡澘閲岀殑 `plugin:<id>` 椤电鍏辩敤杩欎唤鏄犲皠锛岄伩鍏嶄袱澶勫悇缁存姢
+// 涓€濂?renderBuiltin銆傝繖閲屽彧鏀跺綍鐢卞涓?React 娓叉煋鐨勬彃浠讹紙瑙嗛 / Orca /
+// 鍏崇郴 / 鎶栭煶 / 鎷撳睍琛ㄦ儏鍖咃級锛涘彴鐞冪敱 `PluginTabPage` 鍗曠嫭娓叉煋杞婚噺
+// `BilliardsTabPage`锛岀涓夋柟 HTML 璧?iframe銆?
 import type { ReactNode } from "react";
 import { VideoPage } from "../VideoPage";
 import { OrcaMonitor } from "./orca-monitor/OrcaMonitor";
 import { DouyinOpenCliPanel } from "./douyin/DouyinOpenCliPlugin";
 import { RelationPlugin } from "./relation/RelationPlugin";
 import { StickerPackPlugin } from "./sticker-pack/StickerPackPlugin";
+import { DouyinMinigamesPlugin } from "./douyin/DouyinMinigamesPlugin";
 
 type NoticeSink = (notice: string) => void;
 
@@ -21,6 +22,7 @@ const HOST_PLUGIN_RENDERERS: Record<string, (onNotice: NoticeSink) => ReactNode>
     relation: () => <RelationPlugin />,
     "douyin-open-cli": (onNotice) => <DouyinOpenCliPanel onNotice={onNotice} />,
     "sticker-pack": (onNotice) => <StickerPackPlugin onNotice={onNotice} />,
+    "douyin-minigames": () => <DouyinMinigamesPlugin />,
   } satisfies Record<string, (onNotice: NoticeSink) => ReactNode>,
 );
 
@@ -30,7 +32,7 @@ function getHostRenderer(id: string): ((onNotice: NoticeSink) => ReactNode) | nu
   return typeof renderer === "function" ? renderer : null;
 }
 
-/** 未注册的 host 插件返回 null，由调用方决定空态文案。 */
+/** 鏈敞鍐岀殑 host 鎻掍欢杩斿洖 null锛岀敱璋冪敤鏂瑰喅瀹氱┖鎬佹枃妗堛€?*/
 export function renderHostPlugin(id: string, onNotice: NoticeSink): ReactNode {
   return getHostRenderer(id)?.(onNotice) ?? null;
 }
@@ -38,3 +40,5 @@ export function renderHostPlugin(id: string, onNotice: NoticeSink): ReactNode {
 export function hasHostPluginUi(id: string): boolean {
   return getHostRenderer(id) !== null;
 }
+
+

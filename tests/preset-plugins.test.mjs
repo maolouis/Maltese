@@ -24,7 +24,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (...segments) => readFileSync(join(root, ...segments), "utf8");
 const readJson = (...segments) => JSON.parse(read(...segments));
 
-const PRESET_IDS = ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack"];
+const PRESET_IDS = ["video-automation", "relation", "orca-monitor", "douyin-open-cli", "sticker-pack", "douyin-minigames"];
 
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "id": "douyin-minigames",
+  "name": "Douyin Minigames",
+  "version": "1.0.0",
+  "description": "Offline minigame collection in isolated frames",
+  "author": "Maltese",
+  "homepage": "https://github.com/maolouis/Maltese",
+  "license": "MIT",
+  "minHostVersion": "2.1.2",
+  "ui": "host",
+  "capabilities": [],
+  "actions": []
+}
