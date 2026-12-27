@@ -474,3 +474,21 @@ Bongo/久坐提醒 `playful`、夜间 `calm`。主狗是 duo 时，`fireDuoScene
 - 停用 / 卸载 / 管理插件停用 / 设置关闭 / 目录超时 / 文件缺失时无缝回退内置帧；加载失败由
   `src/petFrameFallback.ts` 的 `applyBuiltinFrameFallback` 只回退一次；
 - 覆盖层不写回 `assets/pets/`、不改轮播配置；契约、词表与校验见 [sticker-pack-plugin.md](sticker-pack-plugin.md)。
+
+## V13 WebGL2
+
+独立设置页挂载 ThreeDPetPreview。仅开启时加载 public/v13 下当前角色的一个动作和一个表情。原生桌宠窗口、托盘、命中区和展开面板不变。WebGL2 使用透明抗锯齿画布，按输入事件重绘。切换、关闭和页面隐藏卸载画布，取消请求并通过 WEBGL_lose_context 释放上下文。无 WebGL2 时显示错误，桌面 2D 继续运行。
+
+### 离线生成
+
+使用 Python 3.11 + bpy 4.5.9 LTS、NumPy。将 PYTHONPATH 指向已有的 bpy 库目录，运行以下 PowerShell 命令。输入为制作记录下的原始文件，输出应使用独立目录。
+
+```powershell
+python -B scripts/v13/export_v13.py $sourceBlend $outputDirectory
+Copy-Item "$outputDirectory/*.glb", "$outputDirectory/manifest.json" public/v13/
+node --test tests/v13.test.mjs
+```
+
+帧 1、11–18 提取 A00–A08，移除场景平移并保留根旋转。帧 2–9 提取 E01–E08 的立体刺绣，放到头部局部坐标。动作 GLB 的 extras.head 是列主序头部矩阵。两个网格共用姿态的头部角度，表情帧额外的歪头角度不叠加。全部为定帧切换，没有骨骼补间。
+
+只读取角色下当前可见的 MESH 与 CURVE，跳过毛发 CURVES，复制基础网格后 Decimate。材质按名称合并，短绒用柔光、边缘提亮和表面噪声近似。v13Renderer 仅支持本脚本的单网格 GLB 子集，使用紧密排列的浮点位置和法线、16 位索引、纯色材质，无外链资源。不要直接替换为通用 glTF。manifest.json 记录源文件摘要及每个文件的字节、顶点、三角面、材质数和 SHA-256。

@@ -166,3 +166,7 @@ The proactive chat self-test closes the island before running. The same action i
 草稿恢复时，未完成持久化的内容保持可编辑和可重试，直到保存成功；关系账号旧会话会移除历史恢复码字段。
 
 Read-root expansion requires a successful audit record; narrowing remains available if auditing fails.
+
+### V13 3D 桌宠预览
+
+在独立设置窗口的 GIF 轮播设置上方点击「开启 V13 3D 桌宠预览」。可切换小白、小鸡毛、9 个姿势和 8 种表情，拖动旋转、滚轮缩放。预览默认关闭，仅在设置页内显示，桌面继续使用原生 2D 分层窗口。详见 [V13 资产与渲染说明](docs/pet-characters.md#v13-webgl2)。

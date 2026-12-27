@@ -1,0 +1,20 @@
+﻿.v13 button, .v13 select {
+  color: inherit;
+  border: 1px solid #91c8ad;
+  border-radius: 8px;
+  background: #a2edbc30;
+  padding: 6px 9px;
+  cursor: pointer;
+  max-width: 100%;
+}
+.v13-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.v13 canvas {
+  display: block;
+  width: min(100%, 280px);
+  height: auto;
+  margin: auto;
+  touch-action: none;
+  cursor: grab;
+}
+.v13 canvas:active { cursor: grabbing; }
+.v13 small { display: block; text-align: center; opacity: .8; }

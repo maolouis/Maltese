@@ -553,6 +553,11 @@ export type Translations = {
     panelHotkeyModifierRequired: string;
   };
 
+  v13: {
+    open: string; close: string; error: string; hint: string;
+    role: string; pose: string; face: string; white: string; gold: string;
+    actions: string[]; faces: string[];
+  };
   petGifs: {
     title: string;
     subtitle: string;

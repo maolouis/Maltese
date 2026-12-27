@@ -553,6 +553,14 @@ const zhCN: Translations = {
     panelHotkeyModifierRequired: "请至少按住 Ctrl、Alt、Shift 或 Win 之一，再按一个字母/数字/功能键。",
   },
 
+  v13: {
+    open: "开启 V13 3D 桌宠预览", close: "关闭预览，返回 2D",
+    error: "无法加载 3D 模型，请检查 WebGL2 支持和模型文件。",
+    hint: "拖动旋转，滚轮缩放。预览期间桌面仍显示 2D 桌宠。",
+    role: "角色", pose: "动作", face: "表情", white: "小白", gold: "小鸡毛",
+    actions: ["自然站立","挥手打招呼","欢快奔跑","腾空跳跃","蜷身侧睡","睡梦蹬腿","惊醒弹起","抱膝滚翻","坐下撒娇"],
+    faces: ["眯眼笑","歪头疑惑","委屈泪眼","生气皱眉","震惊O嘴","熟睡闭眼","得意偷乐","害羞脸红"],
+  },
   petGifs: {
     title: "表情轮播",
     subtitle: "按顺序播放，可拖动排序。",
