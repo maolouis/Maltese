@@ -213,20 +213,24 @@ fn failed_all_save_revokes_confirmation() {
 }
 
 #[test]
-fn confirmation_requires_session_consent_phrase_and_elapsed_time() {
+fn confirmation_requires_session_consent_and_elapsed_time_without_typing() {
     let _guard = serial_lock();
     let id = start_confirm_for(None).unwrap();
-    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
+    assert!(finish_confirm_for(&id, true, None).is_err());
     {
         let mut session = session_store().lock().unwrap();
         session.as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
     }
-    assert!(finish_confirm_for(&id, false, CONFIRM_PHRASE, None).is_err());
-    assert!(finish_confirm_for(&id, true, "wrong", None).is_err());
-    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, None).unwrap();
-    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, None).is_err());
-    assert!(consume_all_confirm(&token));
+    assert!(finish_confirm_for(&id, false, None).is_err());
+    assert!(finish_confirm_for("wrong", true, None).is_err());
+    let (token, _) = finish_confirm_for(&id, true, None).unwrap();
+    assert!(finish_confirm_for(&id, true, None).is_err());
+    let root = temp_dir("warning-confirm");
+    let enabled = apply_tier_at("doubao", AgentTier::All, true, Some(&token), &root).unwrap();
+    assert_eq!(enabled.tier, AgentTier::All);
+    assert!(!mode_allowed(enabled.tier, "bypass_permissions"));
     assert!(!consume_all_confirm(&token));
+    apply_tier_at("doubao", AgentTier::Strict, true, None, &root).unwrap();
 }
 
 #[test]
@@ -702,14 +706,14 @@ fn settings_confirmation_is_bound_to_window_instance_and_all_target() {
     settings_owners().lock().unwrap().insert(a.label.clone(), a.clone());
     let id = start_confirm_for(Some(&a)).unwrap();
     session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
-    assert!(finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&b)).is_err());
-    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    assert!(finish_confirm_for(&id, true, Some(&b)).is_err());
+    let (token, _) = finish_confirm_for(&id, true, Some(&a)).unwrap();
     assert!(!consume_confirm_for(&token, Some(&b)));
     invalidate_settings_window(&a, false);
     assert!(!consume_confirm_for(&token, Some(&a)));
     let id = start_confirm_for(Some(&a)).unwrap();
     session_store().lock().unwrap().as_mut().unwrap().started = Instant::now() - Duration::from_secs(6);
-    let (token, _) = finish_confirm_for(&id, true, CONFIRM_PHRASE, Some(&a)).unwrap();
+    let (token, _) = finish_confirm_for(&id, true, Some(&a)).unwrap();
     invalidate_settings_window(&a, true);
     settings_owners().lock().unwrap().insert(b.label.clone(), b.clone());
     assert!(ensure_owner_current(&a).is_err());

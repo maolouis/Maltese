@@ -269,24 +269,6 @@
   line-height: 1.7;
 }
 
-.agent-permission__check,
-.agent-permission__phrase {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 10px;
-  color: #38423d;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.agent-permission__check {
-  align-items: flex-start;
-}
-
-.agent-permission__phrase {
-  flex-direction: column;
-}
-
 .agent-permission__ttl {
   margin: 0 0 12px;
   color: #8a6a2f;

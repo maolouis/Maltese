@@ -1,8 +1,6 @@
 // T-46：设置页的 Agent 四档权限卡片。
 //
-// 生产环境 `allTierEnabled=false`：全部档按钮置灰锁定，后端也会拒绝启用。
-// 这里仍完整保留高风险确认弹窗（风险清单 + 勾选 + 输入短语 + 5s 倒计时 +
-// 60s 一次性 token），这样独立安全评审签字、打开硬开关后无需重写 UI。
+// 「全部」由后端开关控制。风险提示倒计时结束后，点击确认换取一次性令牌。
 
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation, type Translations } from "./i18n";
@@ -63,9 +61,7 @@ export function AgentPermissionSettings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<AllConfirmSessionView | null>(null);
-  const [checked, setChecked] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [phrase, setPhrase] = useState("");
   const [countdown, setCountdown] = useState(5);
   const [rootInput, setRootInput] = useState("");
   const [rootBusy, setRootBusy] = useState(false);
@@ -125,13 +121,9 @@ export function AgentPermissionSettings() {
       });
       setStatus(next);
       setConfirm(null);
-      setChecked(false);
-      setPhrase("");
     } catch (reason) {
       setError(String(reason));
       setConfirm(null);
-      setChecked(false);
-      setPhrase("");
       // 失败时不能用旧状态继续高亮未生效档位；回读后端权威状态。
       refresh();
     } finally {
@@ -182,8 +174,6 @@ export function AgentPermissionSettings() {
         .then((view) => {
           setConfirm(view);
           setCountdown(5);
-          setChecked(false);
-          setPhrase("");
         })
         .catch((reason) => setError(String(reason)))
         .finally(() => setBusy(false));
@@ -193,16 +183,14 @@ export function AgentPermissionSettings() {
   };
 
   const submitAll = async () => {
-    if (!confirm || !checked || phrase.trim() !== confirm.phrase || countdown > 0 || busy) return;
+    if (!confirm || countdown > 0 || busy) return;
     setBusy(true);
     try {
-      const result = await requestAllTierConfirm(confirm.sessionId, checked, phrase);
+      const result = await requestAllTierConfirm(confirm.sessionId, true);
       await applyTier("all", result.token);
     } catch (reason) {
       setError(String(reason));
       setConfirm(null);
-      setChecked(false);
-      setPhrase("");
     } finally { setBusy(false); }
   };
 
@@ -214,8 +202,6 @@ export function AgentPermissionSettings() {
     setStatus(null);
     setError(null);
     setConfirm(null);
-    setChecked(false);
-    setPhrase("");
     setCliId(next);
   };
 
@@ -379,19 +365,6 @@ export function AgentPermissionSettings() {
               <li>{copy.allRisk3}</li>
               <li>{copy.allRisk4}</li>
             </ul>
-            <label className="agent-permission__check">
-              <input type="checkbox" checked={checked} onChange={(event) => setChecked(event.currentTarget.checked)} />
-              <span>{copy.allConfirmCheck}</span>
-            </label>
-            <label className="agent-permission__phrase">
-              <span>{copy.allConfirmPhrase(confirm.phrase)}</span>
-              <input
-                className="sw-input"
-                value={phrase}
-                placeholder={copy.allConfirmPhrasePlaceholder}
-                onChange={(event) => setPhrase(event.currentTarget.value)}
-              />
-            </label>
             <p className="agent-permission__ttl">
               {countdown > 0
                 ? copy.allConfirmCountdown(countdown)
@@ -403,8 +376,6 @@ export function AgentPermissionSettings() {
                 className="sw-secondary"
                 onClick={() => {
                   setConfirm(null);
-                  setChecked(false);
-                  setPhrase("");
                 }}
               >
                 {copy.allConfirmCancel}
@@ -412,7 +383,7 @@ export function AgentPermissionSettings() {
               <button
                 type="button"
                 className="agent-permission__danger"
-                disabled={!checked || phrase.trim() !== confirm.phrase || countdown > 0 || busy}
+                disabled={countdown > 0 || busy}
                 onClick={submitAll}
               >
                 {copy.allConfirmSubmit}

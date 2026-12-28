@@ -15,7 +15,6 @@ export {
 
 export const AGENT_PERMISSION_EVENT = "maltese-agent-permissions";
 export const AGENT_EFFECTIVE_MODE_EVENT = "maltese-agent-effective-mode";
-export const AGENT_PERMISSION_CONFIRM_PHRASE = "全部权限";
 export const AGENT_PERMISSION_CONFIRM_TTL_SECONDS = 60;
 
 export type AgentTier = "strict" | "read_only" | "read_write" | "all";
@@ -43,7 +42,6 @@ export type AgentPermissionStatus = {
 
 export type AllConfirmSessionView = {
   sessionId: string;
-  phrase: string;
 };
 
 export type AgentAuditStatus = {
@@ -139,8 +137,8 @@ export async function startAllTierConfirm(): Promise<AllConfirmSessionView> {
   return invoke<AllConfirmSessionView>("agent_permission_start_all_confirm");
 }
 
-export async function requestAllTierConfirm(sessionId: string, agreed: boolean, phrase: string): Promise<{ token: string }> {
-  return invoke("agent_permission_request_all_confirm", { sessionId, agreed, phrase });
+export async function requestAllTierConfirm(sessionId: string, agreed: boolean): Promise<{ token: string }> {
+  return invoke("agent_permission_request_all_confirm", { sessionId, agreed });
 }
 
 export async function loadAgentAuditStatus(): Promise<AgentAuditStatus> {
